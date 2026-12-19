@@ -3,6 +3,7 @@
 
 use crate::{Result, qemu::MEMORY_MIB};
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::fmt::Write;
 use std::ops::Range;
 
 pub const PAGE: usize = 4096;
@@ -20,6 +21,7 @@ pub struct Layout {
     constants: u64,
     data: u64,
     tail: u64,
+    sizes: [u64; 3],
 }
 
 impl Layout {
@@ -45,6 +47,7 @@ impl Layout {
         }
         let mut next = IMAGE;
         let mut starts = [0; 3];
+        let mut sizes = [0; 3];
         for (index, flags) in [RX, R, RW].into_iter().enumerate() {
             let offset = HEADER + index * SEGMENT;
             let size = word(offset + 40);
@@ -64,6 +67,7 @@ impl Layout {
                 return Err(bad.into());
             }
             starts[index] = next;
+            sizes[index] = size;
             next += size.next_multiple_of(SIZE);
         }
         let [_, constants, data] = starts;
@@ -74,7 +78,29 @@ impl Layout {
             constants,
             data,
             tail: next - TAIL,
+            sizes,
         })
+    }
+
+    /// The loader reserves each segment up to the next page boundary,
+    /// including zero-filled data and the space for the guards.
+    fn image_bytes(&self) -> u64 {
+        self.tail + TAIL - IMAGE
+    }
+
+    pub fn footprint(&self, name: &str) -> String {
+        let [code, constants, writable] = self.sizes;
+        let mut report = format!("{name:<16} {:>8} {:>12}", "bytes", "4 KiB pages");
+        for (label, bytes) in [
+            ("code", code),
+            ("constants", constants),
+            ("writable", writable),
+            ("total", self.image_bytes()),
+        ] {
+            let pages = bytes.div_ceil(SIZE);
+            write!(report, "\n  {label:<14} {bytes:>8} {pages:>12}").unwrap();
+        }
+        report
     }
 
     fn stacks(&self) -> [Range<u64>; 3] {
@@ -180,7 +206,7 @@ impl Layout {
         // Mark individual frames, then count runs. The image and the
         // single-frame module are reserved independently of map kinds.
         let mut usable = vec![false; (RAM / SIZE) as usize];
-        let mut reserved = (self.tail + TAIL - IMAGE) / SIZE + 1;
+        let mut reserved = self.image_bytes() / SIZE + 1;
         let mut previous_end = 0;
         for index in 0..count {
             let entry = word(entries, index)?;

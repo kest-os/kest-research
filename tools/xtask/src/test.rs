@@ -325,6 +325,7 @@ fn reproducible() -> Result<()> {
                 kind.file_name(),
                 sha256::of_bytes(&original)
             );
+            println!("{}", Layout::read(&original)?.footprint(kind.file_name()));
         }
         Ok(())
     })();
