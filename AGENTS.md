@@ -124,6 +124,20 @@ Both images are built with the single `kernel` profile in [`Cargo.toml`](Cargo.t
 - A fatal report names the image by build ID and the instruction by address. `addr2line -f -C -e target/kest/kernel.elf <address>` finds the code.
 - `cargo xtask debug` boots the kernel paused and prints the command that attaches GDB. The image carries debug information with paths relative to the repository root, so run GDB from there. `break kest_kernel::run` stops at the first code on the kernel's own page tables.
 
+## Code Review Rules
+
+- Flag any change that weakens a rejection, a memory invariant or the evidence for it. Look for tests that compute the answer using the same code as the implementation.
+- Trace changes to machine access through the switch. Check ownership, mapping lifetime and failure paths against the independent observations.
+- Review the runner and CI as carefully as the image. A missing test, a stale result or a failure mistaken for the expected one must block a merge.
+
+## Merging
+
+Use a pull request against `main`. Require current CI, resolve review threads and request Codex review after the last push. Silence does not confirm a review. Explain changes to expectations and provide the failing case they cover.
+
+For [sensitive changes](.github/workflows/ci.yml) the maintainer approves the `codex-review` environment only after checking the review on the current commit. Inspect changes to the workflow itself before trusting its checks. An agent must never give this approval. Changes to authority, isolation or the kernel boundary also need explicit design approval from the maintainer.
+
+The scheduled and manually dispatched runs exercise `cargo xtask stress` and compare both images with an independent build on another distribution release. Run the manual workflow on a release candidate before publishing it.
+
 ## Commits
 
 One logical change per commit. The subject is an imperative sentence of at most 72 characters that says what the change does. The body explains why, and what was rejected when that is not obvious.

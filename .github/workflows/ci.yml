@@ -4,12 +4,19 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -17,27 +24,95 @@ jobs:
     name: cargo xtask test
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      docs: ${{ steps.base.outputs.docs }}
+      images: ${{ steps.digests.outputs.images }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
 
-      - name: Install QEMU and UEFI firmware
+      # The merge commit's first parent is the precise baseline for this run.
+      - name: Prepare the base checkout and identify documentation-only changes
+        id: base
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          test "$(git rev-parse HEAD^1)" = "$BASE"
+          mkdir "$RUNNER_TEMP/base"
+          git archive "$BASE" | tar -x -C "$RUNNER_TEMP/base"
+          if git diff --quiet --no-renames "$BASE" HEAD -- . ':!README.md' ':!CONTRIBUTING.md' ':!docs/*.md'; then
+            echo 'docs=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - &setup
+        name: Install QEMU, UEFI firmware and the pinned Rust toolchain
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends qemu-system-x86 ovmf
+          rustup toolchain install
 
-      # The toolchain file pins the compiler, its components and the target.
-      - name: Install the pinned Rust toolchain
-        run: rustup toolchain install
+      - name: Run the suite
+        run: |
+          case "$GITHUB_EVENT_NAME" in
+            pull_request) cargo xtask test --against "$RUNNER_TEMP/base" ;;
+            schedule|workflow_dispatch) KEST_SEED="$GITHUB_RUN_ID" cargo xtask stress ;;
+            push) cargo xtask test ;;
+            *) exit 1 ;;
+          esac
 
-      - name: Run every check
-        run: cargo xtask test
+      - name: Record both image digests
+        id: digests
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          {
+            echo 'images<<EOF'
+            sha256sum target/kest/kernel.elf target/kest/test-image.elf
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Keep the guest logs
+      - &logs
+        name: Keep the guest logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: guest-logs
-          path: target/kest/guests
+          name: guest-logs-${{ github.job }}
+          path: |
+            target/kest/guests
+            target/kest/stress-*/target/kest/guests
           if-no-files-found: ignore
+
+  review:
+    name: Confirm Codex review
+    needs: test
+    if: github.event_name == 'pull_request' && needs.test.outputs.docs != 'true'
+    runs-on: ubuntu-24.04
+    permissions: {}
+    environment:
+      name: codex-review
+      deployment: false
+    steps:
+      - name: Record the revision reviewed by the maintainer
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: echo "Codex review confirmed for $HEAD_SHA" >> "$GITHUB_STEP_SUMMARY"
+
+  compatibility:
+    name: Independent rebuild and boot
+    needs: test
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *setup
+      - name: Run the suite and compare both images
+        env:
+          IMAGES: ${{ needs.test.outputs.images }}
+        run: |
+          cargo xtask test
+          printf '%s\n' "$IMAGES" | sha256sum --check --strict
+      - *logs
