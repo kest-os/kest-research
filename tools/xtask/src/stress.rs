@@ -36,13 +36,33 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
     }
     fs::write(bundle, original)?;
 
-    let challenge = |file: &str, from: &str, to: &str, args: &[&str], reason: &str| -> Result<()> {
+    let change = |file: &str, from: &str, to: &str| -> Result<_> {
         let path = copy.join(file);
         let source = fs::read_to_string(&path)?;
         if source.matches(from).count() != 1 || from == to {
             return Err(format!("expected one mutation site in {file}: {from}").into());
         }
         fs::write(&path, source.replace(from, to))?;
+        Ok((path, source))
+    };
+
+    // Moving on to the next word delays reuse even when the current word
+    // still has free frames. The same checks must pass in either order.
+    println!("\nRotate the frame pool's search after every allocation");
+    let (path, source) = change(
+        "kernel/core/src/frames.rs",
+        "self.hint = pick.next_hint;",
+        "self.hint = (pick.word + 1) % self.word_count;",
+    )?;
+    execute(
+        cargo()
+            .current_dir(copy)
+            .args(["xtask", "test", "guest", "checks"]),
+    )?;
+    fs::write(path, source)?;
+
+    let challenge = |file: &str, from: &str, to: &str, args: &[&str], reason: &str| -> Result<()> {
+        let (path, source) = change(file, from, to)?;
         let result = cargo()
             .current_dir(copy)
             .args(["xtask", "test"])
