@@ -123,10 +123,22 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         &["guest", "write-to-code"],
         "unexpected write-to-code report",
     )?;
+    // Dirt before the check must surface the kernel's reason. Dirt after
+    // it must still be caught independently in physical memory at halt.
+    const CHECKS: &str = "kernel/src/selftest/checks.rs";
+    let check = "let clean = Mapped::new(&mut frame).holds(0);";
+    let dirty = "Mapped::new(&mut frame).fill(DIRT);";
     challenge(
-        "kernel/src/selftest/checks.rs",
-        "let clean = Mapped::new(&mut frame).holds(0);",
-        "let clean = Mapped::new(&mut frame).holds(0); Mapped::new(&mut frame).fill(DIRT);",
+        CHECKS,
+        check,
+        &format!("{dirty} {check}"),
+        &["guest", "checks"],
+        "a check did not pass: `test check frames-are-zeroed-on-reuse failed: a reused frame kept its previous contents`",
+    )?;
+    challenge(
+        CHECKS,
+        check,
+        &format!("{check} {dirty}"),
         &["guest", "checks"],
         "reused frame contains nonzero bytes",
     )?;
