@@ -15,7 +15,52 @@ const LAYOUT: Layout = Layout {
     constants: IMAGE + SIZE,
     data: IMAGE + 2 * SIZE,
     tail: IMAGE + 3 * SIZE,
+    sizes: [SIZE, SIZE, 33 * SIZE],
 };
+
+#[test]
+fn the_footprint_counts_zero_fill_and_rounds_each_segment_separately() {
+    let mut elf = vec![0_u8; 5 * 4096];
+    elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    elf[16..20].copy_from_slice(&[2, 0, 62, 0]);
+    elf[24..32].copy_from_slice(&IMAGE.to_le_bytes());
+    elf[32] = 64;
+    elf[54..58].copy_from_slice(&[56, 0, 3, 0]);
+    // Two partial pages must stay separate even though their bytes fit in one.
+    for (offset, flags, start, saved, size) in [
+        (64, 5, 0, 4097, 4097),
+        (120, 4, 8192, 17, 17),
+        (176, 6, 12288, 8, 131072),
+    ] {
+        let fields = [
+            1 | flags << 32,
+            4096 + start,
+            IMAGE + start,
+            0,
+            saved,
+            size,
+            4096,
+        ];
+        for (word, value) in elf[offset..].as_chunks_mut::<8>().0.iter_mut().zip(fields) {
+            *word = value.to_le_bytes();
+        }
+    }
+    let report = Layout::read(&elf).unwrap().footprint("example.elf");
+    let rows: Vec<_> = report
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .collect();
+    assert_eq!(rows[0], ["example.elf", "bytes", "4", "KiB", "pages"]);
+    assert_eq!(
+        rows[1..],
+        [
+            ["code", "4097", "2"],
+            ["constants", "17", "1"],
+            ["writable", "131072", "32"],
+            ["total", "143360", "35"],
+        ]
+    );
+}
 
 #[test]
 fn a_protection_fault_must_match_the_register_and_the_elf_segment() {

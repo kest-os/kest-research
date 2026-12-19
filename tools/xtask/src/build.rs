@@ -7,7 +7,7 @@
 //! the repository still apply: a wrapper or flag set there is the one thing
 //! this cannot rule out.
 
-use crate::{Result, TARGET, cargo, execute, sha256};
+use crate::{Result, TARGET, cargo, execute, observe::Layout, sha256};
 use std::env;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -111,12 +111,14 @@ pub fn build_id(image: &Path) -> Result<String> {
     }
 }
 
-/// Build both images in the current workspace and print their digests.
+/// Keep stdout usable as a checksum file.
 pub fn all() -> Result<()> {
     let root = env::current_dir()?;
     for kind in Image::ALL {
-        let path = image(&root, kind, &[])?;
-        println!("{}  {OUTPUT}/{}", sha256::of_file(&path)?, kind.file_name());
+        let bytes = fs::read(image(&root, kind, &[])?)?;
+        let name = kind.file_name();
+        eprintln!("{}", Layout::read(&bytes)?.footprint(name));
+        println!("{}  {OUTPUT}/{name}", sha256::of_bytes(&bytes));
     }
     Ok(())
 }
