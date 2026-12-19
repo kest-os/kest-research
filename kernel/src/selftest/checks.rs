@@ -8,7 +8,10 @@ use kest_kernel_core::frames::Frame;
 use kest_kernel_core::inventory::PAGE_SIZE;
 use kest_kernel_core::paging::{ENTRIES, WINDOW};
 
-pub(super) type Run = fn(&mut Frames<'_>) -> Result<(), &'static str>;
+/// The reuse check runs last, so its cleared frame stays available for
+/// the runner to inspect in physical memory after the halt.
+type Verdict = Result<Option<u64>, &'static str>;
+pub(super) type Run = fn(&mut Frames<'_>) -> Verdict;
 
 pub(super) const CHECKS: &[(&str, Run)] = &[
     (
@@ -20,7 +23,7 @@ pub(super) const CHECKS: &[(&str, Run)] = &[
 
 const EXHAUSTED: &str = "the pool ran out of frames";
 
-fn frames_are_distinct_and_accounted(frames: &mut Frames<'_>) -> Result<(), &'static str> {
+fn frames_are_distinct_and_accounted(frames: &mut Frames<'_>) -> Verdict {
     const COUNT: usize = 64;
     /// Repeats a small number in every byte of a word.
     const EVERY_BYTE: u64 = 0x0101_0101_0101_0101;
@@ -29,7 +32,7 @@ fn frames_are_distinct_and_accounted(frames: &mut Frames<'_>) -> Result<(), &'st
     for slot in &mut held {
         *slot = Some(frames.allocate().map_err(|_| EXHAUSTED)?);
     }
-    let mut verdict = Ok(());
+    let mut verdict = Ok(None);
     if frames.allocated() != before + COUNT as u32 {
         verdict = Err("allocations were not counted");
     }
@@ -59,7 +62,7 @@ fn frames_are_distinct_and_accounted(frames: &mut Frames<'_>) -> Result<(), &'st
     verdict
 }
 
-fn frames_are_zeroed_on_reuse(frames: &mut Frames<'_>) -> Result<(), &'static str> {
+fn frames_are_zeroed_on_reuse(frames: &mut Frames<'_>) -> Verdict {
     const DIRT: u64 = 0xdddd_dddd_dddd_dddd;
     // A frame that is released and requested again comes straight back,
     // unless it was the last free frame of its bitmap word. Trying a few
@@ -76,7 +79,7 @@ fn frames_are_zeroed_on_reuse(frames: &mut Frames<'_>) -> Result<(), &'static st
             let clean = Mapped::new(&mut frame).holds(0);
             frames.release(frame);
             return if clean {
-                Ok(())
+                Ok(Some(dirtied))
             } else {
                 Err("a reused frame kept its previous contents")
             };

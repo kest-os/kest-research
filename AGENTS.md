@@ -7,7 +7,7 @@ Kest is an operating system written from scratch in Rust. [README.md](README.md)
 ## Commands
 
 ```sh
-cargo xtask test          # everything CI runs. Run it before every commit.
+cargo xtask test          # run the full suite before every commit
 cargo xtask run           # boot the kernel in QEMU and print its records
 cargo xtask               # every command
 ```
@@ -95,12 +95,14 @@ Where a test goes depends on what it shows:
 
 - **A decision** gets a host test next to its module in `kernel/core`. Compare the implementation with a deliberately naive model, such as classifying every frame one by one.
 - **Behaviour on the machine that returns** gets a check in [`kernel/src/selftest/checks.rs`](kernel/src/selftest/checks.rs).
-- **Something the kernel must stop** gets a fault in [`kernel/src/selftest/faults.rs`](kernel/src/selftest/faults.rs). A fault announces the fatal report it expects and then causes it. The runner learns the list of faults from the test image, so adding one needs no change to the runner.
+- **Something the kernel must stop** gets a fault in [`kernel/src/selftest/faults.rs`](kernel/src/selftest/faults.rs). A fault announces the fatal report it expects and then causes it. The runner learns the list from the test image. Give each fault an independent expectation in [the runner](tools/xtask/src/observe.rs).
 - **A different bundle or machine** gets a scenario in [`tools/xtask/src/guest.rs`](tools/xtask/src/guest.rs).
 
 A scenario passes only if the records match exactly, the emulator confirms that the CPU halted, and nothing was skipped. A missing tool, a timeout and a machine that resets are all failures.
 
-Know the limits. The test image reports its own faults: the runner checks that the report is well formed, carries the image's build ID and equals the announcement, but it does not read CPU registers or guest memory itself. Everything runs under software emulation of one CPU model, which says nothing about timing or real hardware.
+After the switch the runner reads the halted CPU and walks its live page tables through QEMU. It compares them with the linked image, checks the bundle and its padding, and inspects the frame named by the reuse check. For a page fault the target, the address in CR2 and the report must agree.
+
+The observation is a snapshot. It cannot show every intermediate state or establish that the test image dirtied the frame it names. The saved instruction pointer comes from the report. Software emulation of one CPU model says nothing about timing or real hardware.
 
 `cargo xtask run test-image <fault>` runs one fault by hand, and `cargo xtask test guest <text>` runs the scenarios whose name contains the text.
 

@@ -119,6 +119,7 @@ impl Scenario {
         loader: &Path,
         kernel: &Path,
         build_id: &str,
+        layout: &crate::observe::Layout,
     ) -> Result<Vec<String>, Failure> {
         let fault = match &self.expect {
             Expect::Fault(name) => Some(name.as_str()),
@@ -132,7 +133,29 @@ impl Scenario {
             memory_mib: self.memory_mib,
             fault,
         };
-        let outcome = qemu::boot(&guest, |_| ()).map_err(|error| Failure {
+        let outcome = qemu::boot(
+            &guest,
+            |_| (),
+            |monitor, dump, records| {
+                if matches!(self.expect, Expect::Reject(_)) {
+                    return Ok(());
+                }
+                let reused = if matches!(self.expect, Expect::Checks) {
+                    Some(reused_frame(records)?)
+                } else {
+                    None
+                };
+                layout.verify(
+                    dump,
+                    fault,
+                    records.last().ok_or("no final record")?,
+                    guest.bundle.ok_or("no expected bundle")?,
+                    reused,
+                    |address| monitor.page(&self.name, address),
+                )
+            },
+        )
+        .map_err(|error| Failure {
             reason: error.to_string(),
             outcome: None,
         })?;
@@ -185,7 +208,7 @@ impl Scenario {
 
 pub struct Failure {
     pub reason: String,
-    /// Absent when the machine could not be started at all.
+    /// Absent if starting or observing the machine failed.
     pub outcome: Option<Outcome>,
 }
 
@@ -287,6 +310,24 @@ fn rejection(record: &str) -> Result<&str, String> {
     Ok(words[1])
 }
 
+const REUSE: &str = "frames-are-zeroed-on-reuse";
+
+fn check_result(record: &str) -> Option<(&str, Option<u64>)> {
+    let (name, detail) = record.strip_prefix("test check ")?.split_once(" ok")?;
+    if name == REUSE {
+        Some((name, Some(decimal(detail.strip_prefix(" frame=")?)?)))
+    } else {
+        (is_name(name) && detail.is_empty()).then_some((name, None))
+    }
+}
+
+fn reused_frame(records: &[String]) -> crate::Result<u64> {
+    records
+        .iter()
+        .find_map(|record| check_result(record)?.1)
+        .ok_or_else(|| "missing reused frame number".into())
+}
+
 /// Check the records of the test image's check run and return the names of
 /// the faults it lists.
 fn checked(records: &[&str]) -> Result<Vec<String>, String> {
@@ -320,11 +361,8 @@ fn checked(records: &[&str]) -> Result<Vec<String>, String> {
     }
     let mut seen = Vec::new();
     for record in &rest[faults..faults + checks] {
-        let name = record
-            .strip_prefix("test check ")
-            .and_then(|check| check.strip_suffix(" ok"))
-            .filter(|name| is_name(name))
-            .ok_or_else(|| format!("a check did not pass: `{record}`"))?;
+        let (name, _) =
+            check_result(record).ok_or_else(|| format!("a check did not pass: `{record}`"))?;
         if seen.contains(&name) {
             return Err(format!("check `{name}` ran twice"));
         }

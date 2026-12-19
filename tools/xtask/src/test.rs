@@ -11,7 +11,7 @@
 
 use crate::build::{self, Image};
 use crate::guest::{self, Failure, Scenario};
-use crate::{Result, cargo, check, limine, qemu, sha256};
+use crate::{Result, cargo, check, limine, observe::Layout, qemu, sha256};
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
@@ -155,7 +155,11 @@ fn checks_run(root: &Path) -> Result<Names> {
     let log = fs::read(root.join("target/kest/guests/checks/serial.log"))?;
     let checks: Names = String::from_utf8_lossy(&log)
         .lines()
-        .filter_map(|line| line.strip_prefix("kest: test check ")?.strip_suffix(" ok"))
+        .filter_map(|line| {
+            line.strip_prefix("kest: test check ")?
+                .split_once(" ok")
+                .map(|(name, _)| name)
+        })
         .map(|name| format!("check {name}"))
         .collect();
     if checks.is_empty() {
@@ -198,9 +202,11 @@ fn guests(filter: Option<&str>) -> Result<Names> {
     let test_image = build::image(&root, Image::TestImage, &[])?;
     let kernel_id = build::build_id(&kernel)?;
     let test_image_id = build::build_id(&test_image)?;
+    let kernel_layout = Layout::read(&fs::read(&kernel)?)?;
+    let test_layout = Layout::read(&fs::read(&test_image)?)?;
     let boot = |scenario: &Scenario| match scenario.image {
-        Image::Kernel => scenario.run(&loader, &kernel, &kernel_id),
-        Image::TestImage => scenario.run(&loader, &test_image, &test_image_id),
+        Image::Kernel => scenario.run(&loader, &kernel, &kernel_id, &kernel_layout),
+        Image::TestImage => scenario.run(&loader, &test_image, &test_image_id, &test_layout),
     };
     let bundle = fs::read("boot/bundle.txt")?;
     let matches = |scenario: &Scenario| filter.is_none_or(|filter| scenario.name.contains(filter));

@@ -251,7 +251,11 @@ fn socket(kind: &str) -> PathBuf {
 
 /// Boot `guest` and follow it until its final record, its exit or the
 /// deadline. `echo` receives every record as it arrives.
-pub fn boot(guest: &Guest<'_>, mut echo: impl FnMut(&str)) -> Result<Outcome> {
+pub fn boot(
+    guest: &Guest<'_>,
+    mut echo: impl FnMut(&str),
+    inspect: impl FnOnce(&mut Monitor, &str, &[String]) -> Result<()>,
+) -> Result<Outcome> {
     let control = socket("qmp");
     let mut machine = start(guest, |qemu| {
         qemu.arg("-qmp")
@@ -269,7 +273,10 @@ pub fn boot(guest: &Guest<'_>, mut echo: impl FnMut(&str)) -> Result<Outcome> {
                 let last = is_final(&record);
                 records.push(record);
                 if last {
-                    break confirm_halt(&mut machine.child, &control);
+                    break confirm_halt(&mut machine.child, &control, |monitor, dump| {
+                        fs::write(machine.directory.join("registers.json"), dump)?;
+                        inspect(monitor, dump, &records)
+                    });
                 }
             }
             Err(RecvTimeoutError::Timeout) => break Ok(End::TimedOut),
@@ -328,7 +335,11 @@ fn read_records(
 }
 
 /// Ask the emulator, not the kernel, whether the CPU has stopped.
-fn confirm_halt(child: &mut Child, control: &Path) -> Result<End> {
+fn confirm_halt(
+    child: &mut Child,
+    control: &Path,
+    inspect: impl FnOnce(&mut Monitor, &str) -> Result<()>,
+) -> Result<End> {
     let started = Instant::now();
     let mut monitor = match Monitor::connect(control) {
         Ok(monitor) => monitor,
@@ -337,9 +348,12 @@ fn confirm_halt(child: &mut Child, control: &Path) -> Result<End> {
         Err(error) => return Err(format!("cannot reach the emulator's monitor: {error}").into()),
     };
     while started.elapsed() < HALT_DEADLINE {
-        match monitor.cpu_halted() {
-            Ok(true) => return Ok(End::Halted),
-            Ok(false) => thread::sleep(Duration::from_millis(10)),
+        match monitor.registers() {
+            Ok(dump) if crate::observe::register(&dump, "HLT")? == 1 => {
+                inspect(&mut monitor, &dump)?;
+                return Ok(End::Halted);
+            }
+            Ok(_) => thread::sleep(Duration::from_millis(10)),
             Err(_) if child.try_wait()?.is_some() => return Ok(End::Exited),
             Err(error) => return Err(format!("the emulator's monitor failed: {error}").into()),
         }
@@ -348,7 +362,7 @@ fn confirm_halt(child: &mut Child, control: &Path) -> Result<End> {
 }
 
 /// Minimal client for QMP (QEMU Machine Protocol): one JSON object per line.
-struct Monitor {
+pub struct Monitor {
     stream: BufReader<UnixStream>,
 }
 
@@ -383,13 +397,25 @@ impl Monitor {
         }
     }
 
-    fn cpu_halted(&mut self) -> std::io::Result<bool> {
+    fn registers(&mut self) -> std::io::Result<String> {
         // QMP reports a halted CPU as "running". The human monitor's register
         // dump is what exposes the HLT=1 flag.
-        let registers = self.execute(
+        self.execute(
             r#"{"execute":"human-monitor-command","arguments":{"command-line":"info registers"}}"#,
-        )?;
-        Ok(registers.contains("HLT=1"))
+        )
+    }
+
+    /// Only the validated scenario name and the numeric address vary in
+    /// this relative path. QEMU inherits the runner's working directory.
+    pub fn page(&mut self, name: &str, address: u64) -> Result<[u8; crate::observe::PAGE]> {
+        let path = format!("target/kest/guests/{name}/{address:x}.bin");
+        let size = crate::observe::PAGE;
+        self.execute(&format!(
+            r#"{{"execute":"pmemsave","arguments":{{"val":{address},"size":{size},"filename":"{path}"}}}}"#
+        ))?;
+        fs::read(path)?
+            .try_into()
+            .map_err(|_| "incomplete physical memory read".into())
     }
 }
 

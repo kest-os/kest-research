@@ -288,3 +288,17 @@ fn names_are_lowercase_words_joined_by_hyphens() {
         assert!(!is_name(name), "accepted `{name}`");
     }
 }
+
+#[test]
+fn only_the_reuse_check_can_name_a_frame() {
+    let valid = format!("test check {REUSE} ok frame=17");
+    assert_eq!(check_result(&valid), Some((REUSE, Some(17))));
+    for invalid in [
+        valid.replace("17", "017"),
+        valid.replace(REUSE, "other"),
+        valid.replace(" frame=17", ""),
+        valid.replace("17", "17 extra"),
+    ] {
+        assert!(check_result(&invalid).is_none());
+    }
+}

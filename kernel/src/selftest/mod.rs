@@ -68,7 +68,13 @@ fn run_checks(frames: &mut Frames<'_>) {
         line.bytes(b"kest: test check ");
         line.bytes(name.as_bytes());
         match outcome {
-            Ok(()) => line.bytes(b" ok"),
+            Ok(frame) => {
+                line.bytes(b" ok");
+                if let Some(number) = frame {
+                    line.bytes(b" frame=");
+                    line.decimal(number);
+                }
+            }
             Err(reason) => {
                 failed += 1;
                 line.bytes(b" failed: ");

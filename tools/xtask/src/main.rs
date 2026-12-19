@@ -8,6 +8,7 @@ mod build;
 mod check;
 mod guest;
 mod limine;
+mod observe;
 mod qemu;
 mod rules;
 mod sha256;
@@ -83,7 +84,11 @@ fn boot(image: Image, fault: Option<&str>) -> Result<()> {
         memory_mib: qemu::MEMORY_MIB,
         fault,
     };
-    let outcome = qemu::boot(&guest, |record| println!("kest: {record}"))?;
+    let outcome = qemu::boot(
+        &guest,
+        |record| println!("kest: {record}"),
+        |_, _, _| Ok(()),
+    )?;
     let logs = outcome.directory.display();
     match outcome.end {
         qemu::End::Halted => {
