@@ -28,7 +28,7 @@ const HELP: &str = "\
 Usage: cargo xtask <command>
 
   check                   Check formatting, lints, documentation and repository rules
-  build                   Build both images in target/kest/ and report their memory use
+  build                   Build both images and the example program in target/kest/
   run                     Boot the kernel in QEMU and print what it reports
   run test-image [FAULT]  Boot the test image: run its checks, or trigger one fault
   test                    Run the complete suite

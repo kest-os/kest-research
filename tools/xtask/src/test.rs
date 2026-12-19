@@ -295,10 +295,10 @@ fn report(scenario: &Scenario, failure: &Failure) {
     }
 }
 
-/// Build both images again from a copy of the sources at a different path,
+/// Build again from a copy of the sources at a different path,
 /// with a different locale and time zone, and compare every byte.
 fn reproducible() -> Result<()> {
-    heading("repro", "byte-identical images from a second checkout");
+    heading("repro", "byte-identical builds from a second checkout");
     let root = env::current_dir()?;
     // Outside this checkout, so that the copy picks up none of its Cargo
     // configuration, and at a path that needs quoting.
@@ -306,31 +306,27 @@ fn reproducible() -> Result<()> {
     let copy = scratch.join("a second checkout");
     let compared = (|| {
         copy_sources(&root, &copy)?;
+        let environment = [("TZ", "Pacific/Kiritimati"), ("LC_ALL", "C.UTF-8")];
         for kind in Image::ALL {
             let original = fs::read(build::image(&root, kind, &[])?)?;
-            let rebuilt = fs::read(build::image(
-                &copy,
-                kind,
-                &[("TZ", "Pacific/Kiritimati"), ("LC_ALL", "C.UTF-8")],
-            )?)?;
-            if let Some(offset) = first_difference(&original, &rebuilt) {
-                return Err(format!(
-                    "{} differs between the two builds at byte {offset}",
-                    kind.file_name()
-                )
-                .into());
-            }
-            println!(
-                "  ok    {:<24} {}",
-                kind.file_name(),
-                sha256::of_bytes(&original)
-            );
+            let rebuilt = fs::read(build::image(&copy, kind, &environment)?)?;
+            compare(kind.file_name(), &original, &rebuilt)?;
             println!("{}", Layout::read(&original)?.footprint(kind.file_name()));
         }
-        Ok(())
+        let original = fs::read(build::example(&root, &[])?)?;
+        let rebuilt = fs::read(build::example(&copy, &environment)?)?;
+        compare(build::EXAMPLE, &original, &rebuilt)
     })();
     let _ = fs::remove_dir_all(scratch);
     compared
+}
+
+fn compare(name: &str, original: &[u8], rebuilt: &[u8]) -> Result<()> {
+    if let Some(offset) = first_difference(original, rebuilt) {
+        return Err(format!("{name} differs between the two builds at byte {offset}").into());
+    }
+    println!("  ok    {name:<24} {}", sha256::of_bytes(original));
+    Ok(())
 }
 
 fn first_difference(left: &[u8], right: &[u8]) -> Option<usize> {
