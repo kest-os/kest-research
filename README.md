@@ -4,7 +4,7 @@
 
 Kest is an experimental x86-64 operating system written from scratch in Rust. Its [design](docs/design.md) centres on explicit authority, resource ownership and recovery from failure.
 
-The kernel boots on one [reference machine](docs/architecture.md#the-reference-machine) in QEMU. It takes ownership of physical memory, switches to its own stack and page tables, reports what it found and halts. Only the test image [enters user mode](docs/architecture.md#entry-from-user-mode), with no user code mapped.
+The kernel boots on one [reference machine](docs/architecture.md#the-reference-machine) in QEMU. It takes ownership of physical memory and switches to its own stack and page tables. It can run one [selected program](docs/architecture.md#programs) in user mode and report its result before halting.
 
 ## Quick start
 
@@ -27,7 +27,7 @@ A successful `cargo xtask run` prints the bundle checksum and memory counts, the
 
 `cargo xtask build` shows each image's memory use and prints checksums to standard output. The total rounds each segment up to a 4 KiB page boundary and includes zero-filled data and stack guards.
 
-The build also writes the [example program](user/return-42.s) to `target/kest/return-42.kex`. Its [linker script](user/kex.ld) adds the [program header](docs/architecture.md#programs). The two instructions put 42 in `EAX` and request exit with `int 0x80`. Use `cargo xtask test guest program` to check how Kest prepares the example's memory and rejects malformed files. A normal boot still loads the data bundle.
+The build also writes the [example program](user/return-42.s) to `target/kest/return-42.kex`. Its [linker script](user/kex.ld) adds the [program header](docs/architecture.md#programs). Run `cargo xtask test guest program` to check that Kest runs the example, reports `kest: exit value=42` and rejects malformed files. A normal boot loads the data bundle.
 
 `cargo xtask test` runs static checks, host tests and QEMU scenarios. It also rebuilds both images and the example in a second directory and compares them byte for byte.
 

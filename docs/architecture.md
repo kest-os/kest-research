@@ -23,7 +23,7 @@ At `_start` the loader's stack and page tables are still active. [`enter`](../ke
 3. Claim eight frames together. Copy the bundle into one and write seven page tables into the others. Read back every byte of the copy and every table entry.
 4. [Check the transition](../kernel/core/src/paging/transition.rs). Each image page that stays mapped must keep the same backing and permissions. Check the loader's direct map for the frames in use and the current stack. If preparation fails after allocation, return all eight frames.
 
-The switch moves execution onto the kernel's boot stack and loads its root table. [`run`](../kernel/src/main.rs) checks the stack, root table, empty window and bundle checksum. It allocates and releases one frame through the new mappings, prints the boot records and halts. The [test image](../kernel/src/selftest) runs its checks or triggers a selected fault before the final halt.
+The switch moves execution onto the kernel's boot stack and loads its root table. [`run`](../kernel/src/main.rs) checks the stack, root table, empty window and bundle checksum. It allocates and releases one frame through the new mappings, prints the boot records and runs any selected program. The [test image](../kernel/src/selftest) runs its checks or triggers a selected fault before the final halt.
 
 ## Programs
 
@@ -43,7 +43,15 @@ The header stays in the bundle. Only the code range crosses the switch as metada
 
 A launch requires six frames, four for private tables and one each for code and stack. The guard takes no frame. The kernel retains the charge for its shared tables and the bundle. The private frames must be distinct and outside the image, module and kernel's claims.
 
-After the switch, the [image](../kernel/src/memory/program.rs) copies the code from the read-only bundle, zeroes the rest of the code page and builds the private tables from the leaves up. Once all writes have finished, it checks every byte of code and padding, the zeroed stack and every table entry against the plan. Only then does it report the physical address of the private root in the `prepared` record. The kernel keeps its own root active and releases the six frames before halt. It does not execute the program.
+After the switch, the [image](../kernel/src/memory/program.rs) copies the code from the read-only bundle, zeroes the rest of the code page and builds the private tables from the leaves up. Once all writes have finished, it checks every byte of code and padding, the zeroed stack and every table entry against the plan. Only then does it report the physical address of the private root in the `prepared` record.
+
+### Running a program
+
+The [launch code](../kernel/src/arch/x86_64/user.s) saves the kernel call on the boot stack and loads the private root. It clears the general registers and enters user mode with `iretq`, supplying the entry point and stack pointer above. Interrupts stay masked. The program has no I/O permission or floating-point state of its own. [CR0.TS and CR0.MP](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=72) trap attempts to use x87 or MMX state.
+
+The program's only request is `int 0x80` with an unsigned 32-bit result in `EAX`. The CPU switches to the [entry stack](#entry-from-user-mode). The handler checks the saved code selector and the active root. It discards the user flags and returns through the saved kernel call, which the program cannot change. Kest checks that its own root and boot stack are active before releasing the six frames and reporting the result in the `exit` record.
+
+Only run trusted examples. A CPU exception still halts the machine and a program that loops can keep it busy indefinitely.
 
 ### Entry from user mode
 

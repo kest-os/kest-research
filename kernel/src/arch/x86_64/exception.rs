@@ -1,4 +1,4 @@
-//! CPU exceptions on the boot CPU.
+//! CPU exceptions and program exit on the boot CPU.
 //!
 //! Every exception is fatal. The handler reports it once and halts.
 //! Entry from user mode, double faults and non-maskable interrupts each
@@ -9,8 +9,10 @@ use crate::fatal;
 use core::arch::global_asm;
 use core::mem::{offset_of, size_of};
 use kest_kernel_core::descriptors::{
-    self, GDT_ENTRIES, KERNEL_CODE, KERNEL_DATA, PAGE_FAULT, TASK_STATE, TASK_STATE_BYTES, VECTORS,
+    self, EXIT_VECTOR, GDT_ENTRIES, IDT_ENTRIES, KERNEL_CODE, KERNEL_DATA, PAGE_FAULT, TASK_STATE,
+    TASK_STATE_BYTES, USER_CODE, USER_DATA, VECTORS,
 };
+use kest_kernel_core::{machine, paging::user};
 
 // The CPU uses RSP0 on entry from user mode unless a gate selects an
 // interrupt stack. Unused stack pointers and reserved fields stay zero.
@@ -41,7 +43,7 @@ const _: () = {
 
 type DescriptorTable = [u64; GDT_ENTRIES];
 #[repr(C, align(16))]
-struct InterruptTable([[u64; 2]; VECTORS]);
+struct InterruptTable([[u64; 2]; IDT_ENTRIES]);
 
 // The CPU reads these three tables for as long as the kernel runs. `install`
 // writes each once before loading it, without ever creating a Rust
@@ -57,7 +59,9 @@ static mut TASK_STATE_SEGMENT: AlignedTaskState = AlignedTaskState(TaskState {
     io_map: TASK_STATE_BYTES as u16,
 });
 static mut DESCRIPTOR_TABLE: DescriptorTable = [0; GDT_ENTRIES];
-static mut INTERRUPT_TABLE: InterruptTable = InterruptTable([[0; 2]; VECTORS]);
+static mut INTERRUPT_TABLE: InterruptTable = InterruptTable([[0; 2]; IDT_ENTRIES]);
+
+const _: () = assert!(VECTORS <= EXIT_VECTOR as usize && (EXIT_VECTOR as usize) < IDT_ENTRIES);
 
 // SAFETY: The assembly emits one immutable 64-bit address per vector, in
 // order, and the linker script asserts the count. The entries are hardware
@@ -68,6 +72,15 @@ unsafe extern "C" {
     // Both packed operands must be valid for the call. The descriptors,
     // tables and stacks they install must outlive every exception.
     fn kest_load_tables(descriptors: *const TablePointer, interrupts: *const TablePointer);
+
+    /// # Safety
+    /// Call on the boot CPU after the switch with interrupts masked. Keep
+    /// the verified private root and all its backing exclusively held
+    /// through return. Both roots must share the kernel mappings.
+    pub(crate) fn kest_run_program(root: u64) -> u32;
+
+    // Only the exit gate may enter this stub.
+    fn kest_user_exit();
 }
 
 /// The operand of the instructions that load a table: its last valid byte
@@ -96,9 +109,8 @@ pub(crate) unsafe fn install() {
 
     // SAFETY: Exclusive first initialization with no references to
     // hardware-owned memory. Each stack grows down from the end of its
-    // range. The interrupt table and the vector array have the same fixed
-    // entry count, and the tables are published only after every entry is
-    // written.
+    // range. The exception vectors and exit gate fit by construction.
+    // Unused gates stay zero (absent) when the tables are published.
     unsafe {
         (&raw mut TASK_STATE_SEGMENT.0.rsp0).write_unaligned(image::entry_stack().end);
         (&raw mut TASK_STATE_SEGMENT.0.double_fault_stack)
@@ -111,9 +123,25 @@ pub(crate) unsafe fn install() {
                 .add(vector)
                 .write(descriptors::interrupt_gate(vector as u32, handler));
         }
+        gates
+            .add(EXIT_VECTOR as usize)
+            .write(descriptors::interrupt_gate(
+                EXIT_VECTOR,
+                kest_user_exit as *const () as u64,
+            ));
         kest_load_tables(&descriptors, &interrupts);
     }
 }
+
+global_asm!(
+    include_str!("user.s"),
+    kernel_data = const KERNEL_DATA,
+    user_data = const USER_DATA,
+    user_code = const USER_CODE,
+    user_cr0 = const machine::USER_CR0,
+    entry = const user::ENTRY,
+    stack = const user::STACK_TOP,
+);
 
 // `kest_load_tables` follows System V. Only the installed IDT gates enter
 // the non-returning vector stubs. The shared entry claims the same atomic

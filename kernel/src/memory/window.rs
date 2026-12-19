@@ -39,8 +39,9 @@ impl<'a> Frames<'a> {
         program.reserve(self.pool, Self::clear(self.kernel))
     }
 
-    /// Return a reservation that has never been active.
-    pub(super) fn cancel(&mut self, reservation: Reservation) {
+    /// Return a reservation once neither the CPU nor the window can
+    /// reach any of its frames.
+    pub(super) fn release_program(&mut self, reservation: Reservation) {
         self.pool.release_array(reservation.frames);
     }
 

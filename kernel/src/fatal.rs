@@ -17,7 +17,7 @@ pub(crate) enum Phase {
     /// Reading the loader's handoff and preparing memory, on the loader's
     /// stack and page tables.
     Handoff = 1,
-    /// Running on the kernel's own stack and page tables.
+    /// After the switch, including any selected program.
     Ready = 2,
 }
 
