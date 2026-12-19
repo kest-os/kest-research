@@ -250,3 +250,54 @@ fn refuses_a_token_whose_number_and_position_disagree() {
         ..frame
     });
 }
+
+/// A set of available frame numbers models the pool without its bitmap,
+/// search order or hints. Vary the order of releases between large requests.
+#[test]
+fn mixed_requests_match_a_set_of_free_frames() {
+    const STEPS: usize = 10_000;
+    let seed = std::env::var("KEST_SEED").map_or(1, |s| s.parse::<u64>().unwrap());
+    let mut state = seed;
+    let mut storage = storage();
+    let mut pool = Pool::new(&mut storage, &EXTENTS).unwrap();
+    let mut free = every_frame(&EXTENTS);
+    let mut held = Vec::<Frame>::new();
+    for step in 0..STEPS {
+        // A full-period linear congruential sequence makes failures replayable.
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        let choice = (state >> 32) as usize;
+        if !held.is_empty() && choice.is_multiple_of(2) {
+            let frame = held.swap_remove(choice / 2 % held.len());
+            assert!(free.insert(frame.number()));
+            pool.release(frame);
+        } else if choice.is_multiple_of(3) {
+            let batch = pool.allocate_array::<8>(|_| ());
+            assert_eq!(batch.is_ok(), free.len() >= 8, "seed {seed}, step {step}");
+            if let Ok(frames) = batch {
+                for frame in frames {
+                    assert!(free.remove(&frame.number()), "seed {seed}, step {step}");
+                    held.push(frame);
+                }
+            }
+        } else {
+            let frame = pool.allocate(|_| ());
+            assert_eq!(frame.is_err(), free.is_empty(), "seed {seed}, step {step}");
+            if let Ok(frame) = frame {
+                assert!(free.remove(&frame.number()), "seed {seed}, step {step}");
+                held.push(frame);
+            }
+        }
+        assert_eq!(pool.free() as usize, free.len(), "seed {seed}, step {step}");
+        assert_eq!(
+            pool.allocated() as usize,
+            held.len(),
+            "seed {seed}, step {step}"
+        );
+    }
+    for frame in held {
+        pool.release(frame);
+    }
+    assert!(pool.is_full());
+}

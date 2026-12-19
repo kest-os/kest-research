@@ -97,12 +97,7 @@ The kernel supports exactly one machine and one loader protocol revision. If the
 
 ### Fatal reports
 
-A panic or a CPU exception is fatal. The kernel writes one record and halts:
-
-```text
-kest: fatal build=541d19544c13fc84 phase=ready panic at kernel/src/selftest/faults.rs:101:28
-kest: fatal build=541d19544c13fc84 phase=ready exception vector=14 rip=ffffffff800002c0 error=00000003 cr2=ffffffff80000000
-```
+A panic or CPU exception produces one record before the CPU halts. Run `cargo xtask run test-image panic` or `cargo xtask run test-image write-to-code` for a report with the build ID and locations of the current image.
 
 [`fatal.rs`](../kernel/src/fatal.rs) is built so that a report is still possible when little else works.
 

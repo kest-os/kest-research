@@ -7,7 +7,7 @@ Kest is an operating system written from scratch in Rust. [README.md](README.md)
 ## Commands
 
 ```sh
-cargo xtask test          # everything CI runs. Run it before every commit.
+cargo xtask test          # run the full suite before every commit
 cargo xtask run           # boot the kernel in QEMU and print its records
 cargo xtask               # every command
 ```
@@ -95,14 +95,20 @@ Where a test goes depends on what it shows:
 
 - **A decision** gets a host test next to its module in `kernel/core`. Compare the implementation with a deliberately naive model, such as classifying every frame one by one.
 - **Behaviour on the machine that returns** gets a check in [`kernel/src/selftest/checks.rs`](kernel/src/selftest/checks.rs).
-- **Something the kernel must stop** gets a fault in [`kernel/src/selftest/faults.rs`](kernel/src/selftest/faults.rs). A fault announces the fatal report it expects and then causes it. The runner learns the list of faults from the test image, so adding one needs no change to the runner.
+- **Something the kernel must stop** gets a fault in [`kernel/src/selftest/faults.rs`](kernel/src/selftest/faults.rs). A fault announces the fatal report it expects and then causes it. The runner learns the list from the test image. Give each fault an independent expectation in [the runner](tools/xtask/src/observe.rs).
 - **A different bundle or machine** gets a scenario in [`tools/xtask/src/guest.rs`](tools/xtask/src/guest.rs).
 
 A scenario passes only if the records match exactly, the emulator confirms that the CPU halted, and nothing was skipped. A missing tool, a timeout and a machine that resets are all failures.
 
-Know the limits. The test image reports its own faults: the runner checks that the report is well formed, carries the image's build ID and equals the announcement, but it does not read CPU registers or guest memory itself. Everything runs under software emulation of one CPU model, which says nothing about timing or real hardware.
+After the switch the runner reads the halted CPU and walks its live page tables through QEMU. It compares them with the linked image, checks the bundle and its padding, and inspects the frame named by the reuse check. For a page fault the target, the address in CR2 and the report must agree.
+
+The observation is a snapshot. It cannot show every intermediate state or establish that the test image dirtied the frame it names. The saved instruction pointer comes from the report. Software emulation of one CPU model says nothing about timing or real hardware.
 
 `cargo xtask run test-image <fault>` runs one fault by hand, and `cargo xtask test guest <text>` runs the scenarios whose name contains the text.
+
+`cargo xtask test --against DIR` also runs the host tests and guest scenarios of a trusted base checkout. A pull request must retain each test, scenario and check by name. A rename needs the same scrutiny as removing a test.
+
+`cargo xtask stress` repeats the scenarios with varied bundles and injects known mistakes into a disposable copy. Each mistake must fail for its expected reason. Reproduce a run with the `KEST_SEED` it prints.
 
 ## Building
 
@@ -117,6 +123,20 @@ Both images are built with the single `kernel` profile in [`Cargo.toml`](Cargo.t
 - `cargo xtask run` prints the records. `target/kest/guests/<name>/serial.log` holds the complete serial output of a run, including the firmware's and the loader's, and `qemu.log` holds what the emulator itself reported.
 - A fatal report names the image by build ID and the instruction by address. `addr2line -f -C -e target/kest/kernel.elf <address>` finds the code.
 - `cargo xtask debug` boots the kernel paused and prints the command that attaches GDB. The image carries debug information with paths relative to the repository root, so run GDB from there. `break kest_kernel::run` stops at the first code on the kernel's own page tables.
+
+## Code Review Rules
+
+- Flag any change that weakens a rejection, a memory invariant or the evidence for it. Look for tests that compute the answer using the same code as the implementation.
+- Trace changes to machine access through the switch. Check ownership, mapping lifetime and failure paths against the independent observations.
+- Review the runner and CI as carefully as the image. A missing test, a stale result or a failure mistaken for the expected one must block a merge.
+
+## Merging
+
+Use a pull request against `main`. Require current CI, resolve review threads and request Codex review after the last push. Silence does not confirm a review. Explain changes to expectations and provide the failing case they cover.
+
+For [sensitive changes](.github/workflows/ci.yml) the maintainer approves the `codex-review` environment only after checking the review on the current commit. Inspect changes to the workflow itself before trusting its checks. An agent must never give this approval. Changes to authority, isolation or the kernel boundary also need explicit design approval from the maintainer.
+
+The scheduled and manually dispatched runs exercise `cargo xtask stress` and compare both images with an independent build on another distribution release. Run the manual workflow on a release candidate before publishing it.
 
 ## Commits
 

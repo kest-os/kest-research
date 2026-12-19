@@ -43,7 +43,7 @@ The kernel is two crates, split by one rule: **decide in safe code, act in unsaf
 - [`kest-kernel-core`](kernel/core) makes every decision as a pure calculation: whether the loader's handoff is valid, which physical frames are usable and what each page-table entry must hold. It forbids `unsafe` and runs its tests on the host.
 - [`kest-kernel`](kernel) is the image. It carries those decisions out on the machine and holds all `unsafe` code.
 
-[`cargo xtask`](tools/xtask) is the only developer interface, locally and in CI. One command checks formatting and lints, runs host tests and boots every QEMU scenario, including faults the kernel must stop. It also confirms that a second checkout builds byte-identical images.
+[`cargo xtask`](tools/xtask) is the only developer interface, locally and in CI. One command checks formatting and lints, runs host tests and boots every QEMU scenario, including faults the kernel must stop. The runner reads the halted machine's registers, page tables and bundle through QEMU, then confirms that a second checkout builds byte-identical images.
 
 ## Documentation
 

@@ -245,9 +245,11 @@ fn there_must_be_exactly_one_module_of_at_most_a_page() {
         loader.write(FILE, &[0, MODULE, size]);
         assert_eq!(loader.rejection(), Reject::ModuleSize);
     }
-    let mut full_page = loader();
-    full_page.write(FILE, &[0, MODULE, PAGE_SIZE]);
-    assert_eq!(full_page.handoff().0.unwrap().module.length, 4096);
+    for size in [1, PAGE_SIZE - 1, PAGE_SIZE] {
+        let mut valid = loader();
+        valid.write(FILE, &[0, MODULE, size]);
+        assert_eq!(valid.handoff().0.unwrap().module.length, size as usize);
+    }
 
     for (address, why) in [
         (MODULE + 8, "not page-aligned"),

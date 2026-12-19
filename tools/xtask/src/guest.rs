@@ -51,6 +51,13 @@ pub fn scenarios(bundle: &[u8]) -> Vec<Scenario> {
             Expect::Boot,
         ),
         scenario(
+            "bundle-one-byte",
+            Image::Kernel,
+            Some(vec![0xa5]),
+            MEMORY_MIB,
+            Expect::Boot,
+        ),
+        scenario(
             "bundle-fills-a-page",
             Image::Kernel,
             Some(pattern(4096)),
@@ -112,6 +119,7 @@ impl Scenario {
         loader: &Path,
         kernel: &Path,
         build_id: &str,
+        layout: &crate::observe::Layout,
     ) -> Result<Vec<String>, Failure> {
         let fault = match &self.expect {
             Expect::Fault(name) => Some(name.as_str()),
@@ -125,17 +133,41 @@ impl Scenario {
             memory_mib: self.memory_mib,
             fault,
         };
-        let outcome = qemu::boot(&guest, |_| ()).map_err(|error| Failure {
+        // Judge the records first. An unexpected rejection, for example,
+        // explains why the CPU is still using the loader's stack.
+        let mut observation = Err("machine state was not observed".into());
+        let outcome = qemu::boot(
+            &guest,
+            |_| (),
+            |monitor, dump, records| {
+                observation = if matches!(self.expect, Expect::Reject(_)) {
+                    Ok(())
+                } else {
+                    let reused = matches!(self.expect, Expect::Checks)
+                        .then(|| reused_frame(records))
+                        .transpose()?;
+                    layout.verify(
+                        dump,
+                        fault,
+                        records.last().ok_or("no final record")?,
+                        guest.bundle.ok_or("no expected bundle")?,
+                        reused,
+                        |address| monitor.page(&self.name, address),
+                    )
+                };
+                Ok(())
+            },
+        )
+        .map_err(|error| Failure {
             reason: error.to_string(),
             outcome: None,
         })?;
-        match self.judge(&outcome, build_id) {
-            Ok(faults) => Ok(faults),
-            Err(reason) => Err(Failure {
+        self.judge(&outcome, build_id)
+            .and_then(|faults| observation.map(|()| faults).map_err(|e| e.to_string()))
+            .map_err(|reason| Failure {
                 reason,
                 outcome: Some(outcome),
-            }),
-        }
+            })
     }
 
     fn judge(&self, outcome: &Outcome, build_id: &str) -> Result<Vec<String>, String> {
@@ -178,7 +210,7 @@ impl Scenario {
 
 pub struct Failure {
     pub reason: String,
-    /// Absent when the machine could not be started at all.
+    /// Absent if starting or observing the machine failed.
     pub outcome: Option<Outcome>,
 }
 
@@ -248,7 +280,13 @@ fn booted<'a>(records: &'a [&'a str], bundle: &[u8], frames: u64) -> Result<&'a 
         return Err(format!("expected 8 allocated frames: `{memory}`"));
     }
     let total = managed.checked_add(reserved);
-    if managed == 0 || extents == 0 || total.is_none_or(|total| total > frames) {
+    // Boot also takes and releases a ninth frame. Each extent contains
+    // at least one frame, and the image and module are reserved.
+    if managed <= allocated
+        || !(1..=managed).contains(&extents)
+        || reserved == 0
+        || total.is_none_or(|total| total > frames)
+    {
         return Err(format!(
             "implausible counts for a machine of {frames} frames: `{memory}`"
         ));
@@ -272,6 +310,24 @@ fn rejection(record: &str) -> Result<&str, String> {
         return Err(format!("malformed reject record `{record}`"));
     }
     Ok(words[1])
+}
+
+const REUSE: &str = "frames-are-zeroed-on-reuse";
+
+fn check_result(record: &str) -> Option<(&str, Option<u64>)> {
+    let (name, detail) = record.strip_prefix("test check ")?.split_once(" ok")?;
+    if name == REUSE {
+        Some((name, Some(decimal(detail.strip_prefix(" frame=")?)?)))
+    } else {
+        (is_name(name) && detail.is_empty()).then_some((name, None))
+    }
+}
+
+fn reused_frame(records: &[String]) -> crate::Result<u64> {
+    records
+        .iter()
+        .find_map(|record| check_result(record)?.1)
+        .ok_or_else(|| "missing reused frame number".into())
 }
 
 /// Check the records of the test image's check run and return the names of
@@ -307,11 +363,8 @@ fn checked(records: &[&str]) -> Result<Vec<String>, String> {
     }
     let mut seen = Vec::new();
     for record in &rest[faults..faults + checks] {
-        let name = record
-            .strip_prefix("test check ")
-            .and_then(|check| check.strip_suffix(" ok"))
-            .filter(|name| is_name(name))
-            .ok_or_else(|| format!("a check did not pass: `{record}`"))?;
+        let (name, _) =
+            check_result(record).ok_or_else(|| format!("a check did not pass: `{record}`"))?;
         if seen.contains(&name) {
             return Err(format!("check `{name}` ran twice"));
         }
