@@ -437,9 +437,26 @@ fn is_fatal_detail(detail: &str) -> bool {
     })
 }
 
+/// A manual fault run must actually trigger the requested fault.
+pub fn confirm_fault(
+    records: &[String],
+    bundle: &[u8],
+    name: &str,
+    build_id: &str,
+) -> Result<(), String> {
+    let records: Vec<_> = records.iter().map(String::as_str).collect();
+    let (_, rest) = booted(&records, bundle)?;
+    faulted(rest, name, build_id)
+}
+
 /// Check that the test image announced a fault and that the kernel then
 /// reported exactly it, in the right phase and with the image's build ID.
 fn faulted(records: &[&str], name: &str, build_id: &str) -> Result<(), String> {
+    if let [unknown, "halt"] = records
+        && unknown.starts_with("test unknown ")
+    {
+        return Err(format!("unknown fault `{name}`"));
+    }
     let [announced, fatal] = records else {
         return Err(format!(
             "expected an announcement and a fatal report: {records:?}"

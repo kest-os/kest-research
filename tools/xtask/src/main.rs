@@ -78,11 +78,12 @@ fn run() -> Result<()> {
 /// Boot one image and show the kernel's records as they arrive.
 fn boot(image: Image, fault: Option<&str>) -> Result<()> {
     let kernel = build::image(&env::current_dir()?, image, &[])?;
+    let bundle = fs::read("boot/bundle.txt")?;
     let guest = qemu::Guest {
         name: "run",
         loader: &limine::loader()?,
         kernel: &kernel,
-        bundle: Some(&fs::read("boot/bundle.txt")?),
+        bundle: Some(&bundle),
         memory_mib: qemu::MEMORY_MIB,
         fault,
     };
@@ -94,6 +95,10 @@ fn boot(image: Image, fault: Option<&str>) -> Result<()> {
     let logs = outcome.directory.display();
     match outcome.end {
         qemu::End::Halted => {
+            if let Some(name) = fault {
+                guest::confirm_fault(&outcome.records, &bundle, name, &build::build_id(&kernel)?)
+                    .map_err(|reason| format!("{reason}. Logs: {logs}"))?;
+            }
             println!("\nThe kernel halted. Logs: {logs}");
             Ok(())
         }

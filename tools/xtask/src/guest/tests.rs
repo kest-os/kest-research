@@ -258,6 +258,21 @@ fn a_failed_check_explains_the_missing_frame() {
 }
 
 #[test]
+fn a_manual_fault_run_must_trigger_the_requested_fault() {
+    let run = |name, rest: &[&str]| {
+        let output = outcome(&after_boot(rest), End::Halted);
+        confirm_fault(&output.records, BUNDLE, name, BUILD)
+    };
+    assert_eq!(
+        run("no-such-fault", &["test unknown no-such-fault", "halt"]),
+        Err("unknown fault `no-such-fault`".into())
+    );
+    run("invalid-opcode", &[ANNOUNCED, FATAL]).unwrap();
+    assert!(run("breakpoint", &[ANNOUNCED, FATAL]).is_err());
+    assert!(run("invalid-opcode", &["halt"]).is_err());
+}
+
+#[test]
 fn a_fault_must_match_its_own_announcement_and_the_build() {
     let expect = || Expect::Fault("invalid-opcode".into());
     judge(expect(), &after_boot(&[ANNOUNCED, FATAL])).unwrap();
