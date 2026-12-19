@@ -1,150 +1,32 @@
 name: Review
 
 on:
-  pull_request:
+  pull_request_target:
+    branches: [main]
   issue_comment:
     types: [created, edited, deleted]
 
 permissions:
+  contents: read
   pull-requests: read
   statuses: write
 
 jobs:
   review:
     name: Publish review status
-    # Fork runs have a read-only token. Their review comments run here on main.
     if: >-
-      github.event.pull_request.head.repo.full_name == github.repository ||
+      github.event_name == 'pull_request_target' ||
       (github.event.issue.pull_request && github.event.comment.user.login == 'chatgpt-codex-connector[bot]')
     concurrency: review-${{ github.event.number || github.event.issue.number }}
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
-      # Events can arrive out of order. Read the live summary without checking out PR code.
-      - name: Confirm the reviewed commit
-        shell: python
+      # Both events use main. Never run code from the pull request with this token.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+      - run: python3 -I .github/review.py
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          PR: ${{ github.event.number || github.event.issue.number }}
-        run: |
-          import json
-          import os
-          import re
-          import subprocess
-          from unittest import TestCase, mock
-
-          CODEX = {"databaseId": 199175422}
-          SUMMARY = "<!-- codex-pull-request-review-summary -->"
-
-          def evidence(body):
-              states = re.findall(r"^<!-- codex-review-state:v1 (.+) -->$", body, re.M)
-              if len(states) != 1:
-                  return {}
-              try:
-                  review = json.loads(states[0])["code_review"]
-              except (ValueError, KeyError, TypeError):
-                  return {}
-              return review if isinstance(review, dict) else {}
-
-          def verdict(head, comments):
-              summaries = [c for c in comments if c["author"] == CODEX and c["body"].startswith(SUMMARY)]
-              if len(summaries) != 1:
-                  return "pending"
-              summary = summaries[0]
-              if summary["lastEditedAt"] and summary["editor"] != CODEX:
-                  return "failure"
-              review = evidence(summary["body"])
-              if not review:
-                  return "failure"
-              if review.get("commit_sha") != head or review.get("status") != "completed":
-                  return "pending"
-              return "success" if review.get("has_unresolved_findings") is False else "failure"
-
-          def refresh(head, read, publish):
-              # A failed read or interrupted job must leave no previous success in force.
-              publish(head, "pending")
-              state = verdict(head, read(head))
-              if state != "pending":
-                  publish(head, state)
-
-          # Only the connector may write or update the evidence for this commit.
-          def sample(**changes):
-              review = dict(commit_sha="head", status="completed", has_unresolved_findings=False)
-              payload = json.dumps({"code_review": review | changes})
-              body = f"{SUMMARY}\n<!-- codex-review-state:v1 {payload} -->"
-              return dict(author=CODEX, editor=CODEX, lastEditedAt=True, body=body)
-
-          assert verdict("head", [sample()]) == "success"
-          assert verdict("head", []) == "pending"
-          assert verdict("next", [sample()]) == "pending"
-          assert verdict("head", [sample(status="running")]) == "pending"
-          assert verdict("head", [sample(has_unresolved_findings=True)]) == "failure"
-          assert verdict("head", [sample(has_unresolved_findings=None)]) == "failure"
-          assert verdict("head", [sample() | {"body": SUMMARY}]) == "failure"
-          assert verdict("head", [sample() | {"author": {}}]) != "success"
-          assert verdict("head", [sample() | {"editor": {}}]) != "success"
-
-          record = mock.Mock()
-          with TestCase().assertRaises(OSError):
-              refresh("head", mock.Mock(side_effect=OSError), record)
-          record.assert_called_once_with("head", "pending")
-
-          query = """
-          query($owner: String!, $repo: String!, $pr: Int!, $endCursor: String) {
-            repository(owner: $owner, name: $repo) {
-              pullRequest(number: $pr) {
-                headRefOid
-                comments(first: 100, after: $endCursor) {
-                  pageInfo { hasNextPage endCursor }
-                  nodes {
-                    author { ... on Bot { databaseId } }
-                    editor { ... on Bot { databaseId } }
-                    lastEditedAt body
-                  }
-                }
-              }
-            }
-          }"""
-
-          def comments(head):
-              pages = json.loads(subprocess.check_output([
-                  "gh", "api", "graphql", "--paginate", "--slurp", "-f", f"query={query}",
-                  "-F", "owner={owner}", "-F", "repo={repo}", "-F", "pr=" + os.environ["PR"],
-              ]))
-              pulls = [page["data"]["repository"]["pullRequest"] for page in pages]
-              if any(pr["headRefOid"] != head for pr in pulls):
-                  raise SystemExit("The head changed while reading comments")
-              return [c for pr in pulls for c in pr["comments"]["nodes"]]
-
-          def publish(head, state):
-              reason = {
-                  "pending": "Waiting for Codex to review this commit",
-                  "failure": "Check the Codex summary and request a fresh review",
-                  "success": "Codex reviewed this commit",
-              }[state]
-
-              subprocess.run([
-                  "gh", "api", "repos/{owner}/{repo}/statuses/" + head,
-                  "-f", "context=Confirm Codex review", "-f", f"state={state}", "-f", f"description={reason}",
-              ], check=True)
-
-          def revision(event):
-              if "pull_request" in event:
-                  return event["pull_request"]["head"]["sha"]
-              # A comment can arrive late. Bind its status to the live PR head.
-              try:
-                  return subprocess.check_output([
-                      "gh", "api", "repos/{owner}/{repo}/pulls/" + os.environ["PR"], "--jq", ".head.sha",
-                  ], text=True).strip()
-              except subprocess.CalledProcessError:
-                  # If even the lookup failed, the connector can still name a commit to block.
-                  body = event["comment"]["body"]
-                  if event["sender"]["id"] == CODEX["databaseId"] and body.startswith(SUMMARY):
-                      sha = evidence(body).get("commit_sha")
-                      if isinstance(sha, str) and re.fullmatch("[0-9a-f]{40}", sha):
-                          publish(sha, "pending")
-                  raise
-
-          with open(os.environ["GITHUB_EVENT_PATH"]) as event:
-              refresh(revision(json.load(event)), comments, publish)
