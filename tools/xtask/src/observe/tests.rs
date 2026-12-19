@@ -102,3 +102,61 @@ fn a_single_wrong_entry_or_dirty_byte_fails_the_observation() {
         );
     }
 }
+
+#[test]
+fn count_original_map_frames_across_page_boundaries() {
+    const BASE: u64 = 0xffff_8000_0000_0000;
+    let mut requests = [0; PAGE];
+    let mut map = [0; PAGE];
+    let mut entries = [0; PAGE];
+    let put = |page: &mut Page, slot: usize, value: u64| {
+        page.as_chunks_mut::<8>().0[slot] = value.to_le_bytes();
+    };
+    put(&mut requests, 27, BASE + 3 * SIZE);
+    put(&mut requests, 21, BASE + 3 * SIZE + 16);
+    put(&mut map, 1, BASE);
+    put(&mut map, 3, 5);
+    put(&mut map, 4, BASE + 4 * SIZE - 8);
+    // The pointer array straddles two pages. Usable runs touch at frame 3.
+    for (i, (first, len, kind)) in [(0, 3, 0), (3, 2, 0), (5, 2, 5), (7, 1, 1), (8, 5, 0)]
+        .into_iter()
+        .enumerate()
+    {
+        let slot = 8 + 3 * i;
+        let pointer = BASE + 4 * SIZE + slot as u64 * 8;
+        if i == 0 {
+            put(&mut map, 511, pointer);
+        } else {
+            put(&mut entries, i - 1, pointer);
+        }
+        put(&mut entries, slot, first * SIZE);
+        put(&mut entries, slot + 1, len * SIZE);
+        put(&mut entries, slot + 2, kind);
+    }
+    let counts = |map: Page| {
+        LAYOUT.counts(0, |address| {
+            Ok(match address / SIZE {
+                2 => requests,
+                3 => map,
+                4 => entries,
+                _ => panic!("unexpected read {address:#x}"),
+            })
+        })
+    };
+    // 35 image frames, one module, two loader frames and frame zero.
+    assert_eq!(
+        counts(map).unwrap(),
+        "memory managed=9 allocated=8 reserved=39 extents=2"
+    );
+    for (slot, value) in [
+        (3, 0),
+        (3, 257),
+        (4, BASE + RAM),
+        (511, BASE + 1),
+        (511, u64::MAX),
+    ] {
+        let mut bad = map;
+        put(&mut bad, slot, value);
+        assert!(counts(bad).is_err());
+    }
+}

@@ -149,7 +149,7 @@ impl Scenario {
                     layout.verify(
                         dump,
                         fault,
-                        records.last().ok_or("no final record")?,
+                        records,
                         guest.bundle.ok_or("no expected bundle")?,
                         reused,
                         |address| monitor.page(&self.name, address),

@@ -2,7 +2,7 @@
 //! The runner derives the expected mappings from the ELF, independently of core.
 
 use crate::{Result, qemu::MEMORY_MIB};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::ops::Range;
 
 pub const PAGE: usize = 4096;
@@ -129,13 +129,14 @@ fn table<const N: usize>(bytes: &Page, indices: [u64; N], flags: u64) -> Result<
 }
 
 impl Layout {
+    /// Check the mappings and return the physical start of the image.
     fn memory(
         &self,
         root: u64,
         bundle: &[u8],
         reused: Option<u64>,
         mut read: impl FnMut(u64) -> Result<Page>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         const LINK: u64 = 0x23;
         const CODE: u64 = 0x21;
         const CONSTANT: u64 = 0x8000_0000_0000_0021;
@@ -209,7 +210,82 @@ impl Layout {
                 return Err("reused frame contains nonzero bytes at halt".into());
             }
         }
-        Ok(())
+        Ok(load)
+    }
+
+    /// Read Limine's original map, which stays reserved after the switch.
+    /// The first data page starts with the request block. Its memory map
+    /// and direct map response pointers are words 21 and 27.
+    fn counts(&self, load: u64, mut read: impl FnMut(u64) -> Result<Page>) -> Result<String> {
+        let requests = read(load + (self.data - IMAGE))?;
+        let request = |index: usize| u64::from_le_bytes(requests.as_chunks::<8>().0[index]);
+        let direct = request(27);
+        // The pinned loader aligns its direct map to at least the RAM size.
+        // Check the base against the response before following the map.
+        let base = direct & !(RAM - 1);
+        let mut pages = BTreeMap::new();
+        let mut word = |pointer: u64, index: u64| -> Result<u64> {
+            let offset = pointer
+                .checked_sub(base)
+                .and_then(|p| p.checked_add(index * 8))
+                .filter(|p| *p < RAM && p.is_multiple_of(8))
+                .ok_or("invalid loader pointer")?;
+            let page = match pages.entry(offset / SIZE) {
+                Entry::Vacant(e) => e.insert(read(offset - offset % SIZE)?),
+                Entry::Occupied(e) => e.into_mut(),
+            };
+            Ok(u64::from_le_bytes(
+                page.as_chunks::<8>().0[(offset % SIZE / 8) as usize],
+            ))
+        };
+        let map = request(21);
+        if !(0xffff_8000_0000_0000..IMAGE).contains(&base)
+            || word(direct, 0)? != 0
+            || word(direct, 1)? != base
+            || word(map, 0)? != 0
+        {
+            return Err("invalid loader responses".into());
+        }
+        let count = word(map, 1)?;
+        let entries = word(map, 2)?;
+        if !(1..=256).contains(&count) {
+            return Err("invalid memory map length".into());
+        }
+
+        // Count individual frames, then count transitions into usable RAM.
+        // The loaded image and the one-page module are reserved separately.
+        let mut usable = vec![false; (RAM / SIZE) as usize];
+        let mut reserved = (self.tail + TAIL - IMAGE) / SIZE + 1;
+        for i in 0..count {
+            let entry = word(entries, i)?;
+            let start = word(entry, 0)?;
+            let bytes = word(entry, 1)?;
+            let kind = word(entry, 2)?;
+            if !matches!(kind, 0 | 5) || bytes == 0 {
+                continue;
+            }
+            if !start.is_multiple_of(SIZE)
+                || !bytes.is_multiple_of(SIZE)
+                || start.checked_add(bytes).is_none_or(|end| end > RAM)
+            {
+                return Err("invalid RAM range".into());
+            }
+            if kind == 5 {
+                reserved += bytes / SIZE;
+            } else {
+                usable[(start / SIZE) as usize..((start + bytes) / SIZE) as usize].fill(true);
+            }
+        }
+        reserved += u64::from(usable[0]);
+        usable[0] = false;
+        let managed = usable.iter().filter(|&&free| free).count();
+        let extents = usable
+            .windows(2)
+            .filter(|pair| *pair == [false, true])
+            .count();
+        Ok(format!(
+            "memory managed={managed} allocated=8 reserved={reserved} extents={extents}"
+        ))
     }
 
     /// Check the CPU where it actually stopped. A stack overflow is the
@@ -218,10 +294,10 @@ impl Layout {
         &self,
         dump: &str,
         fault: Option<&str>,
-        report: &str,
+        records: &[String],
         bundle: &[u8],
         reused: Option<u64>,
-        read: impl FnMut(u64) -> Result<Page>,
+        mut read: impl FnMut(u64) -> Result<Page>,
     ) -> Result<()> {
         let [boot, double, _] = self.stacks();
         let stack = if fault == Some("stack-overflow") {
@@ -245,9 +321,22 @@ impl Layout {
             }
         }
         if let Some(name) = fault {
-            self.fault(name, report, register(dump, "CR2")?)?;
+            self.fault(
+                name,
+                records.last().ok_or("no final record")?,
+                register(dump, "CR2")?,
+            )?;
         }
-        self.memory(register(dump, "CR3")?, bundle, reused, read)
+        let load = self.memory(register(dump, "CR3")?, bundle, reused, &mut read)?;
+        let expected = self.counts(load, read)?;
+        let actual = records.get(2).ok_or("missing memory record")?;
+        if actual != &expected {
+            return Err(format!(
+                "counts differ from the loader: expected `{expected}`, found `{actual}`"
+            )
+            .into());
+        }
+        Ok(())
     }
 
     /// A matching announcement and report can still name the wrong target.

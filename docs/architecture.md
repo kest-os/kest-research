@@ -61,6 +61,6 @@ Run `cargo xtask run test-image panic` or `cargo xtask run test-image write-to-c
 
 Each serial record starts with `kest: `. The [runner](../tools/xtask/src/guest.rs) checks the records in order and asks QEMU to confirm the CPU halted after `halt`, `reject` or `fatal`.
 
-For boots that reach the new address space, the runner also [inspects registers, page tables and physical memory](../tools/xtask/src/observe.rs). For a page fault, the intended target, CR2 and the report must agree.
+For boots that reach the new address space, the runner also [inspects registers, page tables and physical memory](../tools/xtask/src/observe.rs). It counts usable frames and extents from the loader's original memory map and compares the memory record with those counts, including the reserved frames and the eight allocations. For a page fault, the intended target, CR2 and the report must agree.
 
 A snapshot cannot show intermediate states or prove that the reuse check dirtied the frame it names. The saved instruction pointer comes from the report. Emulating one CPU model gives no assurance about timing or real hardware.
