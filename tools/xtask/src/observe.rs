@@ -412,7 +412,9 @@ impl Layout {
                     "guard-above-double-fault-stack" => (READ, double.end),
                     "guard-below-nmi-stack" => (READ, nmi.start - 1),
                     "guard-above-nmi-stack" => (READ, nmi.end),
-                    "window-after-use" => (READ, WINDOW),
+                    "window-after-use" | "window-after-write" | "window-after-read" => {
+                        (READ, WINDOW)
+                    }
                     _ => return Err(mismatch().into()),
                 };
                 if cr2 != target {

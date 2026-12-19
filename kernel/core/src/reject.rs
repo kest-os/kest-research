@@ -45,6 +45,8 @@ pub enum Reject {
     Inventory(inventory::Error),
     /// The kernel address space could not be built, or failed a check.
     AddressSpace,
+    /// A program's private frames did not match the plan on readback.
+    ProgramSpace,
 }
 
 impl Reject {
@@ -81,6 +83,7 @@ impl Reject {
             Self::Inventory(Error::EntryOverlap(_)) => "map-overlap",
             Self::Inventory(Error::LiveConflict(_)) => "live-conflict",
             Self::AddressSpace => "address-space",
+            Self::ProgramSpace => "program-space",
         }
     }
 
@@ -126,7 +129,7 @@ mod tests {
     use super::Reject;
     use crate::inventory::Error;
 
-    const ALL: [Reject; 33] = [
+    const ALL: [Reject; 34] = [
         Reject::Revision,
         Reject::Machine,
         Reject::PhysicalWidth,
@@ -146,6 +149,7 @@ mod tests {
         Reject::MapCapacity(300),
         Reject::MapEntry(7),
         Reject::AddressSpace,
+        Reject::ProgramSpace,
         Reject::Inventory(Error::PhysicalWidth(9)),
         Reject::Inventory(Error::EmptyMap),
         Reject::Inventory(Error::EntryCapacity {

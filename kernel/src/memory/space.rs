@@ -20,6 +20,7 @@ use kest_kernel_core::reject::Reject;
 /// The frame tokens stay here for the lifetime of the address space.
 pub(super) struct AddressSpace {
     frames: [Frame; CLAIM_COUNT],
+    pub(super) plan: Plan,
 }
 
 /// The kernel's private copy of the bundle, as verified after copying.
@@ -39,26 +40,26 @@ impl AddressSpace {
     }
 
     fn populate(
-        &mut self,
+        frames: &mut [Frame; CLAIM_COUNT],
         layout: Layout,
         module: &Module,
         map: &DirectMap,
     ) -> Result<(Plan, Bundle), Mismatch> {
         let plan = layout
-            .bind(self.frames.each_ref().map(Frame::address))
+            .bind(frames.each_ref().map(Frame::address))
             .map_err(|_| Mismatch)?;
 
         // The pool zeroed the bundle frame, so only the module's own bytes
         // need copying. The rest of the page stays zero.
         for offset in 0..module.length {
             let byte = map.module_byte(module, offset);
-            map.write_byte(&mut self.frames[BUNDLE_SLOT], offset, byte);
+            map.write_byte(&mut frames[BUNDLE_SLOT], offset, byte);
         }
         for table in Table::BUILD_ORDER {
             let Some(slot) = table.slot() else {
                 continue;
             };
-            let frame = &mut self.frames[slot];
+            let frame = &mut frames[slot];
             if frame.address() != plan.address(table) {
                 return Err(Mismatch);
             }
@@ -71,7 +72,7 @@ impl AddressSpace {
         // alias cannot overwrite an earlier entry unnoticed.
         let mut crc = Crc32::new();
         for offset in 0..PAGE_SIZE as usize {
-            let byte = map.read_byte(&self.frames[BUNDLE_SLOT], offset);
+            let byte = map.read_byte(&frames[BUNDLE_SLOT], offset);
             let expected = if offset < module.length {
                 crc.update(&[byte]);
                 map.module_byte(module, offset)
@@ -85,7 +86,7 @@ impl AddressSpace {
         for table in Table::BUILD_ORDER {
             for (index, entry) in plan.entries(table).enumerate() {
                 let found = match table.slot() {
-                    Some(slot) => map.read(&self.frames[slot], index),
+                    Some(slot) => map.read(&frames[slot], index),
                     // The window's table is in the image and starts empty.
                     None => window::entry_at(index),
                 };
@@ -129,24 +130,24 @@ pub(super) fn build(
         image::data_start(),
     )
     .map_err(|_| Reject::AddressSpace)?;
-    let frames = pool
+    let mut frames = pool
         .allocate_array(|number| {
             // SAFETY: The pool has just charged this frame and nothing else
             // can reach it yet.
             unsafe { map.clear(number) }
         })
         .map_err(|_| Reject::AddressSpace)?;
-    let mut space = AddressSpace { frames };
-
     let loader = Loader {
         entry,
         direct_map: map.base(),
         map: entries,
     };
-    match space.populate(layout, &handoff.module, map) {
-        Ok((plan, bundle)) if matches_loader(&loader, &plan, map) => Ok((space, bundle)),
+    match AddressSpace::populate(&mut frames, layout, &handoff.module, map) {
+        Ok((plan, bundle)) if matches_loader(&loader, &plan, map) => {
+            Ok((AddressSpace { frames, plan }, bundle))
+        }
         _ => {
-            pool.release_array(space.frames);
+            pool.release_array(frames);
             Err(Reject::AddressSpace)
         }
     }

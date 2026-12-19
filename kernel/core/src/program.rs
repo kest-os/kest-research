@@ -47,6 +47,14 @@ impl Program {
         HEADER..self.0
     }
 
+    /// The full code page in memory order. Read only the payload from
+    /// the bundle, even when the final instruction ends partway through a word.
+    pub fn words(self, read: impl FnMut(usize) -> u8) -> impl ExactSizeIterator<Item = u64> {
+        let mut code = self.code().map(read);
+        (0..PAGE_SIZE as usize / size_of::<u64>())
+            .map(move |_| u64::from_le_bytes(core::array::from_fn(|_| code.next().unwrap_or(0))))
+    }
+
     /// Claim every private frame together. On exhaustion the pool returns
     /// all partial claims before the caller sees the error. As with
     /// [`Pool::allocate`], `clear` must zero the whole frame.
@@ -75,6 +83,26 @@ mod tests {
             // No body bytes are needed to make the decision.
             let program = Program::parse(length, |i| header[i]).unwrap();
             assert_eq!(program.code(), 8..length);
+        }
+    }
+
+    #[test]
+    fn the_code_page_omits_the_header_and_zero_fills_every_unused_byte() {
+        for size in [1usize, 7, 8, 9, 255, 256, 257, 4087, 4088] {
+            let mut file = [0xa5; 4096];
+            file[..4].copy_from_slice(b"KEX1");
+            file[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+            for (i, byte) in file[8..8 + size].iter_mut().enumerate() {
+                *byte = (i % 251 + 1) as u8;
+            }
+            let program = Program::parse(size + 8, |i| file[i]).unwrap();
+            let words = program.words(|i| {
+                assert!((8..8 + size).contains(&i));
+                file[i]
+            });
+            let mut expected = [0; 4096];
+            expected[..size].copy_from_slice(&file[8..8 + size]);
+            assert!(words.flat_map(u64::to_le_bytes).eq(expected), "size {size}");
         }
     }
 

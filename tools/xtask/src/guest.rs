@@ -255,7 +255,13 @@ impl Scenario {
                 let program = format!(
                     "program bytes={bytes} required={REQUIRED} available={available} claimed={REQUIRED}"
                 );
-                exactly(rest, &[&program, "halt"])?;
+                let [reported, prepared, "halt"] = rest else {
+                    return Err(format!(
+                        "expected a program, a prepared root and halt, found {rest:?}"
+                    ));
+                };
+                exactly(&[reported], &[&program])?;
+                prepared_root(prepared, self.memory_mib)?;
                 return Ok(Vec::new());
             }
             Expect::Reject(reasons) => {
@@ -320,6 +326,16 @@ fn is_hex(text: &str, digits: usize) -> bool {
         && text
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn prepared_root(record: &str, memory_mib: u32) -> Result<u64, String> {
+    let ram = u64::from(memory_mib) << 20;
+    record
+        .strip_prefix("prepared root=")
+        .filter(|text| is_hex(text, 16))
+        .and_then(|text| u64::from_str_radix(text, 16).ok())
+        .filter(|&root| root != 0 && root < ram && root.is_multiple_of(crate::observe::PAGE as u64))
+        .ok_or_else(|| format!("invalid prepared root `{record}`"))
 }
 
 /// Parse `words` as exactly the fields `keys`, in order, each a decimal

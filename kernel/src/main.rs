@@ -98,7 +98,18 @@ unsafe extern "C" fn run(memory: &'static mut memory::Memory, root: u64) -> ! {
         line.finish();
 
         if let Ok(reservation) = reservation {
-            frames.cancel(reservation);
+            let prepared = match frames.prepare(reservation) {
+                Ok(prepared) => prepared,
+                Err(reason) => {
+                    assert!(frames.free() == available);
+                    reject::report(reason);
+                }
+            };
+            let mut line = serial::record();
+            line.bytes(b"kest: prepared root=");
+            line.hex(&prepared.root().to_be_bytes());
+            line.finish();
+            prepared.cancel(&mut frames);
         }
         assert!(frames.free() == available);
     }

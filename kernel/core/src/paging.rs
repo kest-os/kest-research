@@ -14,8 +14,7 @@ use crate::inventory::{LiveSpans, PAGE_SIZE, RAM_BYTES};
 /// Start of the upper canonical half of 48-bit virtual addresses. Every
 /// loader and kernel mapping lives at or above this address.
 pub const HIGH_HALF: u64 = 0xffff_8000_0000_0000;
-/// Temporary mapping region (one last-level page table) used to zero new
-/// frames.
+/// Temporary mapping for clearing, filling and checking owned frames.
 pub const WINDOW: u64 = 0xffff_ffff_0000_0000;
 /// Virtual address of the kernel's private, read-only copy of the bundle.
 pub const BUNDLE: u64 = 0xffff_ffff_4000_0000;
@@ -204,11 +203,11 @@ fn check_claims(live: LiveSpans, claims: &[u64], held: &[u64]) -> Result<(), Err
     Ok(())
 }
 
-/// The window entry that maps the frame at `base` writable and not
-/// executable. The caller must own the frame exclusively.
-pub fn window_entry(live: LiveSpans, base: u64) -> Result<u64, Error> {
-    check_backing(live, base)?;
-    Ok(base | READ_WRITE)
+/// Both window mappings are supervisor-only and non-executable.
+#[derive(Clone, Copy)]
+pub enum WindowAccess {
+    Read,
+    Write,
 }
 
 impl Layout {
@@ -276,6 +275,17 @@ impl Layout {
 }
 
 impl Plan {
+    /// A temporary mapping must never alias the kernel's permanent
+    /// claims. The caller must also hold the frame exclusively.
+    pub fn window_entry(&self, base: u64, access: WindowAccess) -> Result<u64, Error> {
+        check_claims(self.layout.live, &[base], &self.claims)?;
+        let flags = match access {
+            WindowAccess::Read => READ_ONLY,
+            WindowAccess::Write => READ_WRITE,
+        };
+        Ok(base | flags)
+    }
+
     /// Physical address of a table.
     pub fn address(&self, table: Table) -> u64 {
         match table.slot() {

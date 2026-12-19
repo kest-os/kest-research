@@ -5,7 +5,7 @@
 extern crate std;
 
 use super::user;
-use super::{BUNDLE, Error, IMAGE, Layout, Plan, Table, WINDOW, window_entry};
+use super::{BUNDLE, Error, IMAGE, Layout, Plan, Table, WINDOW, WindowAccess};
 use crate::inventory::{ByteSpan, LiveSpans, PAGE_SIZE, RAM_BYTES};
 use std::vec::Vec;
 
@@ -314,20 +314,39 @@ fn every_claimed_frame_must_be_distinct_and_outside_the_image_and_module() {
 
 #[test]
 fn the_window_never_maps_the_image_or_the_module() {
-    let live = live(LARGEST);
-    for page in 0..LARGEST {
-        let frame = LOAD + page * PAGE_SIZE;
-        assert_eq!(window_entry(live, frame), Err(Error::Alias(frame)));
+    let plan = layout(live(LARGEST))
+        .unwrap()
+        .bind(FRAMES.map(|n| n * PAGE_SIZE))
+        .unwrap();
+    for (access, flags) in [
+        (WindowAccess::Read, READ_ONLY),
+        (WindowAccess::Write, READ_WRITE),
+    ] {
+        let entry = |base| plan.window_entry(base, access);
+        for page in 0..LARGEST {
+            let frame = LOAD + page * PAGE_SIZE;
+            assert_eq!(entry(frame), Err(Error::Alias(frame)));
+        }
+        assert_eq!(entry(PAGE_SIZE), Err(Error::Alias(PAGE_SIZE)));
+        for outside_ram in [0, LOAD + 1, RAM_BYTES, u64::MAX] {
+            assert_eq!(entry(outside_ram), Err(Error::Backing(outside_ram)));
+        }
+        for free in [LOAD - PAGE_SIZE, LOAD + LARGEST * PAGE_SIZE] {
+            assert_eq!(entry(free), Ok(free | flags));
+        }
     }
-    assert_eq!(window_entry(live, PAGE_SIZE), Err(Error::Alias(PAGE_SIZE)));
-    for outside_ram in [0, LOAD + 1, RAM_BYTES, u64::MAX] {
-        assert_eq!(
-            window_entry(live, outside_ram),
-            Err(Error::Backing(outside_ram))
-        );
-    }
-    for free in [LOAD - PAGE_SIZE, LOAD + LARGEST * PAGE_SIZE] {
-        assert_eq!(window_entry(live, free), Ok(free | READ_WRITE));
+}
+
+#[test]
+fn the_window_excludes_every_kernel_table_and_the_bundle_copy() {
+    let plan = smallest_plan();
+    for address in FRAMES.map(|n| n * PAGE_SIZE) {
+        for access in [WindowAccess::Read, WindowAccess::Write] {
+            assert_eq!(
+                plan.window_entry(address, access),
+                Err(Error::Alias(address))
+            );
+        }
     }
 }
 
