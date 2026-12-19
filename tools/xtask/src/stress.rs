@@ -123,11 +123,28 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         &["guest", "write-to-code"],
         "unexpected write-to-code report",
     )?;
+    // Spoil one frame after the last write. The kernel must reject each
+    // change before publishing the root, including a writable code page.
+    let readback = "self.matches(&frames[CODE_SLOT], code())";
+    for damage in [
+        "self.write(&mut frames[CODE_SLOT], repeat_n(0, ENTRIES));",
+        "self.write(&mut frames[STACK_SLOT], code());",
+        "self.write(&mut frames[Table::Pt.slot()], plan.entries(Table::Pt)
+            .map(|entry| if entry == 0 { 0 } else { entry | 2 }));",
+    ] {
+        challenge(
+            "kernel/src/memory/program.rs",
+            readback,
+            &format!("{damage} {readback}"),
+            &["guest", "program-example"],
+            "kest: reject program-space",
+        )?;
+    }
     // Dirt before the check must surface the kernel's reason. Dirt after
     // it must still be caught independently in physical memory at halt.
     const CHECKS: &str = "kernel/src/selftest/checks.rs";
-    let check = "let clean = Mapped::new(&mut frame).holds(0);";
-    let dirty = "Mapped::new(&mut frame).fill(DIRT);";
+    let check = "let clean = frames.matches(&frame, repeat_n(0, ENTRIES));";
+    let dirty = "frames.write(&mut frame, repeat_n(DIRT, ENTRIES));";
     challenge(
         CHECKS,
         check,

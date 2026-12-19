@@ -13,10 +13,12 @@ use crate::arch::{image, serial};
 use crate::fatal::{self, Exception};
 use crate::memory::Frames;
 use core::arch::naked_asm;
+use core::iter::repeat_n;
 use core::ops::Range;
 use core::panic::Location;
 use core::ptr::read_volatile;
-use kest_kernel_core::paging::{BUNDLE, WINDOW};
+use kest_kernel_core::frames::Frame;
+use kest_kernel_core::paging::{BUNDLE, ENTRIES, WINDOW};
 
 /// What a fault does. Addresses are functions because the linker, not the
 /// compiler, knows them.
@@ -37,8 +39,8 @@ pub(super) enum Fault {
     GuardBelow(fn() -> Range<u64>),
     /// Read the byte just above a stack, which must be an unmapped guard.
     GuardAbove(fn() -> Range<u64>),
-    /// Read the window after the pool has finished with it.
-    WindowAfterUse,
+    /// Read the window after the last access to a newly allocated frame.
+    WindowAfterUse(fn(&mut Frames<'_>, &mut Frame)),
 }
 
 pub(super) const FAULTS: &[(&str, Fault)] = &[
@@ -70,7 +72,18 @@ pub(super) const FAULTS: &[(&str, Fault)] = &[
     ),
     ("guard-below-nmi-stack", Fault::GuardBelow(image::nmi_stack)),
     ("guard-above-nmi-stack", Fault::GuardAbove(image::nmi_stack)),
-    ("window-after-use", Fault::WindowAfterUse),
+    ("window-after-use", Fault::WindowAfterUse(|_, _| {})),
+    (
+        "window-after-write",
+        Fault::WindowAfterUse(|frames, frame| frames.write(frame, repeat_n(1, ENTRIES))),
+    ),
+    (
+        "window-after-read",
+        Fault::WindowAfterUse(|frames, frame| {
+            // Mismatch at the first word must still close the window.
+            assert!(!frames.matches(frame, repeat_n(1, ENTRIES)));
+        }),
+    ),
 ];
 
 const BREAKPOINT: u32 = 3;
@@ -162,14 +175,13 @@ impl Fault {
                 control_read(end - 1);
                 forbidden_read(name, end)
             }
-            Self::WindowAfterUse => {
-                // The window maps a frame only while the pool has it cleared.
-                // Afterwards the address must be unmapped again, with no
-                // stale translation left behind.
-                let Ok(frame) = frames.allocate() else {
+            Self::WindowAfterUse(access) => {
+                let Ok(mut frame) = frames.allocate() else {
                     panic!("no free frame for the window test");
                 };
+                access(frames, &mut frame);
                 frames.release(frame);
+                // No intervening mapping can hide a stale translation.
                 forbidden_read(name, WINDOW)
             }
         }

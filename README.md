@@ -27,7 +27,7 @@ A successful `cargo xtask run` prints the bundle checksum and memory counts, the
 
 `cargo xtask build` shows each image's memory use and prints checksums to standard output. The total rounds each segment up to a 4 KiB page boundary and includes zero-filled data and stack guards.
 
-The build also writes the [example program](user/return-42.s) to `target/kest/return-42.kex`. Its [linker script](user/kex.ld) adds the [program header](docs/architecture.md#programs). The two instructions put 42 in `EAX` and request exit with `int 0x80`. Use `cargo xtask test guest program` to check how Kest accepts or rejects program files. A normal boot still loads the data bundle.
+The build also writes the [example program](user/return-42.s) to `target/kest/return-42.kex`. Its [linker script](user/kex.ld) adds the [program header](docs/architecture.md#programs). The two instructions put 42 in `EAX` and request exit with `int 0x80`. Use `cargo xtask test guest program` to check how Kest prepares the example's memory and rejects malformed files. A normal boot still loads the data bundle.
 
 `cargo xtask test` runs static checks, host tests and QEMU scenarios. It also rebuilds both images and the example in a second directory and compares them byte for byte.
 

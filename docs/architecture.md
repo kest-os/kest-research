@@ -29,7 +29,7 @@ The switch moves execution onto the kernel's boot stack and loads its root table
 
 Setting [`module_string: program`](https://github.com/Limine-Bootloader/Limine/blob/v12.12.0/CONFIG.md) in the loader configuration selects a program. Kest rejects other nonempty module strings. [Core](../kernel/core/src/program.rs) checks the eight-byte header for `KEX1` followed by a little-endian 32-bit code length. The code must be nonempty, fill the rest of the file exactly and fit with its header in one page.
 
-The header stays in the bundle. Only the code range crosses the switch as metadata. The kernel requests all the program's frames together. The `program` record gives the code length in bytes, the frames required, the frames available before the request and the number actually claimed. On exhaustion the pool returns every partial claim and the record shows `claimed=0`. A successful reservation is released before halt without executing the program.
+The header stays in the bundle. Only the code range crosses the switch as metadata. The kernel requests all the program's frames together. The `program` record gives the code length in bytes, the frames required, the frames available before the request and the number actually claimed. On exhaustion the pool returns every partial claim and the record shows `claimed=0`.
 
 ### Program address space
 
@@ -41,7 +41,9 @@ The header stays in the bundle. Only the code range crosses the switch as metada
 | `0x2000` | Stack guard | Unmapped |
 | `0x3000` | Stack, growing down from `0x4000` | Read and write |
 
-A launch requires six frames, four for private tables and one each for code and stack. The guard takes no frame. The kernel retains the charge for its shared tables and the bundle. The private frames must be distinct and outside the image, module and kernel's claims. Computing the entries does not install them.
+A launch requires six frames, four for private tables and one each for code and stack. The guard takes no frame. The kernel retains the charge for its shared tables and the bundle. The private frames must be distinct and outside the image, module and kernel's claims.
+
+After the switch, the [image](../kernel/src/memory/program.rs) copies the code from the read-only bundle, zeroes the rest of the code page and builds the private tables from the leaves up. Once all writes have finished, it checks every byte of code and padding, the zeroed stack and every table entry against the plan. Only then does it report the physical address of the private root in the `prepared` record. The kernel keeps its own root active and releases the six frames before halt. It does not execute the program.
 
 ## Memory
 
@@ -59,13 +61,13 @@ The tail of the image holds the memory state, the window's page table and three 
 
 ### The window
 
-Before the switch, the kernel clears frames through the loader's direct map. Afterwards, [one assembly routine](../kernel/src/memory/window.rs) maps a frame in the window, flushes the cached translation, zeroes the page, removes the mapping and flushes again. The window's page table is part of the image so clearing a frame never requires another allocation.
+Before the switch, the kernel clears frames through the loader's direct map. Afterwards, the [window](../kernel/src/memory/window.rs) maps one exclusively owned frame at a time. The mapping is writable for clearing or filling a frame and read-only for comparison. It always denies execution and user access. The CPU flushes the cached translation after installing and removing each mapping, even when a comparison fails. The window's page table is part of the image so using it never requires another allocation.
 
 ## When things go wrong
 
 ### Rejections
 
-An unsupported handoff or a failed address-space check produces a `reject` record and halts the CPU before the switch. [Core](../kernel/core/src/reject.rs) names the reasons.
+An unsupported handoff or a failed kernel address-space check produces a `reject` record and halts the CPU before the switch. If the program's private frames fail readback after the switch, the kernel releases them and halts with `reject program-space`. [Core](../kernel/core/src/reject.rs) names the reasons.
 
 ### Fatal reports
 

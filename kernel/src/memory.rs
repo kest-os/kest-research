@@ -9,6 +9,7 @@
 //! No exception or fatal path reads any of this state.
 
 mod direct;
+mod program;
 mod space;
 mod window;
 
@@ -22,7 +23,7 @@ use direct::DirectMap;
 use kest_kernel_core::checksum::Crc32;
 use kest_kernel_core::frames::{Pool, Storage};
 use kest_kernel_core::inventory::{
-    self, ByteSpan, Extent, LiveSpans, MAX_EXTENTS, MAX_MAP_ENTRIES, MapEntry, PAGE_SIZE,
+    self, ByteSpan, Extent, MAX_EXTENTS, MAX_MAP_ENTRIES, MapEntry, PAGE_SIZE,
 };
 use kest_kernel_core::paging::{BUNDLE, CLAIM_COUNT, ENTRIES, transition::EntryState};
 use kest_kernel_core::program::Program;
@@ -66,7 +67,6 @@ pub(crate) struct Summary {
 pub(crate) struct Memory {
     pool: Pool<'static>,
     space: AddressSpace,
-    live: LiveSpans,
     summary: Summary,
 }
 
@@ -136,7 +136,6 @@ pub(crate) unsafe fn bootstrap(
     let memory = Memory {
         pool,
         space,
-        live: handoff.live,
         summary: Summary {
             bundle_bytes: bundle.bytes,
             bundle_crc32: bundle.crc32,
@@ -176,12 +175,9 @@ impl Memory {
         }
         // The bundle must read back through its new mapping exactly as it
         // was copied, followed by zeroes to the end of the page.
-        let bundle = without_provenance::<u8>(BUNDLE as usize);
         let mut crc = Crc32::new();
         for offset in 0..PAGE_SIZE as usize {
-            // SAFETY: The active root table maps this whole initialized,
-            // exclusively owned page read-only at `BUNDLE`.
-            let byte = unsafe { read_volatile(bundle.wrapping_add(offset)) };
+            let byte = bundle_byte(offset);
             if offset < self.summary.bundle_bytes {
                 crc.update(&[byte]);
             } else {
@@ -192,6 +188,14 @@ impl Memory {
         // SAFETY: The caller switched to this root table, the checks above
         // found the window's page table mapped and empty, and this is the
         // pool that bootstrap built.
-        unsafe { Frames::new(&mut self.pool, self.live) }
+        unsafe { Frames::new(&mut self.pool, &self.space.plan) }
     }
+}
+
+fn bundle_byte(offset: usize) -> u8 {
+    assert!(offset < PAGE_SIZE as usize);
+    // SAFETY: Only activation and program preparation read the bundle.
+    // Both run after the switch under the root that maps the entire
+    // initialized, kernel-owned page read-only at `BUNDLE`.
+    unsafe { read_volatile(without_provenance(BUNDLE as usize + offset)) }
 }
