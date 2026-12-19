@@ -14,35 +14,12 @@ use kest_kernel_core::frames::{Frame, Pool};
 use kest_kernel_core::inventory::{MapEntry, PAGE_SIZE};
 use kest_kernel_core::limine::{Handoff, Module};
 use kest_kernel_core::paging::transition::{EntryState, Loader};
-use kest_kernel_core::paging::{Claims, Layout, Plan, Table};
+use kest_kernel_core::paging::{BUNDLE_SLOT, CLAIM_COUNT, Layout, Plan, ROOT_SLOT, Table};
 use kest_kernel_core::reject::Reject;
 
-/// How many frames an address space owns: seven page tables and the frame
-/// that holds the bundle. The window's page table is the eighth table and
-/// lives in the linked image.
-pub(super) const FRAMES: usize = 8;
-
-/// The frames of the address space, in the order of [`Claims`].
+/// The frame tokens stay here for the lifetime of the address space.
 pub(super) struct AddressSpace {
-    frames: [Frame; FRAMES],
-}
-
-const ROOT: usize = 0;
-const BUNDLE: usize = 7;
-
-/// Index of a table's frame in [`AddressSpace::frames`]. The window's table
-/// has no slot here because it lives in the image.
-fn position(table: Table) -> Option<usize> {
-    match table {
-        Table::Root => Some(ROOT),
-        Table::Pdpt => Some(1),
-        Table::WindowPd => Some(2),
-        Table::BundlePd => Some(3),
-        Table::ImagePd => Some(4),
-        Table::BundlePt => Some(5),
-        Table::ImagePt => Some(6),
-        Table::WindowPt => None,
-    }
+    frames: [Frame; CLAIM_COUNT],
 }
 
 /// The kernel's private copy of the bundle, as verified after copying.
@@ -58,7 +35,7 @@ struct Mismatch;
 impl AddressSpace {
     /// Physical address of the root table, to load into CR3.
     pub(super) fn root(&self) -> u64 {
-        self.frames[ROOT].address()
+        self.frames[ROOT_SLOT].address()
     }
 
     fn populate(
@@ -67,40 +44,21 @@ impl AddressSpace {
         module: &Module,
         map: &DirectMap,
     ) -> Result<(Plan, Bundle), Mismatch> {
-        let [
-            root,
-            pdpt,
-            window_pd,
-            bundle_pd,
-            image_pd,
-            bundle_pt,
-            image_pt,
-            bundle,
-        ] = self.frames.each_ref().map(Frame::address);
         let plan = layout
-            .bind(Claims {
-                root,
-                pdpt,
-                window_pd,
-                bundle_pd,
-                image_pd,
-                bundle_pt,
-                image_pt,
-                bundle,
-            })
+            .bind(self.frames.each_ref().map(Frame::address))
             .map_err(|_| Mismatch)?;
 
         // The pool zeroed the bundle frame, so only the module's own bytes
         // need copying. The rest of the page stays zero.
         for offset in 0..module.length {
             let byte = map.module_byte(module, offset);
-            map.write_byte(&mut self.frames[BUNDLE], offset, byte);
+            map.write_byte(&mut self.frames[BUNDLE_SLOT], offset, byte);
         }
         for table in Table::BUILD_ORDER {
-            let Some(position) = position(table) else {
+            let Some(slot) = table.slot() else {
                 continue;
             };
-            let frame = &mut self.frames[position];
+            let frame = &mut self.frames[slot];
             if frame.address() != plan.address(table) {
                 return Err(Mismatch);
             }
@@ -113,7 +71,7 @@ impl AddressSpace {
         // alias cannot overwrite an earlier entry unnoticed.
         let mut crc = Crc32::new();
         for offset in 0..PAGE_SIZE as usize {
-            let byte = map.read_byte(&self.frames[BUNDLE], offset);
+            let byte = map.read_byte(&self.frames[BUNDLE_SLOT], offset);
             let expected = if offset < module.length {
                 crc.update(&[byte]);
                 map.module_byte(module, offset)
@@ -126,8 +84,8 @@ impl AddressSpace {
         }
         for table in Table::BUILD_ORDER {
             for (index, entry) in plan.entries(table).enumerate() {
-                let found = match position(table) {
-                    Some(position) => map.read(&self.frames[position], index),
+                let found = match table.slot() {
+                    Some(slot) => map.read(&self.frames[slot], index),
                     // The window's table is in the image and starts empty.
                     None => window::entry_at(index),
                 };

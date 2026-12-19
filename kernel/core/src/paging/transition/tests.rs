@@ -6,7 +6,7 @@ use super::{EntryState, Error, Loader, direct_address};
 use crate::inventory::{ByteSpan, LOADER_RECLAIMABLE, MapEntry, PAGE_SIZE, RAM_BYTES};
 use crate::machine::Cpu;
 use crate::paging::IMAGE;
-use crate::paging::tests::smallest_plan;
+use crate::paging::tests::{FRAMES, smallest_plan};
 
 // Entry bits, written out by hand from the processor manual.
 const PRESENT: u64 = 1;
@@ -146,6 +146,18 @@ fn the_model_passes_with_every_direct_map_page_size() {
         // Every mapped image page at its linked address and in the direct
         // map, then seven tables, the bundle, the module and 16 stack pages.
         assert_eq!(walks, 2 * IMAGE_PAGES + 7 + 1 + 1 + 16);
+    }
+}
+
+#[test]
+fn the_direct_map_must_cover_every_claimed_frame() {
+    for number in FRAMES {
+        let page = DIRECT_MAP + number * PAGE_SIZE;
+        assert_eq!(
+            check_with_flipped(page, 12, PAGE_SIZE, 12),
+            Err(Error::Backing),
+            "frame {number}"
+        );
     }
 }
 

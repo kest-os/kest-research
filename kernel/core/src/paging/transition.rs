@@ -179,18 +179,14 @@ impl Loader<'_> {
                 check(self.direct_map + frame, frame, None)?;
             }
         }
-        // So must every frame the kernel has written through the direct
-        // map: its new tables, its copy of the bundle and the module it
-        // copied from.
-        for table in Table::BUILD_ORDER {
-            if table != Table::WindowPt {
-                let frame = plan.address(table);
-                check(self.direct_map + frame, frame, None)?;
-            }
-        }
-        for frame in [plan.claims.bundle, plan.layout.live.module.base] {
+        // The kernel used the direct map for every claimed frame and
+        // for the module it copied the bundle from.
+        for &frame in &plan.claims {
             check(self.direct_map + frame, frame, None)?;
         }
+        let module = plan.layout.live.module.base;
+        check(self.direct_map + module, module, None)?;
+
         // And the stack the kernel is still running on.
         for page in 0..LOADER_STACK / PAGE_SIZE {
             let frame = stack + page * PAGE_SIZE;
