@@ -120,18 +120,11 @@ pub struct Layout {
     data: u64,
 }
 
-/// Physical addresses of the seven frames that become page tables and of
-/// the frame that holds the bundle. The caller owns all eight.
-pub struct Claims {
-    pub root: u64,
-    pub pdpt: u64,
-    pub window_pd: u64,
-    pub bundle_pd: u64,
-    pub image_pd: u64,
-    pub bundle_pt: u64,
-    pub image_pt: u64,
-    pub bundle: u64,
-}
+/// The pool supplies seven tables followed by the bundle. The image
+/// keeps the frame tokens in the same slots as the plan's addresses.
+pub const ROOT_SLOT: usize = 0;
+pub const BUNDLE_SLOT: usize = 7;
+pub const CLAIM_COUNT: usize = BUNDLE_SLOT + 1;
 
 /// The eight page tables of the address space. Below the shared root and
 /// PDPT, each region has its own page directory (PD) and page table (PT).
@@ -149,6 +142,20 @@ pub enum Table {
 }
 
 impl Table {
+    /// Slot in the pool allocation, or `None` for the table in the image.
+    pub const fn slot(self) -> Option<usize> {
+        match self {
+            Self::Root => Some(ROOT_SLOT),
+            Self::Pdpt => Some(1),
+            Self::WindowPd => Some(2),
+            Self::BundlePd => Some(3),
+            Self::ImagePd => Some(4),
+            Self::BundlePt => Some(5),
+            Self::ImagePt => Some(6),
+            Self::WindowPt => None,
+        }
+    }
+
     /// Children before parents, so that no table is ever linked before it
     /// is complete.
     pub const BUILD_ORDER: [Self; 8] = [
@@ -166,7 +173,7 @@ impl Table {
 /// A [`Layout`] bound to the frames it will be built in.
 pub struct Plan {
     layout: Layout,
-    claims: Claims,
+    claims: [u64; CLAIM_COUNT],
 }
 
 /// A frame may back a table, the bundle or a window mapping only if it lies
@@ -221,22 +228,13 @@ impl Layout {
         Ok(Self { live, rodata, data })
     }
 
-    /// Bind the layout to eight frames. They must be distinct, and none may
-    /// belong to the image or the module.
-    pub fn bind(self, claims: Claims) -> Result<Plan, Error> {
-        let frames = [
-            claims.root,
-            claims.pdpt,
-            claims.window_pd,
-            claims.bundle_pd,
-            claims.image_pd,
-            claims.bundle_pt,
-            claims.image_pt,
-            claims.bundle,
-        ];
-        for (position, &base) in frames.iter().enumerate() {
+    /// Bind the layout to the physical addresses of the claimed frames.
+    /// [`Table::slot`] assigns the tables and [`BUNDLE_SLOT`] holds the copy.
+    /// All frames must be distinct and outside the image and module.
+    pub fn bind(self, claims: [u64; CLAIM_COUNT]) -> Result<Plan, Error> {
+        for (slot, &base) in claims.iter().enumerate() {
             check_backing(self.live, base)?;
-            if frames[..position].contains(&base) {
+            if claims[..slot].contains(&base) {
                 return Err(Error::Alias(base));
             }
         }
@@ -271,16 +269,12 @@ impl Layout {
 impl Plan {
     /// Physical address of a table.
     pub fn address(&self, table: Table) -> u64 {
-        let kernel = self.layout.live.kernel;
-        match table {
-            Table::Root => self.claims.root,
-            Table::Pdpt => self.claims.pdpt,
-            Table::WindowPd => self.claims.window_pd,
-            Table::BundlePd => self.claims.bundle_pd,
-            Table::ImagePd => self.claims.image_pd,
-            Table::BundlePt => self.claims.bundle_pt,
-            Table::ImagePt => self.claims.image_pt,
-            Table::WindowPt => kernel.base + kernel.length - TAIL + tail::WINDOW_TABLE * PAGE_SIZE,
+        match table.slot() {
+            Some(slot) => self.claims[slot],
+            None => {
+                let kernel = self.layout.live.kernel;
+                kernel.base + kernel.length - TAIL + tail::WINDOW_TABLE * PAGE_SIZE
+            }
         }
     }
 
@@ -305,7 +299,9 @@ impl Plan {
     pub fn entries(&self, table: Table) -> impl ExactSizeIterator<Item = u64> + '_ {
         (0..ENTRIES).map(move |entry| match table {
             Table::ImagePt => self.layout.image_entry(entry),
-            Table::BundlePt if entry == index(BUNDLE, PT_SHIFT) => self.claims.bundle | READ_ONLY,
+            Table::BundlePt if entry == index(BUNDLE, PT_SHIFT) => {
+                self.claims[BUNDLE_SLOT] | READ_ONLY
+            }
             _ => match Self::child(table, entry) {
                 Some(child) => self.address(child) | LINK,
                 None => 0,

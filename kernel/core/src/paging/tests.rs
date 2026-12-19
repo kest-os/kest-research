@@ -4,7 +4,7 @@
 
 extern crate std;
 
-use super::{BUNDLE, Claims, Error, IMAGE, Layout, Plan, Table, WINDOW, window_entry};
+use super::{BUNDLE, Error, IMAGE, Layout, Plan, Table, WINDOW, window_entry};
 use crate::inventory::{ByteSpan, LiveSpans, PAGE_SIZE, RAM_BYTES};
 use std::vec::Vec;
 
@@ -26,7 +26,7 @@ const TAIL: u64 = 32;
 const LOAD: u64 = 16 << 20;
 const WIDTH: u8 = 40;
 /// Eight arbitrary frames for the seven tables and the bundle.
-const FRAMES: [u64; 8] = [90, 25, 67, 3, 61, 42, 24, 75];
+pub(super) const FRAMES: [u64; 8] = [90, 25, 67, 3, 61, 42, 24, 75];
 
 /// The tail of the image, page by page: is the page mapped?
 fn tail_page_is_mapped(page: u64) -> bool {
@@ -58,29 +58,6 @@ fn live(pages: u64) -> LiveSpans {
     }
 }
 
-fn claims(addresses: [u64; 8]) -> Claims {
-    let [
-        root,
-        pdpt,
-        window_pd,
-        bundle_pd,
-        image_pd,
-        bundle_pt,
-        image_pt,
-        bundle,
-    ] = addresses;
-    Claims {
-        root,
-        pdpt,
-        window_pd,
-        bundle_pd,
-        image_pd,
-        bundle_pt,
-        image_pt,
-        bundle,
-    }
-}
-
 /// One page of code, one of constants, and data from there on.
 fn layout(live: LiveSpans) -> Result<Layout, Error> {
     Layout::new(WIDTH, live, IMAGE + PAGE_SIZE, IMAGE + 2 * PAGE_SIZE)
@@ -89,8 +66,29 @@ fn layout(live: LiveSpans) -> Result<Layout, Error> {
 pub(super) fn smallest_plan() -> Plan {
     layout(live(SMALLEST))
         .unwrap()
-        .bind(claims(FRAMES.map(|frame| frame * PAGE_SIZE)))
+        .bind(FRAMES.map(|frame| frame * PAGE_SIZE))
         .unwrap()
+}
+
+#[test]
+fn each_claim_has_one_role_and_the_window_table_has_no_claim() {
+    let plan = smallest_plan();
+    let tables = [
+        Table::Root,
+        Table::Pdpt,
+        Table::WindowPd,
+        Table::BundlePd,
+        Table::ImagePd,
+        Table::BundlePt,
+        Table::ImagePt,
+    ];
+    for (slot, table) in tables.into_iter().enumerate() {
+        assert_eq!(table.slot(), Some(slot));
+        assert_eq!(plan.address(table), FRAMES[slot] * PAGE_SIZE);
+    }
+    assert_eq!(Table::WindowPt.slot(), None);
+    assert_eq!(super::ROOT_SLOT, 0);
+    assert_eq!(super::BUNDLE_SLOT, 7);
 }
 
 #[test]
@@ -216,12 +214,7 @@ fn segments_must_be_ordered_and_leave_room_for_the_tail() {
 
 #[test]
 fn every_claimed_frame_must_be_distinct_and_outside_the_image_and_module() {
-    let bind = |addresses| {
-        layout(live(SMALLEST))
-            .unwrap()
-            .bind(claims(addresses))
-            .err()
-    };
+    let bind = |addresses| layout(live(SMALLEST)).unwrap().bind(addresses).err();
     let valid = FRAMES.map(|frame| frame * PAGE_SIZE);
     // Each of the eight roles in turn receives each bad frame.
     for role in 0..8 {
@@ -277,7 +270,7 @@ fn the_window_never_maps_the_image_or_the_module() {
 fn the_largest_image_gets_these_exact_entries() {
     let plan = layout(live(LARGEST))
         .unwrap()
-        .bind(claims(FRAMES.map(|frame| frame * PAGE_SIZE)))
+        .bind(FRAMES.map(|frame| frame * PAGE_SIZE))
         .unwrap();
     assert_eq!(plan.address(Table::Root), 90 * PAGE_SIZE);
     // The window's table is the second page of the tail.
@@ -325,7 +318,7 @@ fn assert_maps_exactly_the_plan(code: u64, constants: u64, data: u64) {
         IMAGE + (code + constants) * PAGE_SIZE,
     )
     .unwrap()
-    .bind(claims(frames))
+    .bind(frames)
     .unwrap();
     let [
         root,

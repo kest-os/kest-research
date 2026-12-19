@@ -24,7 +24,7 @@ use kest_kernel_core::frames::{Pool, Storage};
 use kest_kernel_core::inventory::{
     self, ByteSpan, Extent, LiveSpans, MAX_EXTENTS, MAX_MAP_ENTRIES, MapEntry, PAGE_SIZE,
 };
-use kest_kernel_core::paging::{BUNDLE, ENTRIES, transition::EntryState};
+use kest_kernel_core::paging::{BUNDLE, CLAIM_COUNT, ENTRIES, transition::EntryState};
 use kest_kernel_core::reject::Reject;
 use space::AddressSpace;
 
@@ -156,7 +156,7 @@ impl Memory {
     /// Call once, after [`crate::arch::switch`] made `root` the active root
     /// table.
     pub(crate) unsafe fn activate(&mut self, root: u64) -> Frames<'_> {
-        assert!(self.root() == root && self.pool.allocated() as usize == space::FRAMES);
+        assert!(self.root() == root && self.pool.allocated() as usize == CLAIM_COUNT);
         for index in 0..ENTRIES {
             assert!(window::entry_at(index) == 0);
         }
