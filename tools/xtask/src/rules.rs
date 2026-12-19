@@ -234,6 +234,11 @@ fn date(line: &str) -> Option<&str> {
 /// in a numbered milestone, or a numbered step or phase.
 fn plan_label(line: &str) -> Option<&str> {
     for (word, after) in words(line) {
+        if matches!(word.strip_prefix('L'), Some("1" | "2"))
+            && after.trim_start().split(|c| !is_word(c)).next() == Some("cache")
+        {
+            continue;
+        }
         if let Some(number) = word.strip_prefix(['M', 'B', 'K', 'L', 'D'])
             && !number.is_empty()
             && number.bytes().all(|b| b.is_ascii_digit())
