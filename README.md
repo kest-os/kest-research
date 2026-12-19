@@ -2,58 +2,44 @@
 
 [![CI](https://github.com/kest-os/kest/actions/workflows/ci.yml/badge.svg)](https://github.com/kest-os/kest/actions/workflows/ci.yml)
 
-Kest is an operating system written from scratch in Rust. It is built on three ideas: authority is always explicit, components are isolated from each other by default, and every claim the system makes about itself can be checked.
+Kest is an experimental x86-64 operating system written from scratch in Rust. Its [design](docs/design.md) centres on explicit authority, resource ownership and recovery from failure.
 
-Today Kest is a kernel for one emulated machine. It boots, takes ownership of physical memory, switches to its own page tables, reports what it found and halts. There is no user mode.
+The kernel boots on one [reference machine](docs/architecture.md#the-reference-machine) in QEMU. It takes ownership of physical memory, switches to its own stack and page tables, reports what it found and halts. There is no user mode.
 
 ## Quick start
 
-You need x86-64 Linux with [rustup](https://rustup.rs), a C linker, QEMU, UEFI firmware, `curl` and `tar`.
+Use x86-64 Linux with Git and [rustup](https://rustup.rs). The runner needs a C linker, QEMU, UEFI firmware, `curl` and `tar` with xz support.
 
 | Distribution | Packages |
 | --- | --- |
-| Debian, Ubuntu | `gcc qemu-system-x86 ovmf curl xz-utils` |
-| Fedora | `gcc qemu-system-x86 edk2-ovmf curl xz` |
-| Arch | `gcc qemu-system-x86 edk2-ovmf curl xz` |
+| Debian, Ubuntu | `gcc qemu-system-x86 ovmf curl tar xz-utils` |
+| Fedora, Arch | `gcc qemu-system-x86 edk2-ovmf curl tar xz` |
 
 ```sh
-git clone https://github.com/kest-os/kest && cd kest
-rustup toolchain install   # the compiler pinned in rust-toolchain.toml
-cargo xtask run            # build the kernel and boot it in QEMU
-cargo xtask test           # run the kernel and runner suite
+git clone https://github.com/kest-os/kest
+cd kest
+rustup toolchain install
+cargo xtask run
+cargo xtask test
 ```
 
-`cargo xtask run` prints what the kernel writes to its serial port:
+A successful `cargo xtask run` prints the bundle checksum and memory counts, then `kest: halt`. The first boot downloads [Limine](tools/xtask/src/limine.rs). The runner verifies its checksum on every use. If it cannot find UEFI firmware, set `KEST_OVMF_CODE` and `KEST_OVMF_VARS` to the firmware image and its variable template.
 
-```text
-kest: boot
-kest: bundle bytes=17 crc32=2a2504d9
-kest: memory managed=53024 allocated=8 reserved=10923 extents=10
-kest: halt
-```
+`cargo xtask test` runs static checks, host tests and QEMU scenarios. It also rebuilds both images in a second directory and compares them byte for byte.
 
-The first boot downloads the Limine loader, pinned by SHA-256, into `~/.cache/kest`. Nothing else is ever fetched: Kest has no third-party crates.
+## How Kest works
 
-If the runner cannot find UEFI firmware, set `KEST_OVMF_CODE` and `KEST_OVMF_VARS` to the firmware image and its variable template.
+Kest has three crates and no third-party dependencies in Cargo.
 
-## How it is built
+- [Core](kernel/core) validates the loader's handoff, tracks frame ownership and plans mappings. It forbids `unsafe`.
+- The [kernel image](kernel/src) applies those decisions on the machine and checks the result.
+- The [runner](tools/xtask) builds both images and independently inspects registers, page tables and memory in QEMU.
 
-The kernel separates decisions from machine access.
-
-- [`kest-kernel-core`](kernel/core) validates the handoff, tracks frame ownership and plans mappings. It forbids `unsafe` and runs its tests on the host.
-- [`kest-kernel`](kernel) reads machine state, applies those decisions and verifies the result.
-
-The [runner](tools/xtask) tests both crates locally and in CI. It boots the images in QEMU, [inspects the halted machine](docs/architecture.md#records) and checks that a second checkout builds byte-identical images.
-
-## Documentation
-
-- [Architecture](docs/architecture.md): how the kernel works.
-- [Design](docs/design.md): the principles Kest is built to.
-- [Engineering guide](AGENTS.md): the rules every change follows, and how to test, build and debug.
+Read the [architecture](docs/architecture.md) to follow a boot or the [engineering guide](AGENTS.md) to build, test and debug.
 
 ## Contributing
 
-Read [how to contribute](CONTRIBUTING.md). Report [security issues](SECURITY.md) privately.
+Read the [contributing guide](CONTRIBUTING.md) before proposing a change. Report [security issues](SECURITY.md) privately.
 
 ## License
 
