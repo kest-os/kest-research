@@ -25,14 +25,17 @@ fn scenario(expect: Expect) -> Scenario {
     }
 }
 
-fn judge_ended(expect: Expect, records: &[&str], end: End) -> Result<Vec<String>, String> {
-    let outcome = Outcome {
+fn outcome(records: &[&str], end: End) -> Outcome {
+    Outcome {
         records: records.iter().map(|&record| record.to_owned()).collect(),
         end,
         directory: PathBuf::new(),
-    };
+    }
+}
+
+fn judge_ended(expect: Expect, records: &[&str], end: End) -> Result<Vec<String>, String> {
     scenario(expect).judge(
-        &outcome,
+        &outcome(records, end),
         BUILD,
         Ok(Counts {
             managed: 53016,
@@ -196,7 +199,7 @@ fn checks_report_their_faults_and_must_all_pass() {
         "test fault panic",
         "test fault write-to-code",
         "test check first ok",
-        "test check second ok",
+        "test check frames-are-zeroed-on-reuse ok frame=17",
         "test summary passed=2 failed=0",
         "halt",
     ];
@@ -215,7 +218,11 @@ fn checks_report_their_faults_and_must_all_pass() {
         (1, "test fault panic,net=on"),
         (2, "test fault panic"),
         (3, "test check first failed: a new frame was not zeroed"),
+        (3, "test check frames-are-zeroed-on-reuse ok frame=18"),
         (4, "test check first ok"),
+        (4, "test check second ok"),
+        (4, "test check frames-are-zeroed-on-reuse ok"),
+        (4, "test check frames-are-zeroed-on-reuse ok frame=017"),
         (5, "test summary passed=1 failed=1"),
         (
             6,
@@ -230,6 +237,24 @@ fn checks_report_their_faults_and_must_all_pass() {
     for cut in 0..run.len() {
         assert!(judge(Expect::Checks, &after_boot(&run[..cut])).is_err());
     }
+}
+
+#[test]
+fn a_failed_check_explains_the_missing_frame() {
+    let failure =
+        "test check frames-are-zeroed-on-reuse failed: a reused frame kept its previous contents";
+    let records = after_boot(&[
+        "test plan checks=1 faults=1",
+        "test fault panic",
+        failure,
+        "test summary passed=0 failed=1",
+        "halt",
+    ]);
+    let observation = Err("machine state was not observed".into());
+    let reason = scenario(Expect::Checks)
+        .judge(&outcome(&records, End::Halted), BUILD, observation)
+        .unwrap_err();
+    assert!(reason.contains(failure), "{reason}");
 }
 
 #[test]

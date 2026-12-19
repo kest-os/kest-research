@@ -142,9 +142,9 @@ impl Scenario {
             |_| (),
             |monitor, dump, records| {
                 if !matches!(self.expect, Expect::Reject(_)) {
-                    let reused = matches!(self.expect, Expect::Checks)
-                        .then(|| reused_frame(records))
-                        .transpose()?;
+                    // A failed check has no frame number. Only require one
+                    // when judging a successful run in `checked`.
+                    let reused = records.iter().find_map(|record| check_result(record)?.1);
                     observation = layout.verify(
                         dump,
                         fault,
@@ -183,12 +183,12 @@ impl Scenario {
         let records: Vec<&str> = outcome.records.iter().map(String::as_str).collect();
         let bundle = self.bundle.as_deref().unwrap_or_default();
         let frames = u64::from(self.memory_mib) * 256;
-        let booted = || booted(&records, bundle, frames, observation);
-        match &self.expect {
+        let booted = || booted(&records, bundle);
+        let (memory, faults) = match &self.expect {
             Expect::Boot => {
-                let rest = booted()?;
+                let (memory, rest) = booted()?;
                 exactly(rest, &["halt"])?;
-                Ok(Vec::new())
+                (memory, Vec::new())
             }
             Expect::Reject(reasons) => {
                 let [boot, reject] = records[..] else {
@@ -201,14 +201,20 @@ impl Scenario {
                         "expected a rejection for {reasons:?}, found `{reject}`"
                     ));
                 }
-                Ok(Vec::new())
+                return Ok(Vec::new());
             }
-            Expect::Checks => checked(booted()?),
+            Expect::Checks => {
+                let (memory, rest) = booted()?;
+                (memory, checked(rest)?)
+            }
             Expect::Fault(name) => {
-                faulted(booted()?, name, build_id)?;
-                Ok(Vec::new())
+                let (memory, rest) = booted()?;
+                faulted(rest, name, build_id)?;
+                (memory, Vec::new())
             }
-        }
+        };
+        memory_counts(memory, frames, observation)?;
+        Ok(faults)
     }
 }
 
@@ -261,13 +267,8 @@ fn numbers<const N: usize>(words: &[&str], keys: [&str; N]) -> Option<[u64; N]> 
     Some(values)
 }
 
-/// Check the three records of a completed boot and return what follows.
-fn booted<'a>(
-    records: &'a [&'a str],
-    bundle: &[u8],
-    frames: u64,
-    observation: crate::Result<Counts>,
-) -> Result<&'a [&'a str], String> {
+/// Check the boot and bundle records and return the memory record and what follows.
+fn booted<'a>(records: &'a [&'a str], bundle: &[u8]) -> Result<(&'a str, &'a [&'a str]), String> {
     let [boot, reported, memory, rest @ ..] = records else {
         return Err(format!("boot did not complete: {records:?}"));
     };
@@ -275,6 +276,14 @@ fn booted<'a>(
     let expected = format!("bundle bytes={} crc32={:08x}", bundle.len(), crc32(bundle));
     exactly(&[reported], &[&expected])?;
 
+    Ok((memory, rest))
+}
+
+fn memory_counts(
+    memory: &str,
+    frames: u64,
+    observation: crate::Result<Counts>,
+) -> Result<(), String> {
     let words: Vec<&str> = memory.split(' ').collect();
     let counts = match words.split_first() {
         Some((&"memory", fields)) => {
@@ -316,7 +325,7 @@ fn booted<'a>(
             "loader map yields managed={managed} reserved={reserved} extents={extents}, found `{memory}`"
         ));
     }
-    Ok(rest)
+    Ok(())
 }
 
 /// The reason of a well-formed `reject` record.
@@ -346,13 +355,6 @@ fn check_result(record: &str) -> Option<(&str, Option<u64>)> {
     } else {
         (is_name(name) && detail.is_empty()).then_some((name, None))
     }
-}
-
-fn reused_frame(records: &[String]) -> crate::Result<u64> {
-    records
-        .iter()
-        .find_map(|record| check_result(record)?.1)
-        .ok_or_else(|| "missing reused frame number".into())
 }
 
 /// Check the records of the test image's check run and return the names of
@@ -394,6 +396,9 @@ fn checked(records: &[&str]) -> Result<Vec<String>, String> {
             return Err(format!("check `{name}` ran twice"));
         }
         seen.push(name);
+    }
+    if !seen.contains(&REUSE) {
+        return Err("missing reused frame number".into());
     }
     let summary = format!("test summary passed={checks} failed=0");
     exactly(&rest[faults + checks..], &[&summary, "halt"])?;
