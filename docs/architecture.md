@@ -1,102 +1,66 @@
 # Architecture
 
-This document explains how the kernel in this repository works and why it is shaped the way it is. For exact formats, limits and lists it links to the code that defines them.
+Kest boots on one emulated CPU with maskable interrupts disabled. It takes ownership of physical memory, switches to its own stack and page tables, reports what it found and halts.
 
-## At a glance
+## The reference machine
 
-Kest boots on one emulated machine, takes ownership of physical memory, moves onto its own stack and page tables, reports what it found and halts.
-
-```text
-UEFI firmware
-  └─ Limine                    loads the image and the bundle
-       └─ _start               first instruction, on the loader's stack and page tables
-            └─ enter           serial port, exception handlers, memory bootstrap
-                 └─ switch     pivot to the kernel's stack, load the kernel's root table
-                      └─ run   check the new address space from the inside, report, halt
-```
-
-The kernel runs on a single CPU with hardware interrupts masked (disabled). Nothing runs concurrently, and nothing ever returns to an interrupted context.
-
-The loader hands the kernel one file besides the image: the **bundle**. Its contents do not matter to the kernel. What matters is that the kernel receives it, verifies it and maps its own copy read-only.
+The [runner](../tools/xtask/src/qemu.rs) starts QEMU's `q35` board under software emulation with one x86-64 CPU, 256 MiB of RAM, UEFI firmware and a serial port. The kernel checks the [CPU state](../kernel/core/src/machine.rs) and [loader handoff](../kernel/core/src/limine.rs) it relies on. These checks do not identify the machine or establish support for other hardware.
 
 ## Decide, then act
 
-[Core](../kernel/core) makes decisions using only plain values, so its tests can run on the host. The [image](../kernel/src) reads those values from the machine, carries out the decision and checks the result.
+[Core](../kernel/core) makes decisions from plain values so its tests can run on the host. The [image](../kernel/src) reads machine state, acts on those decisions and checks the result.
 
-For example, [paging](../kernel/core/src/paging.rs) computes the page-table entries. The [image](../kernel/src/memory/space.rs) writes them and reads them back. Address arithmetic and bounds checks stay next to the access. The caller must still establish that the memory exists, is mapped and is exclusively owned.
+For example, [paging](../kernel/core/src/paging.rs) computes page-table entries. The [image](../kernel/src/memory/space.rs) writes them and reads them back. A valid plan alone grants no access to memory. The image must establish that the memory exists, is mapped and is exclusively owned.
 
 ## Boot
 
-**`enter`** runs on the loader's stack and page tables. It initialises the serial port, installs the kernel's segment, task-state and exception tables, and writes the first record. From then on any fault produces a [fatal report](#fatal-reports).
+UEFI starts Limine, which loads the image and one file, the **bundle**. The loader's copy of that file is the **module**. The kernel treats its contents as opaque bytes.
 
-**Memory bootstrap** then takes ownership of memory. Any failure in it is a [rejection](#rejections).
+At `_start` the loader's stack and page tables are still active. [`enter`](../kernel/src/main.rs) initialises the serial port, installs exception handlers and writes the first record. [Memory bootstrap](../kernel/src/memory.rs) then prepares the switch.
 
-1. Read the handoff. Core checks the protocol revision and CPU state first, and approves each loader pointer before the image follows it. The image copies the memory map into static storage so nothing kept borrows from loader memory.
-2. Compute the inventory. Core validates the whole map and turns its usable RAM into a list of extents.
-3. Create the pool over those extents.
-4. Build the address space. The image claims eight frames from the pool, all or none. It copies the bundle into one and writes seven page tables into the others. It then reads every entry back, and core compares the plan with the loader's active mappings: every page that stays mapped must point to the same frame with matching permissions under both root tables. On any mismatch, all eight frames return to the pool.
+1. Check the protocol revision, CPU state and loader pointers. Copy the memory map into the image so the kernel can stop borrowing loader memory.
+2. Validate the whole map and turn usable RAM into [extents](../kernel/core/src/inventory.rs). Create the frame pool over those extents.
+3. Claim eight frames together. Copy the bundle into one and write seven page tables into the others. Read back every byte of the copy and every table entry.
+4. [Check the transition](../kernel/core/src/paging/transition.rs). Each image page that stays mapped must keep the same backing and permissions. Check the loader's direct map for the frames in use and the current stack. If preparation fails after allocation, return all eight frames.
 
-**`switch`** moves to the boot stack inside the image and loads the new root table. Nothing from the loader's stack or address space is used again.
-
-**`run`** checks that the CPU is on the expected root table and boot stack, and that the window is empty. It also checks that the bundle reads back through its new mapping with the checksum computed before the switch. It then allocates and releases one frame to prove that clearing through the window works, reports and halts.
+The switch moves execution onto the kernel's boot stack and loads its root table. [`run`](../kernel/src/main.rs) checks the stack, root table, empty window and bundle checksum. It allocates and releases one frame through the new mappings, prints the boot records and halts. The [test image](../kernel/src/selftest) runs its checks or triggers a selected fault before the final halt.
 
 ## Memory
 
 ### Frames
 
-The [pool](../kernel/core/src/frames.rs) keeps one bit per frame it manages and gives three guarantees.
+The [pool](../kernel/core/src/frames.rs) uses one bit per managed frame. It marks a frame allocated, asks the image to clear it and only then returns a token. The token cannot be copied. Releasing the frame consumes the token. Dropping it without releasing the frame leaves the frame allocated.
 
-- **Unique ownership.** An allocation returns a token that cannot be copied. Releasing consumes it, so a frame cannot be freed twice, or freed by someone who does not own it.
-- **Zero on allocation.** The pool marks a frame allocated, has the image clear it, and only then creates the token. No owner ever sees a previous owner's bytes.
-- **All or nothing.** A request for several frames returns all of them, or releases every frame it had taken before it reports that the pool is exhausted.
-
-The pool only keeps records. It never touches frame contents, which is why it lives in core and is tested on the host.
+A request for several frames either succeeds in full or releases every frame it took before reporting exhaustion. The [memory rules](design.md#memory) apply regardless of search order.
 
 ### The address space
 
-The kernel address space holds three regions and nothing else: the image, the kernel's copy of the bundle and the window. [`paging`](../kernel/core/src/paging.rs) defines where they are and what every page-table entry contains. Three rules hold for every mapping.
+The kernel maps the image and a read-only copy of the bundle. A temporary window takes the place of the loader's direct map. The [linker script](../kernel/src/arch/x86_64/kernel.ld) separates code, constants and writable data at page boundaries.
 
-- **Writable or executable, never both.** The [linker script](../kernel/src/arch/x86_64/kernel.ld) separates code, constants and data at page boundaries, and data is never executable.
-- **No direct map.** The kernel does not map all of physical memory. A frame is reachable only while something maps it on purpose, so there is no second, writable path to the kernel's own code.
-- **Guards stay unmapped.** Each stack lies between pages that are absent from the page tables, so running off either end faults immediately.
-
-The last pages of the image, the tail, hold the kernel's memory state, the window's page table and three stacks, each between guards. The linker script and core both describe this layout, and the kernel refuses to continue at boot if the two disagree.
+The tail of the image holds the memory state, the window's page table and three stacks. Unmapped guards surround each stack. The kernel checks the linked layout against [core's layout](../kernel/core/src/paging.rs) before building the new page tables.
 
 ### The window
 
-Clearing a new frame requires mapping it, and mapping must never need another frame. The window's page table therefore lives inside the image. In [one assembly routine](../kernel/src/memory/window.rs), the kernel writes one entry, flushes the CPU's cached translation, zeroes the page, clears the entry and flushes again. No pointer into the window survives.
-
-Before the switch, bootstrap clears frames through the loader's direct map, using a value that exists only until the switch.
+Before the switch, the kernel clears frames through the loader's direct map. Afterwards, [one assembly routine](../kernel/src/memory/window.rs) maps a frame in the window, flushes the cached translation, zeroes the page, removes the mapping and flushes again. The window's page table is part of the image so clearing a frame never requires another allocation.
 
 ## When things go wrong
 
-The kernel stops in one of two ways. Both end with the CPU halted.
-
 ### Rejections
 
-The kernel supports exactly one machine and one loader protocol revision. If the handoff does not match, it writes a `reject` record that names the first mismatch and halts before it uses any memory it could not account for. It never guesses and never continues with partial information. [`reject.rs`](../kernel/core/src/reject.rs) lists every reason.
+An unsupported handoff or a failed address-space check produces a `reject` record and halts the CPU before the switch. [Core](../kernel/core/src/reject.rs) names the reasons.
 
 ### Fatal reports
 
-A panic or CPU exception produces one record before the CPU halts. Run `cargo xtask run test-image panic` or `cargo xtask run test-image write-to-code` for a report with the build ID and locations of the current image.
+A panic or CPU exception can also occur during bootstrap. The [fatal path](../kernel/src/fatal.rs) attempts one report and halts. An atomic exchange lets only the first caller report. A second fault halts silently. Serial writes have a bounded polling budget.
 
-[`fatal.rs`](../kernel/src/fatal.rs) is built so that a report is still possible when little else works.
+A panic reports its location without formatting its message. Double faults and non-maskable interrupts use dedicated stacks so the handler can run even if the interrupted stack is unusable.
 
-- **One report only.** The panic handler and the exception entry claim the reporter with a single atomic exchange. Whoever comes second halts silently, so a fault inside the fatal path cannot loop or interleave output.
-- **No formatting machinery.** A panic prints its location and never its message, which could run arbitrary code.
-- **Dedicated stacks.** Double faults (faults during fault delivery, such as stack overflow) and non-maskable interrupts switch to their own stacks, so a report still works when the interrupted stack is unusable.
-- **A bounded serial port.** Every record has a fixed budget of polls. If the port stops accepting bytes, the kernel halts.
+Run `cargo xtask run test-image panic` or `cargo xtask run test-image write-to-code` to see a fatal report for the current build.
 
 ## Records
 
-Everything the kernel says is a line on the serial port that starts with `kest: `. The runner judges a boot by these records, so their format is an interface. Its definition is the code that accepts them, [`guest.rs`](../tools/xtask/src/guest.rs).
+Each serial record starts with `kest: `. The [runner](../tools/xtask/src/guest.rs) checks the records in order and asks QEMU to confirm the CPU halted after `halt`, `reject` or `fatal`.
 
-After `halt`, `reject` or `fatal`, the runner asks QEMU to confirm that the CPU halted. After the switch it also [checks live machine state](../tools/xtask/src/observe.rs) against the linked image. For a page fault, the intended target, CR2 and the report must agree.
+For boots that reach the new address space, the runner also [inspects registers, page tables and physical memory](../tools/xtask/src/observe.rs). For a page fault, the intended target, CR2 and the report must agree.
 
 A snapshot cannot show intermediate states or prove that the reuse check dirtied the frame it names. The saved instruction pointer comes from the report. Emulating one CPU model gives no assurance about timing or real hardware.
-
-## The reference machine
-
-Kest supports one machine and refuses to boot on anything else. [`qemu.rs`](../tools/xtask/src/qemu.rs) defines it: QEMU's `q35` board under software emulation, one CPU, 256 MiB of RAM, UEFI firmware and a serial port, started by the Limine loader.
-
-Supporting exactly one machine is a choice. Every limit the kernel has is checked, not assumed: a different CPU state, more memory or an unexpected answer from the loader is a rejection with a name, never a code path that nobody has tested. [`machine.rs`](../kernel/core/src/machine.rs) holds the CPU state the kernel requires.

@@ -1,12 +1,14 @@
 # Engineering guide
 
-These rules apply to people and coding agents. See [Quick start](README.md#quick-start) for setup. Run `cargo xtask` to list commands.
+These rules apply to people and coding agents. Follow the [quick start](README.md#quick-start) for setup. Run `cargo xtask` to list commands.
 
 ## Before you start
 
-- Stay within scope. For changes larger than a fix, open an issue describing the problem. Report [security issues](SECURITY.md) privately.
+- Stay within scope. For changes larger than a fix, find or open an issue first. Report [security issues](SECURITY.md) privately.
+- Maintainers and their agents track work in Linear (Kest OS, `KES`). Public contributors use [GitHub Issues](https://github.com/kest-os/kest/issues). Keep the original issue up to date without duplicating it across trackers.
+- In Linear, give each issue one outcome, one area and one type. Start the title with a verb and add at most one sentence of context. Keep implementation details in the PR.
 - Get the maintainer's design approval before changing authority, isolation or the kernel boundary.
-- Ask before adding a dependency, changing a pinned input or the reference machine, or editing a licence. Kest uses no third-party crates. Raise any conflict with these rules.
+- Ask before adding a dependency, changing a pinned input or the reference machine, or editing a licence. Raise any conflict with these rules.
 
 ## Making a change
 
@@ -19,15 +21,15 @@ These rules apply to people and coding agents. See [Quick start](README.md#quick
 
 ## Pull requests
 
-Open a PR against `main` explaining what changed and why. Justify changes to unsafe code, assembly, linking or memory management. A person or agent may merge the exact revision that meets all three conditions.
+Open a PR against `main` explaining what changed and why. Justify changes to unsafe code, assembly, linking or memory management. A person or agent may merge only the revision that meets all three conditions.
 
-1. The branch is up to date and [CI](.github/workflows/ci.yml) passes.
+1. The branch is up to date with `main` and [CI](.github/workflows/ci.yml) passes.
 2. [Codex](.github/workflows/review.yml) reviewed the latest commit and has no outstanding findings. Comment `@codex review` if it hasn't started.
 3. Every review thread is resolved.
 
-## Code Review Rules
+## Review guidelines
 
-- Trace machine access through the switch. Check ownership, mapping lifetimes, rejections and failure paths.
+- Trace machine access through the [switch](docs/architecture.md#boot). Check ownership, mapping lifetimes, rejections and failure paths.
 - Check expected results independently. Flag any weaker invariant, missing test, stale result or failure accepted for the wrong reason.
 - Inspect changes to the runner and workflows before trusting their results.
 
@@ -49,9 +51,10 @@ Scheduled and manual CI runs add `cargo xtask stress` and an independent build o
 
 ## Building and debugging
 
-- Both images use the [kernel profile](Cargo.toml). Find the pins for the [compiler](rust-toolchain.toml), [loader](tools/xtask/src/limine.rs) and [reference machine](tools/xtask/src/qemu.rs). Change versions and digests together and cite their source. QEMU and firmware come from the host.
-- `cargo xtask run` prints records. Find `serial.log` and `qemu.log` under `target/kest/guests/<name>/`. Reproduce a fault with `cargo xtask run test-image <fault>`.
-- Use `addr2line -f -C -e target/kest/kernel.elf <address>` with the matching image. For GDB, run `cargo xtask debug` and follow the printed command from the repository root. Set `break kest_kernel::run` to stop after the switch.
+- Both images use the [kernel profile](Cargo.toml). The [compiler](rust-toolchain.toml) and [loader](tools/xtask/src/limine.rs) are pinned. Change versions and digests together and cite their source. The [runner](tools/xtask/src/qemu.rs) defines the reference machine. QEMU and firmware come from the host.
+- `cargo xtask run` prints records and saves `serial.log` and `qemu.log` in `target/kest/guests/run/`. Test runs use a directory per scenario under `target/kest/guests/`.
+- Reproduce a fault with `cargo xtask run test-image <fault>`. Match the reported build ID with `readelf -n target/kest/test-image.elf`. If the report includes `rip`, look it up with `addr2line -f -C -e target/kest/test-image.elf <rip>`. For a regular boot, use `target/kest/kernel.elf` instead.
+- Run `cargo xtask debug` and follow the printed GDB command in another terminal. Set `break kest_kernel::run` and enter `continue` to stop after the switch.
 
 ## Glossary
 

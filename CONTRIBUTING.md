@@ -1,5 +1,5 @@
 # Contributing to Kest
 
-Follow the [quick start](README.md#quick-start), then the [engineering guide](AGENTS.md) for changes, tests and pull requests. You are responsible for every line you submit, however it was written.
+Follow the [quick start](README.md#quick-start) to boot Kest and run the tests. The [engineering guide](AGENTS.md) covers proposals, changes and pull requests. Report [security issues](SECURITY.md) privately.
 
-Report [security issues](SECURITY.md) privately. Contributions use the [same licences as Kest](README.md#license).
+You are responsible for every line you submit, however it was written. Contributions use the [same licences as Kest](README.md#license).
