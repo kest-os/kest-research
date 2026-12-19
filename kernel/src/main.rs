@@ -21,7 +21,7 @@ mod selftest;
 
 use arch::serial;
 use fatal::Phase;
-use kest_kernel_core::paging::transition::EntryState;
+use kest_kernel_core::paging::{transition::EntryState, user};
 
 /// First Rust code, entered from `_start` on the loader's stack and page
 /// tables with interrupts masked.
@@ -87,6 +87,10 @@ unsafe extern "C" fn run(memory: &'static mut memory::Memory, root: u64) -> ! {
         let mut line = serial::record();
         line.bytes(b"kest: program bytes=");
         line.decimal(program.code().len() as u64);
+        line.bytes(b" required=");
+        line.decimal(user::CLAIM_COUNT as u64);
+        line.bytes(b" available=");
+        line.decimal(frames.free().into());
         line.finish();
     }
 

@@ -26,8 +26,8 @@ pub struct Scenario {
 enum Expect {
     /// A complete boot.
     Boot,
-    /// The selected example has seven bytes of code.
-    Program,
+    /// A selected program with this many bytes of code.
+    Program(usize),
     /// A rejection, for one of these reasons.
     Reject(&'static [&'static str]),
     /// The test image lists its tests and passes every check.
@@ -57,6 +57,10 @@ pub fn scenarios(bundle: &[u8], example: &[u8]) -> Vec<Scenario> {
         )
     };
     let pattern = |length: usize| (0..length).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
+    // Pad the example with NOPs to the largest supported program size.
+    let mut full = example.to_vec();
+    full.resize(4096, 0x90);
+    full[4..8].copy_from_slice(&4088u32.to_le_bytes());
     vec![
         scenario(
             "boot",
@@ -72,7 +76,8 @@ pub fn scenarios(bundle: &[u8], example: &[u8]) -> Vec<Scenario> {
             MEMORY_MIB,
             Expect::Boot,
         ),
-        program("program-example", example, Expect::Program),
+        program("program-example", example, Expect::Program(7)),
+        program("program-fills-a-page", &full, Expect::Program(4088)),
         program(
             "program-short",
             b"KEX1",
@@ -239,10 +244,13 @@ impl Scenario {
                 exactly(rest, &["halt"])?;
                 (memory, Vec::new())
             }
-            Expect::Program => {
+            Expect::Program(bytes) => {
                 let (memory, rest) = booted()?;
-                exactly(rest, &["program bytes=7", "halt"])?;
-                (memory, Vec::new())
+                let available = memory_counts(memory, frames, observation)?;
+                // Four private tables, one code frame and one stack frame.
+                let program = format!("program bytes={bytes} required=6 available={available}");
+                exactly(rest, &[&program, "halt"])?;
+                return Ok(Vec::new());
             }
             Expect::Reject(reasons) => {
                 let [boot, reject] = records[..] else {
@@ -333,11 +341,12 @@ fn booted<'a>(records: &'a [&'a str], bundle: &[u8]) -> Result<(&'a str, &'a [&'
     Ok((memory, rest))
 }
 
+/// Check the boot counts against the loader's map and return free frames.
 fn memory_counts(
     memory: &str,
     frames: u64,
     observation: crate::Result<Counts>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let words: Vec<&str> = memory.split(' ').collect();
     let counts = match words.split_first() {
         Some((&"memory", fields)) => {
@@ -379,7 +388,7 @@ fn memory_counts(
             "loader map yields managed={managed} reserved={reserved} extents={extents}, found `{memory}`"
         ));
     }
-    Ok(())
+    Ok(managed - allocated)
 }
 
 /// The reason of a well-formed `reject` record.

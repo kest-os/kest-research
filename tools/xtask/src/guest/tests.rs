@@ -67,6 +67,23 @@ fn a_complete_boot_passes() {
 }
 
 #[test]
+fn a_program_must_count_its_tables_and_report_free_frames_before_launch() {
+    let check = |record| judge(Expect::Program(1), &after_boot(&[record, "halt"]));
+    check("program bytes=1 required=6 available=53008").unwrap();
+    for wrong in [
+        "program bytes=1",
+        "program bytes=9 required=6 available=53008",
+        "program bytes=1 required=2 available=53008",
+        "program bytes=1 required=14 available=53008",
+        "program bytes=1 required=6 available=53016",
+        "program bytes=1 required=6 available=53002",
+        "program bytes=1 required=6 available=53008 extra",
+    ] {
+        assert!(check(wrong).is_err(), "accepted `{wrong}`");
+    }
+}
+
+#[test]
 fn only_a_confirmed_halt_passes() {
     for end in [End::Running, End::Exited, End::TimedOut] {
         assert!(judge_ended(Expect::Boot, &after_boot(&["halt"]), end).is_err());

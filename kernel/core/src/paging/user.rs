@@ -38,6 +38,8 @@ impl Table {
 
 pub const CODE_SLOT: usize = Table::BUILD_ORDER.len();
 pub const STACK_SLOT: usize = CODE_SLOT + 1;
+/// Frames required for a launch. Guards have no backing and the kernel
+/// retains the charge for its shared tables.
 pub const CLAIM_COUNT: usize = STACK_SLOT + 1;
 
 /// The kernel keeps ownership of the shared tables for the entire lifetime
