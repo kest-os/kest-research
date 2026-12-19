@@ -4,11 +4,17 @@
 //! tokens and takes them back. It never reads or writes frame contents.
 //! The caller supplies the one machine step allocation needs: zeroing the
 //! frame after it is marked allocated and before the token is returned.
+//!
+//! Only the pool chooses a free frame. Its search is private to core.
+//!
+//! ```compile_fail,E0603
+//! use kest_kernel_core::bitmap;
+//! ```
 
 use crate::bitmap::{self, MAX_WORDS};
 use crate::inventory::{Extent, MAX_EXTENTS, PAGE_SIZE};
 
-/// Bitmap storage for the largest inventory the kernel accepts.
+/// Storage for the largest inventory the kernel accepts.
 pub struct Storage {
     /// One bit per managed frame. A set bit (`1`) means free.
     words: [u64; MAX_WORDS],
@@ -62,6 +68,10 @@ impl Frame {
 #[derive(Debug, Eq, PartialEq)]
 pub struct Exhausted;
 
+/// The supplied extents are invalid or exceed the pool's capacity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InitError(bitmap::Error);
+
 /// The free and allocated frames of one validated inventory.
 pub struct Pool<'a> {
     storage: &'a mut Storage,
@@ -77,8 +87,9 @@ pub struct Pool<'a> {
 impl<'a> Pool<'a> {
     /// Start with every frame of `extents` free. The extents must be the
     /// sorted, separated runs produced by [`crate::inventory::calculate`].
-    pub fn new(storage: &'a mut Storage, extents: &'a [Extent]) -> Result<Self, bitmap::Error> {
-        let layout = bitmap::initialize(extents, &mut storage.first_words, &mut storage.words)?;
+    pub fn new(storage: &'a mut Storage, extents: &'a [Extent]) -> Result<Self, InitError> {
+        let layout = bitmap::initialize(extents, &mut storage.first_words, &mut storage.words)
+            .map_err(InitError)?;
         Ok(Self {
             storage,
             extents,
