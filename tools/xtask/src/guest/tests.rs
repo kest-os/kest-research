@@ -31,7 +31,15 @@ fn judge_ended(expect: Expect, records: &[&str], end: End) -> Result<Vec<String>
         end,
         directory: PathBuf::new(),
     };
-    scenario(expect).judge(&outcome, BUILD)
+    scenario(expect).judge(
+        &outcome,
+        BUILD,
+        Ok(Counts {
+            managed: 53016,
+            reserved: 10931,
+            extents: 10,
+        }),
+    )
 }
 
 fn judge(expect: Expect, records: &[&str]) -> Result<Vec<String>, String> {
@@ -131,6 +139,23 @@ fn a_boot_must_be_exact_and_complete() {
         let mut records = complete.clone();
         records[index] = wrong;
         assert!(judge(Expect::Boot, &records).is_err(), "accepted `{wrong}`");
+    }
+}
+
+#[test]
+fn plausible_counts_must_match_the_loader_map() {
+    for wrong in [
+        "memory managed=53015 allocated=8 reserved=10931 extents=10",
+        "memory managed=53016 allocated=8 reserved=10932 extents=10",
+        "memory managed=53016 allocated=8 reserved=10931 extents=11",
+    ] {
+        let mut records = after_boot(&["halt"]);
+        records[2] = wrong;
+        assert!(
+            judge(Expect::Boot, &records)
+                .unwrap_err()
+                .contains("loader map")
+        );
     }
 }
 

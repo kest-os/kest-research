@@ -102,3 +102,54 @@ fn a_single_wrong_entry_or_dirty_byte_fails_the_observation() {
         );
     }
 }
+
+#[test]
+fn counts_come_from_the_loader_entries_and_the_linked_image() {
+    // Put the pointer array across a page boundary. Only the first two
+    // usable entries touch. The gap and loader memory both split runs.
+    const BASE: u64 = 0xffff_8000_0000_0000;
+    let counts = |pointer, length| {
+        let mut bytes = vec![0; 4 * PAGE];
+        let mut put = |offset: usize, words: &[u64]| {
+            for (slot, word) in bytes[offset..].as_chunks_mut::<8>().0.iter_mut().zip(words) {
+                slot.copy_from_slice(&word.to_le_bytes());
+            }
+        };
+        put(168, &[BASE + SIZE]);
+        put(216, &[BASE + SIZE + 24]);
+        put(PAGE, &[0, 6, BASE + 2 * SIZE - 8, 0, BASE]);
+        let entries = [
+            [0, length, 0],
+            [2 * SIZE, SIZE, 0],
+            [3 * SIZE, 2 * SIZE, 5],
+            [5 * SIZE, SIZE, 0],
+            [6 * SIZE, SIZE, 1],
+            [7 * SIZE, SIZE, 0],
+        ];
+        for (i, entry) in entries.iter().enumerate() {
+            let offset = 3 * PAGE + 24 * i;
+            put(2 * PAGE - 8 + 8 * i, &[BASE + offset as u64]);
+            put(offset, entry);
+        }
+        put(2 * PAGE - 8, &[pointer]);
+        LAYOUT.counts(0, |address| {
+            let start = address as usize;
+            Ok(bytes[start..start + PAGE].try_into().unwrap())
+        })
+    };
+    // 35 image frames, the module, two loader frames and frame zero.
+    assert_eq!(
+        counts(BASE + 0x3000, 2 * SIZE).unwrap(),
+        Counts {
+            managed: 4,
+            reserved: 39,
+            extents: 3
+        }
+    );
+    for bad in [0, BASE + 1, BASE + RAM, u64::MAX] {
+        assert!(counts(bad, SIZE).is_err());
+    }
+    for bad in [1, 3 * SIZE, u64::MAX] {
+        assert!(counts(BASE + 0x3000, bad).is_err());
+    }
+}
