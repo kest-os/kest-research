@@ -120,6 +120,8 @@ pub struct Machine {
 pub struct Module {
     pub address: u64,
     pub length: usize,
+    /// Only the loader can select the bundle as a program.
+    pub program: bool,
 }
 
 /// Everything the kernel keeps from the loader, as plain values.
@@ -134,6 +136,23 @@ pub struct Handoff {
     pub physical_bits: u8,
 }
 
+/// Limine supplies an empty string for a module without a purpose. Stop
+/// at the first mismatch so a short string never causes an extra read.
+fn is_program(string: u64, base: u64, mut byte: impl FnMut(u64) -> u8) -> Result<bool, Reject> {
+    for (index, &expected) in b"program\0".iter().enumerate() {
+        let address = string.checked_add(index as u64).ok_or(Reject::Address)?;
+        if !(base..IMAGE).contains(&address) {
+            return Err(Reject::Address);
+        }
+        match byte(address) {
+            0 if index == 0 => return Ok(false),
+            actual if actual == expected => (),
+            _ => return Err(Reject::ModuleString),
+        }
+    }
+    Ok(true)
+}
+
 /// Judge the loader's handoff and copy its memory map into `entries`.
 ///
 /// `read(address, count)` must return `count` words of loader memory,
@@ -141,11 +160,13 @@ pub struct Handoff {
 /// aligned run in the upper half below the linked image, and only after
 /// everything that led to that address was accepted. The first call reads
 /// the direct map's own response. Every later call stays at or above the
-/// direct map's base.
+/// direct map's base. `byte` reads the module string one byte at a time
+/// inside the same bounds, without assuming alignment.
 pub fn handoff(
     machine: &Machine,
     responses: &Responses,
     mut read: impl FnMut(u64, usize) -> [u64; 3],
+    byte: impl FnMut(u64) -> u8,
     entries: &mut [MapEntry; MAX_MAP_ENTRIES],
 ) -> Result<Handoff, Reject> {
     // Nothing else in the block means anything until the loader has
@@ -201,9 +222,12 @@ pub fn handoff(
     if !fits_span(address, size, PAGE_SIZE, base..IMAGE) {
         return Err(Reject::Address);
     }
+    // The file's fourth word is the path. Its fifth points to the string.
+    let [string, ..] = words(file + 32, 1, base)?;
     let module = Module {
         address,
         length: size as usize,
+        program: is_program(string, base, byte)?,
     };
 
     let [version, physical, linked] =

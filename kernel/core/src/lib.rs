@@ -23,6 +23,7 @@ pub mod inventory;
 pub mod limine;
 pub mod machine;
 pub mod paging;
+pub mod program;
 pub mod reject;
 
 /// Whether `start` is aligned and `[start, start + size)` lies in `bounds`.

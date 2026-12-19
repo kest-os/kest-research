@@ -18,6 +18,7 @@ pub struct Scenario {
     pub name: String,
     pub image: Image,
     bundle: Option<Vec<u8>>,
+    program: bool,
     memory_mib: u32,
     expect: Expect,
 }
@@ -25,6 +26,8 @@ pub struct Scenario {
 enum Expect {
     /// A complete boot.
     Boot,
+    /// The selected example has seven bytes of code.
+    Program,
     /// A rejection, for one of these reasons.
     Reject(&'static [&'static str]),
     /// The test image lists its tests and passes every check.
@@ -34,13 +37,24 @@ enum Expect {
 }
 
 /// Every scenario that needs no knowledge of what the test image contains.
-pub fn scenarios(bundle: &[u8]) -> Vec<Scenario> {
+pub fn scenarios(bundle: &[u8], example: &[u8]) -> Vec<Scenario> {
     let scenario = |name: &str, image, bundle: Option<Vec<u8>>, memory_mib, expect| Scenario {
         name: name.to_owned(),
         image,
         bundle,
+        program: false,
         memory_mib,
         expect,
+    };
+    let program = |name: &str, bytes: &[u8], expect| Scenario {
+        program: true,
+        ..scenario(
+            name,
+            Image::Kernel,
+            Some(bytes.to_vec()),
+            MEMORY_MIB,
+            expect,
+        )
     };
     let pattern = |length: usize| (0..length).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
     vec![
@@ -50,6 +64,39 @@ pub fn scenarios(bundle: &[u8]) -> Vec<Scenario> {
             Some(bundle.to_vec()),
             MEMORY_MIB,
             Expect::Boot,
+        ),
+        scenario(
+            "program-as-data",
+            Image::Kernel,
+            Some(example.to_vec()),
+            MEMORY_MIB,
+            Expect::Boot,
+        ),
+        program("program-example", example, Expect::Program),
+        program(
+            "program-short",
+            b"KEX1",
+            Expect::Reject(&["program-header"]),
+        ),
+        program(
+            "program-unknown",
+            b"KEX2\x01\0\0\0\x90",
+            Expect::Reject(&["program-format"]),
+        ),
+        program(
+            "program-empty",
+            b"KEX1\0\0\0\0",
+            Expect::Reject(&["program-size"]),
+        ),
+        program(
+            "program-truncated",
+            b"KEX1\x02\0\0\0\x90",
+            Expect::Reject(&["program-length"]),
+        ),
+        program(
+            "program-trailing",
+            b"KEX1\x01\0\0\0\x90\x90",
+            Expect::Reject(&["program-length"]),
         ),
         scenario(
             "bundle-one-byte",
@@ -106,6 +153,7 @@ pub fn faults(names: &[String], bundle: &[u8]) -> Vec<Scenario> {
             name: format!("fault-{name}"),
             image: Image::TestImage,
             bundle: Some(bundle.to_vec()),
+            program: false,
             memory_mib: MEMORY_MIB,
             expect: Expect::Fault(name.clone()),
         })
@@ -131,6 +179,7 @@ impl Scenario {
             loader,
             kernel,
             bundle: self.bundle.as_deref(),
+            program: self.program,
             memory_mib: self.memory_mib,
             fault,
         };
@@ -188,6 +237,11 @@ impl Scenario {
             Expect::Boot => {
                 let (memory, rest) = booted()?;
                 exactly(rest, &["halt"])?;
+                (memory, Vec::new())
+            }
+            Expect::Program => {
+                let (memory, rest) = booted()?;
+                exactly(rest, &["program bytes=7", "halt"])?;
                 (memory, Vec::new())
             }
             Expect::Reject(reasons) => {

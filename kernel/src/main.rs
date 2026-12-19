@@ -83,6 +83,13 @@ unsafe extern "C" fn run(memory: &'static mut memory::Memory, root: u64) -> ! {
     line.decimal(summary.extents as u64);
     line.finish();
 
+    if let Some(program) = summary.program {
+        let mut line = serial::record();
+        line.bytes(b"kest: program bytes=");
+        line.decimal(program.code().len() as u64);
+        line.finish();
+    }
+
     #[cfg(feature = "selftest")]
     selftest::run(&mut frames);
 

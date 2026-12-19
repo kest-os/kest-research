@@ -84,6 +84,7 @@ fn boot(image: Image, fault: Option<&str>) -> Result<()> {
         loader: &limine::loader()?,
         kernel: &kernel,
         bundle: Some(&bundle),
+        program: false,
         memory_mib: qemu::MEMORY_MIB,
         fault,
     };

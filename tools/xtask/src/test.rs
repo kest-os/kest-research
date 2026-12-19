@@ -213,7 +213,8 @@ fn guests(filter: Option<&str>) -> Result<Names> {
     // The check run always happens: it is how the fault names are learned.
     let wanted = |scenario: &Scenario| scenario.name == "checks" || matches(scenario);
 
-    let first: Vec<Scenario> = guest::scenarios(&bundle)
+    let example = fs::read(build::example(&root, &[])?)?;
+    let first: Vec<Scenario> = guest::scenarios(&bundle, &example)
         .into_iter()
         .filter(wanted)
         .collect();
