@@ -177,6 +177,15 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         "reused frame contains nonzero bytes",
     )?;
     const FAULTS: &str = "kernel/src/selftest/faults.rs";
+    // The user fetch faults in exactly the same way. Only the CPU's
+    // saved frame reveals that it came from a different stack pointer.
+    challenge(
+        FAULTS,
+        "\"push 0\",",
+        "\"push 16\",",
+        &["guest", "user-entry"],
+        "unexpected frame on the entry stack",
+    )?;
     challenge(
         FAULTS,
         "Fault::Write(image::rodata_start)",

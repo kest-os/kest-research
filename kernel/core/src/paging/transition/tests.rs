@@ -25,8 +25,8 @@ const LOADER_MEMORY: u64 = 32 << 20;
 const ROOT: u64 = LOADER_MEMORY;
 const STACK: u64 = LOADER_MEMORY + 16 * PAGE_SIZE;
 const STACK_TOP: u64 = DIRECT_MAP + STACK + 16 * PAGE_SIZE;
-/// The image of the smallest plan maps 28 of its 34 pages: six are guards.
-const IMAGE_PAGES: u64 = 28;
+/// The smallest plan maps 32 of its 40 pages. Eight are guards.
+const IMAGE_PAGES: u64 = 32;
 
 /// The CPU on the loader's stack and root table, in the supported state.
 const CPU: Cpu = Cpu {
@@ -157,6 +157,30 @@ fn the_direct_map_must_cover_every_claimed_frame() {
             check_with_flipped(page, 12, PAGE_SIZE, 12),
             Err(Error::Backing),
             "frame {number}"
+        );
+    }
+}
+
+#[test]
+fn the_entry_stack_keeps_its_backing_and_permissions_across_the_switch() {
+    // The smallest image has two pages before the tail. The four pages
+    // immediately below its final guard form the entry stack.
+    for index in 35..39 {
+        let offset = index * PAGE_SIZE;
+        for (bits, expected) in [
+            (WRITE, Error::Access),
+            (USER, Error::Access),
+            (NO_EXECUTE, Error::Access),
+            (PAGE_SIZE, Error::Backing),
+        ] {
+            assert_eq!(
+                check_with_flipped(IMAGE + offset, 12, bits, 12),
+                Err(expected)
+            );
+        }
+        assert_eq!(
+            check_with_flipped(DIRECT_MAP + LOAD + offset, 12, PAGE_SIZE, 12),
+            Err(Error::Backing)
         );
     }
 }

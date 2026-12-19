@@ -1,9 +1,8 @@
 //! Faults: tests that must end in one specific fatal report.
 //!
-//! A fault announces the report it expects and then executes a single
-//! instruction that the CPU must refuse. If the instruction is not refused,
-//! the `ud2` after it, an instruction that is always invalid, produces a
-//! different report and the test fails.
+//! A fault announces the report it expects and then triggers it. Most
+//! triggers end in `ud2`, an invalid instruction that produces a different
+//! report if the CPU allows a forbidden access.
 //!
 //! A fault that tests protection first performs a permitted access right
 //! next to the forbidden one, so that a mapping which is missing altogether
@@ -17,6 +16,7 @@ use core::iter::repeat_n;
 use core::ops::Range;
 use core::panic::Location;
 use core::ptr::read_volatile;
+use kest_kernel_core::descriptors::{GDT_ENTRIES, USER_CODE, USER_DATA};
 use kest_kernel_core::frames::Frame;
 use kest_kernel_core::paging::{BUNDLE, ENTRIES, WINDOW};
 
@@ -29,6 +29,8 @@ pub(super) enum Fault {
     GeneralProtection,
     /// Overflow the boot stack, which no ordinary handler can report.
     StackOverflow,
+    /// Enter from user mode with no usable user stack.
+    UserEntry,
     /// Read an address that must not be mapped.
     Read(fn() -> u64),
     /// Write to an address that must be mapped read-only.
@@ -49,6 +51,7 @@ pub(super) const FAULTS: &[(&str, Fault)] = &[
     ("breakpoint", Fault::Breakpoint),
     ("general-protection", Fault::GeneralProtection),
     ("stack-overflow", Fault::StackOverflow),
+    ("user-entry", Fault::UserEntry),
     ("read-unmapped", Fault::Read(|| UNMAPPED)),
     ("write-to-code", Fault::Write(image::start)),
     ("write-to-constants", Fault::Write(image::rodata_start)),
@@ -72,6 +75,14 @@ pub(super) const FAULTS: &[(&str, Fault)] = &[
     ),
     ("guard-below-nmi-stack", Fault::GuardBelow(image::nmi_stack)),
     ("guard-above-nmi-stack", Fault::GuardAbove(image::nmi_stack)),
+    (
+        "guard-below-entry-stack",
+        Fault::GuardBelow(image::entry_stack),
+    ),
+    (
+        "guard-above-entry-stack",
+        Fault::GuardAbove(image::entry_stack),
+    ),
     ("window-after-use", Fault::WindowAfterUse(|_, _| {})),
     (
         "window-after-write",
@@ -96,12 +107,13 @@ const PAGE_FAULT: u32 = 14;
 // is not present.
 const PRESENT: u32 = 1 << 0;
 const WRITE: u32 = 1 << 1;
+const USER: u32 = 1 << 2;
 const FETCH: u32 = 1 << 4;
 
 /// A valid (canonical) lower-half address; the kernel maps nothing there.
 const UNMAPPED: u64 = 0x0000_1234_5678_9abc;
 /// The first selector past the end of the kernel's descriptor table.
-const SELECTOR_PAST_TABLE: u64 = 0x28;
+const SELECTOR_PAST_TABLE: u64 = (GDT_ENTRIES * size_of::<u64>()) as u64;
 
 /// Two bytes of writable data that decode as `ud2`. If data were executable,
 /// jumping here would run them and report an invalid opcode instead.
@@ -145,6 +157,12 @@ impl Fault {
                 // SAFETY: The push lands in the guard page below the boot
                 // stack and faults. That stack is never used again.
                 unsafe { overflow_stack(image::boot_stack().start) }
+            }
+            Self::UserEntry => {
+                expect(name, page_fault(UNMAPPED, USER | FETCH, UNMAPPED));
+                // SAFETY: The kernel's root is active and maps no lower-half
+                // pages. The very first fetch faults before any user code runs.
+                unsafe { fetch_without_stack(UNMAPPED) }
             }
             Self::Read(address) => forbidden_read(name, address()),
             Self::Write(address) => {
@@ -288,6 +306,23 @@ unsafe extern "C" fn jump(_address: u64) -> ! {
 #[unsafe(naked)]
 unsafe extern "C" fn load_segment(_selector: u64) -> ! {
     naked_asm!("mov ds, di", "ud2")
+}
+
+/// # Safety
+/// The kernel's segments and task state must be loaded. The address must
+/// be canonical and unmapped, and the entry stack must be available.
+#[unsafe(naked)]
+unsafe extern "C" fn fetch_without_stack(_address: u64) -> ! {
+    naked_asm!(
+        "push {data}",
+        "push 0", // Unusable user RSP.
+        "push 2", // Only the fixed RFLAGS bit. Interrupts stay masked.
+        "push {code}",
+        "push rdi",
+        "iretq",
+        data = const USER_DATA,
+        code = const USER_CODE,
+    )
 }
 
 /// # Safety

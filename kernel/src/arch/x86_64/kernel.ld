@@ -50,7 +50,7 @@ SECTIONS
     .bss (NOLOAD) : {
         *(.bss .bss.*) *(COMMON)
 
-        /* The tail: 32 pages in a fixed order. `paging::tail` in
+        /* The tail has a fixed order. `paging::tail` in
            kest-kernel-core describes the same layout, and the kernel checks
            at boot that the two agree. The loader maps every page. The
            kernel's own page tables leave the guards unmapped. */
@@ -65,6 +65,8 @@ SECTIONS
         KEST_DOUBLE_FAULT_STACK = .;  . += 4 * 4096;
                                       . += 2 * 4096;    /* guards */
         KEST_NMI_STACK = .;           . += 4 * 4096;
+                                      . += 2 * 4096;    /* guards */
+        KEST_ENTRY_STACK = .;         . += 4 * 4096;
                                       . += 4096;        /* guard */
     } :data
 
@@ -72,7 +74,7 @@ SECTIONS
 
     ASSERT(_start == ADDR(.text), "entry must start the text segment")
     ASSERT(SIZEOF(.limine_requests) > 0, "missing Limine requests")
-    ASSERT(KEST_IMAGE_END == KEST_STATE + 32 * 4096, "the tail must be 32 pages")
+    ASSERT(KEST_IMAGE_END == KEST_STATE + 38 * 4096, "the tail must be 38 pages")
     ASSERT(KEST_IMAGE_END - KEST_IMAGE_START <= 0x200000, "kernel exceeds one page table")
     /DISCARD/ : { *(.comment .note.GNU-stack) }
 }

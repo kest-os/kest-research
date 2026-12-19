@@ -29,7 +29,7 @@ pub const IMAGE: u64 = 0xffff_ffff_8000_0000;
 pub mod tail {
     use core::ops::Range;
 
-    pub const PAGES: u64 = 32;
+    pub const PAGES: u64 = 38;
     /// Kernel memory state, written once during bootstrap.
     pub const STATE: u64 = 0;
     /// The page table behind [`super::WINDOW`].
@@ -37,6 +37,8 @@ pub mod tail {
     pub const BOOT_STACK: Range<u64> = 3..19;
     pub const DOUBLE_FAULT_STACK: Range<u64> = 21..25;
     pub const NMI_STACK: Range<u64> = 27..31;
+    /// The CPU enters the kernel here on a change from user privilege.
+    pub const ENTRY_STACK: Range<u64> = 33..37;
 
     pub(super) fn is_guard(page: u64) -> bool {
         page != STATE
@@ -44,6 +46,7 @@ pub mod tail {
             && !BOOT_STACK.contains(&page)
             && !DOUBLE_FAULT_STACK.contains(&page)
             && !NMI_STACK.contains(&page)
+            && !ENTRY_STACK.contains(&page)
     }
 }
 
