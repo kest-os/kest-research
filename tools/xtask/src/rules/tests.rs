@@ -110,6 +110,26 @@ fn plan_labels_are_found_and_ordinary_names_are_not() {
 }
 
 #[test]
+fn cache_names_leave_other_plan_labels_visible() {
+    for (line, expected) in [
+        ("The L1 cache feeds the core.", None),
+        ("See the L2 cache.", None),
+        ("L1 cache and L2 cache", None),
+        ("L2  cache", None),
+        ("L1", Some("L1")),
+        ("L1 cache in L2", Some("L2")),
+        ("L2 cache in Phase 3", Some("Phase")),
+        ("L1 cacheline", Some("L1")),
+        ("L2 cache_size", Some("L2")),
+        ("L1: cache policy", Some("L1")),
+        ("L7 cache", Some("L7")),
+        ("M1 cache", Some("M1")),
+    ] {
+        assert_eq!(plan_label(line), expected, "{line}");
+    }
+}
+
+#[test]
 fn the_glossary_table_lists_what_not_to_write() {
     let rulebook = "\
 # Guide
