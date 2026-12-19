@@ -8,7 +8,7 @@
 
 use super::{
     ENTRIES, HIGH_HALF, IMAGE, NO_EXECUTE, PAGE_SIZE, PD_SHIFT, PDPT_SHIFT, PRESENT, PT_SHIFT,
-    Plan, RAM_BYTES, ROOT_SHIFT, Table, WINDOW, WRITE,
+    Plan, RAM_BYTES, ROOT_SHIFT, Table, USER, WINDOW, WRITE,
 };
 use crate::inventory::{LOADER_RECLAIMABLE, MapEntry};
 use crate::machine::Cpu;
@@ -18,7 +18,6 @@ use core::ops::Range;
 const LOADER_STACK: u64 = 16 * PAGE_SIZE;
 /// Physical address mask inside a page-table entry (bits 12..51).
 const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
-const USER: u64 = 1 << 2;
 const WRITE_THROUGH: u64 = 1 << 3;
 const CACHE_DISABLE: u64 = 1 << 4;
 /// Marks a large page in a PD (2 MiB) or PDPT (1 GiB) entry.

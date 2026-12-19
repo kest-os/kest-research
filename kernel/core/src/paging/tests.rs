@@ -4,6 +4,7 @@
 
 extern crate std;
 
+use super::user;
 use super::{BUNDLE, Error, IMAGE, Layout, Plan, Table, WINDOW, window_entry};
 use crate::inventory::{ByteSpan, LiveSpans, PAGE_SIZE, RAM_BYTES};
 use std::vec::Vec;
@@ -27,6 +28,7 @@ const LOAD: u64 = 16 << 20;
 const WIDTH: u8 = 40;
 /// Eight arbitrary frames for the seven tables and the bundle.
 pub(super) const FRAMES: [u64; 8] = [90, 25, 67, 3, 61, 42, 24, 75];
+const PRIVATE: [u64; 6] = [0x4000, 0x2000, 0x9000, 0x7000, 0x5000, 0x8000];
 
 /// The tail of the image, page by page: is the page mapped?
 fn tail_page_is_mapped(page: u64) -> bool {
@@ -89,6 +91,69 @@ fn each_claim_has_one_role_and_the_window_table_has_no_claim() {
     assert_eq!(Table::WindowPt.slot(), None);
     assert_eq!(super::ROOT_SLOT, 0);
     assert_eq!(super::BUNDLE_SLOT, 7);
+}
+
+#[test]
+fn only_code_and_stack_are_visible_to_a_program() {
+    use user::Table::{Pd, Pdpt, Pt, Root};
+    assert_eq!((user::ENTRY, user::STACK_TOP), (0x1000, 0x4000));
+    assert_eq!((user::CODE_SLOT, user::STACK_SLOT), (4, 5));
+    assert_eq!(user::Table::BUILD_ORDER, [Pt, Pd, Pdpt, Root]);
+
+    let mut boot = FRAMES.map(|frame| frame * PAGE_SIZE);
+    let mut claims = PRIVATE;
+    for _ in 0..boot.len() {
+        let kernel = layout(live(SMALLEST)).unwrap().bind(boot).unwrap();
+        let plan = user::Plan::new(&kernel, claims).unwrap();
+        let [root, pdpt, pd, pt, code, stack] = claims;
+        let check = |table, address, present: &[(usize, u64)]| {
+            assert_eq!(plan.address(table), address);
+            assert_eq!(claims[table.slot()], address);
+            let mut expected = [0; 512];
+            for &(index, word) in present {
+                expected[index] = word;
+            }
+            let entries = plan.entries(table);
+            assert_eq!(entries.len(), 512);
+            for (i, actual) in entries.enumerate() {
+                assert_eq!(actual, expected[i], "{table:?} entry {i}");
+            }
+        };
+        // User access requires bit 2 at every level. The kernel branch
+        // shares the original PDPT with that bit clear.
+        check(Root, root, &[(0, pdpt | 0x27), (511, boot[1] | 0x23)]);
+        check(Pdpt, pdpt, &[(0, pd | 0x27)]);
+        check(Pd, pd, &[(0, pt | 0x27)]);
+        check(
+            Pt,
+            pt,
+            &[(1, code | 0x25), (3, stack | 0x8000_0000_0000_0067)],
+        );
+        boot.rotate_left(1);
+        claims.rotate_left(1);
+    }
+}
+
+#[test]
+fn every_private_frame_must_be_valid_and_exclusive() {
+    let kernel = smallest_plan();
+    for slot in 0..PRIVATE.len() {
+        let bind = |address| {
+            let mut claims = PRIVATE;
+            claims[slot] = address;
+            user::Plan::new(&kernel, claims).err()
+        };
+        for bad in [0, PAGE_SIZE + 1, RAM_BYTES, u64::MAX] {
+            assert_eq!(bind(bad), Some(Error::Backing(bad)));
+        }
+        let image = (0..SMALLEST).map(|page| LOAD + page * PAGE_SIZE);
+        let boot = FRAMES.map(|frame| frame * PAGE_SIZE);
+        let earlier = PRIVATE[..slot].iter().copied();
+        for taken in image.chain([PAGE_SIZE]).chain(boot).chain(earlier) {
+            assert_eq!(bind(taken), Some(Error::Alias(taken)));
+        }
+        assert_eq!(bind(RAM_BYTES - PAGE_SIZE), None);
+    }
 }
 
 #[test]
