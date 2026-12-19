@@ -15,7 +15,7 @@
 
 use core::ops::Range;
 
-pub mod bitmap;
+mod bitmap;
 pub mod checksum;
 pub mod descriptors;
 pub mod frames;
