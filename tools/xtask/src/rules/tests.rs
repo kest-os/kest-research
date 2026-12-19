@@ -164,3 +164,23 @@ fn an_avoided_term_matches_as_a_whole_word_or_phrase() {
     assert!(contains_term("a pool, not an allocator", "allocator"));
     assert!(!contains_term("a reallocator", "allocator"));
 }
+
+#[test]
+fn an_empty_glossary_cannot_take_terms_from_another_section() {
+    let guide = "## Glossary\n\n## Other\n| A | B | C |\n| --- | --- | --- |\n| a | b | c |";
+    assert!(avoided_terms(guide).is_empty());
+}
+
+#[test]
+fn only_the_glossary_may_list_avoided_terms() {
+    let guide = "## Glossary\n| Term | Meaning | Avoid |\n| --- | --- | --- |\n\
+                 | pool | Frames | allocator |\n## Testing\n| allocator |\n";
+    let mut errors = Vec::new();
+    super::writing(
+        std::path::Path::new(super::RULEBOOK),
+        guide,
+        &avoided_terms(guide),
+        &mut errors,
+    );
+    assert_eq!(errors, ["AGENTS.md:6: write `pool`, not `allocator`"]);
+}

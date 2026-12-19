@@ -7,17 +7,14 @@ use std::fs;
 /// A named check. It prints nothing unless it fails.
 pub type Step = (&'static str, fn() -> Result<()>);
 
-pub const STEPS: [Step; 10] = [
+pub const STEPS: [Step; 7] = [
     ("no third-party crates", dependencies),
     ("formatting", formatting),
     ("lints for host crates", host_lints),
     ("lints for the kernel", || kernel_lints(false)),
     ("lints for the test image", || kernel_lints(true)),
     ("documentation builds without warnings", documentation),
-    ("links resolve", rules::links),
-    ("test code stays in the test image", rules::test_gates),
-    ("no dates or plan labels", rules::no_dates_or_plan_labels),
-    ("one name per concept", rules::vocabulary),
+    ("repository rules", rules::check),
 ];
 
 pub fn all() -> Result<()> {
