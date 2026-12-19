@@ -1,8 +1,8 @@
 //! CPU exceptions and program exit on the boot CPU.
 //!
-//! Every exception is fatal. The handler reports it once and halts.
-//! Entry from user mode, double faults and non-maskable interrupts each
-//! have a private kernel stack independent of the interrupted stack.
+//! Program faults return to the suspended kernel call. Other exceptions
+//! are fatal. Entry from user mode, double faults and non-maskable
+//! interrupts each have a private kernel stack.
 
 use super::{halt, image};
 use crate::fatal;
@@ -61,7 +61,11 @@ static mut TASK_STATE_SEGMENT: AlignedTaskState = AlignedTaskState(TaskState {
 static mut DESCRIPTOR_TABLE: DescriptorTable = [0; GDT_ENTRIES];
 static mut INTERRUPT_TABLE: InterruptTable = InterruptTable([[0; 2]; IDT_ENTRIES]);
 
-const _: () = assert!(VECTORS <= EXIT_VECTOR as usize && (EXIT_VECTOR as usize) < IDT_ENTRIES);
+const _: () = {
+    // BT indexes one 32-bit register by exception vector.
+    assert!(VECTORS == u32::BITS as usize);
+    assert!(VECTORS <= EXIT_VECTOR as usize && (EXIT_VECTOR as usize) < IDT_ENTRIES);
+};
 
 // SAFETY: The assembly emits one immutable 64-bit address per vector, in
 // order, and the linker script asserts the count. The entries are hardware
@@ -73,11 +77,13 @@ unsafe extern "C" {
     // tables and stacks they install must outlive every exception.
     fn kest_load_tables(descriptors: *const TablePointer, interrupts: *const TablePointer);
 
+    /// Return the value decoded by [`kest_kernel_core::program::Outcome::decode`].
+    ///
     /// # Safety
     /// Call on the boot CPU after the switch with interrupts masked. Keep
     /// the verified private root and all its backing exclusively held
     /// through return. Both roots must share the kernel mappings.
-    pub(crate) fn kest_run_program(root: u64) -> u32;
+    pub(crate) fn kest_run_program(root: u64) -> u64;
 
     // Only the exit gate may enter this stub.
     fn kest_user_exit();
@@ -133,22 +139,18 @@ pub(crate) unsafe fn install() {
     }
 }
 
+// Keep the suspended call and the shared return path local to these stubs.
+// Only the IDT gates enter the vector stubs. The fatal path claims the
+// same phase byte as the panic handler and calls `report` on an aligned stack.
 global_asm!(
     include_str!("user.s"),
-    kernel_data = const KERNEL_DATA,
+    include_str!("exception.s"),
     user_data = const USER_DATA,
     user_code = const USER_CODE,
     user_cr0 = const machine::USER_CR0,
     entry = const user::ENTRY,
     stack = const user::STACK_TOP,
-);
-
-// `kest_load_tables` follows System V. Only the installed IDT gates enter
-// the non-returning vector stubs. The shared entry claims the same atomic
-// phase byte as the panic handler via a byte-wide XCHG, ensuring one fatal
-// report, then calls `report` with six integers on a 16-byte aligned stack.
-global_asm!(
-    include_str!("exception.s"),
+    program_faults = const descriptors::PROGRAM_FAULTS,
     code = const KERNEL_CODE,
     data = const KERNEL_DATA,
     task = const TASK_STATE,

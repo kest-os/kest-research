@@ -145,13 +145,29 @@ pub fn register(dump: &str, key: &str) -> Result<u64> {
 
 type Page = [u8; PAGE];
 
+#[derive(Clone, Copy)]
+pub enum Stop {
+    Exit(u32),
+    Fault { vector: u32, rip: u64 },
+}
+
 /// QEMU records entry at the first instruction and the CPU state just
 /// before delivering the interrupt. Both must use the same private root.
-pub fn user_exit(trace: &str, root: u64, bundle: &[u8], value: u32) -> Result<()> {
-    let (before, exit) = trace
-        .split_once(": v=80 ")
-        .filter(|(_, rest)| !rest.contains(": v=80 "))
-        .ok_or("expected one QEMU interrupt 0x80")?;
+pub fn user_stop(trace: &str, root: u64, bundle: &[u8], stop: Stop) -> Result<()> {
+    let (vector, software) = match stop {
+        Stop::Exit(_) => (0x80, 1),
+        Stop::Fault { vector, .. } => (vector, 0),
+    };
+    // Firmware can raise the same exception before launch. Count all
+    // events from user mode and every attempt to use the exit gate.
+    let mut events = trace.match_indices(": v=").filter(|&(start, _)| {
+        let header = trace[start..].lines().next().unwrap();
+        header.starts_with(": v=80 ") || header.contains(" cpl=3 ")
+    });
+    let (Some((start, _)), None) = (events.next(), events.next()) else {
+        return Err(format!("expected one QEMU interrupt {vector:#x} from user mode").into());
+    };
+    let (before, event) = trace.split_at(start);
     // Each 64-bit register dump starts with RAX. Ignore firmware activity
     // before entry and never borrow fields from the next interrupt.
     let entry = &before[before.rfind("\nRAX=").unwrap_or(0)..];
@@ -163,20 +179,35 @@ pub fn user_exit(trace: &str, root: u64, bundle: &[u8], value: u32) -> Result<()
     {
         return Err("unexpected CPU state at program entry".into());
     }
-    let exit = exit.split_once(": v=").map_or(exit, |(event, _)| event);
-    let (header, dump) = exit.split_once('\n').ok_or("missing exit register dump")?;
-    if register(header, "i")? != 1 || register(header, "cpl")? != 3 || register(dump, "CPL")? != 3 {
-        return Err("expected a software interrupt from user mode".into());
-    }
+    let (header, dump) = event
+        .split_once('\n')
+        .ok_or("missing interrupt register dump")?;
+    let dump = dump.split_once(": v=").map_or(dump, |(first, _)| first);
     let rip = register(dump, "RIP")?;
+    if register(header, "v")? != u64::from(vector)
+        || register(header, "i")? != software
+        || register(header, "e")? != 0
+        || register(header, "cpl")? != 3
+        || register(dump, "CPL")? != 3
+        || register(dump, "CR3")? != root
+        || register(header, "pc")? != rip
+    {
+        return Err(format!("unexpected program interrupt: {header}").into());
+    }
+    let value = match stop {
+        Stop::Fault { rip: expected, .. } => {
+            if rip != expected {
+                return Err(format!("expected a fault at {expected:#x}, QEMU saw {rip:#x}").into());
+            }
+            return Ok(());
+        }
+        Stop::Exit(value) => value,
+    };
     let code = rip
         .checked_sub(USER_ENTRY)
         .and_then(|offset| bundle.get(8..)?.get(offset as usize..));
-    if register(header, "pc")? != rip || !code.is_some_and(|b| b.starts_with(&[0xcd, 0x80])) {
+    if !code.is_some_and(|b| b.starts_with(&[0xcd, 0x80])) {
         return Err(format!("no exit instruction at {rip:#x} in the program").into());
-    }
-    if register(dump, "CR3")? != root {
-        return Err("program exited under the wrong root".into());
     }
     let eax = register(dump, "RAX")? as u32;
     if eax != value {

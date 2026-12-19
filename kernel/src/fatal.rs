@@ -1,6 +1,6 @@
 //! The fatal path: one best-effort report on the serial port, then halt.
 //!
-//! A panic and a CPU exception both end here. Whichever claims the reporter
+//! A panic and a kernel exception both end here. Whichever claims the reporter
 //! first writes the only report. Anything that fails while that report is
 //! being written halts silently, so a fault inside the fatal path can never
 //! loop or interleave a second message.
@@ -22,7 +22,7 @@ pub(crate) enum Phase {
 }
 
 /// Marks the reporter as claimed. The exception stub swaps this value in
-/// with a single atomic XCHG before touching anything else.
+/// with a single atomic XCHG before reporting a fatal exception.
 pub(crate) const REPORTING: u8 = 3;
 pub(crate) static PHASE: AtomicU8 = AtomicU8::new(Phase::Entry as u8);
 

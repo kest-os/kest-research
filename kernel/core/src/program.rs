@@ -1,6 +1,7 @@
 //! A KEX1 program occupies one bundle. Its entry point is the first byte
 //! of code after the header. The code itself is opaque.
 
+use crate::descriptors::PROGRAM_FAULTS;
 use crate::frames::{Exhausted, Frame, Pool};
 use crate::inventory::PAGE_SIZE;
 use crate::paging::user;
@@ -8,6 +9,27 @@ use crate::reject::Reject;
 use core::ops::Range;
 
 const HEADER: usize = 8;
+
+/// The program can supply only an exit value. The CPU supplies the vector.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Outcome {
+    Exit(u32),
+    Fault(u32),
+}
+
+impl Outcome {
+    /// The entry stub zero-extends EAX on exit and sets bit 32 on a fault.
+    pub fn decode(raw: u64) -> Option<Self> {
+        let value = raw as u32;
+        match raw >> u32::BITS {
+            0 => Some(Self::Exit(value)),
+            1 if value < u32::BITS && PROGRAM_FAULTS & (1 << value) != 0 => {
+                Some(Self::Fault(value))
+            }
+            _ => None,
+        }
+    }
+}
 
 /// Where to find the code in the validated bundle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -86,6 +108,32 @@ impl Program {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_exit_is_distinct_from_a_fault_even_for_vector_zero() {
+        for value in [0, 6, 13, 14, u32::MAX] {
+            assert_eq!(Outcome::decode(value.into()), Some(Outcome::Exit(value)));
+        }
+        for vector in [0, 6, 13, 14] {
+            assert_eq!(
+                Outcome::decode(0x1_0000_0000 + u64::from(vector)),
+                Some(Outcome::Fault(vector))
+            );
+        }
+    }
+
+    #[test]
+    fn an_invalid_return_from_the_entry_stub_is_a_kernel_error() {
+        for raw in [
+            0x1_0000_0002,
+            0x1_0000_0008,
+            0x1_0000_0020,
+            0x2_0000_0000,
+            u64::MAX,
+        ] {
+            assert_eq!(Outcome::decode(raw), None);
+        }
+    }
 
     #[test]
     fn every_nonempty_code_length_that_fits_is_accepted() {

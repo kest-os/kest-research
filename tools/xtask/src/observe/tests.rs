@@ -22,7 +22,7 @@ fn one_user_interrupt_must_supply_the_result_under_the_prepared_root() {
         "RIP=0000000000001005 RFL=00000002 CPL=3\n",
         "CR0=8001001b CR3=0000000000009000 CR4=00000020\n",
     );
-    let check = |log: &str| user_exit(log, 0x9000, bundle, 42);
+    let check = |log: &str| user_stop(log, 0x9000, bundle, Stop::Exit(42));
     check(trace).unwrap();
     // Only EAX crosses the boundary.
     check(&trace.replace("RAX=00000000", "RAX=deadbeef")).unwrap();
@@ -53,8 +53,47 @@ fn one_user_interrupt_must_supply_the_result_under_the_prepared_root() {
     ] {
         assert!(check(&trace.replace(from, to)).is_err(), "accepted {to}");
     }
-    assert!(user_exit(trace, 0x9000, bundle, 0).is_err());
-    assert!(user_exit(trace, 0x9000, &bundle[..14], 42).is_err());
+    assert!(user_stop(trace, 0x9000, bundle, Stop::Exit(0)).is_err());
+    assert!(user_stop(trace, 0x9000, &bundle[..14], Stop::Exit(42)).is_err());
+}
+
+#[test]
+fn one_user_exception_must_match_the_faulting_instruction_and_root() {
+    let trace = concat!(
+        "  0: v=06 e=0000 i=0 cpl=0 pc=4000\nRAX=1 RIP=4000 CPL=0 CR3=1000\n",
+        "RAX=0 RSP=4000 RIP=1000 CPL=3 CR3=9000\n",
+        "  1: v=06 e=0000 i=0 cpl=3 pc=1001\n",
+        "RAX=0 RIP=1001 CPL=3 CR3=00009000\n",
+    );
+    let check = |log: &str| {
+        user_stop(
+            log,
+            0x9000,
+            b"KEX1\x03\0\0\0\xfd\x0f\x0b",
+            Stop::Fault {
+                vector: 6,
+                rip: 0x1001,
+            },
+        )
+    };
+    check(trace).unwrap();
+    assert!(check(&trace.repeat(2)).is_err());
+    for (from, to) in [
+        ("v=06", "v=0d"),
+        ("e=0000", "e=0001"),
+        ("i=0", "i=1"),
+        ("cpl=3", "cpl=0"),
+        ("1001", "1000"),
+        ("pc=1001", "pc=1002"),
+        ("RIP=1001", "RIP=1000"),
+        ("RIP=1001 CPL=3", "RIP=1001 CPL=0"),
+        ("CR3=00009000", "CR3=1000"),
+        ("CR3=00009000", "2: v=20 i=0 cpl=0\nCR3=9000"),
+        ("CR3=9000", "CR3=2000"),
+        ("v=06 e=0000 i=0", "v=80 e=0000 i=1"),
+    ] {
+        assert!(check(&trace.replace(from, to)).is_err(), "accepted {to}");
+    }
 }
 
 const LAYOUT: Layout = Layout {
