@@ -20,7 +20,7 @@ You need x86-64 Linux with [rustup](https://rustup.rs), a C linker, QEMU, UEFI f
 git clone https://github.com/kest-os/kest && cd kest
 rustup toolchain install   # the compiler pinned in rust-toolchain.toml
 cargo xtask run            # build the kernel and boot it in QEMU
-cargo xtask test           # run every check
+cargo xtask test           # run the kernel and runner suite
 ```
 
 `cargo xtask run` prints what the kernel writes to its serial port:
@@ -38,12 +38,12 @@ If the runner cannot find UEFI firmware, set `KEST_OVMF_CODE` and `KEST_OVMF_VAR
 
 ## How it is built
 
-The kernel is two crates, split by one rule: **decide in safe code, act in unsafe code.**
+The kernel separates decisions from machine access.
 
-- [`kest-kernel-core`](kernel/core) makes every decision as a pure calculation: whether the loader's handoff is valid, which physical frames are usable and what each page-table entry must hold. It forbids `unsafe` and runs its tests on the host.
-- [`kest-kernel`](kernel) is the image. It carries those decisions out on the machine and holds all `unsafe` code.
+- [`kest-kernel-core`](kernel/core) validates the handoff, tracks frame ownership and plans mappings. It forbids `unsafe` and runs its tests on the host.
+- [`kest-kernel`](kernel) reads machine state, applies those decisions and verifies the result.
 
-[`cargo xtask`](tools/xtask) is the only developer interface, locally and in CI. One command checks formatting and lints, runs host tests and boots every QEMU scenario, including faults the kernel must stop. The runner reads the halted machine's registers, page tables and bundle through QEMU, then confirms that a second checkout builds byte-identical images.
+The [runner](tools/xtask) tests both crates locally and in CI. It boots the images in QEMU, [inspects the halted machine](docs/architecture.md#records) and checks that a second checkout builds byte-identical images.
 
 ## Documentation
 
@@ -53,7 +53,7 @@ The kernel is two crates, split by one rule: **decide in safe code, act in unsaf
 
 ## Contributing
 
-Read the [engineering guide](AGENTS.md), then [CONTRIBUTING.md](CONTRIBUTING.md). Security problems go through [SECURITY.md](SECURITY.md).
+Read [how to contribute](CONTRIBUTING.md). Report [security issues](SECURITY.md) privately.
 
 ## License
 

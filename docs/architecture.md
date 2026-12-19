@@ -21,28 +21,9 @@ The loader hands the kernel one file besides the image: the **bundle**. Its cont
 
 ## Decide, then act
 
-The kernel is two crates, split by one rule. **Decisions are made in safe, portable code. The image only carries them out.**
+[Core](../kernel/core) makes decisions using only plain values, so its tests can run on the host. The [image](../kernel/src) reads those values from the machine, carries out the decision and checks the result.
 
-| | `kest-kernel-core` | `kest-kernel` |
-| --- | --- | --- |
-| Contains | Pure calculations over plain values | Entry code, CPU and device access |
-| `unsafe` | Forbidden | Allowed, with a stated reason for every use |
-| Runs on | The host and the reference machine | The reference machine only |
-| Tested by | Unit tests on the host | Scenarios in QEMU |
-
-Each decision has a counterpart that acts on it:
-
-| Core decides | The image acts |
-| --- | --- |
-| [`limine`](../kernel/core/src/limine.rs): is the loader's handoff acceptable, and which pointer may be followed next | [`limine`](../kernel/src/limine.rs): read the words out of loader memory |
-| [`inventory`](../kernel/core/src/inventory.rs): which frames may be used | [`memory`](../kernel/src/memory.rs): hold the memory map and the extents in static storage |
-| [`frames`](../kernel/core/src/frames.rs): which frame an allocation takes, and who owns it | [`memory/window`](../kernel/src/memory/window.rs): clear that frame |
-| [`paging`](../kernel/core/src/paging.rs): every entry of every page table | [`memory/space`](../kernel/src/memory/space.rs): write the entries and read them back |
-| [`paging::transition`](../kernel/core/src/paging/transition.rs): is it safe to leave the loader's address space | [`arch`](../kernel/src/arch/x86_64/mod.rs): sample the CPU, pivot the stack, load CR3 (the root-table register) |
-
-A result from core grants nothing by itself. The image must still establish what no calculation can: that the memory it is about to touch exists, is mapped and is exclusively owned. Every `unsafe` block states how it knows.
-
-The split also makes the suite fast and thorough. Host tests check those decisions exhaustively against naive models in milliseconds, including each way the kernel can reject a loader's handoff. The QEMU scenarios only have to confirm that the image applies them on the reference machine.
+For example, [paging](../kernel/core/src/paging.rs) computes the page-table entries. The [image](../kernel/src/memory/space.rs) writes them and reads them back. Address arithmetic and bounds checks stay next to the access. The caller must still establish that the memory exists, is mapped and is exclusively owned.
 
 ## Boot
 
@@ -110,7 +91,9 @@ A panic or CPU exception produces one record before the CPU halts. Run `cargo xt
 
 Everything the kernel says is a line on the serial port that starts with `kest: `. The runner judges a boot by these records, so their format is an interface. Its definition is the code that accepts them, [`guest.rs`](../tools/xtask/src/guest.rs).
 
-Three records are final: `halt`, `reject` and `fatal`. After each of them the kernel does nothing but halt, and the runner asks the emulator to confirm that it did.
+After `halt`, `reject` or `fatal`, the runner asks QEMU to confirm that the CPU halted. After the switch it also [checks live machine state](../tools/xtask/src/observe.rs) against the linked image. For a page fault, the intended target, CR2 and the report must agree.
+
+A snapshot cannot show intermediate states or prove that the reuse check dirtied the frame it names. The saved instruction pointer comes from the report. Emulating one CPU model gives no assurance about timing or real hardware.
 
 ## The reference machine
 
