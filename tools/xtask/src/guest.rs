@@ -10,7 +10,7 @@
 //! of the bundle, and the build ID that every fatal report must carry.
 
 use crate::build::Image;
-use crate::observe::{Counts, Inspection};
+use crate::observe::{self, Counts, Inspection};
 use crate::qemu::{self, End, Guest, MEMORY_MIB, Outcome};
 use std::path::Path;
 
@@ -26,8 +26,8 @@ pub struct Scenario {
 enum Expect {
     /// A complete boot.
     Boot,
-    /// A selected program with this many bytes of code.
-    Program(usize),
+    /// Code length and expected unsigned exit value.
+    Program(usize, u32),
     /// A rejection, for one of these reasons.
     Reject(&'static [&'static str]),
     /// The test image lists its tests and passes every check.
@@ -76,14 +76,25 @@ pub fn scenarios(bundle: &[u8], example: &[u8]) -> Vec<Scenario> {
             MEMORY_MIB,
             Expect::Boot,
         ),
-        program("program-example", example, Expect::Program(7)),
-        program("program-fills-a-page", &full, Expect::Program(4088)),
+        program("program-example", example, Expect::Program(7, 42)),
+        program("program-fills-a-page", &full, Expect::Program(4088, 42)),
+        // Change only the immediate in mov eax, imm32.
+        program(
+            "program-return-zero",
+            b"KEX1\x07\0\0\0\xb8\0\0\0\0\xcd\x80",
+            Expect::Program(7, 0),
+        ),
+        program(
+            "program-return-max",
+            b"KEX1\x07\0\0\0\xb8\xff\xff\xff\xff\xcd\x80",
+            Expect::Program(7, u32::MAX),
+        ),
         // mov esp, 0 / std / mov eax, 42 / int 0x80. Neither the user
         // stack nor the direction flag may affect the kernel's return.
         program(
             "program-exit-without-stack",
             b"KEX1\x0d\0\0\0\xbc\0\0\0\0\xfd\xb8\x2a\0\0\0\xcd\x80",
-            Expect::Program(13),
+            Expect::Program(13, 42),
         ),
         program(
             "program-short",
@@ -204,11 +215,18 @@ impl Scenario {
             |monitor, dump, records| {
                 if !matches!(self.expect, Expect::Reject(_)) {
                     observation = self.inspection(records).and_then(|inspection| {
+                        let bundle = guest.bundle.ok_or("no expected bundle")?;
+                        if let (Expect::Program(_, value), Inspection::Program(root)) =
+                            (&self.expect, &inspection)
+                        {
+                            let trace = std::fs::read_to_string(guest.trace())?;
+                            observe::user_exit(&trace, *root, bundle, *value)?;
+                        }
                         layout.verify(
                             dump,
                             fault,
                             records.last().ok_or("no final record")?,
-                            guest.bundle.ok_or("no expected bundle")?,
+                            bundle,
                             inspection,
                             |address| monitor.page(&self.name, address),
                         )
@@ -232,7 +250,7 @@ impl Scenario {
     /// verdict also checks the order and uniqueness of the records.
     fn inspection(&self, records: &[String]) -> crate::Result<Inspection> {
         match self.expect {
-            Expect::Program(_) => records
+            Expect::Program(..) => records
                 .iter()
                 .find_map(|r| prepared_root(r, self.memory_mib))
                 .map(Inspection::Program)
@@ -268,13 +286,14 @@ impl Scenario {
                 exactly(rest, &["halt"])?;
                 (memory, Vec::new())
             }
-            Expect::Program(bytes) => {
+            Expect::Program(bytes, value) => {
                 let (memory, rest) = booted()?;
-                let [reported, prepared, "exit value=42", "halt"] = rest else {
+                let [reported, prepared, exit, "halt"] = rest else {
                     return Err(format!(
-                        "expected a program, a prepared root, exit value=42 and halt, found {rest:?}"
+                        "expected a program, a prepared root, exit and halt, found {rest:?}"
                     ));
                 };
+                exactly(&[exit], &[&format!("exit value={value}")])?;
                 if prepared_root(prepared, self.memory_mib).is_none() {
                     return Err(format!("invalid prepared root `{prepared}`"));
                 }

@@ -157,6 +157,35 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         &["guest", "program-example"],
         "expected a frame with flags 0x25 in slot 1",
     )?;
+    // The original example's records and memory are identical if the
+    // kernel simply returns 42 without running a single user instruction.
+    const USER: &str = "kernel/src/arch/x86_64/user.s";
+    challenge(
+        USER,
+        "kest_run_program:\n",
+        "kest_run_program:\n    mov eax, 42\n    ret\n",
+        &["guest", "program-example"],
+        "expected one QEMU interrupt 0x80",
+    )?;
+    // Run the program, but replace its result. Catch both a wrong record
+    // and a correct-looking record that disagrees with the CPU.
+    let fixed = "mov eax, 42";
+    challenge(
+        USER,
+        "mov eax, eax",
+        fixed,
+        &["guest", "program-return-max"],
+        r#"expected ["exit value=4294967295"], found ["exit value=42"]"#,
+    )?;
+    let (path, source) = change("user/return-42.s", fixed, "mov eax, 41")?;
+    challenge(
+        USER,
+        "mov eax, eax",
+        fixed,
+        &["guest", "program-example"],
+        "expected exit value 42, QEMU saw 41",
+    )?;
+    fs::write(path, source)?;
     // Dirt before the check must surface the kernel's reason. Dirt after
     // it must still be caught independently in physical memory at halt.
     const CHECKS: &str = "kernel/src/selftest/checks.rs";

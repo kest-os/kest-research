@@ -72,7 +72,7 @@ fn a_complete_boot_passes() {
 fn a_program_must_count_its_tables_and_report_free_frames_before_launch() {
     let check = |record| {
         judge(
-            Expect::Program(1),
+            Expect::Program(1, 42),
             &after_boot(&[record, PREPARED, EXIT, "halt"]),
         )
     };
@@ -101,7 +101,7 @@ fn a_program_cannot_claim_more_frames_than_were_free() {
         let memory = format!("memory managed={managed} allocated=8 reserved=2 extents=1");
         let program = format!("program bytes=1 required=6 available={available} claimed=6");
         let records = [BOOT[0], BOOT[1], &memory, &program, PREPARED, EXIT, "halt"];
-        let result = scenario(Expect::Program(1)).judge(
+        let result = scenario(Expect::Program(1, 42)).judge(
             &outcome(&records, End::Halted),
             BUILD,
             Ok(Counts {
@@ -117,7 +117,7 @@ fn a_program_cannot_claim_more_frames_than_were_free() {
 #[test]
 fn a_program_needs_one_prepared_root_in_ram() {
     let cost = "program bytes=1 required=6 available=53008 claimed=6";
-    let check = |rest: &[&str]| judge(Expect::Program(1), &after_boot(rest));
+    let check = |rest: &[&str]| judge(Expect::Program(1, 42), &after_boot(rest));
     check(&[cost, PREPARED, EXIT, "halt"]).unwrap();
     check(&[cost, "prepared root=000000000ffff000", EXIT, "halt"]).unwrap();
     assert!(check(&[cost, EXIT, "halt"]).is_err());
@@ -141,7 +141,7 @@ fn a_program_needs_one_prepared_root_in_ram() {
 #[test]
 fn a_program_must_exit_once_with_the_expected_result_before_halt() {
     let cost = "program bytes=1 required=6 available=53008 claimed=6";
-    let check = |rest: &[&str]| judge(Expect::Program(1), &after_boot(rest));
+    let check = |rest: &[&str]| judge(Expect::Program(1, 42), &after_boot(rest));
     assert!(check(&[cost, PREPARED, "halt"]).is_err());
     check(&[cost, PREPARED, EXIT, "halt"]).unwrap();
     assert!(check(&[cost, EXIT, PREPARED, "halt"]).is_err());
@@ -163,8 +163,21 @@ fn a_program_must_exit_once_with_the_expected_result_before_halt() {
 }
 
 #[test]
+fn the_exit_value_belongs_to_the_selected_program() {
+    let cost = "program bytes=7 required=6 available=53008 claimed=6";
+    for value in [0, 42, u32::MAX] {
+        for reported in [0, 42, u32::MAX] {
+            let exit = format!("exit value={reported}");
+            let records = after_boot(&[cost, PREPARED, &exit, "halt"]);
+            let result = judge(Expect::Program(7, value), &records);
+            assert_eq!(result.is_ok(), value == reported, "{value} vs {reported}");
+        }
+    }
+}
+
+#[test]
 fn the_scenario_selects_which_frames_to_inspect_before_qemu_stops() {
-    let program = scenario(Expect::Program(1));
+    let program = scenario(Expect::Program(1, 42));
     let checks = scenario(Expect::Checks);
     let root = [PREPARED.to_owned()];
     let reused = [format!("test check {REUSE} ok frame=17")];

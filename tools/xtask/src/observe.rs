@@ -15,6 +15,7 @@ const WINDOW: u64 = 0xffff_ffff_0000_0000;
 const UNMAPPED: u64 = 0x0000_1234_5678_9abc;
 const ENTRIES: u64 = SIZE / 8;
 const TAIL: u64 = 38 * SIZE;
+pub const USER_ENTRY: u64 = 0x1000;
 
 // Exact x86-64 flags, including the preset accessed and dirty bits.
 const LINK: u64 = 0x23;
@@ -143,6 +144,46 @@ pub fn register(dump: &str, key: &str) -> Result<u64> {
 }
 
 type Page = [u8; PAGE];
+
+/// QEMU records entry at the first instruction and the CPU state just
+/// before delivering the interrupt. Both must use the same private root.
+pub fn user_exit(trace: &str, root: u64, bundle: &[u8], value: u32) -> Result<()> {
+    let (before, exit) = trace
+        .split_once(": v=80 ")
+        .filter(|(_, rest)| !rest.contains(": v=80 "))
+        .ok_or("expected one QEMU interrupt 0x80")?;
+    // Each 64-bit register dump starts with RAX. Ignore firmware activity
+    // before entry and never borrow fields from the next interrupt.
+    let entry = &before[before.rfind("\nRAX=").unwrap_or(0)..];
+    if register(entry, "RIP")? != USER_ENTRY
+        || register(entry, "CPL")? != 3
+        || register(entry, "CR3")? != root
+        || register(entry, "RSP")? != 0x4000
+        || register(entry, "RAX")? != 0
+    {
+        return Err("unexpected CPU state at program entry".into());
+    }
+    let exit = exit.split_once(": v=").map_or(exit, |(event, _)| event);
+    let (header, dump) = exit.split_once('\n').ok_or("missing exit register dump")?;
+    if register(header, "i")? != 1 || register(header, "cpl")? != 3 || register(dump, "CPL")? != 3 {
+        return Err("expected a software interrupt from user mode".into());
+    }
+    let rip = register(dump, "RIP")?;
+    let code = rip
+        .checked_sub(USER_ENTRY)
+        .and_then(|offset| bundle.get(8..)?.get(offset as usize..));
+    if register(header, "pc")? != rip || !code.is_some_and(|b| b.starts_with(&[0xcd, 0x80])) {
+        return Err(format!("no exit instruction at {rip:#x} in the program").into());
+    }
+    if register(dump, "CR3")? != root {
+        return Err("program exited under the wrong root".into());
+    }
+    let eax = register(dump, "RAX")? as u32;
+    if eax != value {
+        return Err(format!("expected exit value {value}, QEMU saw {eax}").into());
+    }
+    Ok(())
+}
 
 /// The kernel is always inspected. A scenario may name additional memory
 /// that must still be intact at halt.

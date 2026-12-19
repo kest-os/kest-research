@@ -65,6 +65,16 @@ pub struct Guest<'a> {
     pub fault: Option<&'a str>,
 }
 
+impl Guest<'_> {
+    fn directory(&self) -> PathBuf {
+        Path::new("target/kest/guests").join(self.name)
+    }
+
+    pub fn trace(&self) -> PathBuf {
+        self.directory().join("program.log")
+    }
+}
+
 /// How a boot ended.
 #[derive(Debug, Eq, PartialEq)]
 pub enum End {
@@ -133,9 +143,7 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
     if guest.fault.is_some_and(|fault| !guest::is_name(fault)) {
         return Err(format!("`{}` is not a fault name", guest.fault.unwrap_or_default()).into());
     }
-    let directory = env::current_dir()?
-        .join("target/kest/guests")
-        .join(guest.name);
+    let directory = env::current_dir()?.join(guest.directory());
     if directory.try_exists()? {
         fs::remove_dir_all(&directory)?;
     }
@@ -191,6 +199,14 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
             option(&partition)?
         ))
         .args(["-device", "virtio-blk-pci,drive=esp,bootindex=1"]);
+    if guest.program {
+        // Limit CPU dumps to the first program address. Interrupt events
+        // include their own register dump regardless of the filter.
+        qemu.args(["-d", "int,cpu", "-dfilter"])
+            .arg(format!("{:#x}+1", crate::observe::USER_ENTRY))
+            .arg("-D")
+            .arg(guest.trace());
+    }
     if let Some(fault) = guest.fault {
         qemu.arg("-fw_cfg")
             .arg(format!("name={FAULT_FILE},string={fault}"));

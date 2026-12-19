@@ -11,6 +11,52 @@ fn register_names_must_be_exact_and_unique() {
     }
 }
 
+#[test]
+fn one_user_interrupt_must_supply_the_result_under_the_prepared_root() {
+    let bundle = b"KEX1\x07\0\0\0\xb8\x2a\0\0\0\xcd\x80";
+    let trace = concat!(
+        "     3: v=20 e=0000 i=0 cpl=0 pc=0000000000000042\nCR3=00001000\n",
+        "RAX=0 RSP=4000 RIP=1000 CPL=3 CR3=9000\n",
+        "     4: v=80 e=0000 i=1 cpl=3 IP=0033:0000000000001005 pc=0000000000001005\n",
+        "RAX=000000000000002a RBX=0000000000000000\n",
+        "RIP=0000000000001005 RFL=00000002 CPL=3\n",
+        "CR0=8001001b CR3=0000000000009000 CR4=00000020\n",
+    );
+    let check = |log: &str| user_exit(log, 0x9000, bundle, 42);
+    check(trace).unwrap();
+    // Only EAX crosses the boundary.
+    check(&trace.replace("RAX=00000000", "RAX=deadbeef")).unwrap();
+    assert!(check("").is_err());
+    assert!(check(&trace.repeat(2)).is_err());
+    for (from, to) in [
+        ("RAX=0 RSP=4000 RIP=1000 CPL=3 CR3=9000", ""),
+        ("RAX=0 ", "RAX=2a "),
+        ("RSP=4000", "RSP=0"),
+        ("RIP=1000", "RIP=1005"),
+        ("CPL=3 CR3=", "CPL=0 CR3="),
+        ("CR3=9000", "CR3=1000"),
+        ("v=80", "v=81"),
+        ("i=1", "i=0"),
+        ("cpl=3", "cpl=0"),
+        ("02 CPL=3", "02 CPL=0"),
+        ("1005", "1004"),
+        ("1005", "0000"),
+        ("1005", "ffff"),
+        ("002a", "002b"),
+        ("RAX=0000", "RAX=0 RAX=0000"),
+        ("00009000", "00001000"),
+        ("CR3=0000000000009000", "CR3=not-a-root"),
+        (
+            "CR3=0000000000009000",
+            "5: v=20 e=0000 i=0 cpl=0\nCR3=0000000000009000",
+        ),
+    ] {
+        assert!(check(&trace.replace(from, to)).is_err(), "accepted {to}");
+    }
+    assert!(user_exit(trace, 0x9000, bundle, 0).is_err());
+    assert!(user_exit(trace, 0x9000, &bundle[..14], 42).is_err());
+}
+
 const LAYOUT: Layout = Layout {
     constants: IMAGE + SIZE,
     data: IMAGE + 2 * SIZE,
