@@ -33,6 +33,9 @@ jobs:
           persist-credentials: false
           fetch-depth: 2
 
+      - name: Test the Codex review policy
+        run: python3 -B .github/test_review.py
+
       # The merge commit's first parent is the precise baseline for this run.
       - name: Prepare the base checkout
         if: github.event_name == 'pull_request'
