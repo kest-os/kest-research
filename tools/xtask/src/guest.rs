@@ -78,6 +78,13 @@ pub fn scenarios(bundle: &[u8], example: &[u8]) -> Vec<Scenario> {
         ),
         program("program-example", example, Expect::Program(7)),
         program("program-fills-a-page", &full, Expect::Program(4088)),
+        // mov esp, 0 / std / mov eax, 42 / int 0x80. Neither the user
+        // stack nor the direction flag may affect the kernel's return.
+        program(
+            "program-exit-without-stack",
+            b"KEX1\x0d\0\0\0\xbc\0\0\0\0\xfd\xb8\x2a\0\0\0\xcd\x80",
+            Expect::Program(13),
+        ),
         program(
             "program-short",
             b"KEX1",
@@ -263,9 +270,9 @@ impl Scenario {
             }
             Expect::Program(bytes) => {
                 let (memory, rest) = booted()?;
-                let [reported, prepared, "halt"] = rest else {
+                let [reported, prepared, "exit value=42", "halt"] = rest else {
                     return Err(format!(
-                        "expected a program, a prepared root and halt, found {rest:?}"
+                        "expected a program, a prepared root, exit value=42 and halt, found {rest:?}"
                     ));
                 };
                 if prepared_root(prepared, self.memory_mib).is_none() {

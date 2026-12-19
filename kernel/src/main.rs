@@ -3,8 +3,7 @@
 //! Boot has two stages. [`enter`] runs on the loader's stack and page
 //! tables: it takes ownership of memory and builds the kernel's own address
 //! space. [`run`] continues on the kernel's stack and page tables, checks
-//! them from the inside and reports. There is nothing to schedule, so the
-//! kernel then halts.
+//! them from the inside and runs any selected program before halting.
 //!
 //! Decisions are made in `kest-kernel-core`, which has no `unsafe` code and
 //! is tested on the host. This crate carries them out on the machine.
@@ -109,7 +108,11 @@ unsafe extern "C" fn run(memory: &'static mut memory::Memory, root: u64) -> ! {
             line.bytes(b"kest: prepared root=");
             line.hex(&prepared.root().to_be_bytes());
             line.finish();
-            prepared.cancel(&mut frames);
+            let value = prepared.run(&mut frames);
+            let mut line = serial::record();
+            line.bytes(b"kest: exit value=");
+            line.decimal(value.into());
+            line.finish();
         }
         assert!(frames.free() == available);
     }

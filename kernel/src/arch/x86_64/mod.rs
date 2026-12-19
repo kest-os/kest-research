@@ -5,7 +5,7 @@ mod exception;
 pub(crate) mod image;
 pub(crate) mod serial;
 
-pub(crate) use exception::install as install_exceptions;
+pub(crate) use exception::{install as install_exceptions, kest_run_program as run_program};
 
 use core::arch::x86_64::__cpuid;
 use core::arch::{asm, naked_asm};

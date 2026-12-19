@@ -7,6 +7,7 @@ use std::path::PathBuf;
 const BUNDLE: &[u8] = b"123456789";
 const BUILD: &str = "0123456789abcdef";
 const PREPARED: &str = "prepared root=00000000000ab000";
+const EXIT: &str = "exit value=42";
 const BOOT: [&str; 3] = [
     "boot",
     "bundle bytes=9 crc32=cbf43926",
@@ -69,7 +70,12 @@ fn a_complete_boot_passes() {
 
 #[test]
 fn a_program_must_count_its_tables_and_report_free_frames_before_launch() {
-    let check = |record| judge(Expect::Program(1), &after_boot(&[record, PREPARED, "halt"]));
+    let check = |record| {
+        judge(
+            Expect::Program(1),
+            &after_boot(&[record, PREPARED, EXIT, "halt"]),
+        )
+    };
     check("program bytes=1 required=6 available=53008 claimed=6").unwrap();
     for wrong in [
         "program bytes=1",
@@ -94,7 +100,7 @@ fn a_program_cannot_claim_more_frames_than_were_free() {
         let managed = 8 + available;
         let memory = format!("memory managed={managed} allocated=8 reserved=2 extents=1");
         let program = format!("program bytes=1 required=6 available={available} claimed=6");
-        let records = [BOOT[0], BOOT[1], &memory, &program, PREPARED, "halt"];
+        let records = [BOOT[0], BOOT[1], &memory, &program, PREPARED, EXIT, "halt"];
         let result = scenario(Expect::Program(1)).judge(
             &outcome(&records, End::Halted),
             BUILD,
@@ -112,10 +118,10 @@ fn a_program_cannot_claim_more_frames_than_were_free() {
 fn a_program_needs_one_prepared_root_in_ram() {
     let cost = "program bytes=1 required=6 available=53008 claimed=6";
     let check = |rest: &[&str]| judge(Expect::Program(1), &after_boot(rest));
-    check(&[cost, PREPARED, "halt"]).unwrap();
-    check(&[cost, "prepared root=000000000ffff000", "halt"]).unwrap();
-    assert!(check(&[cost, "halt"]).is_err());
-    assert!(check(&[cost, PREPARED, PREPARED, "halt"]).is_err());
+    check(&[cost, PREPARED, EXIT, "halt"]).unwrap();
+    check(&[cost, "prepared root=000000000ffff000", EXIT, "halt"]).unwrap();
+    assert!(check(&[cost, EXIT, "halt"]).is_err());
+    assert!(check(&[cost, PREPARED, PREPARED, EXIT, "halt"]).is_err());
     for wrong in [
         "prepared root=0000000000000000",
         "prepared root=0000000000001001",
@@ -125,7 +131,34 @@ fn a_program_needs_one_prepared_root_in_ram() {
         "prepared root=ab000",
         "prepared root=00000000000ab000 extra",
     ] {
-        assert!(check(&[cost, wrong, "halt"]).is_err(), "accepted `{wrong}`");
+        assert!(
+            check(&[cost, wrong, EXIT, "halt"]).is_err(),
+            "accepted `{wrong}`"
+        );
+    }
+}
+
+#[test]
+fn a_program_must_exit_once_with_the_expected_result_before_halt() {
+    let cost = "program bytes=1 required=6 available=53008 claimed=6";
+    let check = |rest: &[&str]| judge(Expect::Program(1), &after_boot(rest));
+    assert!(check(&[cost, PREPARED, "halt"]).is_err());
+    check(&[cost, PREPARED, EXIT, "halt"]).unwrap();
+    assert!(check(&[cost, EXIT, PREPARED, "halt"]).is_err());
+    assert!(check(&[cost, PREPARED, EXIT, EXIT, "halt"]).is_err());
+    assert!(check(&[cost, PREPARED, "halt", EXIT]).is_err());
+    for wrong in [
+        "exit",
+        "exit value=41",
+        "exit value=042",
+        "exit value=+42",
+        "exit value=4294967338",
+        "exit value=42 extra",
+    ] {
+        assert!(
+            check(&[cost, PREPARED, wrong, "halt"]).is_err(),
+            "accepted `{wrong}`"
+        );
     }
 }
 

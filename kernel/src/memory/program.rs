@@ -1,10 +1,11 @@
-//! Build an inactive program address space under the kernel's root table.
+//! Prepare a private address space and hold it through a program's exit.
 
 use super::{Frames, bundle_byte};
+use crate::arch;
 use core::iter::repeat_n;
 use kest_kernel_core::frames::Frame;
-use kest_kernel_core::paging::ENTRIES;
 use kest_kernel_core::paging::user::{CODE_SLOT, Plan, STACK_SLOT, Table};
+use kest_kernel_core::paging::{self, ENTRIES};
 use kest_kernel_core::program::Reservation;
 use kest_kernel_core::reject::Reject;
 
@@ -17,8 +18,17 @@ impl Prepared {
         self.0.frames[Table::Root.slot()].address()
     }
 
-    pub(crate) fn cancel(self, frames: &mut Frames<'_>) {
-        frames.cancel(self.0);
+    pub(crate) fn run(self, frames: &mut Frames<'_>) -> u32 {
+        let kernel = frames.kernel.address(paging::Table::Root);
+        // SAFETY: Only the boot CPU runs here, after the switch with
+        // interrupts masked. Preparation verified every private frame and
+        // the supervisor link to the kernel. We hold all six throughout.
+        let value = unsafe { arch::run_program(self.root()) };
+        // With global pages and PCID disabled, reloading the kernel root
+        // also discards the CPU's cached program translations.
+        arch::assert_switched(kernel);
+        frames.release_program(self.0);
+        value
     }
 }
 
@@ -29,7 +39,7 @@ impl Frames<'_> {
         } else {
             // No private root was installed. Every temporary mapping has
             // ended, including the one that failed its comparison.
-            self.cancel(reservation);
+            self.release_program(reservation);
             Err(Reject::ProgramSpace)
         }
     }

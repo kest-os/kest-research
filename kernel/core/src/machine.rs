@@ -8,6 +8,9 @@
 /// Control register CR0: paging, supervisor write protection, extension
 /// type (hardwired 1) and protected mode.
 const CR0: u64 = 1 << 31 | 1 << 16 | 1 << 4 | 1;
+/// No floating-point state belongs to the program. Task switched (TS)
+/// traps x87 and MMX use. Monitor coprocessor (MP) includes WAIT.
+pub const USER_CR0: u64 = CR0 | 1 << 3 | 1 << 1;
 /// Control register CR4: physical address extension (PAE) only. That means
 /// four-level paging, no global pages and no PCID (address-space tags).
 const CR4: u64 = 1 << 5;
@@ -92,6 +95,11 @@ mod tests {
     fn the_reference_state_is_ready() {
         assert!(READY.controls_ready() && READY.flags_quiet() && READY.write_back());
         assert!(READY.entry_ready(2));
+    }
+
+    #[test]
+    fn user_mode_traps_use_of_floating_point_state() {
+        assert_eq!(super::USER_CR0 ^ READY.cr0, 0b1010, "set only TS and MP");
     }
 
     #[test]
