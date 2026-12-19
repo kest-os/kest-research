@@ -93,8 +93,9 @@ pub(crate) struct Record {
     remaining: usize,
 }
 
+// Keep one copy of each routine. At call sites with known field lengths
+// the compiler can otherwise unroll the output loops for every record.
 impl Record {
-    // One auditable poll loop, even for short constant records.
     #[inline(never)]
     fn wait(&mut self, ready: u8) {
         while self.remaining > 0 {
@@ -112,6 +113,7 @@ impl Record {
         halt()
     }
 
+    #[inline(never)]
     pub(crate) fn bytes(&mut self, bytes: &[u8]) {
         for &byte in bytes {
             self.wait(CAN_ACCEPT_BYTE);
@@ -120,6 +122,7 @@ impl Record {
     }
 
     /// Lowercase hexadecimal, two digits per byte, in the order given.
+    #[inline(never)]
     pub(crate) fn hex(&mut self, bytes: &[u8]) {
         const DIGITS: &[u8] = b"0123456789abcdef";
         for &byte in bytes {
@@ -130,18 +133,22 @@ impl Record {
         }
     }
 
+    #[inline(never)]
     pub(crate) fn decimal(&mut self, mut value: u64) {
-        let mut digits = [0; 20];
-        for position in (0..digits.len()).rev() {
-            digits[position] = b'0' + (value % 10) as u8;
+        let mut digits = [0; u64::MAX.ilog10() as usize + 1];
+        let mut start = digits.len();
+        while start > 0 {
+            start -= 1;
+            digits[start] = b'0' + (value % 10) as u8;
             value /= 10;
             if value == 0 {
-                self.bytes(&digits[position..]);
-                return;
+                break;
             }
         }
+        self.bytes(&digits[start..]);
     }
 
+    #[inline(never)]
     pub(crate) fn finish(mut self) {
         self.bytes(b"\r\n");
         self.wait(ALL_BYTES_SENT);
