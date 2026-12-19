@@ -24,10 +24,11 @@ const DIRECT_MAP_RESPONSE: u64 = DIRECT_MAP + 0x1000;
 const PAGING_RESPONSE: u64 = DIRECT_MAP + 0x1010;
 const MODULES_RESPONSE: u64 = DIRECT_MAP + 0x1020;
 const FILES: u64 = DIRECT_MAP + 0x1040;
-const FILE: u64 = DIRECT_MAP + 0x1048;
 const EXECUTABLE_RESPONSE: u64 = DIRECT_MAP + 0x1060;
 const MAP_RESPONSE: u64 = DIRECT_MAP + 0x1080;
 const MAP_POINTERS: u64 = DIRECT_MAP + 0x10a0;
+const FILE: u64 = DIRECT_MAP + 0x1900;
+const STRING: u64 = DIRECT_MAP + 0x1a01;
 const MAP_ENTRIES: u64 = DIRECT_MAP + 0x2000;
 
 const MAP: [[u64; 3]; 3] = [
@@ -38,11 +39,20 @@ const MAP: [[u64; 3]; 3] = [
 
 struct Loader {
     memory: HashMap<u64, u64>,
+    bytes: HashMap<u64, u8>,
     responses: Responses,
     machine: Machine,
 }
 
 impl Loader {
+    fn string(&mut self, address: u64, bytes: &[u8]) {
+        self.write(FILE + 32, &[address]);
+        self.bytes.clear();
+        for (offset, &byte) in bytes.iter().enumerate() {
+            self.bytes.insert(address + offset as u64, byte);
+        }
+    }
+
     fn write(&mut self, address: u64, words: &[u64]) {
         for (index, &word) in words.iter().enumerate() {
             self.memory.insert(address + 8 * index as u64, word);
@@ -62,7 +72,13 @@ impl Loader {
             }
             words
         };
-        let result = handoff(&self.machine, &self.responses, read, &mut entries);
+        let result = handoff(
+            &self.machine,
+            &self.responses,
+            read,
+            |at| self.bytes[&at],
+            &mut entries,
+        );
         (result, entries)
     }
 
@@ -78,6 +94,7 @@ impl Loader {
 fn loader() -> Loader {
     let mut loader = Loader {
         memory: HashMap::new(),
+        bytes: HashMap::new(),
         responses: Responses {
             base_revision: [6, 0],
             direct_map: DIRECT_MAP_RESPONSE,
@@ -107,6 +124,7 @@ fn loader() -> Loader {
     loader.write(MODULES_RESPONSE, &[2, 1, FILES]);
     loader.write(FILES, &[FILE]);
     loader.write(FILE, &[0, MODULE, 17]);
+    loader.string(STRING, b"\0");
     loader.write(EXECUTABLE_RESPONSE, &[0, LOAD, IMAGE]);
     loader.write(MAP_RESPONSE, &[0, MAP.len() as u64, MAP_POINTERS]);
     for (index, entry) in MAP.iter().enumerate() {
@@ -152,6 +170,7 @@ fn nothing_is_read_before_the_revision_and_the_machine_are_accepted() {
     // An empty memory panics on any read.
     let forget = |mut loader: Loader| {
         loader.memory.clear();
+        loader.bytes.clear();
         loader
     };
     for base_revision in [[5, 0], [6, 1], [6, 6], [7, 0], [0, 0]] {
@@ -261,6 +280,34 @@ fn there_must_be_exactly_one_module_of_at_most_a_page() {
         loader.write(FILE, &[0, address, 17]);
         assert_eq!(loader.rejection(), Reject::Address, "a module {why}");
     }
+}
+
+#[test]
+fn only_the_exact_module_string_selects_a_program() {
+    let mut loader = loader();
+    assert!(!loader.handoff().0.unwrap().module.program);
+    loader.string(STRING, b"program\0");
+    assert!(loader.handoff().0.unwrap().module.program);
+    for string in [b"p\0".as_slice(), b"programs\0", b"other\0"] {
+        loader.string(STRING, string);
+        assert_eq!(loader.rejection(), Reject::ModuleString);
+    }
+}
+
+#[test]
+fn each_module_string_byte_must_be_inside_the_direct_map() {
+    for address in [0, DIRECT_MAP - 1, IMAGE, u64::MAX] {
+        let mut loader = loader();
+        loader.string(address, &[]);
+        assert_eq!(loader.rejection(), Reject::Address);
+    }
+    let mut loader = loader();
+    loader.string(IMAGE - 7, b"program");
+    assert_eq!(loader.rejection(), Reject::Address);
+    loader.string(IMAGE - 1, b"\0");
+    assert!(!loader.handoff().0.unwrap().module.program);
+    loader.string(IMAGE - 8, b"program\0");
+    assert!(loader.handoff().0.unwrap().module.program);
 }
 
 #[test]

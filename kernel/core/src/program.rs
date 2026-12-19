@@ -1,0 +1,103 @@
+//! A KEX1 program occupies one bundle. Its entry point is the first byte
+//! of code after the header. The code itself is opaque.
+
+use crate::inventory::PAGE_SIZE;
+use crate::reject::Reject;
+use core::ops::Range;
+
+const HEADER: usize = 8;
+
+/// Where to find the code in the validated bundle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Program(usize);
+
+impl Program {
+    /// Check the entire file by reading just the header. The little-endian
+    /// length must account for every subsequent byte, with no padding.
+    pub fn parse(length: usize, mut read: impl FnMut(usize) -> u8) -> Result<Self, Reject> {
+        if length < HEADER {
+            return Err(Reject::ProgramHeader);
+        }
+        if length > PAGE_SIZE as usize {
+            return Err(Reject::ModuleSize);
+        }
+        if core::array::from_fn(&mut read) != *b"KEX1" {
+            return Err(Reject::ProgramFormat);
+        }
+        let size = u32::from_le_bytes(core::array::from_fn(|i| read(4 + i))) as usize;
+        if !(1..=PAGE_SIZE as usize - HEADER).contains(&size) {
+            return Err(Reject::ProgramSize);
+        }
+        if length - HEADER != size {
+            return Err(Reject::ProgramLength);
+        }
+        Ok(Self(length))
+    }
+
+    pub fn code(self) -> Range<usize> {
+        HEADER..self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_nonempty_code_length_that_fits_is_accepted() {
+        for size in 1..=4088u32 {
+            let mut header = *b"KEX1\0\0\0\0";
+            header[4..].copy_from_slice(&size.to_le_bytes());
+            let length = 8 + size as usize;
+            // No body bytes are needed to make the decision.
+            let program = Program::parse(length, |i| header[i]).unwrap();
+            assert_eq!(program.code(), 8..length);
+        }
+    }
+
+    #[test]
+    fn an_incomplete_header_or_oversized_bundle_is_never_read() {
+        for length in 0..8 {
+            assert_eq!(
+                Program::parse(length, |_| panic!()),
+                Err(Reject::ProgramHeader)
+            );
+        }
+        for length in [4097, usize::MAX] {
+            assert_eq!(
+                Program::parse(length, |_| panic!()),
+                Err(Reject::ModuleSize)
+            );
+        }
+    }
+
+    #[test]
+    fn the_magic_includes_the_version() {
+        for offset in 0..4 {
+            let mut bytes = *b"KEX1\x01\0\0\0\x90";
+            bytes[offset] += 1;
+            assert_eq!(
+                Program::parse(bytes.len(), |i| bytes[i]),
+                Err(Reject::ProgramFormat)
+            );
+        }
+    }
+
+    #[test]
+    fn the_length_must_be_possible_and_exact() {
+        for (declared, present, reason) in [
+            (0u32, 0, Reject::ProgramSize),
+            (0, 1, Reject::ProgramSize),
+            (4089, 4088, Reject::ProgramSize),
+            (u32::MAX, 1, Reject::ProgramSize),
+            (1, 0, Reject::ProgramLength),
+            (2, 1, Reject::ProgramLength),
+            (1, 2, Reject::ProgramLength),
+            (4088, 4087, Reject::ProgramLength),
+        ] {
+            let mut header = *b"KEX1\0\0\0\0";
+            header[4..].copy_from_slice(&declared.to_le_bytes());
+            assert_eq!(Program::parse(8 + present, |i| header[i]), Err(reason));
+        }
+    }
+}

@@ -24,6 +24,16 @@ pub enum Reject {
     Modules,
     /// The module is empty or larger than one page.
     ModuleSize,
+    /// The loader supplied an unknown purpose for the module.
+    ModuleString,
+    /// The program header is incomplete.
+    ProgramHeader,
+    /// The program uses an unknown format or version.
+    ProgramFormat,
+    /// The declared code is empty or too large for the bundle.
+    ProgramSize,
+    /// The declared length does not account for all the bytes after the header.
+    ProgramLength,
     /// The loader did not place the image where it was linked.
     Executable,
     /// The memory map is missing or unreadable.
@@ -51,6 +61,11 @@ impl Reject {
             Self::MissingModule => "missing-module",
             Self::Modules => "modules",
             Self::ModuleSize => "module-size",
+            Self::ModuleString => "module-string",
+            Self::ProgramHeader => "program-header",
+            Self::ProgramFormat => "program-format",
+            Self::ProgramSize => "program-size",
+            Self::ProgramLength => "program-length",
             Self::Executable => "executable",
             Self::Map | Self::Inventory(Error::EmptyMap) => "map",
             Self::MapCapacity(_) | Self::Inventory(Error::EntryCapacity { .. }) => "map-capacity",
@@ -111,7 +126,7 @@ mod tests {
     use super::Reject;
     use crate::inventory::Error;
 
-    const ALL: [Reject; 28] = [
+    const ALL: [Reject; 33] = [
         Reject::Revision,
         Reject::Machine,
         Reject::PhysicalWidth,
@@ -121,6 +136,11 @@ mod tests {
         Reject::MissingModule,
         Reject::Modules,
         Reject::ModuleSize,
+        Reject::ModuleString,
+        Reject::ProgramHeader,
+        Reject::ProgramFormat,
+        Reject::ProgramSize,
+        Reject::ProgramLength,
         Reject::Executable,
         Reject::Map,
         Reject::MapCapacity(300),

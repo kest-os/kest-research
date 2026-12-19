@@ -25,6 +25,7 @@ use kest_kernel_core::inventory::{
     self, ByteSpan, Extent, LiveSpans, MAX_EXTENTS, MAX_MAP_ENTRIES, MapEntry, PAGE_SIZE,
 };
 use kest_kernel_core::paging::{BUNDLE, CLAIM_COUNT, ENTRIES, transition::EntryState};
+use kest_kernel_core::program::Program;
 use kest_kernel_core::reject::Reject;
 use space::AddressSpace;
 
@@ -53,6 +54,7 @@ static mut POOL_STORAGE: Storage = Storage::new();
 pub(crate) struct Summary {
     pub bundle_bytes: usize,
     pub bundle_crc32: u32,
+    pub program: Option<Program>,
     /// Frames the pool manages, free or allocated.
     pub managed: u64,
     /// Frames of RAM the kernel tracks but never allocates.
@@ -110,6 +112,17 @@ pub(crate) unsafe fn bootstrap(
         }
     }
 
+    // The inventory established that the module is in RAM. Validate it
+    // before any claim and carry only offsets across the switch.
+    let module = &handoff.module;
+    let program = if module.program {
+        Some(Program::parse(module.length, |i| {
+            map.module_byte(module, i)
+        })?)
+    } else {
+        None
+    };
+
     let storage = &raw mut POOL_STORAGE;
     // SAFETY: First and only use of the pool's storage.
     let storage = unsafe { &mut *storage };
@@ -127,6 +140,7 @@ pub(crate) unsafe fn bootstrap(
         summary: Summary {
             bundle_bytes: bundle.bytes,
             bundle_crc32: bundle.crc32,
+            program,
             managed: inventory.frames,
             reserved: inventory.reserved,
             extents: inventory.extents.len(),

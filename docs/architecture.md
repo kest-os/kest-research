@@ -14,16 +14,22 @@ For example, [paging](../kernel/core/src/paging.rs) computes page-table entries.
 
 ## Boot
 
-UEFI starts Limine, which loads the image and one file, the **bundle**. The loader's copy of that file is the **module**. The kernel treats its contents as opaque bytes.
+UEFI starts Limine, which loads the image and one file, the **bundle**. The loader's copy of that file is the **module**. By default the bundle is opaque data, even if its contents look like a program.
 
 At `_start` the loader's stack and page tables are still active. [`enter`](../kernel/src/main.rs) initialises the serial port, installs exception handlers and writes the first record. [Memory bootstrap](../kernel/src/memory.rs) then prepares the switch.
 
 1. Check the protocol revision, CPU state and loader pointers. Copy the memory map into the image so the kernel can stop borrowing loader memory.
-2. Validate the whole map and turn usable RAM into [extents](../kernel/core/src/inventory.rs). Create the frame pool over those extents.
+2. Validate the whole map and turn usable RAM into [extents](../kernel/core/src/inventory.rs). Check any [selected program](#programs) before creating the frame pool over those extents.
 3. Claim eight frames together. Copy the bundle into one and write seven page tables into the others. Read back every byte of the copy and every table entry.
 4. [Check the transition](../kernel/core/src/paging/transition.rs). Each image page that stays mapped must keep the same backing and permissions. Check the loader's direct map for the frames in use and the current stack. If preparation fails after allocation, return all eight frames.
 
 The switch moves execution onto the kernel's boot stack and loads its root table. [`run`](../kernel/src/main.rs) checks the stack, root table, empty window and bundle checksum. It allocates and releases one frame through the new mappings, prints the boot records and halts. The [test image](../kernel/src/selftest) runs its checks or triggers a selected fault before the final halt.
+
+## Programs
+
+Setting [`module_string: program`](https://github.com/Limine-Bootloader/Limine/blob/v12.12.0/CONFIG.md) in the loader configuration selects a program. Kest rejects other nonempty module strings. [Core](../kernel/core/src/program.rs) checks the eight-byte header for `KEX1` followed by a little-endian 32-bit code length. The code must be nonempty, fill the rest of the file exactly and fit with its header in one page.
+
+The header stays in the bundle. Only the code range crosses the switch as metadata. The kernel reports the number of code bytes and halts without executing them.
 
 ## Memory
 

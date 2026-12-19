@@ -58,6 +58,8 @@ pub struct Guest<'a> {
     pub kernel: &'a Path,
     /// The bundle, or `None` to boot without a module.
     pub bundle: Option<&'a [u8]>,
+    /// Explicitly select the bundle as a program in the loader configuration.
+    pub program: bool,
     pub memory_mib: u32,
     /// The fault the test image should trigger.
     pub fault: Option<&'a str>,
@@ -148,13 +150,16 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
     if config.lines().filter(names_module).count() != 1 {
         return Err("boot/limine.conf must name exactly one module".into());
     }
-    let config: Vec<&str> = match guest.bundle {
+    let mut config: Vec<&str> = match guest.bundle {
         Some(bundle) => {
             fs::write(partition.join("kest/bundle.bin"), bundle)?;
             config.lines().collect()
         }
         None => config.lines().filter(|line| !names_module(line)).collect(),
     };
+    if guest.program {
+        config.push("    module_string: program");
+    }
     fs::write(
         partition.join("EFI/BOOT/limine.conf"),
         config.join("\n") + "\n",
@@ -427,6 +432,7 @@ pub fn debug(loader: &Path, kernel: &Path) -> Result<()> {
         loader,
         kernel,
         bundle: Some(&fs::read("boot/bundle.txt")?),
+        program: false,
         memory_mib: MEMORY_MIB,
         fault: None,
     };
