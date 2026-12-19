@@ -248,7 +248,13 @@ impl Scenario {
                 let (memory, rest) = booted()?;
                 let available = memory_counts(memory, frames, observation)?;
                 // Four private tables, one code frame and one stack frame.
-                let program = format!("program bytes={bytes} required=6 available={available}");
+                const REQUIRED: u64 = 4 + 1 + 1;
+                if available < REQUIRED {
+                    return Err(format!("only {available} frames free for the program"));
+                }
+                let program = format!(
+                    "program bytes={bytes} required={REQUIRED} available={available} claimed={REQUIRED}"
+                );
                 exactly(rest, &[&program, "halt"])?;
                 return Ok(Vec::new());
             }

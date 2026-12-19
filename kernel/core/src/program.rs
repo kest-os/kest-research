@@ -1,7 +1,9 @@
 //! A KEX1 program occupies one bundle. Its entry point is the first byte
 //! of code after the header. The code itself is opaque.
 
+use crate::frames::{Exhausted, Frame, Pool};
 use crate::inventory::PAGE_SIZE;
+use crate::paging::user;
 use crate::reject::Reject;
 use core::ops::Range;
 
@@ -10,6 +12,13 @@ const HEADER: usize = 8;
 /// Where to find the code in the validated bundle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Program(usize);
+
+/// A validated program and all the frames for its private address space.
+#[must_use = "a dropped reservation leaves its frames allocated"]
+pub struct Reservation {
+    pub program: Program,
+    pub frames: [Frame; user::CLAIM_COUNT],
+}
 
 impl Program {
     /// Check the entire file by reading just the header. The little-endian
@@ -36,6 +45,20 @@ impl Program {
 
     pub fn code(self) -> Range<usize> {
         HEADER..self.0
+    }
+
+    /// Claim every private frame together. On exhaustion the pool returns
+    /// all partial claims before the caller sees the error. As with
+    /// [`Pool::allocate`], `clear` must zero the whole frame.
+    pub fn reserve(
+        self,
+        pool: &mut Pool<'_>,
+        clear: impl FnMut(u64),
+    ) -> Result<Reservation, Exhausted> {
+        Ok(Reservation {
+            program: self,
+            frames: pool.allocate_array(clear)?,
+        })
     }
 }
 

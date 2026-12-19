@@ -84,14 +84,23 @@ unsafe extern "C" fn run(memory: &'static mut memory::Memory, root: u64) -> ! {
     line.finish();
 
     if let Some(program) = summary.program {
+        let available = frames.free();
+        let reservation = frames.reserve(program);
         let mut line = serial::record();
         line.bytes(b"kest: program bytes=");
         line.decimal(program.code().len() as u64);
         line.bytes(b" required=");
         line.decimal(user::CLAIM_COUNT as u64);
         line.bytes(b" available=");
-        line.decimal(frames.free().into());
+        line.decimal(available.into());
+        line.bytes(b" claimed=");
+        line.decimal((available - frames.free()).into());
         line.finish();
+
+        if let Ok(reservation) = reservation {
+            frames.cancel(reservation);
+        }
+        assert!(frames.free() == available);
     }
 
     #[cfg(feature = "selftest")]
