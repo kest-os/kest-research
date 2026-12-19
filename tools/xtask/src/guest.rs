@@ -10,7 +10,7 @@
 //! of the bundle, and the build ID that every fatal report must carry.
 
 use crate::build::Image;
-use crate::observe::{self, Counts, Inspection};
+use crate::observe::{self, Counts, Inspection, Stop};
 use crate::qemu::{self, End, Guest, MEMORY_MIB, Outcome};
 use std::path::Path;
 
@@ -26,8 +26,8 @@ pub struct Scenario {
 enum Expect {
     /// A complete boot.
     Boot,
-    /// Code length and expected unsigned exit value.
-    Program(usize, u32),
+    /// Code length and how the program must end.
+    Program(usize, Stop),
     /// A rejection, for one of these reasons.
     Reject(&'static [&'static str]),
     /// The test image lists its tests and passes every check.
@@ -56,6 +56,11 @@ pub fn scenarios(bundle: &[u8], example: &[u8]) -> Vec<Scenario> {
             expect,
         )
     };
+    let run = |name, code: &[u8], stop| {
+        let length = u32::try_from(code.len()).unwrap().to_le_bytes();
+        let file = [b"KEX1".as_slice(), &length, code].concat();
+        program(name, &file, Expect::Program(code.len(), stop))
+    };
     let pattern = |length: usize| (0..length).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
     // Pad the example with NOPs to the largest supported program size.
     let mut full = example.to_vec();
@@ -76,25 +81,64 @@ pub fn scenarios(bundle: &[u8], example: &[u8]) -> Vec<Scenario> {
             MEMORY_MIB,
             Expect::Boot,
         ),
-        program("program-example", example, Expect::Program(7, 42)),
-        program("program-fills-a-page", &full, Expect::Program(4088, 42)),
-        // Change only the immediate in mov eax, imm32.
         program(
-            "program-return-zero",
-            b"KEX1\x07\0\0\0\xb8\0\0\0\0\xcd\x80",
-            Expect::Program(7, 0),
+            "program-example",
+            example,
+            Expect::Program(7, Stop::Exit(42)),
         ),
         program(
+            "program-fills-a-page",
+            &full,
+            Expect::Program(4088, Stop::Exit(42)),
+        ),
+        // Change only the immediate in mov eax, imm32.
+        run(
+            "program-return-zero",
+            b"\xb8\0\0\0\0\xcd\x80",
+            Stop::Exit(0),
+        ),
+        run(
             "program-return-max",
-            b"KEX1\x07\0\0\0\xb8\xff\xff\xff\xff\xcd\x80",
-            Expect::Program(7, u32::MAX),
+            b"\xb8\xff\xff\xff\xff\xcd\x80",
+            Stop::Exit(u32::MAX),
         ),
         // mov esp, 0 / std / mov eax, 42 / int 0x80. Neither the user
         // stack nor the direction flag may affect the kernel's return.
-        program(
+        run(
             "program-exit-without-stack",
-            b"KEX1\x0d\0\0\0\xbc\0\0\0\0\xfd\xb8\x2a\0\0\0\xcd\x80",
-            Expect::Program(13, 42),
+            b"\xbc\0\0\0\0\xfd\xb8\x2a\0\0\0\xcd\x80",
+            Stop::Exit(42),
+        ),
+        // mov rax, 0x100000006 / int 0x80. Only EAX may affect the result.
+        run(
+            "program-exit-high-bits",
+            b"\x48\xb8\x06\0\0\0\x01\0\0\0\xcd\x80",
+            Stop::Exit(6),
+        ),
+        // std / ud2, hlt and div edx. Only the fault on hlt has an error code.
+        run(
+            "program-fault-invalid-opcode",
+            b"\xfd\x0f\x0b",
+            Stop::Fault {
+                vector: 6,
+                rip: 0x1001,
+            },
+        ),
+        run(
+            "program-fault-privileged-instruction",
+            b"\xf4",
+            Stop::Fault {
+                vector: 13,
+                rip: 0x1000,
+            },
+        ),
+        run(
+            "program-fault-divide-by-zero",
+            b"\xf7\xf2",
+            Stop::Fault {
+                vector: 0,
+                rip: 0x1000,
+            },
         ),
         program(
             "program-short",
@@ -216,11 +260,11 @@ impl Scenario {
                 if !matches!(self.expect, Expect::Reject(_)) {
                     observation = self.inspection(records).and_then(|inspection| {
                         let bundle = guest.bundle.ok_or("no expected bundle")?;
-                        if let (Expect::Program(_, value), Inspection::Program(root)) =
+                        if let (Expect::Program(_, stop), Inspection::Program(root)) =
                             (&self.expect, &inspection)
                         {
                             let trace = std::fs::read_to_string(guest.trace())?;
-                            observe::user_exit(&trace, *root, bundle, *value)?;
+                            observe::user_stop(&trace, *root, bundle, *stop)?;
                         }
                         layout.verify(
                             dump,
@@ -286,14 +330,18 @@ impl Scenario {
                 exactly(rest, &["halt"])?;
                 (memory, Vec::new())
             }
-            Expect::Program(bytes, value) => {
+            Expect::Program(bytes, stop) => {
                 let (memory, rest) = booted()?;
-                let [reported, prepared, exit, reclaimed, "halt"] = rest else {
+                let [reported, prepared, result, reclaimed, "halt"] = rest else {
                     return Err(format!(
-                        "expected a program, a prepared root, exit, reclamation and halt, found {rest:?}"
+                        "expected a program, a prepared root, result, reclamation and halt, found {rest:?}"
                     ));
                 };
-                exactly(&[exit], &[&format!("exit value={value}")])?;
+                let expected = match stop {
+                    Stop::Exit(value) => format!("exit value={value}"),
+                    Stop::Fault { vector, .. } => format!("program fault vector={vector}"),
+                };
+                exactly(&[result], &[&expected])?;
                 if prepared_root(prepared, self.memory_mib).is_none() {
                     return Err(format!("invalid prepared root `{prepared}`"));
                 }

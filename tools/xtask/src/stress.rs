@@ -167,6 +167,18 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         &["guest", "program-example"],
         "expected one QEMU interrupt 0x80",
     )?;
+    // The same invalid opcode is fatal inside the kernel. Before IRETQ
+    // the launch is already suspended. After a program fault the kernel
+    // must still be able to report a failure of its own.
+    for (point, fault) in [("iretq", "ud2"), ("mov cr3, rdx", "mov cr3, rdx\n    ud2")] {
+        challenge(
+            USER,
+            point,
+            fault,
+            &["guest", "program-fault-invalid-opcode"],
+            "phase=ready exception vector=6 rip=ffffffff",
+        )?;
+    }
     // Run the program, but replace its result. Catch both a wrong record
     // and a correct-looking record that disagrees with the CPU.
     let fixed = "mov eax, 42";

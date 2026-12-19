@@ -21,6 +21,7 @@ mod selftest;
 use arch::serial;
 use fatal::Phase;
 use kest_kernel_core::paging::{transition::EntryState, user};
+use kest_kernel_core::program::{Outcome, Program};
 
 /// First Rust code, entered from `_start` on the loader's stack and page
 /// tables with interrupts masked.
@@ -83,46 +84,7 @@ unsafe extern "C" fn run(memory: &'static mut memory::Memory, root: u64) -> ! {
     line.finish();
 
     if let Some(program) = summary.program {
-        let available = frames.free();
-        let reservation = frames.reserve(program);
-        let mut line = serial::record();
-        line.bytes(b"kest: program bytes=");
-        line.decimal(program.code().len() as u64);
-        line.bytes(b" required=");
-        line.decimal(user::CLAIM_COUNT as u64);
-        line.bytes(b" available=");
-        line.decimal(available.into());
-        line.bytes(b" claimed=");
-        line.decimal((available - frames.free()).into());
-        line.finish();
-
-        if let Ok(reservation) = reservation {
-            let prepared = match frames.prepare(reservation) {
-                Ok(prepared) => prepared,
-                Err(reason) => {
-                    assert!(frames.free() == available);
-                    reject::report(reason);
-                }
-            };
-            let mut line = serial::record();
-            line.bytes(b"kest: prepared root=");
-            line.hex(&prepared.root().to_be_bytes());
-            line.finish();
-            let (value, reclaimed) = prepared.run(&mut frames);
-            assert!(frames.free() == available);
-            let mut line = serial::record();
-            line.bytes(b"kest: exit value=");
-            line.decimal(value.into());
-            line.finish();
-            let mut line = serial::record();
-            line.bytes(b"kest: reclaimed frames=");
-            line.decimal(reclaimed.into());
-            line.bytes(b" available=");
-            line.decimal(frames.free().into());
-            line.finish();
-        } else {
-            assert!(frames.free() == available);
-        }
+        run_program(&mut frames, program);
     }
 
     #[cfg(feature = "selftest")]
@@ -130,4 +92,55 @@ unsafe extern "C" fn run(memory: &'static mut memory::Memory, root: u64) -> ! {
 
     serial::line(b"kest: halt");
     arch::halt()
+}
+
+fn run_program(frames: &mut memory::Frames<'_>, program: Program) {
+    let available = frames.free();
+    let reservation = frames.reserve(program);
+    let mut line = serial::record();
+    line.bytes(b"kest: program bytes=");
+    line.decimal(program.code().len() as u64);
+    line.bytes(b" required=");
+    line.decimal(user::CLAIM_COUNT as u64);
+    line.bytes(b" available=");
+    line.decimal(available.into());
+    line.bytes(b" claimed=");
+    line.decimal((available - frames.free()).into());
+    line.finish();
+
+    let Ok(reservation) = reservation else {
+        assert!(frames.free() == available);
+        return;
+    };
+    let prepared = match frames.prepare(reservation) {
+        Ok(prepared) => prepared,
+        Err(reason) => {
+            assert!(frames.free() == available);
+            reject::report(reason);
+        }
+    };
+    let mut line = serial::record();
+    line.bytes(b"kest: prepared root=");
+    line.hex(&prepared.root().to_be_bytes());
+    line.finish();
+    let (outcome, reclaimed) = prepared.run(frames);
+    assert!(frames.free() == available);
+    let mut line = serial::record();
+    match outcome {
+        Outcome::Exit(value) => {
+            line.bytes(b"kest: exit value=");
+            line.decimal(value.into());
+        }
+        Outcome::Fault(vector) => {
+            line.bytes(b"kest: program fault vector=");
+            line.decimal(vector.into());
+        }
+    }
+    line.finish();
+    let mut line = serial::record();
+    line.bytes(b"kest: reclaimed frames=");
+    line.decimal(reclaimed.into());
+    line.bytes(b" available=");
+    line.decimal(frames.free().into());
+    line.finish();
 }

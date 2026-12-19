@@ -1,4 +1,4 @@
-//! Prepare a private address space and hold it through a program's exit.
+//! Prepare a private address space and hold it until the program stops.
 
 use super::{Frames, bundle_byte};
 use crate::arch;
@@ -6,7 +6,7 @@ use core::iter::repeat_n;
 use kest_kernel_core::frames::Frame;
 use kest_kernel_core::paging::ENTRIES;
 use kest_kernel_core::paging::user::{CODE_SLOT, Plan, STACK_SLOT, Table};
-use kest_kernel_core::program::Reservation;
+use kest_kernel_core::program::{Outcome, Reservation};
 use kest_kernel_core::reject::Reject;
 
 /// Only a completed readback makes the private root available.
@@ -19,12 +19,13 @@ impl Prepared {
     }
 
     /// Return the program's result and the number of frames reclaimed.
-    pub(crate) fn run(self, frames: &mut Frames<'_>) -> (u32, u32) {
+    pub(crate) fn run(self, frames: &mut Frames<'_>) -> (Outcome, u32) {
         // SAFETY: Only the boot CPU runs here, after the switch with
         // interrupts masked. Preparation verified every private frame and
         // the supervisor link to the kernel. We hold all six throughout.
-        let value = unsafe { arch::run_program(self.root()) };
-        (value, frames.release_program(self.0))
+        let raw = unsafe { arch::run_program(self.root()) };
+        let outcome = Outcome::decode(raw).expect("invalid program result");
+        (outcome, frames.release_program(self.0))
     }
 }
 

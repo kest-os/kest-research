@@ -73,7 +73,7 @@ fn a_complete_boot_passes() {
 fn a_program_must_count_its_tables_and_report_free_frames_before_launch() {
     let check = |record| {
         judge(
-            Expect::Program(1, 42),
+            Expect::Program(1, Stop::Exit(42)),
             &after_boot(&[record, PREPARED, EXIT, RECLAIMED, "halt"]),
         )
     };
@@ -105,7 +105,7 @@ fn a_program_cannot_claim_more_frames_than_were_free() {
         let records = [
             BOOT[0], BOOT[1], &memory, &program, PREPARED, EXIT, &reclaimed, "halt",
         ];
-        let result = scenario(Expect::Program(1, 42)).judge(
+        let result = scenario(Expect::Program(1, Stop::Exit(42))).judge(
             &outcome(&records, End::Halted),
             BUILD,
             Ok(Counts {
@@ -121,7 +121,7 @@ fn a_program_cannot_claim_more_frames_than_were_free() {
 #[test]
 fn a_program_needs_one_prepared_root_in_ram() {
     let cost = "program bytes=1 required=6 available=53008 claimed=6";
-    let check = |rest: &[&str]| judge(Expect::Program(1, 42), &after_boot(rest));
+    let check = |rest: &[&str]| judge(Expect::Program(1, Stop::Exit(42)), &after_boot(rest));
     check(&[cost, PREPARED, EXIT, RECLAIMED, "halt"]).unwrap();
     check(&[
         cost,
@@ -152,7 +152,7 @@ fn a_program_needs_one_prepared_root_in_ram() {
 #[test]
 fn a_program_must_exit_once_with_the_expected_result_before_halt() {
     let cost = "program bytes=1 required=6 available=53008 claimed=6";
-    let check = |rest: &[&str]| judge(Expect::Program(1, 42), &after_boot(rest));
+    let check = |rest: &[&str]| judge(Expect::Program(1, Stop::Exit(42)), &after_boot(rest));
     assert!(check(&[cost, PREPARED, RECLAIMED, "halt"]).is_err());
     check(&[cost, PREPARED, EXIT, RECLAIMED, "halt"]).unwrap();
     assert!(check(&[cost, EXIT, PREPARED, RECLAIMED, "halt"]).is_err());
@@ -174,9 +174,32 @@ fn a_program_must_exit_once_with_the_expected_result_before_halt() {
 }
 
 #[test]
+fn a_program_fault_must_name_its_vector_and_return_to_the_kernel() {
+    let cost = "program bytes=3 required=6 available=53008 claimed=6";
+    let stop = Stop::Fault {
+        vector: 6,
+        rip: 0x1001,
+    };
+    let check = |rest: &[&str]| judge(Expect::Program(3, stop), &after_boot(rest));
+    let fault = "program fault vector=6";
+    check(&[cost, PREPARED, fault, RECLAIMED, "halt"]).unwrap();
+    for wrong in [
+        "exit value=6",
+        FATAL,
+        "program fault vector=13",
+        "program fault vector=06",
+    ] {
+        assert!(check(&[cost, PREPARED, wrong, RECLAIMED, "halt"]).is_err());
+    }
+    assert!(check(&[cost, PREPARED, fault, "halt"]).is_err());
+    assert!(check(&[cost, PREPARED, fault, EXIT, RECLAIMED, "halt"]).is_err());
+    assert!(check(&[cost, PREPARED, fault, RECLAIMED]).is_err());
+}
+
+#[test]
 fn every_exit_must_restore_the_initial_free_count() {
     let cost = "program bytes=1 required=6 available=53008 claimed=6";
-    let check = |rest: &[&str]| judge(Expect::Program(1, 42), &after_boot(rest));
+    let check = |rest: &[&str]| judge(Expect::Program(1, Stop::Exit(42)), &after_boot(rest));
     assert!(check(&[cost, PREPARED, EXIT, "halt"]).is_err());
     check(&[cost, PREPARED, EXIT, RECLAIMED, "halt"]).unwrap();
     assert!(check(&[cost, PREPARED, RECLAIMED, EXIT, "halt"]).is_err());
@@ -203,7 +226,7 @@ fn the_exit_value_belongs_to_the_selected_program() {
         for reported in [0, 42, u32::MAX] {
             let exit = format!("exit value={reported}");
             let records = after_boot(&[cost, PREPARED, &exit, RECLAIMED, "halt"]);
-            let result = judge(Expect::Program(7, value), &records);
+            let result = judge(Expect::Program(7, Stop::Exit(value)), &records);
             assert_eq!(result.is_ok(), value == reported, "{value} vs {reported}");
         }
     }
@@ -211,7 +234,7 @@ fn the_exit_value_belongs_to_the_selected_program() {
 
 #[test]
 fn the_scenario_selects_which_frames_to_inspect_before_qemu_stops() {
-    let program = scenario(Expect::Program(1, 42));
+    let program = scenario(Expect::Program(1, Stop::Exit(42)));
     let checks = scenario(Expect::Checks);
     let root = [PREPARED.to_owned()];
     let reused = [format!("test check {REUSE} ok frame=17")];

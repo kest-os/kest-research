@@ -49,11 +49,15 @@ After the switch, the [image](../kernel/src/memory/program.rs) copies the code f
 
 The [launch code](../kernel/src/arch/x86_64/user.s) saves the kernel call on the boot stack and loads the private root. It clears the general registers and enters user mode with `iretq`, supplying the entry point and stack pointer above. Interrupts stay masked. The program has no I/O permission or floating-point state of its own. [CR0.TS and CR0.MP](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=72) trap attempts to use x87 or MMX state.
 
-The program's only request is `int 0x80` with an unsigned 32-bit result in `EAX`. The CPU switches to the [entry stack](#entry-from-user-mode). The handler checks the saved code selector and the active root. It discards the user flags and returns through the saved kernel call, which the program cannot change.
+The program's only request is `int 0x80` with an unsigned 32-bit result in `EAX`. Kest discards the upper half of `RAX` and reports the result in an `exit` record.
 
-Restoring the kernel root removes the private mappings from the only CPU and flushes their cached translations. Kest checks its root, boot stack, CPU controls and the entire [window](#the-window) before releasing any private frame. If these checks fail, all six stay charged and Kest halts with a fatal report. After release, [core](../kernel/core/src/program.rs) checks the increase in the free count and looks up each former frame by number. The `exit` record gives the result. The `reclaimed` record gives the number of frames returned and the new free count, which must match the count before launch.
+A [synchronous exception](../kernel/core/src/descriptors.rs) such as division by zero ends the program with a `program fault` record naming the CPU vector. The [handler](../kernel/src/arch/x86_64/exception.s) requires a suspended launch and the user code selector saved by the CPU. A kernel exception during launch or return stays fatal. So do non-maskable interrupts, double faults and machine checks, even when they interrupt a program.
 
-Only run trusted examples. A CPU exception still halts the machine and a program that loops can keep it busy indefinitely.
+On either exit or fault the CPU switches to the [entry stack](#entry-from-user-mode). Kest discards the user flags, checks the active root and returns through the saved kernel call. The program cannot change that call.
+
+Restoring the kernel root removes the private mappings from the only CPU and flushes their cached translations. Kest checks its root, boot stack, CPU controls and the entire [window](#the-window) before releasing any private frame. If these checks fail, all six stay charged and Kest halts with a fatal report. After release, [core](../kernel/core/src/program.rs) checks the increase in the free count and looks up each former frame by number. The `reclaimed` record gives the number of frames returned and the new free count, which must match the count before launch.
+
+Only run trusted examples. A program that loops can keep the machine busy indefinitely.
 
 ### Entry from user mode
 
@@ -101,7 +105,7 @@ For boots that reach the new address space, the runner also [inspects registers,
 
 For a prepared program the runner walks the reported root separately from the active root in CR3. It checks every slot against the [program layout](#program-address-space), including the link to the active kernel tables. All six private frames must be distinct, come from usable RAM and lie outside the kernel's holdings. The runner compares the code with the host's original bundle and checks the padding and stack for zeroes. These bytes survive release because the program scenarios make no further allocations before halt.
 
-For a normal exit the runner also reads QEMU's trace in `program.log` in the scenario directory. It checks user privilege and the private root both at the first instruction and when the program requests exit. The interrupt must come from an `int 0x80` in the original code. The runner compares the value in `EAX` and the kernel's record separately with the expected result. Equal-length programs return zero, 42 and the largest unsigned 32-bit value.
+The runner reads QEMU's trace in `program.log` in the scenario directory. It checks user privilege and the private root at the first instruction and at the single interrupt or exception that ends the program. For an exit, the runner locates `int 0x80` in the original code and compares `EAX` and the kernel's record separately with the expected result. For a program fault, the CPU must report the expected vector at the expected instruction.
 
 For a page fault, the intended target, CR2 and the report must agree.
 

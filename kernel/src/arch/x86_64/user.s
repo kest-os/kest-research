@@ -66,11 +66,14 @@ kest_run_program:
 .type kest_user_exit,@function
 kest_user_exit:
     // The CPU saved RIP, CS, flags, RSP and SS on the entry stack.
+    cmp word ptr [rsp + 8], {user_code}
+    jne .Linvalid_exit
+    // Only the exception entry may set bit 32 of the kernel result.
+    mov eax, eax
+.Lreturn_to_kernel:
     // Discard user flags (including DF) and consume the saved call once.
     push 2
     popfq
-    cmp word ptr [rsp + 8], {user_code}
-    jne .Linvalid_exit
     xor edx, edx
     xchg [rip + .Lkernel_stack], rdx
     test rdx, rdx
@@ -81,13 +84,12 @@ kest_user_exit:
     cmp rdx, rcx
     jne .Linvalid_exit
 
-    // Never follow a user address. Restore kernel state and return the
-    // low 32 bits of RAX to the caller on the boot stack.
+    // Never follow a user address. Restore the caller on the boot stack.
     pop rdx
     mov cr3, rdx
     pop rdx
     mov cr0, rdx
-    mov dx, {kernel_data}
+    mov dx, {data}
     mov ss, dx
     mov ds, dx
     mov es, dx
@@ -99,7 +101,6 @@ kest_user_exit:
     pop r12
     pop rbx
     pop rbp
-    mov eax, eax
     ret
 .Linvalid_exit:
     ud2

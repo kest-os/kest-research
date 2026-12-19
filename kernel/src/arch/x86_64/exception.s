@@ -93,8 +93,23 @@ kest_vector 31
 kest_exception_entry:
     cld
     mov r8, cr2
-    // Claim the reporter before reading the exception frame or using any stack.
-    // XCHG with memory is atomic; an earlier panic or exception may own it.
+    // A suspended launch alone cannot identify the failing code. The CPU
+    // saved CS just above RIP, past the optional hardware error code.
+    cmp qword ptr [rip + .Lkernel_stack], 0
+    je .Lfatal
+    cmp byte ptr [rip + {phase}], {reporting}
+    jae .Lreentered
+    mov eax, {program_faults}
+    bt eax, edi
+    jnc .Lfatal
+    cmp word ptr [rsp + rsi * 8 + 8], {user_code}
+    jne .Lfatal
+    mov eax, edi
+    bts rax, 32
+    jmp .Lreturn_to_kernel
+
+.Lfatal:
+    // Atomically claim the reporter unless a panic or exception owns it.
     mov eax, {reporting}
     xchg byte ptr [rip + {phase}], al
     cmp al, {reporting}

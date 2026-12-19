@@ -26,6 +26,21 @@ pub const DOUBLE_FAULT: u32 = 8;
 pub const PAGE_FAULT: u32 = 14;
 pub const MACHINE_CHECK: u32 = 18;
 
+/// One bit per synchronous fault or trap a program can cause on the
+/// reference machine (Intel SDM, volume 3A, table 7-1). A bad TSS belongs
+/// to the kernel. Interrupts, aborts and unsupported vectors stay fatal.
+pub const PROGRAM_FAULTS: u32 = {
+    let mut mask = 0;
+    let mut vector = 0;
+    while vector < VECTORS {
+        if matches!(vector, 0 | 1 | 3..=7 | 11..=14 | 16 | 17 | 19) {
+            mask |= 1 << vector;
+        }
+        vector += 1;
+    }
+    mask
+};
+
 /// Interrupt stack table (IST) slots in the TSS. A gate naming a slot
 /// switches the CPU to that stack regardless of the interrupted stack.
 pub const DOUBLE_FAULT_STACK: u64 = 1;
@@ -191,6 +206,19 @@ mod tests {
             } else {
                 assert_eq!(low >> 45 & 3, 0, "vector {vector}");
             }
+        }
+    }
+
+    #[test]
+    fn only_synchronous_program_exceptions_can_end_a_launch() {
+        for vector in 0..VECTORS {
+            // NMI, aborts, an invalid TSS and unsupported vectors stay fatal.
+            let fatal = matches!(vector, 2 | 8..=10 | 15 | 18 | 20..);
+            assert_eq!(
+                PROGRAM_FAULTS & (1 << vector) == 0,
+                fatal,
+                "vector {vector}"
+            );
         }
     }
 
