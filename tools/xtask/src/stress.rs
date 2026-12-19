@@ -90,6 +90,13 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         "implausible counts",
     )?;
     challenge(
+        "kernel/src/memory.rs",
+        "extents: inventory.extents.len(),",
+        "extents: inventory.extents.len() + 1,",
+        &["guest", "boot"],
+        "loader map yields",
+    )?;
+    challenge(
         "kernel/src/fatal.rs",
         "address.to_be_bytes()",
         "address.to_le_bytes()",

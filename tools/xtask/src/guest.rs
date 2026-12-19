@@ -10,6 +10,7 @@
 //! of the bundle, and the build ID that every fatal report must carry.
 
 use crate::build::Image;
+use crate::observe::Counts;
 use crate::qemu::{self, End, Guest, MEMORY_MIB, Outcome};
 use std::path::Path;
 
@@ -140,21 +141,19 @@ impl Scenario {
             &guest,
             |_| (),
             |monitor, dump, records| {
-                observation = if matches!(self.expect, Expect::Reject(_)) {
-                    Ok(())
-                } else {
+                if !matches!(self.expect, Expect::Reject(_)) {
                     let reused = matches!(self.expect, Expect::Checks)
                         .then(|| reused_frame(records))
                         .transpose()?;
-                    layout.verify(
+                    observation = layout.verify(
                         dump,
                         fault,
                         records.last().ok_or("no final record")?,
                         guest.bundle.ok_or("no expected bundle")?,
                         reused,
                         |address| monitor.page(&self.name, address),
-                    )
-                };
+                    );
+                }
                 Ok(())
             },
         )
@@ -162,15 +161,19 @@ impl Scenario {
             reason: error.to_string(),
             outcome: None,
         })?;
-        self.judge(&outcome, build_id)
-            .and_then(|faults| observation.map(|()| faults).map_err(|e| e.to_string()))
+        self.judge(&outcome, build_id, observation)
             .map_err(|reason| Failure {
                 reason,
                 outcome: Some(outcome),
             })
     }
 
-    fn judge(&self, outcome: &Outcome, build_id: &str) -> Result<Vec<String>, String> {
+    fn judge(
+        &self,
+        outcome: &Outcome,
+        build_id: &str,
+        observation: crate::Result<Counts>,
+    ) -> Result<Vec<String>, String> {
         match outcome.end {
             End::Halted => (),
             End::Running => return Err("the CPU kept running after the final record".into()),
@@ -180,9 +183,10 @@ impl Scenario {
         let records: Vec<&str> = outcome.records.iter().map(String::as_str).collect();
         let bundle = self.bundle.as_deref().unwrap_or_default();
         let frames = u64::from(self.memory_mib) * 256;
+        let booted = || booted(&records, bundle, frames, observation);
         match &self.expect {
             Expect::Boot => {
-                let rest = booted(&records, bundle, frames)?;
+                let rest = booted()?;
                 exactly(rest, &["halt"])?;
                 Ok(Vec::new())
             }
@@ -199,9 +203,9 @@ impl Scenario {
                 }
                 Ok(Vec::new())
             }
-            Expect::Checks => checked(booted(&records, bundle, frames)?),
+            Expect::Checks => checked(booted()?),
             Expect::Fault(name) => {
-                faulted(booted(&records, bundle, frames)?, name, build_id)?;
+                faulted(booted()?, name, build_id)?;
                 Ok(Vec::new())
             }
         }
@@ -258,7 +262,12 @@ fn numbers<const N: usize>(words: &[&str], keys: [&str; N]) -> Option<[u64; N]> 
 }
 
 /// Check the three records of a completed boot and return what follows.
-fn booted<'a>(records: &'a [&'a str], bundle: &[u8], frames: u64) -> Result<&'a [&'a str], String> {
+fn booted<'a>(
+    records: &'a [&'a str],
+    bundle: &[u8],
+    frames: u64,
+    observation: crate::Result<Counts>,
+) -> Result<&'a [&'a str], String> {
     let [boot, reported, memory, rest @ ..] = records else {
         return Err(format!("boot did not complete: {records:?}"));
     };
@@ -289,6 +298,22 @@ fn booted<'a>(records: &'a [&'a str], bundle: &[u8], frames: u64) -> Result<&'a 
     {
         return Err(format!(
             "implausible counts for a machine of {frames} frames: `{memory}`"
+        ));
+    }
+    let expected = observation.map_err(|error| error.to_string())?;
+    let reported = Counts {
+        managed,
+        reserved,
+        extents,
+    };
+    if expected != reported {
+        let Counts {
+            managed,
+            reserved,
+            extents,
+        } = expected;
+        return Err(format!(
+            "loader map yields managed={managed} reserved={reserved} extents={extents}, found `{memory}`"
         ));
     }
     Ok(rest)
