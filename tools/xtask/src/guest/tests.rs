@@ -69,17 +69,41 @@ fn a_complete_boot_passes() {
 #[test]
 fn a_program_must_count_its_tables_and_report_free_frames_before_launch() {
     let check = |record| judge(Expect::Program(1), &after_boot(&[record, "halt"]));
-    check("program bytes=1 required=6 available=53008").unwrap();
+    check("program bytes=1 required=6 available=53008 claimed=6").unwrap();
     for wrong in [
         "program bytes=1",
-        "program bytes=9 required=6 available=53008",
-        "program bytes=1 required=2 available=53008",
-        "program bytes=1 required=14 available=53008",
-        "program bytes=1 required=6 available=53016",
-        "program bytes=1 required=6 available=53002",
-        "program bytes=1 required=6 available=53008 extra",
+        "program bytes=9 required=6 available=53008 claimed=6",
+        "program bytes=1 required=2 available=53008 claimed=6",
+        "program bytes=1 required=14 available=53008 claimed=6",
+        "program bytes=1 required=6 available=53016 claimed=6",
+        "program bytes=1 required=6 available=53002 claimed=6",
+        "program bytes=1 required=6 available=53008",
+        "program bytes=1 required=6 available=53008 claimed=0",
+        "program bytes=1 required=6 available=53008 claimed=5",
+        "program bytes=1 required=6 available=53008 claimed=7",
+        "program bytes=1 required=6 available=53008 claimed=6 extra",
     ] {
         assert!(check(wrong).is_err(), "accepted `{wrong}`");
+    }
+}
+
+#[test]
+fn a_program_cannot_claim_more_frames_than_were_free() {
+    for available in 1..=6 {
+        let managed = 8 + available;
+        let memory = format!("memory managed={managed} allocated=8 reserved=2 extents=1");
+        let program = format!("program bytes=1 required=6 available={available} claimed=6");
+        let records = [BOOT[0], BOOT[1], &memory, &program, "halt"];
+        let result = scenario(Expect::Program(1)).judge(
+            &outcome(&records, End::Halted),
+            BUILD,
+            Ok(Counts {
+                managed,
+                reserved: 2,
+                extents: 1,
+            }),
+        );
+        assert_eq!(result.is_ok(), available == 6, "{program}");
     }
 }
 

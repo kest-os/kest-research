@@ -12,6 +12,7 @@ use core::ptr::read_volatile;
 use kest_kernel_core::frames::{Exhausted, Frame, Pool};
 use kest_kernel_core::inventory::{LiveSpans, PAGE_SIZE};
 use kest_kernel_core::paging::{ENTRIES, WINDOW, window_entry};
+use kest_kernel_core::program::{Program, Reservation};
 
 /// The pool, together with the one way to clear a frame after the switch.
 pub(crate) struct Frames<'a> {
@@ -30,8 +31,22 @@ impl<'a> Frames<'a> {
 
     /// Take one zeroed frame.
     pub(crate) fn allocate(&mut self) -> Result<Frame, Exhausted> {
-        let live = self.live;
-        self.pool.allocate(|number| {
+        self.pool.allocate(Self::clear(self.live))
+    }
+
+    /// Take every frame for a validated program or leave the pool unchanged.
+    pub(crate) fn reserve(&mut self, program: Program) -> Result<Reservation, Exhausted> {
+        program.reserve(self.pool, Self::clear(self.live))
+    }
+
+    /// Return a reservation that has never been active.
+    pub(crate) fn cancel(&mut self, reservation: Reservation) {
+        self.pool.release_array(reservation.frames);
+    }
+
+    /// Only the pool calls this callback, after charging a free frame.
+    fn clear(live: LiveSpans) -> impl Fn(u64) {
+        move |number| {
             let Ok(entry) = window_entry(live, number * PAGE_SIZE) else {
                 panic!("the pool offered a frame that must never be writable");
             };
@@ -40,7 +55,7 @@ impl<'a> Frames<'a> {
             // nothing else can reach it. The window is idle, and this CPU is
             // the only one that ever writes the window's page table.
             unsafe { clear_through_window(entry) };
-        })
+        }
     }
 
     /// Return a frame. Nothing may still be able to reach it.

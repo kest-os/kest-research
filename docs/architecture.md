@@ -29,7 +29,7 @@ The switch moves execution onto the kernel's boot stack and loads its root table
 
 Setting [`module_string: program`](https://github.com/Limine-Bootloader/Limine/blob/v12.12.0/CONFIG.md) in the loader configuration selects a program. Kest rejects other nonempty module strings. [Core](../kernel/core/src/program.rs) checks the eight-byte header for `KEX1` followed by a little-endian 32-bit code length. The code must be nonempty, fill the rest of the file exactly and fit with its header in one page.
 
-The header stays in the bundle. Only the code range crosses the switch as metadata. The `program` record gives the code length in bytes, the frames required for a launch and the frames available in the pool. The kernel halts without executing the program.
+The header stays in the bundle. Only the code range crosses the switch as metadata. The kernel requests all the program's frames together. The `program` record gives the code length in bytes, the frames required, the frames available before the request and the number actually claimed. On exhaustion the pool returns every partial claim and the record shows `claimed=0`. A successful reservation is released before halt without executing the program.
 
 ### Program address space
 
