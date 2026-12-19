@@ -41,6 +41,22 @@ fn drain(pool: &mut Pool<'_>) -> Vec<Frame> {
 }
 
 #[test]
+fn availability_by_number_excludes_holes_and_held_frames() {
+    let mut storage = storage();
+    let mut pool = Pool::new(&mut storage, &EXTENTS).unwrap();
+    let mut free = BTreeSet::new();
+    for frame in drain(&mut pool) {
+        if frame.number().is_multiple_of(3) {
+            free.insert(frame.number());
+            pool.release(frame);
+        }
+    }
+    for number in (0..=65_536).chain([u64::MAX]) {
+        assert_eq!(pool.is_free(number), free.contains(&number), "{number}");
+    }
+}
+
+#[test]
 fn starts_full_and_hands_out_exactly_the_managed_frames() {
     let mut storage = storage();
     let mut pool = Pool::new(&mut storage, &EXTENTS).unwrap();

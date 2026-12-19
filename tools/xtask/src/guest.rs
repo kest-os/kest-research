@@ -288,9 +288,9 @@ impl Scenario {
             }
             Expect::Program(bytes, value) => {
                 let (memory, rest) = booted()?;
-                let [reported, prepared, exit, "halt"] = rest else {
+                let [reported, prepared, exit, reclaimed, "halt"] = rest else {
                     return Err(format!(
-                        "expected a program, a prepared root, exit and halt, found {rest:?}"
+                        "expected a program, a prepared root, exit, reclamation and halt, found {rest:?}"
                     ));
                 };
                 exactly(&[exit], &[&format!("exit value={value}")])?;
@@ -307,6 +307,8 @@ impl Scenario {
                     "program bytes={bytes} required={REQUIRED} available={available} claimed={REQUIRED}"
                 );
                 exactly(&[reported], &[&program])?;
+                let recovery = format!("reclaimed frames={REQUIRED} available={available}");
+                exactly(&[reclaimed], &[&recovery])?;
                 return Ok(Vec::new());
             }
             Expect::Reject(reasons) => {

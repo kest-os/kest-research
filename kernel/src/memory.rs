@@ -25,7 +25,7 @@ use kest_kernel_core::frames::{Pool, Storage};
 use kest_kernel_core::inventory::{
     self, ByteSpan, Extent, MAX_EXTENTS, MAX_MAP_ENTRIES, MapEntry, PAGE_SIZE,
 };
-use kest_kernel_core::paging::{BUNDLE, CLAIM_COUNT, ENTRIES, transition::EntryState};
+use kest_kernel_core::paging::{BUNDLE, CLAIM_COUNT, transition::EntryState};
 use kest_kernel_core::program::Program;
 use kest_kernel_core::reject::Reject;
 use space::AddressSpace;
@@ -170,9 +170,7 @@ impl Memory {
     /// table.
     pub(crate) unsafe fn activate(&mut self, root: u64) -> Frames<'_> {
         assert!(self.root() == root && self.pool.allocated() as usize == CLAIM_COUNT);
-        for index in 0..ENTRIES {
-            assert!(window::entry_at(index) == 0);
-        }
+        window::assert_empty();
         // The bundle must read back through its new mapping exactly as it
         // was copied, followed by zeroes to the end of the page.
         let mut crc = Crc32::new();

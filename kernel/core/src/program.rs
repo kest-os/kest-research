@@ -20,6 +20,19 @@ pub struct Reservation {
     pub frames: [Frame; user::CLAIM_COUNT],
 }
 
+impl Reservation {
+    /// Return the private frames once the caller has ended all access.
+    /// Check the count and each frame's availability before reporting it.
+    pub fn reclaim(self, pool: &mut Pool<'_>) -> u32 {
+        let before = pool.free();
+        let numbers = self.frames.each_ref().map(Frame::number);
+        pool.release_array(self.frames);
+        let returned = pool.free() - before;
+        assert!(returned as usize == numbers.len() && numbers.into_iter().all(|n| pool.is_free(n)));
+        returned
+    }
+}
+
 impl Program {
     /// Check the entire file by reading just the header. The little-endian
     /// length must account for every subsequent byte, with no padding.

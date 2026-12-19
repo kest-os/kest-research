@@ -5,12 +5,12 @@
 //! new frames through the window. The same slot gives temporary access to
 //! an owned frame without requiring another allocation.
 
-use crate::arch::image;
+use crate::arch::{self, image};
 use core::arch::{asm, naked_asm};
 use core::ptr::{read_volatile, without_provenance_mut, write_volatile};
 use kest_kernel_core::frames::{Exhausted, Frame, Pool};
 use kest_kernel_core::inventory::PAGE_SIZE;
-use kest_kernel_core::paging::{ENTRIES, Plan, WINDOW, WindowAccess};
+use kest_kernel_core::paging::{ENTRIES, Plan, Table, WINDOW, WindowAccess};
 use kest_kernel_core::program::{Program, Reservation};
 
 /// The pool and the verified kernel mappings in use after the switch.
@@ -39,10 +39,13 @@ impl<'a> Frames<'a> {
         program.reserve(self.pool, Self::clear(self.kernel))
     }
 
-    /// Return a reservation once neither the CPU nor the window can
-    /// reach any of its frames.
-    pub(super) fn release_program(&mut self, reservation: Reservation) {
-        self.pool.release_array(reservation.frames);
+    /// Check both paths to the private frames before releasing even one.
+    /// With global pages and PCID disabled, restoring the kernel root
+    /// also discards the only CPU's cached program translations.
+    pub(super) fn release_program(&mut self, reservation: Reservation) -> u32 {
+        arch::assert_switched(self.kernel.address(Table::Root));
+        assert_empty();
+        reservation.reclaim(self.pool)
     }
 
     /// Only the pool calls this callback, after charging a free frame.
@@ -135,6 +138,14 @@ unsafe fn set_entry(entry: u64) {
         asm!("invlpg [{}]", in(reg) WINDOW, options(nostack, preserves_flags));
     }
     assert!(entry_at(0) == entry);
+}
+
+/// An unexpected mapping makes reuse unsafe even if the count is right.
+pub(super) fn assert_empty() {
+    assert!(
+        (0..ENTRIES).all(|i| entry_at(i) == 0),
+        "window still mapped"
+    );
 }
 
 /// Read one entry of the window's page table.

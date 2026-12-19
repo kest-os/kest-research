@@ -49,7 +49,9 @@ After the switch, the [image](../kernel/src/memory/program.rs) copies the code f
 
 The [launch code](../kernel/src/arch/x86_64/user.s) saves the kernel call on the boot stack and loads the private root. It clears the general registers and enters user mode with `iretq`, supplying the entry point and stack pointer above. Interrupts stay masked. The program has no I/O permission or floating-point state of its own. [CR0.TS and CR0.MP](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=72) trap attempts to use x87 or MMX state.
 
-The program's only request is `int 0x80` with an unsigned 32-bit result in `EAX`. The CPU switches to the [entry stack](#entry-from-user-mode). The handler checks the saved code selector and the active root. It discards the user flags and returns through the saved kernel call, which the program cannot change. Kest checks that its own root and boot stack are active before releasing the six frames and reporting the result in the `exit` record.
+The program's only request is `int 0x80` with an unsigned 32-bit result in `EAX`. The CPU switches to the [entry stack](#entry-from-user-mode). The handler checks the saved code selector and the active root. It discards the user flags and returns through the saved kernel call, which the program cannot change.
+
+Restoring the kernel root removes the private mappings from the only CPU and flushes their cached translations. Kest checks its root, boot stack, CPU controls and the entire [window](#the-window) before releasing any private frame. If these checks fail, all six stay charged and Kest halts with a fatal report. After release, [core](../kernel/core/src/program.rs) checks the increase in the free count and looks up each former frame by number. The `exit` record gives the result. The `reclaimed` record gives the number of frames returned and the new free count, which must match the count before launch.
 
 Only run trusted examples. A CPU exception still halts the machine and a program that loops can keep it busy indefinitely.
 
