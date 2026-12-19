@@ -4,10 +4,14 @@
 //! The bit layouts come from the Intel Software Developer's Manual,
 //! volume 3A. The image writes these words into its tables and loads them.
 
-/// Segment selectors: byte offsets of descriptors in the GDT.
+/// Selectors are byte offsets into the GDT with the requested privilege
+/// in the bottom two bits. The task state occupies two slots.
 pub const KERNEL_CODE: u16 = 1 << 3;
 pub const KERNEL_DATA: u16 = 2 << 3;
 pub const TASK_STATE: u16 = 3 << 3;
+pub const USER_DATA: u16 = (5 << 3) | 3;
+pub const USER_CODE: u16 = (6 << 3) | 3;
+pub const GDT_ENTRIES: usize = 7;
 
 /// Byte size of a 64-bit task-state segment (TSS).
 pub const TASK_STATE_BYTES: usize = 104;
@@ -33,6 +37,7 @@ const ACCESSED: u64 = 1 << 40;
 const READ_WRITE: u64 = 1 << 41;
 const EXECUTABLE: u64 = 1 << 43;
 const CODE_OR_DATA: u64 = 1 << 44;
+const RING_THREE: u64 = 3 << 45;
 const PRESENT: u64 = 1 << 47;
 const LONG_MODE: u64 = 1 << 53;
 const WIDE_OPERANDS: u64 = 1 << 54;
@@ -61,9 +66,8 @@ const DATA: u64 = LIMIT_LOW
     | WIDE_OPERANDS
     | PAGE_GRANULAR;
 
-/// The descriptor table: a null entry, code, data and the two words that
-/// describe the task-state segment at `task_state`.
-pub fn descriptor_table(task_state: u64) -> [u64; 5] {
+/// The null entry, kernel segments, task state and user segments.
+pub fn descriptor_table(task_state: u64) -> [u64; GDT_ENTRIES] {
     let limit = TASK_STATE_BYTES as u64 - 1;
     let base_low = (task_state & 0x00ff_ffff) << 16;
     let base_middle = (task_state & 0xff00_0000) << 32;
@@ -73,12 +77,15 @@ pub fn descriptor_table(task_state: u64) -> [u64; 5] {
         DATA,
         limit | base_low | PRESENT | AVAILABLE_TASK_STATE | base_middle,
         task_state >> 32,
+        DATA | RING_THREE,
+        CODE | RING_THREE,
     ]
 }
 
 /// The gate for `vector`: enter `handler` in the kernel's code segment with
 /// interrupts masked. Double faults and non-maskable interrupts get their
-/// own stacks, every other vector stays on the interrupted one.
+/// own stacks. Other gates use the interrupted stack at kernel privilege
+/// and RSP0 on entry from user mode.
 pub fn interrupt_gate(vector: u32, handler: u64) -> [u64; 2] {
     let stack = match vector {
         DOUBLE_FAULT => DOUBLE_FAULT_STACK,
@@ -120,6 +127,14 @@ mod tests {
     }
 
     #[test]
+    fn the_user_selectors_and_their_segments_both_use_ring_three() {
+        let table = descriptor_table(0);
+        assert_eq!((USER_DATA, USER_CODE), (0x2b, 0x33));
+        assert_eq!(table[5], 0x00cf_f300_0000_ffff);
+        assert_eq!(table[6], 0x00af_fb00_0000_ffff);
+    }
+
+    #[test]
     fn the_task_state_descriptor_holds_every_bit_of_its_base() {
         // Decode the fields back the way the CPU reads them.
         for base in [
@@ -129,7 +144,7 @@ mod tests {
             0x0123_4567_89ab_cdef,
             u64::MAX,
         ] {
-            let [_, _, _, low, high] = descriptor_table(base);
+            let [_, _, _, low, high, ..] = descriptor_table(base);
             let limit = low & 0xffff;
             let decoded = (low >> 16 & 0x00ff_ffff) | (low >> 56 << 24) | (high << 32);
             let kind = low >> 40 & 0xff;

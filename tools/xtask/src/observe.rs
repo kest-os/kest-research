@@ -12,8 +12,9 @@ const RAM: u64 = (MEMORY_MIB as u64) << 20;
 const IMAGE: u64 = 0xffff_ffff_8000_0000;
 const BUNDLE: u64 = 0xffff_ffff_4000_0000;
 const WINDOW: u64 = 0xffff_ffff_0000_0000;
+const UNMAPPED: u64 = 0x0000_1234_5678_9abc;
 const ENTRIES: u64 = SIZE / 8;
-const TAIL: u64 = 32 * SIZE;
+const TAIL: u64 = 38 * SIZE;
 
 // Exact x86-64 flags, including the preset accessed and dirty bits.
 const LINK: u64 = 0x23;
@@ -110,9 +111,10 @@ impl Layout {
         report
     }
 
-    fn stacks(&self) -> [Range<u64>; 3] {
+    fn stacks(&self) -> [Range<u64>; 4] {
         // Page indices in the linker script's tail. Each end touches a guard.
-        [3..19, 21..25, 27..31].map(|r| self.tail + r.start * SIZE..self.tail + r.end * SIZE)
+        [3..19, 21..25, 27..31, 33..37]
+            .map(|r| self.tail + r.start * SIZE..self.tail + r.end * SIZE)
     }
 
     fn guard(&self, address: u64) -> bool {
@@ -181,6 +183,17 @@ fn table<const N: usize>(bytes: &Page, entries: [(u64, u64); N]) -> Result<[u64;
 
 fn padded(page: &Page, bytes: &[u8]) -> bool {
     page.starts_with(bytes) && page[bytes.len()..].iter().all(|&b| b == 0)
+}
+
+/// In memory order the CPU saved the error code, RIP, CS, RFLAGS, RSP
+/// and SS. The fault may set the resume bit in the saved flags.
+fn user_entry_frame(page: &Page) -> Result<()> {
+    let words = page.as_chunks::<8>().0;
+    let frame: [u64; 6] = std::array::from_fn(|i| u64::from_le_bytes(words[words.len() - 6 + i]));
+    match frame {
+        [0x14, UNMAPPED, 0x33, 2 | 0x10002, 0, 0x2b] => Ok(()),
+        _ => Err(format!("unexpected frame on the entry stack: {frame:#x?}").into()),
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -349,8 +362,55 @@ impl Layout {
         })
     }
 
-    /// Check the CPU where it actually stopped. A stack overflow is the
-    /// one scenario that finishes on the double-fault stack.
+    /// Follow the CPU's loaded task register, independently of the image's
+    /// symbol names. The task state must be in writable data before the tail.
+    fn task_state(
+        &self,
+        dump: &str,
+        load: u64,
+        mut read: impl FnMut(u64) -> Result<Page>,
+    ) -> Result<()> {
+        let mut registers = dump.split("\\n").filter_map(|line| {
+            let (name, fields) = line.split_once('=')?;
+            (name.trim() == "TR").then_some(fields)
+        });
+        let (Some(fields), None) = (registers.next(), registers.next()) else {
+            return Err("missing or repeated QEMU task register".into());
+        };
+        // QEMU prints the selector, base and inclusive limit in hexadecimal.
+        let mut fields = fields.trim_end_matches("\\r").split_ascii_whitespace();
+        let mut next = || u64::from_str_radix(fields.next()?, 16).ok();
+        let (Some(0x18), Some(base), Some(103)) = (next(), next(), next()) else {
+            return Err("unexpected QEMU task register".into());
+        };
+        let [_, double, nmi, entry] = self.stacks();
+        let mut expected = [0; 104];
+        for (offset, top) in [(4, entry.end), (36, double.end), (44, nmi.end)] {
+            expected[offset..offset + 8].copy_from_slice(&top.to_le_bytes());
+        }
+        expected[102..].copy_from_slice(&104u16.to_le_bytes());
+        if !(self.data..=self.tail - expected.len() as u64).contains(&base) {
+            return Err("task state outside kernel data".into());
+        }
+
+        // The task state can straddle two pages.
+        let mut address = load + (base - IMAGE);
+        let mut left = &expected[..];
+        while !left.is_empty() {
+            let offset = (address % SIZE) as usize;
+            let page = read(address - offset as u64)?;
+            let count = left.len().min(PAGE - offset);
+            if page[offset..offset + count] != left[..count] {
+                return Err("unexpected stack pointer or other task state".into());
+            }
+            left = &left[count..];
+            address += count as u64;
+        }
+        Ok(())
+    }
+
+    /// Check the CPU where it actually stopped. Only a stack overflow
+    /// or an entry from user mode should have left the boot stack.
     pub fn verify(
         &self,
         dump: &str,
@@ -360,11 +420,11 @@ impl Layout {
         inspection: Inspection,
         mut read: impl FnMut(u64) -> Result<Page>,
     ) -> Result<Counts> {
-        let [boot, double, _] = self.stacks();
-        let stack = if fault == Some("stack-overflow") {
-            double
-        } else {
-            boot
+        let [boot, double, _, entry] = self.stacks();
+        let stack = match fault {
+            Some("stack-overflow") => &double,
+            Some("user-entry") => &entry,
+            _ => &boot,
         };
         if !stack.contains(&register(dump, "RSP")?)
             || !(IMAGE..self.constants).contains(&register(dump, "RIP")?)
@@ -385,6 +445,10 @@ impl Layout {
             self.fault(name, report, register(dump, "CR2")?)?;
         }
         let kernel = self.memory(register(dump, "CR3")?, bundle, &mut read)?;
+        self.task_state(dump, kernel.load, &mut read)?;
+        if fault == Some("user-entry") {
+            user_entry_frame(&read(kernel.load + (entry.end - IMAGE) - SIZE)?)?;
+        }
         let (counts, usable) = self.counts(kernel.load + (self.data - IMAGE), &mut read)?;
         kernel.inspect(inspection, bundle, &usable, read)?;
         Ok(counts)
@@ -395,11 +459,11 @@ impl Layout {
         let (_, detail) = report
             .split_once(" phase=ready ")
             .ok_or("no ready fatal report")?;
-        let [boot, double, nmi] = self.stacks();
+        let [boot, double, nmi, entry] = self.stacks();
         const READ: u32 = 0;
         const WRITE: u32 = 3;
         const FETCH: u32 = 17;
-        const UNMAPPED: u64 = 0x0000_1234_5678_9abc;
+        const USER_FETCH: u32 = 20;
         let mismatch = || format!("unexpected {name} report `{detail}` (QEMU CR2={cr2:016x})");
         if name == "panic" {
             return detail
@@ -417,26 +481,34 @@ impl Layout {
             .find_map(|field| field.strip_prefix("rip="))
             .and_then(|word| u64::from_str_radix(word, 16).ok())
             .ok_or_else(mismatch)?;
-        if name != "execute-data" && !(IMAGE..self.constants).contains(&rip) {
+        let expected_rip = match name {
+            "execute-data" => (self.data..self.tail).contains(&rip),
+            "user-entry" => rip == UNMAPPED,
+            _ => (IMAGE..self.constants).contains(&rip),
+        };
+        if !expected_rip {
             return Err(mismatch().into());
         }
         let expected = match name {
             "invalid-opcode" => format!("exception vector=6 rip={rip:016x}"),
             "breakpoint" => format!("exception vector=3 rip={rip:016x}"),
-            "general-protection" => format!("exception vector=13 rip={rip:016x} error=00000028"),
+            "general-protection" => format!("exception vector=13 rip={rip:016x} error=00000038"),
             _ => {
                 let (error, target) = match name {
                     "read-unmapped" => (READ, UNMAPPED),
                     "write-to-code" => (WRITE, IMAGE),
                     "write-to-constants" => (WRITE, self.constants),
                     "write-to-bundle" => (WRITE, BUNDLE),
-                    "execute-data" if (self.data..self.tail).contains(&rip) => (FETCH, rip),
+                    "execute-data" => (FETCH, rip),
+                    "user-entry" => (USER_FETCH, UNMAPPED),
                     "guard-below-boot-stack" => (READ, boot.start - 1),
                     "guard-above-boot-stack" => (READ, boot.end),
                     "guard-below-double-fault-stack" => (READ, double.start - 1),
                     "guard-above-double-fault-stack" => (READ, double.end),
                     "guard-below-nmi-stack" => (READ, nmi.start - 1),
                     "guard-above-nmi-stack" => (READ, nmi.end),
+                    "guard-below-entry-stack" => (READ, entry.start - 1),
+                    "guard-above-entry-stack" => (READ, entry.end),
                     "window-after-use" | "window-after-write" | "window-after-read" => {
                         (READ, WINDOW)
                     }

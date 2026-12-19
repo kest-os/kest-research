@@ -19,10 +19,10 @@ const READ_ONLY: u64 = 0x8000_0000_0000_0021;
 const READ_WRITE: u64 = 0x8000_0000_0000_0063;
 
 /// The smallest image: one page each of code and constants, and the tail.
-const SMALLEST: u64 = 34;
+const SMALLEST: u64 = 40;
 /// The largest image: what one last-level table maps.
 const LARGEST: u64 = 512;
-const TAIL: u64 = 32;
+const TAIL: u64 = 38;
 /// Where the test images are loaded, unless a test moves them.
 const LOAD: u64 = 16 << 20;
 const WIDTH: u8 = 40;
@@ -41,7 +41,9 @@ fn tail_page_is_mapped(page: u64) -> bool {
         21..=24 => true, // double-fault stack
         25 | 26 => false,
         27..=30 => true, // non-maskable interrupt stack
-        31 => false,
+        31 | 32 => false,
+        33..=36 => true, // entry from user mode
+        37 => false,
         _ => unreachable!(),
     }
 }

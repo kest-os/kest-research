@@ -23,6 +23,7 @@ unsafe extern "C" {
     pub(crate) static KEST_BOOT_STACK: u8;
     static KEST_DOUBLE_FAULT_STACK: u8;
     static KEST_NMI_STACK: u8;
+    static KEST_ENTRY_STACK: u8;
     /// The eight-byte GNU build ID, inside the loaded read-only note.
     safe static KEST_BUILD_ID: [u8; 8];
 }
@@ -66,6 +67,11 @@ pub(crate) fn nmi_stack() -> Range<u64> {
     stack((&raw const KEST_NMI_STACK).addr(), tail::NMI_STACK)
 }
 
+/// The kernel stack for entry from user mode.
+pub(crate) fn entry_stack() -> Range<u64> {
+    stack((&raw const KEST_ENTRY_STACK).addr(), tail::ENTRY_STACK)
+}
+
 fn stack(lowest: usize, pages: Range<u64>) -> Range<u64> {
     lowest as u64..lowest as u64 + bytes(pages)
 }
@@ -89,4 +95,5 @@ pub(crate) fn assert_tail_layout() {
     assert!(boot_stack().start == page(tail::BOOT_STACK.start));
     assert!(double_fault_stack().start == page(tail::DOUBLE_FAULT_STACK.start));
     assert!(nmi_stack().start == page(tail::NMI_STACK.start));
+    assert!(entry_stack().start == page(tail::ENTRY_STACK.start));
 }

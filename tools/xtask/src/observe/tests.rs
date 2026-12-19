@@ -15,7 +15,7 @@ const LAYOUT: Layout = Layout {
     constants: IMAGE + SIZE,
     data: IMAGE + 2 * SIZE,
     tail: IMAGE + 3 * SIZE,
-    sizes: [SIZE, SIZE, 33 * SIZE],
+    sizes: [SIZE, SIZE, 39 * SIZE],
 };
 
 #[test]
@@ -30,7 +30,7 @@ fn the_footprint_counts_zero_fill_and_rounds_each_segment_separately() {
     for (offset, flags, start, saved, size) in [
         (64, 5, 0, 4097, 4097),
         (120, 4, 8192, 17, 17),
-        (176, 6, 12288, 8, 131072),
+        (176, 6, 12288, 8, 155648),
     ] {
         let fields = [
             1 | flags << 32,
@@ -56,10 +56,13 @@ fn the_footprint_counts_zero_fill_and_rounds_each_segment_separately() {
         [
             ["code", "4097", "2"],
             ["constants", "17", "1"],
-            ["writable", "131072", "32"],
-            ["total", "143360", "35"],
+            ["writable", "155648", "38"],
+            ["total", "167936", "41"],
         ]
     );
+    // A writable segment one page short would put the tail in constants.
+    elf[176 + 40..176 + 48].copy_from_slice(&(37 * SIZE).to_le_bytes());
+    assert!(Layout::read(&elf).is_err());
 }
 
 #[test]
@@ -74,6 +77,83 @@ fn a_protection_fault_must_match_the_register_and_the_elf_segment() {
         report.replace("ffffffff80000000", "00000080ffffffff"),
     ] {
         assert!(LAYOUT.fault("write-to-code", &bad, IMAGE).is_err());
+    }
+}
+
+#[test]
+fn user_entry_requires_a_user_fetch_and_the_saved_user_stack_pointer() {
+    let report = "fatal phase=ready exception vector=14 rip=0000123456789abc error=00000014 cr2=0000123456789abc";
+    let address = 0x1234_5678_9abc;
+    LAYOUT.fault("user-entry", report, address).unwrap();
+    assert!(LAYOUT.fault("user-entry", report, 0).is_err());
+    for bad in [
+        report.replace("00000014", "00000010"),
+        report.replace("00000014", "00000004"),
+        report.replace("rip=0000123456789abc", "rip=ffffffff80000000"),
+    ] {
+        assert!(LAYOUT.fault("user-entry", &bad, address).is_err());
+    }
+    let mut page = [0; PAGE];
+    for (i, word) in [20, address, 0x33, 0x10002, 0, 0x2b]
+        .into_iter()
+        .enumerate()
+    {
+        page.as_chunks_mut::<8>().0[506 + i] = word.to_le_bytes();
+    }
+    user_entry_frame(&page).unwrap();
+    // The resume bit does not affect the privilege or the stack switch.
+    page.as_chunks_mut::<8>().0[509] = 2_u64.to_le_bytes();
+    user_entry_frame(&page).unwrap();
+    for slot in 506..512 {
+        let mut bad = page;
+        bad[slot * 8] ^= 1;
+        assert!(user_entry_frame(&bad).is_err(), "slot {slot}");
+    }
+}
+
+#[test]
+fn the_loaded_task_state_selects_the_entry_and_emergency_stacks() {
+    // Split the task state across two frames in the middle of RSP0.
+    let layout = Layout {
+        tail: IMAGE + 4 * SIZE,
+        sizes: [SIZE, SIZE, 40 * SIZE],
+        ..LAYOUT
+    };
+    let load = 0x10000;
+    let tr = r"TR =0018 ffffffff80002ff8 00000067 00008900 DPL=0 TSS64-avl\r\n";
+    let verify = |dump: &str, damage: Option<usize>| {
+        let mut data = [0; 2 * PAGE];
+        let state = &mut data[PAGE - 8..][..104];
+        for (offset, top) in [(4, 41), (36, 29), (44, 35)] {
+            state[offset..offset + 8].copy_from_slice(&(IMAGE + top * SIZE).to_le_bytes());
+        }
+        state[102] = 104;
+        if let Some(index) = damage {
+            state[index] ^= 1;
+        }
+        layout.task_state(dump, load, |address| {
+            assert!([0x12000, 0x13000].contains(&address));
+            let start = (address - 0x12000) as usize;
+            Ok(data[start..start + PAGE].try_into().unwrap())
+        })
+    };
+    verify(tr, None).unwrap();
+    verify(&tr.replace("TR =", "TR="), None).unwrap();
+    for byte in 0..104 {
+        assert!(verify(tr, Some(byte)).is_err(), "task state byte {byte}");
+    }
+    for bad in [
+        String::new(),
+        tr.repeat(2),
+        tr.replace("TR =", "XTR ="),
+        tr.replace("0018", "0008"),
+        tr.replace("00000067", "00000066"),
+        tr.replace("ffffffff80002ff8", "invalid"),
+        tr.replace("2ff8", "1ff8"), // constants
+        tr.replace("2ff8", "3ff8"), // overlaps the tail
+        tr.replace("ffffffff80002ff8", "fffffffffffffff8"),
+    ] {
+        assert!(verify(&bad, None).is_err(), "accepted {bad}");
     }
 }
 
@@ -98,7 +178,12 @@ fn memory(frame: u64, bundle: &[u8]) -> Page {
         7 => {
             put(0, 0x10021);
             put(1, 0x8000_0000_0001_1021);
-            for i in (2..5).chain(6..22).chain(24..28).chain(30..34) {
+            for i in (2..5)
+                .chain(6..22)
+                .chain(24..28)
+                .chain(30..34)
+                .chain(36..40)
+            {
                 put(i, 0x8000_0000_0001_0063 + i as u64 * SIZE);
             }
         }
@@ -126,17 +211,21 @@ fn a_single_wrong_entry_or_dirty_byte_fails_the_observation() {
     };
     verify(9, 0, 0, 0).unwrap();
     for (frame, offset, bit) in [
-        (1, 0, 1),        // second root entry
-        (2, 508 * 8, 2),  // read-only upper level
-        (7, 0, 2),        // writable code
-        (7, 8 + 7, 128),  // executable constants
-        (7, 5 * 8, 1),    // mapped guard
-        (7, 34 * 8, 1),   // last guard
-        (7, 35 * 8, 1),   // extra page
-        (20, 0, 1),       // occupied window
-        (8, 0, 1),        // bundle
-        (8, PAGE - 1, 1), // bundle padding
-        (9, PAGE - 1, 1), // reused frame
+        (1, 0, 1),            // second root entry
+        (2, 508 * 8, 2),      // read-only upper level
+        (7, 0, 2),            // writable code
+        (7, 8 + 7, 128),      // executable constants
+        (7, 5 * 8, 1),        // mapped guard
+        (7, 34 * 8, 1),       // guard above the NMI stack
+        (7, 35 * 8, 1),       // guard below the entry stack
+        (7, 36 * 8, 4),       // user-accessible entry stack
+        (7, 39 * 8 + 7, 128), // executable entry stack
+        (7, 40 * 8, 1),       // guard above the entry stack
+        (7, 41 * 8, 1),       // extra page
+        (20, 0, 1),           // occupied window
+        (8, 0, 1),            // bundle
+        (8, PAGE - 1, 1),     // bundle padding
+        (9, PAGE - 1, 1),     // reused frame
     ] {
         assert!(
             verify(9, frame, offset, bit).is_err(),
@@ -187,12 +276,12 @@ fn counts_come_from_the_loader_entries_and_the_linked_image() {
         usable[..8],
         [false, true, true, false, false, true, false, true]
     );
-    // 35 image frames, the module, two loader frames and frame zero.
+    // 41 image frames, the module, two loader frames and frame zero.
     assert_eq!(
         totals,
         Counts {
             managed: 4,
-            reserved: 39,
+            reserved: 45,
             extents: 3
         }
     );

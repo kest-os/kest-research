@@ -1,25 +1,25 @@
 //! CPU exceptions on the boot CPU.
 //!
-//! Every exception is fatal: the handler reports it once and halts. There
-//! are no privilege transitions, no external interrupts and no return to
-//! the interrupted code. Double faults and non-maskable interrupts run on
-//! their own stacks, so they can still report when the interrupted stack is
-//! unusable.
+//! Every exception is fatal. The handler reports it once and halts.
+//! Entry from user mode, double faults and non-maskable interrupts each
+//! have a private kernel stack independent of the interrupted stack.
 
 use super::{halt, image};
 use crate::fatal;
 use core::arch::global_asm;
 use core::mem::{offset_of, size_of};
 use kest_kernel_core::descriptors::{
-    self, KERNEL_CODE, KERNEL_DATA, PAGE_FAULT, TASK_STATE, TASK_STATE_BYTES, VECTORS,
+    self, GDT_ENTRIES, KERNEL_CODE, KERNEL_DATA, PAGE_FAULT, TASK_STATE, TASK_STATE_BYTES, VECTORS,
 };
 
-// 64-bit task-state segment (TSS). Ring stacks, unused IST slots and
-// reserved fields stay zero. Setting `io_map` past the end disables the
-// hardware I/O permission bitmap.
+// The CPU uses RSP0 on entry from user mode unless a gate selects an
+// interrupt stack. Unused stack pointers and reserved fields stay zero.
+// Setting `io_map` past the end disables the hardware I/O permission bitmap.
 #[repr(C, packed)]
 struct TaskState {
-    unused_ring_stacks: [u8; 36],
+    reserved: u32,
+    rsp0: u64,
+    unused_ring_stacks: [u8; 24],
     double_fault_stack: u64,
     nmi_stack: u64,
     unused_interrupt_stacks: [u8; 50],
@@ -32,13 +32,14 @@ struct AlignedTaskState(TaskState);
 const _: () = {
     assert!(size_of::<TaskState>() == TASK_STATE_BYTES);
     assert!(size_of::<AlignedTaskState>() == TASK_STATE_BYTES);
+    assert!(offset_of!(TaskState, rsp0) == 4);
     // The first two slots of the interrupt stack table.
     assert!(offset_of!(TaskState, double_fault_stack) == 36);
     assert!(offset_of!(TaskState, nmi_stack) == 44);
     assert!(offset_of!(TaskState, io_map) == 102);
 };
 
-type DescriptorTable = [u64; 5];
+type DescriptorTable = [u64; GDT_ENTRIES];
 #[repr(C, align(16))]
 struct InterruptTable([[u64; 2]; VECTORS]);
 
@@ -47,13 +48,15 @@ struct InterruptTable([[u64; 2]; VECTORS]);
 // reference. Loading the task register also makes the CPU mark the TSS
 // descriptor busy.
 static mut TASK_STATE_SEGMENT: AlignedTaskState = AlignedTaskState(TaskState {
-    unused_ring_stacks: [0; 36],
+    reserved: 0,
+    rsp0: 0,
+    unused_ring_stacks: [0; 24],
     double_fault_stack: 0,
     nmi_stack: 0,
     unused_interrupt_stacks: [0; 50],
     io_map: TASK_STATE_BYTES as u16,
 });
-static mut DESCRIPTOR_TABLE: DescriptorTable = [0; 5];
+static mut DESCRIPTOR_TABLE: DescriptorTable = [0; GDT_ENTRIES];
 static mut INTERRUPT_TABLE: InterruptTable = InterruptTable([[0; 2]; VECTORS]);
 
 // SAFETY: The assembly emits one immutable 64-bit address per vector, in
@@ -97,6 +100,7 @@ pub(crate) unsafe fn install() {
     // entry count, and the tables are published only after every entry is
     // written.
     unsafe {
+        (&raw mut TASK_STATE_SEGMENT.0.rsp0).write_unaligned(image::entry_stack().end);
         (&raw mut TASK_STATE_SEGMENT.0.double_fault_stack)
             .write_unaligned(image::double_fault_stack().end);
         (&raw mut TASK_STATE_SEGMENT.0.nmi_stack).write_unaligned(image::nmi_stack().end);

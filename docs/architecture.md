@@ -45,6 +45,12 @@ A launch requires six frames, four for private tables and one each for code and 
 
 After the switch, the [image](../kernel/src/memory/program.rs) copies the code from the read-only bundle, zeroes the rest of the code page and builds the private tables from the leaves up. Once all writes have finished, it checks every byte of code and padding, the zeroed stack and every table entry against the plan. Only then does it report the physical address of the private root in the `prepared` record. The kernel keeps its own root active and releases the six frames before halt. It does not execute the program.
 
+### Entry from user mode
+
+Kest reserves a separate 16 KiB kernel stack for entry from user mode. The [exception setup](../kernel/src/arch/x86_64/exception.rs) puts its top in RSP0 in the CPU's [task-state segment](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=284). The CPU can then save a user fault without writing through the program's stack pointer. Double faults and non-maskable interrupts keep their own stacks.
+
+`cargo xtask test guest entry` checks both guards and the change of privilege. The test image enters user mode with a zero stack pointer and an unmapped instruction address. The first fetch must fault before any instruction runs. The runner checks the CPU's saved state at the top of the entry stack, including the user selectors and the zero stack pointer.
+
 ## Memory
 
 ### Frames
@@ -57,7 +63,7 @@ A request for several frames either succeeds in full or releases every frame it 
 
 The kernel maps the image and a read-only copy of the bundle. A temporary window takes the place of the loader's direct map. The [linker script](../kernel/src/arch/x86_64/kernel.ld) separates code, constants and writable data at page boundaries.
 
-The tail of the image holds the memory state, the window's page table and three stacks. Unmapped guards surround each stack. The kernel checks the linked layout against [core's layout](../kernel/core/src/paging.rs) before building the new page tables.
+The tail of the image holds the memory state, the window's page table and the four kernel stacks. Unmapped guards surround each stack. The kernel checks the linked layout against [core's layout](../kernel/core/src/paging.rs) before building the new page tables.
 
 ### The window
 

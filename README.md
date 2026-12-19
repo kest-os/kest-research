@@ -4,7 +4,7 @@
 
 Kest is an experimental x86-64 operating system written from scratch in Rust. Its [design](docs/design.md) centres on explicit authority, resource ownership and recovery from failure.
 
-The kernel boots on one [reference machine](docs/architecture.md#the-reference-machine) in QEMU. It takes ownership of physical memory, switches to its own stack and page tables, reports what it found and halts. There is no user mode.
+The kernel boots on one [reference machine](docs/architecture.md#the-reference-machine) in QEMU. It takes ownership of physical memory, switches to its own stack and page tables, reports what it found and halts. Only the test image [enters user mode](docs/architecture.md#entry-from-user-mode), with no user code mapped.
 
 ## Quick start
 
