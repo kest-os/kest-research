@@ -51,6 +51,10 @@ impl<'a> Frames<'a> {
     pub(crate) fn allocated(&self) -> u32 {
         self.pool.allocated()
     }
+
+    pub(crate) fn free(&self) -> u32 {
+        self.pool.free()
+    }
 }
 
 /// Read one entry of the window's page table.

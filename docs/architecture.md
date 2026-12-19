@@ -29,7 +29,7 @@ The switch moves execution onto the kernel's boot stack and loads its root table
 
 Setting [`module_string: program`](https://github.com/Limine-Bootloader/Limine/blob/v12.12.0/CONFIG.md) in the loader configuration selects a program. Kest rejects other nonempty module strings. [Core](../kernel/core/src/program.rs) checks the eight-byte header for `KEX1` followed by a little-endian 32-bit code length. The code must be nonempty, fill the rest of the file exactly and fit with its header in one page.
 
-The header stays in the bundle. Only the code range crosses the switch as metadata. The kernel reports the number of code bytes and halts without executing them.
+The header stays in the bundle. Only the code range crosses the switch as metadata. The `program` record gives the code length in bytes, the frames required for a launch and the frames available in the pool. The kernel halts without executing the program.
 
 ### Program address space
 
@@ -41,7 +41,7 @@ The header stays in the bundle. Only the code range crosses the switch as metada
 | `0x2000` | Stack guard | Unmapped |
 | `0x3000` | Stack, growing down from `0x4000` | Read and write |
 
-The private tables, code and stack must occupy distinct frames outside the image, module and kernel's claims. Computing the entries does not install them.
+A launch requires six frames, four for private tables and one each for code and stack. The guard takes no frame. The kernel retains the charge for its shared tables and the bundle. The private frames must be distinct and outside the image, module and kernel's claims. Computing the entries does not install them.
 
 ## Memory
 
