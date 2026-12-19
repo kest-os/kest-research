@@ -130,6 +130,28 @@ fn a_program_needs_one_prepared_root_in_ram() {
 }
 
 #[test]
+fn the_scenario_selects_which_frames_to_inspect_before_qemu_stops() {
+    let program = scenario(Expect::Program(1));
+    let checks = scenario(Expect::Checks);
+    let root = [PREPARED.to_owned()];
+    let reused = [format!("test check {REUSE} ok frame=17")];
+    assert!(matches!(
+        program.inspection(&root),
+        Ok(Inspection::Program(0xab000))
+    ));
+    assert!(matches!(
+        checks.inspection(&reused),
+        Ok(Inspection::ReusedFrame(17))
+    ));
+    assert!(program.inspection(&reused).is_err());
+    assert!(checks.inspection(&root).is_err());
+    assert!(matches!(
+        scenario(Expect::Boot).inspection(&[]),
+        Ok(Inspection::Kernel)
+    ));
+}
+
+#[test]
 fn only_a_confirmed_halt_passes() {
     for end in [End::Running, End::Exited, End::TimedOut] {
         assert!(judge_ended(Expect::Boot, &after_boot(&["halt"]), end).is_err());

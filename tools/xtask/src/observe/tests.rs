@@ -79,7 +79,7 @@ fn a_protection_fault_must_match_the_register_and_the_elf_segment() {
 
 /// The tables occupy frames one through seven, the bundle frame eight,
 /// and the image begins at frame sixteen. Its window table is frame twenty.
-fn memory(frame: u64) -> Page {
+fn memory(frame: u64, bundle: &[u8]) -> Page {
     let mut page = [0; PAGE];
     let mut put = |slot: usize, entry: u64| {
         page[slot * 8..slot * 8 + 8].copy_from_slice(&entry.to_le_bytes());
@@ -102,7 +102,7 @@ fn memory(frame: u64) -> Page {
                 put(i, 0x8000_0000_0001_0063 + i as u64 * SIZE);
             }
         }
-        8 => page[0] = 42,
+        8 => page[..bundle.len()].copy_from_slice(bundle),
         9 | 20 => (),
         _ => panic!("unexpected physical read of frame {frame}"),
     }
@@ -111,16 +111,20 @@ fn memory(frame: u64) -> Page {
 
 #[test]
 fn a_single_wrong_entry_or_dirty_byte_fails_the_observation() {
-    let verify = |frame, offset, bit| {
-        LAYOUT.memory(SIZE, &[42], Some(9), |address| {
-            let mut page = memory(address / SIZE);
+    let verify = |reused, frame, offset, bit| {
+        let mut read = |address| {
+            let mut page = memory(address / SIZE, &[42]);
             if address == frame * SIZE {
                 page[offset] ^= bit;
             }
             Ok(page)
-        })
+        };
+        let kernel = LAYOUT.memory(SIZE, &[42], &mut read)?;
+        let mut usable = [true; 64];
+        usable[15] = false;
+        kernel.inspect(Inspection::ReusedFrame(reused), &[42], &usable, read)
     };
-    verify(0, 0, 0).unwrap();
+    verify(9, 0, 0, 0).unwrap();
     for (frame, offset, bit) in [
         (1, 0, 1),        // second root entry
         (2, 508 * 8, 2),  // read-only upper level
@@ -135,16 +139,12 @@ fn a_single_wrong_entry_or_dirty_byte_fails_the_observation() {
         (9, PAGE - 1, 1), // reused frame
     ] {
         assert!(
-            verify(frame, offset, bit).is_err(),
+            verify(9, frame, offset, bit).is_err(),
             "frame {frame}, byte {offset}"
         );
     }
-    for reused in [0, 1, 8, 16, 20, RAM / SIZE, u64::MAX] {
-        assert!(
-            LAYOUT
-                .memory(SIZE, &[42], Some(reused), |pa| Ok(memory(pa / SIZE)))
-                .is_err()
-        );
+    for reused in [0, 1, 8, 15, 16, 20, RAM / SIZE, u64::MAX] {
+        assert!(verify(reused, 0, 0, 0).is_err());
     }
 }
 
@@ -182,9 +182,14 @@ fn counts_come_from_the_loader_entries_and_the_linked_image() {
             Ok(bytes[start..start + PAGE].try_into().unwrap())
         })
     };
+    let (totals, usable) = counts(BASE + 0x3000, 2 * SIZE).unwrap();
+    assert_eq!(
+        usable[..8],
+        [false, true, true, false, false, true, false, true]
+    );
     // 35 image frames, the module, two loader frames and frame zero.
     assert_eq!(
-        counts(BASE + 0x3000, 2 * SIZE).unwrap(),
+        totals,
         Counts {
             managed: 4,
             reserved: 39,
@@ -196,5 +201,108 @@ fn counts_come_from_the_loader_entries_and_the_linked_image() {
     }
     for bad in [1, 3 * SIZE, u64::MAX] {
         assert!(counts(BASE + 0x3000, bad).is_err());
+    }
+}
+
+// The program's six frames deliberately appear out of allocation order.
+const PROGRAM: &[u8] = b"KEX1\x03\0\0\0\xb0\x2a\xc3";
+const ROOT: u64 = 0xb000;
+
+fn inspect_program(root: u64, change: impl Fn(u64, &mut Page)) -> Result<()> {
+    let kernel = LAYOUT.memory(SIZE, PROGRAM, |address| Ok(memory(address / SIZE, PROGRAM)))?;
+    let mut usable = [true; 64];
+    usable[15] = false;
+    let mut seen = BTreeSet::new();
+    kernel.inspect(Inspection::Program(root), PROGRAM, &usable, |address| {
+        assert!(
+            seen.insert(address),
+            "followed a duplicate frame at {address:#x}"
+        );
+        let mut page = [0; PAGE];
+        let mut put = |slot: usize, entry: u64| {
+            page[slot * 8..slot * 8 + 8].copy_from_slice(&entry.to_le_bytes());
+        };
+        match address {
+            ROOT => {
+                put(0, 0xe027);
+                put(511, 0x2023);
+            }
+            0xe000 => put(0, 0x9027),
+            0x9000 => put(0, 0xc027),
+            0xc000 => {
+                put(1, 0xd025);
+                put(3, 0x8000_0000_0000_a067);
+            }
+            0xd000 => page[..3].copy_from_slice(&[0xb0, 42, 0xc3]),
+            0xa000 => (),
+            _ => panic!("unexpected program read at {address:#x}"),
+        }
+        change(address, &mut page);
+        Ok(page)
+    })
+}
+
+#[test]
+fn a_prepared_program_has_exactly_two_user_pages_and_one_kernel_link() {
+    inspect_program(ROOT, |_, _| {}).unwrap();
+    for (frame, slot, mask) in [
+        (ROOT, 0, 4),             // missing user access
+        (ROOT, 511, 4),           // exposed kernel
+        (ROOT, 511, 0x1000),      // different kernel tables
+        (0xe000, 0, 2),           // read-only parent
+        (0x9000, 0, 0x80),        // large page
+        (0xc000, 1, 2),           // writable code
+        (0xc000, 1, 1_u64 << 63), // non-executable code
+        (0xc000, 3, 1_u64 << 63), // executable stack
+        (0xc000, 3, 2),           // read-only stack
+        (0xc000, 3, 1),           // missing stack
+        (0xc000, 0, 0xd025),      // page zero
+        (0xc000, 2, 0xd025),      // guard
+        (0xc000, 4, 0xd025),      // above the stack
+        (0xc000, 511, 0xd025),    // final slot
+        (0x9000, 1, 0xc027),      // extra directory entry
+        (0xe000, 511, 0x9027),    // extra table
+        (ROOT, 1, 0xe027),        // extra root entry
+    ] {
+        let result = inspect_program(ROOT, |address, page| {
+            if address == frame {
+                let word = &mut page.as_chunks_mut::<8>().0[slot];
+                *word = (u64::from_le_bytes(*word) ^ mask).to_le_bytes();
+            }
+        });
+        assert!(
+            result.is_err(),
+            "frame {frame:#x}, slot {slot}, mask {mask:#x}"
+        );
+    }
+}
+
+#[test]
+fn program_reads_stay_in_distinct_usable_frames_outside_the_kernel() {
+    for root in [0, 1, SIZE, 8 * SIZE, 0xf000, 0x10000, RAM, u64::MAX] {
+        assert!(inspect_program(root, |_, _| {}).is_err(), "root {root:#x}");
+    }
+    for frame in [0, 0x1000, 0x8000, 0xd000, 0xf000, 0x14000, RAM, 1 << 55] {
+        let result = inspect_program(ROOT, |address, page| {
+            if address == 0xc000 {
+                let entry = frame | 0x8000_0000_0000_0067;
+                page[24..32].copy_from_slice(&entry.to_le_bytes());
+            }
+        });
+        assert!(result.is_err(), "stack {frame:#x}");
+    }
+}
+
+#[test]
+fn the_program_matches_the_payload_with_zero_padding_and_a_clean_stack() {
+    for frame in [0xd000, 0xa000] {
+        for byte in [0, 2, 3, PAGE - 1] {
+            let result = inspect_program(ROOT, |address, page| {
+                if address == frame {
+                    page[byte] ^= 1;
+                }
+            });
+            assert!(result.is_err(), "frame {frame:#x}, byte {byte}");
+        }
     }
 }
