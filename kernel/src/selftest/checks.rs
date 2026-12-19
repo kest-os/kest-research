@@ -5,7 +5,7 @@ use crate::memory::Frames;
 use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
 use kest_kernel_core::frames::Frame;
-use kest_kernel_core::inventory::PAGE_SIZE;
+use kest_kernel_core::inventory::{PAGE_SIZE, RAM_BYTES};
 use kest_kernel_core::paging::{ENTRIES, WINDOW};
 
 /// The reuse check runs last, so its cleared frame stays available for
@@ -64,29 +64,35 @@ fn frames_are_distinct_and_accounted(frames: &mut Frames<'_>) -> Verdict {
 
 fn frames_are_zeroed_on_reuse(frames: &mut Frames<'_>) -> Verdict {
     const DIRT: u64 = 0xdddd_dddd_dddd_dddd;
-    // A frame that is released and requested again comes straight back,
-    // unless it was the last free frame of its bitmap word. Trying a few
-    // frames in a row makes that exception irrelevant.
-    const ATTEMPTS: usize = 8;
-    let mut frame = frames.allocate().map_err(|_| EXHAUSTED)?;
-    for _ in 0..ATTEMPTS {
-        Mapped::new(&mut frame).fill(DIRT);
-        let dirtied = frame.number();
-        frames.release(frame);
-
-        frame = frames.allocate().map_err(|_| EXHAUSTED)?;
-        if frame.number() == dirtied {
+    const FRAME_COUNT: usize = (RAM_BYTES / PAGE_SIZE) as usize;
+    // Mark each physical frame we dirty and release. Even a pool that
+    // visits every free frame before reusing one must eventually repeat.
+    let mut dirty = [0_u8; FRAME_COUNT.div_ceil(8)];
+    loop {
+        let mut frame = frames.allocate().map_err(|_| EXHAUSTED)?;
+        let number = frame.number();
+        let byte = &mut dirty[number as usize / 8];
+        let bit = 1 << (number % 8);
+        if *byte & bit != 0 {
             let clean = Mapped::new(&mut frame).holds(0);
             frames.release(frame);
             return if clean {
-                Ok(Some(dirtied))
+                Ok(Some(number))
             } else {
                 Err("a reused frame kept its previous contents")
             };
         }
+        let written = {
+            let page = Mapped::new(&mut frame);
+            page.fill(DIRT);
+            page.holds(DIRT)
+        };
+        frames.release(frame);
+        if !written {
+            return Err("could not dirty the entire frame");
+        }
+        *byte |= bit;
     }
-    frames.release(frame);
-    Err("the pool never handed a released frame back")
 }
 
 /// The second entry of the window's page table. The pool only ever uses
