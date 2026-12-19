@@ -12,6 +12,7 @@
 use crate::build::{self, Image};
 use crate::guest::{self, Failure, Scenario};
 use crate::{Result, cargo, check, limine, qemu, sha256};
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -24,20 +25,27 @@ pub const STAGES: [&str; 4] = ["check", "host", "guest", "repro"];
 
 /// Run every stage, or the one named. `filter` narrows the guest stage to
 /// scenarios whose name contains it.
-pub fn run(stage: Option<&str>, filter: Option<&str>) -> Result<()> {
+pub fn run(stage: Option<&str>, filter: Option<&str>, base: Option<&Path>) -> Result<()> {
     let started = Instant::now();
     let selected = |name| stage.is_none_or(|stage| stage == name);
     if selected("check") {
         checks()?;
     }
+    let root = env::current_dir()?;
+    let mut tests = Names::new();
     if selected("host") {
-        host()?;
+        tests.extend(host(&root)?);
     }
     if selected("guest") {
-        guests(filter)?;
+        tests.extend(guests(filter)?);
     }
     if selected("repro") {
         reproducible()?;
+    }
+    if let Some(base) = base {
+        heading("base", "compare tests with the base checkout");
+        tests.extend(checks_run(&root)?);
+        require_all(&baseline(base)?, &tests)?;
     }
     println!("\nPassed in {:.1}s.", started.elapsed().as_secs_f64());
     Ok(())
@@ -59,25 +67,116 @@ fn checks() -> Result<()> {
     Ok(())
 }
 
-fn host() -> Result<()> {
+type Names = BTreeSet<String>;
+
+fn host(root: &Path) -> Result<Names> {
     heading("host", "unit tests on this machine");
+    let mut names = Names::new();
     for package in ["kest-kernel-core", "xtask"] {
         let output = cargo()
-            .args(["test", "--quiet", "--package", package])
+            .current_dir(root)
+            .args([
+                "test",
+                "--quiet",
+                "--package",
+                package,
+                "--",
+                "--format",
+                "pretty",
+            ])
             .output()?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        // One summary line per test binary: "test result: ok. 74 passed; ...".
-        let passed: u32 = text
-            .lines()
-            .filter_map(|line| line.strip_prefix("test result: ok. "))
-            .filter_map(|rest| rest.split(' ').next()?.parse::<u32>().ok())
-            .sum();
-        if !output.status.success() || passed == 0 {
+        let text = String::from_utf8(output.stdout)?;
+        let Some(passed) = host_results(&text).filter(|_| output.status.success()) else {
             print!("{text}{}", String::from_utf8_lossy(&output.stderr));
-            return Err(format!("{package} tests failed").into());
-        }
-        println!("  ok    {package} ({passed} tests)");
+            return Err(format!("{package} tests failed, missing or skipped").into());
+        };
+        println!("  ok    {package} ({} tests)", passed.len());
+        names.extend(passed.iter().map(|name| format!("{package} {name}")));
     }
+    Ok(names)
+}
+
+/// Account for each named result as well as every test binary's summary.
+/// A successful cargo exit alone also permits ignored or filtered tests.
+fn host_results(text: &str) -> Option<Names> {
+    let mut names = Names::new();
+    let mut count = 0usize;
+    for line in text.lines() {
+        if let Some(summary) = line.strip_prefix("test result: ok. ") {
+            let (passed, _) =
+                summary.split_once(" passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;")?;
+            count = count.checked_add(passed.parse().ok()?)?;
+        } else if let Some(test) = line.strip_prefix("test ") {
+            let name = test.strip_suffix(" ... ok")?;
+            let name = name.strip_suffix(" - should panic").unwrap_or(name);
+            if name.is_empty() || !names.insert(name.to_owned()) {
+                return None;
+            }
+        }
+    }
+    (count != 0 && count == names.len()).then_some(names)
+}
+
+/// The base checkout supplies its own runner and test image. Comparing
+/// names catches a lost test even when an unrelated test takes its place.
+fn baseline(base: &Path) -> Result<Names> {
+    let mut names = host(base)?;
+    let output = cargo()
+        .current_dir(base)
+        .args(["xtask", "test", "guest"])
+        .output()?;
+    let text = String::from_utf8(output.stdout)?;
+    if !output.status.success() {
+        print!("{text}{}", String::from_utf8_lossy(&output.stderr));
+        return Err("base scenarios failed".into());
+    }
+    let mut scenarios = Names::new();
+    for line in text
+        .lines()
+        .filter_map(|line| line.strip_prefix("  ok    "))
+    {
+        let name = line
+            .split_whitespace()
+            .next()
+            .ok_or("missing scenario name")?;
+        if !guest::is_name(name) || !scenarios.insert(format!("scenario {name}")) {
+            return Err(format!("invalid base scenario `{name}`").into());
+        }
+    }
+    if !scenarios.contains("scenario boot") || !scenarios.contains("scenario checks") {
+        return Err("missing base scenarios".into());
+    }
+    names.extend(scenarios);
+    names.extend(checks_run(base)?);
+    Ok(names)
+}
+
+fn checks_run(root: &Path) -> Result<Names> {
+    let log = fs::read(root.join("target/kest/guests/checks/serial.log"))?;
+    let checks: Names = String::from_utf8_lossy(&log)
+        .lines()
+        .filter_map(|line| line.strip_prefix("kest: test check ")?.strip_suffix(" ok"))
+        .map(|name| format!("check {name}"))
+        .collect();
+    if checks.is_empty() {
+        return Err("no check results".into());
+    }
+    Ok(checks)
+}
+
+fn require_all(required: &Names, passed: &Names) -> Result<()> {
+    let missing: Vec<_> = required.difference(passed).cloned().collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "missing tests from the base checkout:\n{}",
+            missing.join("\n")
+        )
+        .into());
+    }
+    println!(
+        "  ok    retained all {} tests, checks and scenarios",
+        required.len()
+    );
     Ok(())
 }
 
@@ -90,7 +189,7 @@ struct Tally {
     faults: Vec<String>,
 }
 
-fn guests(filter: Option<&str>) -> Result<()> {
+fn guests(filter: Option<&str>) -> Result<Names> {
     heading("guest", &format!("scenarios on {}", qemu::version()?));
     let root = env::current_dir()?;
     // Everything the machines share is prepared once, before any starts.
@@ -131,7 +230,11 @@ fn guests(filter: Option<&str>) -> Result<()> {
     if !first.iter().chain(&faults).any(matches) {
         return Err(format!("no scenario matches `{}`", filter.unwrap_or_default()).into());
     }
-    Ok(())
+    Ok(first
+        .iter()
+        .chain(&faults)
+        .map(|s| format!("scenario {}", s.name))
+        .collect())
 }
 
 /// Boot the scenarios on a few machines at once.
@@ -249,7 +352,38 @@ fn copy_sources(from: &Path, to: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::first_difference;
+    use super::{first_difference, host_results, require_all};
+
+    #[test]
+    fn replacing_a_test_does_not_preserve_coverage() {
+        let required = ["scenario boot".into(), "check frames".into()].into();
+        let changed = ["scenario boot".into(), "check bundle".into()].into();
+        assert!(require_all(&required, &required).is_ok());
+        assert!(
+            require_all(&required, &changed)
+                .unwrap_err()
+                .to_string()
+                .contains("check frames")
+        );
+    }
+
+    #[test]
+    fn host_results_require_every_named_test_to_pass_once() {
+        let summary = "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;";
+        let run = format!("test a ... ok\ntest b - should panic ... ok\n{summary}");
+        assert_eq!(host_results(&run).unwrap(), ["a".into(), "b".into()].into());
+        for bad in [
+            run.replace("0 ignored", "1 ignored"),
+            run.replace("0 filtered", "1 filtered"),
+            run.replace("2 passed", "3 passed"),
+            run.replace("b - should panic", "a"),
+            run.replace("... ok", "... ignored"),
+            summary.to_string(),
+            String::new(),
+        ] {
+            assert!(host_results(&bad).is_none(), "accepted {bad}");
+        }
+    }
 
     #[test]
     fn reports_the_first_differing_byte_or_the_shorter_length() {

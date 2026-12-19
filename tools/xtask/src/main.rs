@@ -30,7 +30,8 @@ Usage: cargo xtask <command>
   build                   Build the kernel and the test image into target/kest/
   run                     Boot the kernel in QEMU and print what it reports
   run test-image [FAULT]  Boot the test image: run its checks, or trigger one fault
-  test                    Run everything CI runs
+  test                    Run the complete suite
+  test --against DIR      Also require all tests from a base checkout
   test check              ... only the static checks
   test host               ... only the unit tests that run on this machine
   test guest [FILTER]     ... only the QEMU scenarios, optionally filtered by name
@@ -58,9 +59,10 @@ fn run() -> Result<()> {
         ["run"] => boot(Image::Kernel, None)?,
         ["run", "test-image"] => boot(Image::TestImage, None)?,
         ["run", "test-image", fault] => boot(Image::TestImage, Some(fault))?,
-        ["test"] => test::run(None, None)?,
-        ["test", stage] if test::STAGES.contains(&stage) => test::run(Some(stage), None)?,
-        ["test", "guest", filter] => test::run(Some("guest"), Some(filter))?,
+        ["test"] => test::run(None, None, None)?,
+        ["test", "--against", path] => test::run(None, None, Some(Path::new(path)))?,
+        ["test", stage] if test::STAGES.contains(&stage) => test::run(Some(stage), None, None)?,
+        ["test", "guest", filter] => test::run(Some("guest"), Some(filter), None)?,
         ["debug"] => {
             let kernel = build::image(&env::current_dir()?, Image::Kernel, &[])?;
             qemu::debug(&limine::loader()?, &kernel)?

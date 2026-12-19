@@ -85,6 +85,10 @@ fn a_boot_must_be_exact_and_complete() {
             "memory managed=53016 allocated=7 reserved=10931 extents=10",
         ),
         (2, "memory managed=0 allocated=8 reserved=10931 extents=10"),
+        (2, "memory managed=1 allocated=8 reserved=10931 extents=1"),
+        (2, "memory managed=9 allocated=8 reserved=10931 extents=10"),
+        (2, "memory managed=8 allocated=8 reserved=10931 extents=1"),
+        (2, "memory managed=9 allocated=8 reserved=0 extents=1"),
         (
             2,
             "memory managed=53016 allocated=8 reserved=10931 extents=0",

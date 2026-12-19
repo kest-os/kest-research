@@ -51,6 +51,13 @@ pub fn scenarios(bundle: &[u8]) -> Vec<Scenario> {
             Expect::Boot,
         ),
         scenario(
+            "bundle-one-byte",
+            Image::Kernel,
+            Some(vec![0xa5]),
+            MEMORY_MIB,
+            Expect::Boot,
+        ),
+        scenario(
             "bundle-fills-a-page",
             Image::Kernel,
             Some(pattern(4096)),
@@ -248,7 +255,13 @@ fn booted<'a>(records: &'a [&'a str], bundle: &[u8], frames: u64) -> Result<&'a 
         return Err(format!("expected 8 allocated frames: `{memory}`"));
     }
     let total = managed.checked_add(reserved);
-    if managed == 0 || extents == 0 || total.is_none_or(|total| total > frames) {
+    // Boot also takes and releases a ninth frame. Each extent contains
+    // at least one frame, and the image and module are reserved.
+    if managed <= allocated
+        || !(1..=managed).contains(&extents)
+        || reserved == 0
+        || total.is_none_or(|total| total > frames)
+    {
         return Err(format!(
             "implausible counts for a machine of {frames} frames: `{memory}`"
         ));
