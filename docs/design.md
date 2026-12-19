@@ -36,7 +36,7 @@ Performance is a reason only with a repeatable measurement behind it.
 
 - **Decide in safe code, act in unsafe code.** Kernel logic is written as pure calculations in a crate that forbids `unsafe` and is tested on the host. The image only performs machine access. [Architecture](architecture.md#decide-then-act) shows the split.
 - **Fail closed.** The kernel refuses anything it does not fully understand, such as an unexpected answer from the loader or an unexpected CPU state. It never continues on a guess.
-- **No ambient dependencies.** Kest has no third-party crates, and every external input is pinned. Adding a dependency is a design decision, with a review of what it can do and who maintains it.
+- **Explicit dependencies.** Kest has no third-party crates. Review what a dependency can do and who maintains it. The [build instructions](../AGENTS.md#building-and-debugging) distinguish pinned inputs from host tools.
 - **Prove it.** A behaviour counts as working when a test that could fail shows it.
 
 ## What is trusted

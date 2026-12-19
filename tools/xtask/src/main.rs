@@ -1,7 +1,6 @@
 //! Developer commands for Kest. Run `cargo xtask` for the list.
 //!
-//! Every workflow goes through this one program, on a developer's machine
-//! and in CI alike. It has no dependencies beyond the standard library.
+//! Kernel builds and tests use the same runner locally and in CI.
 #![forbid(unsafe_code)]
 
 mod build;

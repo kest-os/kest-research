@@ -1,50 +1,101 @@
-//! Repository rules that no compiler checks.
-//!
-//! `AGENTS.md` states the rules. The ones that can be decided by reading
-//! files are decided here, so that they hold because a check fails and not
-//! because everyone remembers them.
+//! Repository checks shared by `cargo xtask check` and the full suite.
 
 use crate::Result;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The rulebook, whose glossary lists the words not to write.
 const RULEBOOK: &str = "AGENTS.md";
-/// The tests of these rules must spell out what the rules forbid, so they
-/// are the one file the rules do not read.
-const EXEMPT: &str = "tools/xtask/src/rules/tests.rs";
-/// The only file outside `kernel/src/selftest` that may name the feature.
+const GLOSSARY: &str = "## Glossary";
 const TEST_IMAGE_GATE: &str = "kernel/src/main.rs";
-const TEXT_EXTENSIONS: [&str; 9] = ["md", "rs", "toml", "s", "ld", "yml", "yaml", "conf", "txt"];
+// These fixtures deliberately contain forbidden examples.
+const EXEMPT: &str = "tools/xtask/src/rules/tests.rs";
+const TEXT_EXTENSIONS: &[&str] = &[
+    "md", "rs", "toml", "s", "ld", "yml", "yaml", "conf", "txt", "py",
+];
 
-/// Every text file of the repository with its contents, in a stable order.
-fn sources() -> Result<Vec<(PathBuf, String)>> {
-    fn walk(directory: &Path, found: &mut Vec<(PathBuf, String)>) -> Result<()> {
-        let mut entries: Vec<_> = fs::read_dir(directory)?.collect::<std::io::Result<_>>()?;
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let path = entry.path();
-            let name = entry.file_name();
-            if entry.file_type()?.is_dir() {
-                if name != "target" && name != ".git" {
-                    walk(&path, found)?;
-                }
-            } else if path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| TEXT_EXTENSIONS.contains(&extension))
-            {
-                let relative = path.strip_prefix("./").unwrap_or(&path).to_owned();
-                if relative != Path::new(EXEMPT) {
-                    found.push((relative, fs::read_to_string(&path)?));
-                }
+fn sources(directory: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            if entry.file_name() != "target" && entry.file_name() != ".git" {
+                sources(&path, paths)?;
+            }
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| TEXT_EXTENSIONS.contains(&e))
+        {
+            paths.push(path.strip_prefix(".")?.to_owned());
+        }
+    }
+    Ok(())
+}
+
+pub fn check() -> Result<()> {
+    let avoided = avoided_terms(&fs::read_to_string(RULEBOOK)?);
+    if avoided.is_empty() {
+        return Err(format!("{RULEBOOK} has no glossary").into());
+    }
+
+    let mut paths = Vec::new();
+    sources(Path::new("."), &mut paths)?;
+    paths.sort();
+    let mut errors = Vec::new();
+    for path in paths {
+        if path == Path::new(EXEMPT) {
+            continue;
+        }
+        let text = fs::read_to_string(&path)?;
+        if path.extension().is_some_and(|e| e == "md") {
+            links(&path, &text, &mut errors)?;
+        }
+        if path.starts_with("kernel")
+            && path != Path::new(TEST_IMAGE_GATE)
+            && !path.starts_with("kernel/src/selftest")
+            && text.contains(r#"feature = "selftest""#)
+        {
+            errors.push(format!(
+                "{}: only {TEST_IMAGE_GATE} may enable selftest",
+                path.display()
+            ));
+        }
+        writing(&path, &text, &avoided, &mut errors);
+    }
+    if !errors.is_empty() {
+        return Err(format!("\n  {}", errors.join("\n  ")).into());
+    }
+    Ok(())
+}
+
+fn writing(path: &Path, text: &str, avoided: &[(String, String)], errors: &mut Vec<String>) {
+    let mut in_glossary = false;
+    for (index, line) in text.lines().enumerate() {
+        if line.starts_with('#') {
+            in_glossary = path == Path::new(RULEBOOK) && line.trim() == GLOSSARY;
+        }
+        let line = without_urls(line);
+        let number = index + 1;
+        if let Some(found) = date(&line).or_else(|| plan_label(&line)) {
+            errors.push(format!(
+                "{}:{number}: remove date or plan label `{found}`",
+                path.display()
+            ));
+        }
+        // The glossary itself must name the terms to avoid.
+        if in_glossary && line.starts_with('|') {
+            continue;
+        }
+        let lower = line.to_lowercase();
+        for (avoid, term) in avoided {
+            if contains_term(&lower, avoid) {
+                errors.push(format!(
+                    "{}:{number}: write `{term}`, not `{avoid}`",
+                    path.display()
+                ));
             }
         }
-        Ok(())
     }
-    let mut found = Vec::new();
-    walk(Path::new("."), &mut found)?;
-    Ok(found)
 }
 
 /// `line` without its web addresses, which are names chosen by others.
@@ -62,161 +113,73 @@ fn without_urls(line: &str) -> String {
     kept + rest
 }
 
-fn fail_on(violations: Vec<String>) -> Result<()> {
-    if violations.is_empty() {
-        return Ok(());
-    }
-    Err(format!("\n  {}", violations.join("\n  ")).into())
-}
-
-/// Every relative Markdown link must lead to a file, and every anchor to a
-/// heading in it.
-pub fn links() -> Result<()> {
-    let mut violations = Vec::new();
-    for (path, text) in sources()? {
-        if path.extension().is_none_or(|extension| extension != "md") {
-            continue;
-        }
-        let directory = path.parent().unwrap_or(Path::new("."));
-        for target in link_targets(&text) {
-            let (file, anchor) = target.split_once('#').unwrap_or((target, ""));
-            let linked = if file.is_empty() {
-                path.clone()
-            } else {
-                directory.join(file)
-            };
-            if !linked.exists() {
-                violations.push(format!("{}: `{target}` leads nowhere", path.display()));
-            } else if !anchor.is_empty() && linked.extension().is_some_and(|e| e == "md") {
-                let headings = fs::read_to_string(&linked)?;
-                if !anchors(&headings).iter().any(|known| known == anchor) {
-                    violations.push(format!("{}: `{target}` names no heading", path.display()));
-                }
+fn links(path: &Path, text: &str, errors: &mut Vec<String>) -> Result<()> {
+    let directory = path.parent().unwrap_or(Path::new("."));
+    for target in link_targets(text) {
+        let (file, anchor) = target.split_once('#').unwrap_or((target, ""));
+        let linked = if file.is_empty() {
+            path.to_owned()
+        } else {
+            directory.join(file)
+        };
+        if !linked.exists() {
+            errors.push(format!("{}: `{target}` leads nowhere", path.display()));
+        } else if !anchor.is_empty() && linked.extension().is_some_and(|e| e == "md") {
+            let headings = fs::read_to_string(&linked)?;
+            if !anchors(&headings).iter().any(|known| known == anchor) {
+                errors.push(format!("{}: `{target}` names no heading", path.display()));
             }
         }
     }
-    fail_on(violations)
+    Ok(())
 }
 
-/// The test image may differ from the kernel only through `main.rs` and the
-/// `selftest` module.
-pub fn test_gates() -> Result<()> {
-    let mut violations = Vec::new();
-    for (path, text) in sources()? {
-        let allowed = path == Path::new(TEST_IMAGE_GATE) || path.starts_with("kernel/src/selftest");
-        if path.starts_with("kernel") && !allowed && text.contains(r#"feature = "selftest""#) {
-            violations.push(format!(
-                "{}: only {TEST_IMAGE_GATE} may depend on the `selftest` feature",
-                path.display()
-            ));
+/// Fenced examples can contain both shell comments and example links.
+fn prose(markdown: &str) -> impl Iterator<Item = &str> {
+    let mut fenced = false;
+    markdown.lines().filter(move |line| {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+            return false;
         }
-    }
-    fail_on(violations)
+        !fenced
+    })
 }
 
-/// The tree describes the system as it is: no dates and no labels from a
-/// plan.
-pub fn no_dates_or_plan_labels() -> Result<()> {
-    let mut violations = Vec::new();
-    for (path, text) in sources()? {
-        for (number, line) in text.lines().enumerate() {
-            let line = without_urls(line);
-            if let Some(found) = date(&line).or_else(|| plan_label(&line)) {
-                violations.push(format!("{}:{}: `{found}`", path.display(), number + 1));
-            }
-        }
-    }
-    fail_on(violations)
-}
-
-/// Every concept has one name. The glossary in the rulebook lists the other
-/// names it must not be given.
-pub fn vocabulary() -> Result<()> {
-    let glossary = fs::read_to_string(RULEBOOK)?;
-    let avoided = avoided_terms(&glossary);
-    if avoided.is_empty() {
-        return Err(format!("{RULEBOOK} has no glossary").into());
-    }
-    let mut violations = Vec::new();
-    for (path, text) in sources()? {
-        let is_rulebook = path == Path::new(RULEBOOK);
-        for (number, line) in text.lines().enumerate() {
-            // The glossary itself has to name what it rules out.
-            if is_rulebook && line.starts_with('|') {
-                continue;
-            }
-            let lowercase = without_urls(line).to_lowercase();
-            for (avoid, term) in &avoided {
-                if contains_term(&lowercase, avoid) {
-                    violations.push(format!(
-                        "{}:{}: write `{term}`, not `{avoid}`",
-                        path.display(),
-                        number + 1
-                    ));
-                }
-            }
-        }
-    }
-    fail_on(violations)
-}
-
-/// The targets of the relative links in a Markdown document. Links inside
-/// fenced code blocks are examples, not links.
 fn link_targets(markdown: &str) -> Vec<&str> {
-    let mut targets = Vec::new();
-    let mut fenced = false;
-    for line in markdown.lines() {
-        if line.trim_start().starts_with("```") {
-            fenced = !fenced;
-            continue;
-        }
-        if fenced {
-            continue;
-        }
-        let mut rest = line;
-        while let Some(start) = rest.find("](") {
-            rest = &rest[start + 2..];
-            let Some(end) = rest.find(')') else { break };
-            let target = &rest[..end];
-            let external = ["http://", "https://", "mailto:"]
+    prose(markdown)
+        .flat_map(|line| line.split("](").skip(1))
+        .filter_map(|rest| rest.split_once(')').map(|(target, _)| target))
+        .filter(|target| {
+            !["http://", "https://", "mailto:"]
                 .iter()
-                .any(|scheme| target.starts_with(scheme));
-            if !external {
-                targets.push(target);
-            }
-            rest = &rest[end..];
-        }
-    }
-    targets
+                .any(|scheme| target.starts_with(scheme))
+        })
+        .collect()
 }
 
-/// The anchors of a document's headings, formed the way GitHub forms them:
-/// lowercase, punctuation dropped, spaces turned into hyphens.
 fn anchors(markdown: &str) -> Vec<String> {
-    let mut fenced = false;
-    let mut found = Vec::new();
-    for line in markdown.lines() {
-        if line.trim_start().starts_with("```") {
-            fenced = !fenced;
-        } else if !fenced && line.starts_with('#') {
-            let title = line.trim_start_matches('#').trim();
-            found.push(
-                title
-                    .to_lowercase()
-                    .chars()
-                    .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
-                    .map(|c| if c == ' ' { '-' } else { c })
-                    .collect(),
-            );
-        }
-    }
-    found
+    prose(markdown)
+        .filter(|line| line.starts_with('#'))
+        .map(|line| {
+            line.trim_start_matches('#')
+                .trim()
+                .to_lowercase()
+                .chars()
+                .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+                .map(|c| if c == ' ' { '-' } else { c })
+                .collect()
+        })
+        .collect()
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
 /// The words of a line: maximal runs of letters, digits and underscores,
 /// each with the text that follows it.
 fn words(line: &str) -> impl Iterator<Item = (&str, &str)> {
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
     let mut rest = line;
     std::iter::from_fn(move || {
         let start = rest.find(is_word)?;
@@ -249,23 +212,19 @@ fn date(line: &str) -> Option<&str> {
     let is_year =
         |text: &str| digits(text, 4) && (text.starts_with("19") || text.starts_with("20"));
     for (word, after) in words(line) {
-        if is_year(word) {
-            // Year, month and day joined by hyphens.
-            let mut parts = after.splitn(3, '-');
-            let joined = parts.next() == Some("")
-                && parts.next().is_some_and(|month| digits(month, 2))
-                && parts
-                    .next()
-                    .is_some_and(|day| digits(day.get(..2).unwrap_or_default(), 2));
-            if joined {
-                return Some(word);
-            }
+        if is_year(word)
+            && let Some(rest) = after.strip_prefix('-')
+            && let Some((month, day)) = rest.split_once('-')
+            && digits(month, 2)
+            && day.get(..2).is_some_and(|d| digits(d, 2))
+        {
+            return Some(word);
         }
-        if MONTHS.contains(&word.to_lowercase().as_str()) {
-            let next = words(after).next();
-            if next.is_some_and(|(year, _)| is_year(year)) && after.starts_with(' ') {
-                return Some(word);
-            }
+        if after.starts_with(' ')
+            && MONTHS.iter().any(|month| word.eq_ignore_ascii_case(month))
+            && words(after).next().is_some_and(|(year, _)| is_year(year))
+        {
+            return Some(word);
         }
     }
     None
@@ -275,11 +234,10 @@ fn date(line: &str) -> Option<&str> {
 /// in a numbered milestone, or a numbered step or phase.
 fn plan_label(line: &str) -> Option<&str> {
     for (word, after) in words(line) {
-        let mut characters = word.chars();
-        let letter = characters.next()?;
-        let number = characters.as_str();
-        let numbered = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
-        if numbered && matches!(letter, 'M' | 'B' | 'K' | 'L' | 'D') {
+        if let Some(number) = word.strip_prefix(['M', 'B', 'K', 'L', 'D'])
+            && !number.is_empty()
+            && number.bytes().all(|b| b.is_ascii_digit())
+        {
             return Some(word);
         }
         let counted = after
@@ -292,56 +250,35 @@ fn plan_label(line: &str) -> Option<&str> {
     None
 }
 
-/// The glossary's avoided names with the term to write instead.
-///
-/// The glossary is the table under the `## Glossary` heading. Its first
-/// column is the term and its last column lists, separated by commas, the
-/// names not to use for it.
 fn avoided_terms(rulebook: &str) -> Vec<(String, String)> {
-    let mut avoided = Vec::new();
-    let table = rulebook
+    let rows = rulebook
         .lines()
-        .skip_while(|line| line.trim() != "## Glossary")
+        .skip_while(|line| line.trim() != GLOSSARY)
         .skip(1)
+        .take_while(|line| !line.starts_with('#'))
         .skip_while(|line| !line.starts_with('|'))
         .take_while(|line| line.starts_with('|'))
         .skip(2);
-    for row in table {
-        let cells: Vec<&str> = row.trim_matches('|').split('|').map(str::trim).collect();
-        let (Some(term), Some(names)) = (cells.first(), cells.last()) else {
-            continue;
-        };
-        if cells.len() < 3 {
-            continue;
-        }
-        let term = term.trim_matches('*');
-        for name in names
-            .split(',')
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-        {
-            avoided.push((name.to_lowercase(), term.to_owned()));
+
+    let mut avoided = Vec::new();
+    for row in rows {
+        let mut cells = row.trim_matches('|').splitn(3, '|').map(str::trim);
+        if let (Some(term), Some(_), Some(names)) = (cells.next(), cells.next(), cells.next()) {
+            for name in names.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                avoided.push((name.to_lowercase(), term.trim_matches('*').to_owned()));
+            }
         }
     }
     avoided
 }
 
-/// Whether `line`, already in lowercase, uses `term` as a word or phrase of
-/// its own, in the singular or with a plural `s`.
+/// Match a whole word or phrase, including a trailing plural `s`.
 fn contains_term(line: &str, term: &str) -> bool {
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    let mut from = 0;
-    while let Some(found) = line[from..].find(term) {
-        let start = from + found;
-        let end = start + term.len();
-        let before = line[..start].chars().next_back();
-        let after = line[end..].strip_prefix('s').unwrap_or(&line[end..]);
-        if !before.is_some_and(is_word) && !after.starts_with(is_word) {
-            return true;
-        }
-        from = end;
-    }
-    false
+    line.match_indices(term).any(|(start, _)| {
+        let after = &line[start + term.len()..];
+        let suffix = after.strip_prefix('s').unwrap_or(after);
+        !line[..start].ends_with(is_word) && !suffix.starts_with(is_word)
+    })
 }
 
 #[cfg(test)]
