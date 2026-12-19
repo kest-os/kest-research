@@ -7,6 +7,47 @@ use kest_kernel_core::program::Program;
 use std::collections::BTreeSet;
 
 #[test]
+fn reclaiming_a_program_returns_exactly_its_frames() {
+    let bytes = b"KEX1\x01\0\0\0\x90";
+    let program = Program::parse(bytes.len(), |i| bytes[i]).unwrap();
+    // Exhaust the pool, then make six holes in different bitmap words.
+    let extents = [
+        Extent { first: 1, end: 131 },
+        Extent {
+            first: 800,
+            end: 993,
+        },
+    ];
+    let mut storage = Storage::new();
+    let mut pool = Pool::new(&mut storage, &extents).unwrap();
+    let mut held = Vec::new();
+    let mut expected = BTreeSet::from([1, 65, 130, 800, 927, 992]);
+    while let Ok(frame) = pool.allocate(|_| ()) {
+        held.push(frame);
+    }
+    let (holes, owners): (Vec<_>, Vec<_>) = held
+        .into_iter()
+        .partition(|f| expected.contains(&f.number()));
+    for frame in holes {
+        pool.release(frame);
+    }
+    let reservation = program.reserve(&mut pool, |_| ()).unwrap();
+    assert_eq!(pool.free(), 0);
+    assert_eq!(reservation.reclaim(&mut pool), 6);
+    assert_eq!(pool.free(), 6);
+    let mut returned = Vec::new();
+    while let Ok(frame) = pool.allocate(|_| ()) {
+        assert!(expected.remove(&frame.number()));
+        returned.push(frame);
+    }
+    assert!(expected.is_empty());
+    for frame in owners.into_iter().chain(returned) {
+        pool.release(frame);
+    }
+    assert!(pool.is_full());
+}
+
+#[test]
 fn a_failed_launch_preserves_every_owner_and_can_be_retried() {
     let bytes = b"KEX1\x01\0\0\0\x90";
     let program = Program::parse(bytes.len(), |i| bytes[i]).unwrap();

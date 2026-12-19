@@ -8,6 +8,7 @@ const BUNDLE: &[u8] = b"123456789";
 const BUILD: &str = "0123456789abcdef";
 const PREPARED: &str = "prepared root=00000000000ab000";
 const EXIT: &str = "exit value=42";
+const RECLAIMED: &str = "reclaimed frames=6 available=53008";
 const BOOT: [&str; 3] = [
     "boot",
     "bundle bytes=9 crc32=cbf43926",
@@ -73,7 +74,7 @@ fn a_program_must_count_its_tables_and_report_free_frames_before_launch() {
     let check = |record| {
         judge(
             Expect::Program(1, 42),
-            &after_boot(&[record, PREPARED, EXIT, "halt"]),
+            &after_boot(&[record, PREPARED, EXIT, RECLAIMED, "halt"]),
         )
     };
     check("program bytes=1 required=6 available=53008 claimed=6").unwrap();
@@ -100,7 +101,10 @@ fn a_program_cannot_claim_more_frames_than_were_free() {
         let managed = 8 + available;
         let memory = format!("memory managed={managed} allocated=8 reserved=2 extents=1");
         let program = format!("program bytes=1 required=6 available={available} claimed=6");
-        let records = [BOOT[0], BOOT[1], &memory, &program, PREPARED, EXIT, "halt"];
+        let reclaimed = format!("reclaimed frames=6 available={available}");
+        let records = [
+            BOOT[0], BOOT[1], &memory, &program, PREPARED, EXIT, &reclaimed, "halt",
+        ];
         let result = scenario(Expect::Program(1, 42)).judge(
             &outcome(&records, End::Halted),
             BUILD,
@@ -118,10 +122,17 @@ fn a_program_cannot_claim_more_frames_than_were_free() {
 fn a_program_needs_one_prepared_root_in_ram() {
     let cost = "program bytes=1 required=6 available=53008 claimed=6";
     let check = |rest: &[&str]| judge(Expect::Program(1, 42), &after_boot(rest));
-    check(&[cost, PREPARED, EXIT, "halt"]).unwrap();
-    check(&[cost, "prepared root=000000000ffff000", EXIT, "halt"]).unwrap();
-    assert!(check(&[cost, EXIT, "halt"]).is_err());
-    assert!(check(&[cost, PREPARED, PREPARED, EXIT, "halt"]).is_err());
+    check(&[cost, PREPARED, EXIT, RECLAIMED, "halt"]).unwrap();
+    check(&[
+        cost,
+        "prepared root=000000000ffff000",
+        EXIT,
+        RECLAIMED,
+        "halt",
+    ])
+    .unwrap();
+    assert!(check(&[cost, EXIT, RECLAIMED, "halt"]).is_err());
+    assert!(check(&[cost, PREPARED, PREPARED, EXIT, RECLAIMED, "halt"]).is_err());
     for wrong in [
         "prepared root=0000000000000000",
         "prepared root=0000000000001001",
@@ -132,7 +143,7 @@ fn a_program_needs_one_prepared_root_in_ram() {
         "prepared root=00000000000ab000 extra",
     ] {
         assert!(
-            check(&[cost, wrong, EXIT, "halt"]).is_err(),
+            check(&[cost, wrong, EXIT, RECLAIMED, "halt"]).is_err(),
             "accepted `{wrong}`"
         );
     }
@@ -142,11 +153,11 @@ fn a_program_needs_one_prepared_root_in_ram() {
 fn a_program_must_exit_once_with_the_expected_result_before_halt() {
     let cost = "program bytes=1 required=6 available=53008 claimed=6";
     let check = |rest: &[&str]| judge(Expect::Program(1, 42), &after_boot(rest));
-    assert!(check(&[cost, PREPARED, "halt"]).is_err());
-    check(&[cost, PREPARED, EXIT, "halt"]).unwrap();
-    assert!(check(&[cost, EXIT, PREPARED, "halt"]).is_err());
-    assert!(check(&[cost, PREPARED, EXIT, EXIT, "halt"]).is_err());
-    assert!(check(&[cost, PREPARED, "halt", EXIT]).is_err());
+    assert!(check(&[cost, PREPARED, RECLAIMED, "halt"]).is_err());
+    check(&[cost, PREPARED, EXIT, RECLAIMED, "halt"]).unwrap();
+    assert!(check(&[cost, EXIT, PREPARED, RECLAIMED, "halt"]).is_err());
+    assert!(check(&[cost, PREPARED, EXIT, EXIT, RECLAIMED, "halt"]).is_err());
+    assert!(check(&[cost, PREPARED, "halt", EXIT, RECLAIMED]).is_err());
     for wrong in [
         "exit",
         "exit value=41",
@@ -156,7 +167,30 @@ fn a_program_must_exit_once_with_the_expected_result_before_halt() {
         "exit value=42 extra",
     ] {
         assert!(
-            check(&[cost, PREPARED, wrong, "halt"]).is_err(),
+            check(&[cost, PREPARED, wrong, RECLAIMED, "halt"]).is_err(),
+            "accepted `{wrong}`"
+        );
+    }
+}
+
+#[test]
+fn every_exit_must_restore_the_initial_free_count() {
+    let cost = "program bytes=1 required=6 available=53008 claimed=6";
+    let check = |rest: &[&str]| judge(Expect::Program(1, 42), &after_boot(rest));
+    assert!(check(&[cost, PREPARED, EXIT, "halt"]).is_err());
+    check(&[cost, PREPARED, EXIT, RECLAIMED, "halt"]).unwrap();
+    assert!(check(&[cost, PREPARED, RECLAIMED, EXIT, "halt"]).is_err());
+    assert!(check(&[cost, PREPARED, EXIT, RECLAIMED, RECLAIMED, "halt"]).is_err());
+    for wrong in [
+        "reclaimed frames=5 available=53007",
+        "reclaimed frames=5 available=53008",
+        "reclaimed frames=7 available=53008",
+        "reclaimed frames=6 available=53007",
+        "reclaimed frames=6 available=53009",
+        "reclaimed frames=6 available=53008 extra",
+    ] {
+        assert!(
+            check(&[cost, PREPARED, EXIT, wrong, "halt"]).is_err(),
             "accepted `{wrong}`"
         );
     }
@@ -168,7 +202,7 @@ fn the_exit_value_belongs_to_the_selected_program() {
     for value in [0, 42, u32::MAX] {
         for reported in [0, 42, u32::MAX] {
             let exit = format!("exit value={reported}");
-            let records = after_boot(&[cost, PREPARED, &exit, "halt"]);
+            let records = after_boot(&[cost, PREPARED, &exit, RECLAIMED, "halt"]);
             let result = judge(Expect::Program(7, value), &records);
             assert_eq!(result.is_ok(), value == reported, "{value} vs {reported}");
         }

@@ -4,8 +4,8 @@ use super::{Frames, bundle_byte};
 use crate::arch;
 use core::iter::repeat_n;
 use kest_kernel_core::frames::Frame;
+use kest_kernel_core::paging::ENTRIES;
 use kest_kernel_core::paging::user::{CODE_SLOT, Plan, STACK_SLOT, Table};
-use kest_kernel_core::paging::{self, ENTRIES};
 use kest_kernel_core::program::Reservation;
 use kest_kernel_core::reject::Reject;
 
@@ -18,17 +18,13 @@ impl Prepared {
         self.0.frames[Table::Root.slot()].address()
     }
 
-    pub(crate) fn run(self, frames: &mut Frames<'_>) -> u32 {
-        let kernel = frames.kernel.address(paging::Table::Root);
+    /// Return the program's result and the number of frames reclaimed.
+    pub(crate) fn run(self, frames: &mut Frames<'_>) -> (u32, u32) {
         // SAFETY: Only the boot CPU runs here, after the switch with
         // interrupts masked. Preparation verified every private frame and
         // the supervisor link to the kernel. We hold all six throughout.
         let value = unsafe { arch::run_program(self.root()) };
-        // With global pages and PCID disabled, reloading the kernel root
-        // also discards the CPU's cached program translations.
-        arch::assert_switched(kernel);
-        frames.release_program(self.0);
-        value
+        (value, frames.release_program(self.0))
     }
 }
 

@@ -108,13 +108,21 @@ unsafe extern "C" fn run(memory: &'static mut memory::Memory, root: u64) -> ! {
             line.bytes(b"kest: prepared root=");
             line.hex(&prepared.root().to_be_bytes());
             line.finish();
-            let value = prepared.run(&mut frames);
+            let (value, reclaimed) = prepared.run(&mut frames);
+            assert!(frames.free() == available);
             let mut line = serial::record();
             line.bytes(b"kest: exit value=");
             line.decimal(value.into());
             line.finish();
+            let mut line = serial::record();
+            line.bytes(b"kest: reclaimed frames=");
+            line.decimal(reclaimed.into());
+            line.bytes(b" available=");
+            line.decimal(frames.free().into());
+            line.finish();
+        } else {
+            assert!(frames.free() == available);
         }
-        assert!(frames.free() == available);
     }
 
     #[cfg(feature = "selftest")]

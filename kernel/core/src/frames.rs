@@ -113,6 +113,20 @@ impl<'a> Pool<'a> {
         self.managed - self.free
     }
 
+    /// Check a physical frame number independently of its former token.
+    /// A count alone cannot identify which frames the pool returned.
+    pub(crate) fn is_free(&self, number: u64) -> bool {
+        let index = self.extents.partition_point(|run| run.end <= number);
+        let Some(run) = self.extents.get(index) else {
+            return false;
+        };
+        let Some(offset) = number.checked_sub(run.first) else {
+            return false;
+        };
+        let word = self.storage.first_words[index] as usize + offset as usize / 64;
+        self.storage.words[word] & (1 << (offset % 64)) != 0
+    }
+
     /// Whether every managed frame is free and the bitmap holds nothing else.
     /// This walks the extents directly instead of trusting the stored layout.
     pub fn is_full(&self) -> bool {
