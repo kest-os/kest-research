@@ -43,6 +43,8 @@ The header stays in the bundle. Only the code range crosses the switch as metada
 
 A launch requires six frames, four for private tables and one each for code and stack. The guard takes no frame. The kernel retains the charge for its shared tables and the bundle. The private frames must be distinct and outside the image, module and kernel's claims.
 
+`cargo xtask test guest program-access` exercises these permissions in user mode. One program pushes 42 into the lowest eight bytes of the stack, pops it and returns it. Moving the push down eight bytes must fault in the guard. Separate programs try to read the kernel image, write to their own code or execute an instruction on the stack. Each must fault on that access.
+
 After the switch, the [image](../kernel/src/memory/program.rs) copies the code from the read-only bundle, zeroes the rest of the code page and builds the private tables from the leaves up. Once all writes have finished, it checks every byte of code and padding, the zeroed stack and every table entry against the plan. Only then does it report the physical address of the private root in the `prepared` record.
 
 ### Running a program
@@ -103,10 +105,10 @@ Each serial record starts with `kest: `. The [runner](../tools/xtask/src/guest.r
 
 For boots that reach the new address space, the runner also [inspects registers, page tables and physical memory](../tools/xtask/src/observe.rs). It reads the loader's original memory map from reserved RAM and counts usable frames and runs of adjacent usable frames. The reserved count includes loader memory, frame zero when marked usable, the image span from the ELF and one frame for the module.
 
-For a prepared program the runner walks the reported root separately from the active root in CR3. It checks every slot against the [program layout](#program-address-space), including the link to the active kernel tables. All six private frames must be distinct, come from usable RAM and lie outside the kernel's holdings. The runner compares the code with the host's original bundle and checks the padding and stack for zeroes. These bytes survive release because the program scenarios make no further allocations before halt.
+For a prepared program the runner walks the reported root separately from the active root in CR3. It checks every slot against the [program layout](#program-address-space), including the link to the active kernel tables. All six private frames must be distinct, come from usable RAM and lie outside the kernel's holdings. The runner compares the code with the host's original bundle and checks the padding for zeroes. The stack must contain exactly the bytes the scenario leaves behind, with every other byte zero. These bytes survive release because the program scenarios make no further allocations before halt.
 
 The runner reads QEMU's trace in `program.log` in the scenario directory. It checks user privilege and the private root at the first instruction and at the single interrupt or exception that ends the program. For an exit, the runner locates `int 0x80` in the original code and compares `EAX` and the kernel's record separately with the expected result. For a program fault, the CPU must report the expected vector at the expected instruction.
 
-For a page fault, the intended target, CR2 and the report must agree.
+For a program page fault, the runner checks the [error code](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=145) to distinguish a missing mapping from a denied read, write or instruction fetch. The address in QEMU's trace and CR2 must both match the intended target. For a fatal page fault, the kernel's report must also name the target.
 
 A snapshot cannot show intermediate states or prove that the reuse check dirtied the frame it names. The saved instruction pointer comes from the report. Emulating one CPU model gives no assurance about timing or real hardware.

@@ -157,6 +157,23 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         &["guest", "program-example"],
         "expected a frame with flags 0x25 in slot 1",
     )?;
+    // Preserve the reported outcome and change the evidence. Return 42 without
+    // touching the stack, then fault one byte into the kernel image.
+    const SCENARIOS: &str = "tools/xtask/src/guest.rs";
+    challenge(
+        SCENARIOS,
+        r"\xbc\x08\x30\0\0\x6a\x2a\x58",
+        r"\xbc\x08\x30\0\0\xb0\x2a\x90",
+        &["guest", "program-access-stack"],
+        "unexpected contents of the program stack",
+    )?;
+    challenge(
+        SCENARIOS,
+        r"\x8a\x04\x25\0\0\0\x80",
+        r"\x8a\x04\x25\x01\0\0\x80",
+        &["guest", "program-access-kernel"],
+        "expected a page fault at 0xffffffff80000000",
+    )?;
     // The original example's records and memory are identical if the
     // kernel simply returns 42 without running a single user instruction.
     const USER: &str = "kernel/src/arch/x86_64/user.s";

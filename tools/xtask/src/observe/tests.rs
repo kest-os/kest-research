@@ -96,6 +96,37 @@ fn one_user_exception_must_match_the_faulting_instruction_and_root() {
     }
 }
 
+#[test]
+fn a_user_page_fault_must_match_the_address_and_kind_of_access() {
+    let trace = concat!(
+        "RAX=0 RSP=4000 RIP=1000 CPL=3 CR3=9000\n",
+        "  1: v=0e e=0006 i=0 cpl=3 pc=1005 CR2=00002ff8\n",
+        "RAX=0 RIP=1005 CPL=3 CR2=2ff8 CR3=9000\n",
+    );
+    let stop = Stop::PageFault {
+        rip: 0x1005,
+        error: 6,
+        address: 0x2ff8,
+    };
+    let check = |log: &str| user_stop(log, 0x9000, b"KEX1\x07\0\0\0\xbc\0\x30\0\0\x6a\x2a", stop);
+    check(trace).unwrap();
+    for (from, to) in [
+        ("v=0e", "v=0d"),
+        ("e=0006", "e=0000"),
+        ("e=0006", "e=0002"),
+        ("e=0006", "e=0004"),
+        ("e=0006", "e=0007"),
+        ("1005", "1007"),
+        ("CR2=00002ff8", "CR2=3000"),
+        ("CR2=2ff8", "CR2=0"),
+        ("2ff8", "2fff"),
+        ("CR2=2ff8", ""),
+        ("CR2=00002ff8", "CR2=2ff8 CR2=2ff8"),
+    ] {
+        assert!(check(&trace.replace(from, to)).is_err(), "accepted {to}");
+    }
+}
+
 const LAYOUT: Layout = Layout {
     constants: IMAGE + SIZE,
     data: IMAGE + 2 * SIZE,
@@ -383,11 +414,16 @@ const PROGRAM: &[u8] = b"KEX1\x03\0\0\0\xb0\x2a\xc3";
 const ROOT: u64 = 0xb000;
 
 fn inspect_program(root: u64, change: impl Fn(u64, &mut Page)) -> Result<()> {
+    inspect_stack(root, &[], change)
+}
+
+fn inspect_stack(root: u64, stack: &'static [u8], change: impl Fn(u64, &mut Page)) -> Result<()> {
     let kernel = LAYOUT.memory(SIZE, PROGRAM, |address| Ok(memory(address / SIZE, PROGRAM)))?;
     let mut usable = [true; 64];
     usable[15] = false;
     let mut seen = BTreeSet::new();
-    kernel.inspect(Inspection::Program(root), PROGRAM, &usable, |address| {
+    let inspection = Inspection::Program { root, stack };
+    kernel.inspect(inspection, PROGRAM, &usable, |address| {
         assert!(
             seen.insert(address),
             "followed a duplicate frame at {address:#x}"
@@ -465,6 +501,25 @@ fn program_reads_stay_in_distinct_usable_frames_outside_the_kernel() {
         });
         assert!(result.is_err(), "stack {frame:#x}");
     }
+}
+
+#[test]
+fn the_stack_must_contain_exactly_the_value_the_program_pushed() {
+    let check = |change: Option<usize>| {
+        inspect_stack(ROOT, &[42], |address, page| {
+            if address == 0xa000 {
+                page[0] = 42;
+                if let Some(i) = change {
+                    page[i] ^= 1;
+                }
+            }
+        })
+    };
+    check(None).unwrap();
+    for byte in [0, 1, 7, 8, PAGE - 1] {
+        assert!(check(Some(byte)).is_err(), "byte {byte}");
+    }
+    assert!(inspect_stack(ROOT, &[42], |_, _| {}).is_err());
 }
 
 #[test]

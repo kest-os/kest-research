@@ -9,7 +9,7 @@ use std::ops::Range;
 pub const PAGE: usize = 4096;
 const SIZE: u64 = PAGE as u64;
 const RAM: u64 = (MEMORY_MIB as u64) << 20;
-const IMAGE: u64 = 0xffff_ffff_8000_0000;
+pub const IMAGE: u64 = 0xffff_ffff_8000_0000;
 const BUNDLE: u64 = 0xffff_ffff_4000_0000;
 const WINDOW: u64 = 0xffff_ffff_0000_0000;
 const UNMAPPED: u64 = 0x0000_1234_5678_9abc;
@@ -149,15 +149,22 @@ type Page = [u8; PAGE];
 pub enum Stop {
     Exit(u32),
     Fault { vector: u32, rip: u64 },
+    PageFault { rip: u64, error: u32, address: u64 },
 }
 
-/// QEMU records entry at the first instruction and the CPU state just
-/// before delivering the interrupt. Both must use the same private root.
-pub fn user_stop(trace: &str, root: u64, bundle: &[u8], stop: Stop) -> Result<()> {
-    let (vector, software) = match stop {
-        Stop::Exit(_) => (0x80, 1),
-        Stop::Fault { vector, .. } => (vector, 0),
-    };
+impl Stop {
+    pub fn vector(self) -> u32 {
+        match self {
+            Self::Exit(_) => 0x80,
+            Self::Fault { vector, .. } => vector,
+            Self::PageFault { .. } => 14,
+        }
+    }
+}
+
+/// Find the interrupt and its register dump. Entry and delivery must
+/// both be in user mode under the same private root.
+fn user_event(trace: &str, root: u64, vector: u32) -> Result<(&str, &str)> {
     // Firmware can raise the same exception before launch. Count all
     // events from user mode and every attempt to use the exit gate.
     let mut events = trace.match_indices(": v=").filter(|&(start, _)| {
@@ -183,35 +190,58 @@ pub fn user_stop(trace: &str, root: u64, bundle: &[u8], stop: Stop) -> Result<()
         .split_once('\n')
         .ok_or("missing interrupt register dump")?;
     let dump = dump.split_once(": v=").map_or(dump, |(first, _)| first);
-    let rip = register(dump, "RIP")?;
     if register(header, "v")? != u64::from(vector)
-        || register(header, "i")? != software
-        || register(header, "e")? != 0
         || register(header, "cpl")? != 3
         || register(dump, "CPL")? != 3
         || register(dump, "CR3")? != root
-        || register(header, "pc")? != rip
     {
         return Err(format!("unexpected program interrupt: {header}").into());
     }
-    let value = match stop {
-        Stop::Fault { rip: expected, .. } => {
-            if rip != expected {
-                return Err(format!("expected a fault at {expected:#x}, QEMU saw {rip:#x}").into());
+    Ok((header, dump))
+}
+
+/// Check the cause independently of the program's serial result.
+pub fn user_stop(trace: &str, root: u64, bundle: &[u8], stop: Stop) -> Result<()> {
+    let (header, dump) = user_event(trace, root, stop.vector())?;
+    let rip = register(dump, "RIP")?;
+    let (software, error, expected_rip) = match stop {
+        Stop::Exit(value) => {
+            let code = rip
+                .checked_sub(USER_ENTRY)
+                .and_then(|offset| bundle.get(8..)?.get(offset as usize..));
+            if !code.is_some_and(|b| b.starts_with(&[0xcd, 0x80])) {
+                return Err(format!("no exit instruction at {rip:#x} in the program").into());
             }
-            return Ok(());
+            let eax = register(dump, "RAX")? as u32;
+            if eax != value {
+                return Err(format!("expected exit value {value}, QEMU saw {eax}").into());
+            }
+            (1, 0, rip)
         }
-        Stop::Exit(value) => value,
+        Stop::Fault { rip, .. } => (0, 0, rip),
+        Stop::PageFault {
+            rip,
+            address,
+            error,
+        } => {
+            let target = register(header, "CR2")?;
+            let cr2 = register(dump, "CR2")?;
+            if target != address || cr2 != address {
+                return Err(format!(
+                    "expected a page fault at {address:#x}, QEMU reported {target:#x} and CR2={cr2:#x}"
+                ).into());
+            }
+            (0, error, rip)
+        }
     };
-    let code = rip
-        .checked_sub(USER_ENTRY)
-        .and_then(|offset| bundle.get(8..)?.get(offset as usize..));
-    if !code.is_some_and(|b| b.starts_with(&[0xcd, 0x80])) {
-        return Err(format!("no exit instruction at {rip:#x} in the program").into());
+    if register(header, "i")? != software
+        || register(header, "e")? != u64::from(error)
+        || register(header, "pc")? != expected_rip
+    {
+        return Err(format!("unexpected program interrupt: {header}").into());
     }
-    let eax = register(dump, "RAX")? as u32;
-    if eax != value {
-        return Err(format!("expected exit value {value}, QEMU saw {eax}").into());
+    if rip != expected_rip {
+        return Err(format!("expected a fault at {expected_rip:#x}, QEMU saw {rip:#x}").into());
     }
     Ok(())
 }
@@ -221,7 +251,7 @@ pub fn user_stop(trace: &str, root: u64, bundle: &[u8], stop: Stop) -> Result<()
 pub enum Inspection {
     Kernel,
     ReusedFrame(u64),
-    Program(u64),
+    Program { root: u64, stack: &'static [u8] },
 }
 
 struct KernelMappings {
@@ -627,7 +657,10 @@ impl KernelMappings {
                     return Err("reused frame contains nonzero bytes at halt".into());
                 }
             }
-            Inspection::Program(root) => {
+            Inspection::Program {
+                root,
+                stack: expected,
+            } => {
                 let link = (0, LINK | USER);
                 let [pdpt, kernel] = table(&private(root)?, [link, (511, LINK)])?;
                 if kernel != self.shared {
@@ -645,8 +678,8 @@ impl KernelMappings {
                 if !padded(&private(code)?, payload) {
                     return Err("program code or padding differs from the bundle".into());
                 }
-                if private(stack)? != [0; PAGE] {
-                    return Err("program stack contains nonzero bytes".into());
+                if !padded(&private(stack)?, expected) {
+                    return Err("unexpected contents of the program stack".into());
                 }
             }
         }
