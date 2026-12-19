@@ -8,7 +8,7 @@ The kernel boots on one [reference machine](docs/architecture.md#the-reference-m
 
 ## Quick start
 
-Use x86-64 Linux with Git and [rustup](https://rustup.rs). The runner needs a C linker, QEMU, UEFI firmware, `curl` and `tar` with xz support.
+Use x86-64 Linux with Git and [rustup](https://rustup.rs). The runner needs `cc` to assemble and link the example, QEMU, UEFI firmware, `curl` and `tar` with xz support.
 
 | Distribution | Packages |
 | --- | --- |
@@ -27,7 +27,9 @@ A successful `cargo xtask run` prints the bundle checksum and memory counts, the
 
 `cargo xtask build` shows each image's memory use and prints checksums to standard output. The total rounds each segment up to a 4 KiB page boundary and includes zero-filled data and stack guards.
 
-`cargo xtask test` runs static checks, host tests and QEMU scenarios. It also rebuilds both images in a second directory and compares them byte for byte.
+The build also writes the [example program](user/return-42.s) to `target/kest/return-42.kex`. Its [linker script](user/kex.ld) puts an eight-byte header before the code. The two instructions put 42 in `EAX` and request exit with `int 0x80`. A normal boot still loads the data bundle.
+
+`cargo xtask test` runs static checks, host tests and QEMU scenarios. It also rebuilds both images and the example in a second directory and compares them byte for byte.
 
 ## How Kest works
 

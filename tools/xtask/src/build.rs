@@ -17,6 +17,7 @@ const PROFILE: &str = "kernel";
 
 /// Where finished images are published, relative to the workspace root.
 pub const OUTPUT: &str = "target/kest";
+pub const EXAMPLE: &str = "return-42.kex";
 
 #[derive(Clone, Copy)]
 pub enum Image {
@@ -37,17 +38,21 @@ impl Image {
     }
 }
 
+/// Serialise builds that write the same output paths. Both images also
+/// share one link destination inside Cargo's target directory.
+fn lock_output(root: &Path) -> Result<(PathBuf, File)> {
+    let output = root.join(OUTPUT);
+    fs::create_dir_all(&output)?;
+    let lock = File::create(output.join(".lock"))?;
+    lock.lock()?;
+    Ok((output, lock))
+}
+
 /// Build one image from the workspace at `root` and publish it under
 /// `root/target/kest`. Returns the published path. `environment` adds
 /// variables that a reproducible build must not be sensitive to.
 pub fn image(root: &Path, image: Image, environment: &[(&str, &str)]) -> Result<PathBuf> {
-    let output = root.join(OUTPUT);
-    fs::create_dir_all(&output)?;
-    // Both images are linked to the same path inside Cargo's target
-    // directory. Hold a lock from the build until the result is copied out.
-    let lock = File::create(output.join(".lock"))?;
-    lock.lock()?;
-
+    let (output, _lock) = lock_output(root)?;
     let mut build = cargo();
     build
         .current_dir(root)
@@ -92,6 +97,25 @@ pub fn image(root: &Path, image: Image, environment: &[(&str, &str)]) -> Result<
     Ok(published)
 }
 
+/// Assemble the position-independent example as a flat Kest program.
+pub fn example(root: &Path, environment: &[(&str, &str)]) -> Result<PathBuf> {
+    let (output, _lock) = lock_output(root)?;
+    let path = output.join(EXAMPLE);
+    execute(
+        Command::new("cc")
+            .current_dir(root)
+            .envs(environment.iter().copied())
+            .args([
+                "-nostdlib",
+                "-static",
+                "-Wl,--oformat=binary,--build-id=none,-T,user/kex.ld",
+            ])
+            .args(["user/return-42.s", "-o"])
+            .arg(&path),
+    )?;
+    Ok(path)
+}
+
 /// The build ID the linker stored in an image: the eight bytes after the
 /// header of its one GNU build-ID note.
 pub fn build_id(image: &Path) -> Result<String> {
@@ -120,6 +144,8 @@ pub fn all() -> Result<()> {
         eprintln!("{}", Layout::read(&bytes)?.footprint(name));
         println!("{}  {OUTPUT}/{name}", sha256::of_bytes(&bytes));
     }
+    let path = example(&root, &[])?;
+    println!("{}  {OUTPUT}/{EXAMPLE}", sha256::of_file(&path)?);
     Ok(())
 }
 
@@ -169,6 +195,14 @@ mod tests {
     use super::*;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn the_example_only_returns_42() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let bytes = fs::read(example(&root, &[])?)?;
+        assert_eq!(&bytes, b"KEX1\x07\0\0\0\xb8\x2a\0\0\0\xcd\x80");
+        Ok(())
+    }
 
     #[test]
     fn the_build_id_is_read_from_the_one_note_that_holds_it() -> Result<()> {
