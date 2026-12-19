@@ -106,6 +106,10 @@ The observation is a snapshot. It cannot show every intermediate state or establ
 
 `cargo xtask run test-image <fault>` runs one fault by hand, and `cargo xtask test guest <text>` runs the scenarios whose name contains the text.
 
+`cargo xtask test --against DIR` also runs the host tests and guest scenarios of a trusted base checkout. A pull request must retain each test, scenario and check by name. A rename needs the same scrutiny as removing a test.
+
+`cargo xtask stress` repeats the scenarios with varied bundles and injects known mistakes into a disposable copy. Each mistake must fail for its expected reason. Reproduce a run with the `KEST_SEED` it prints.
+
 ## Building
 
 Each external input is pinned in exactly one place: the compiler in [`rust-toolchain.toml`](rust-toolchain.toml), the loader by SHA-256 in [`tools/xtask/src/limine.rs`](tools/xtask/src/limine.rs) and the reference machine in [`tools/xtask/src/qemu.rs`](tools/xtask/src/qemu.rs). QEMU and the UEFI firmware come from the host's distribution and are not pinned.

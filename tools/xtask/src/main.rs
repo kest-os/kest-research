@@ -12,6 +12,7 @@ mod observe;
 mod qemu;
 mod rules;
 mod sha256;
+mod stress;
 mod test;
 
 use build::Image;
@@ -37,6 +38,7 @@ Usage: cargo xtask <command>
   test host               ... only the unit tests that run on this machine
   test guest [FILTER]     ... only the QEMU scenarios, optionally filtered by name
   test repro              ... only the reproducible-build comparison
+  stress                  Repeat the suite with varied bundles and deliberate regressions
   debug                   Boot the kernel paused and wait for GDB";
 
 fn main() -> ExitCode {
@@ -56,6 +58,7 @@ fn run() -> Result<()> {
     match arguments[..] {
         [] | ["help" | "-h" | "--help"] => println!("{HELP}"),
         ["check"] => check::all()?,
+        ["stress"] => stress::run()?,
         ["build"] => build::all()?,
         ["run"] => boot(Image::Kernel, None)?,
         ["run", "test-image"] => boot(Image::TestImage, None)?,

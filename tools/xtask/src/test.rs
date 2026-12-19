@@ -338,7 +338,7 @@ fn first_difference(left: &[u8], right: &[u8]) -> Option<usize> {
 }
 
 /// Copy the workspace without build outputs or version control data.
-fn copy_sources(from: &Path, to: &Path) -> Result<()> {
+pub(super) fn copy_sources(from: &Path, to: &Path) -> Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;

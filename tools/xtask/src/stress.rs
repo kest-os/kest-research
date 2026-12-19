@@ -1,0 +1,121 @@
+//! Exercise different bundles and prove that known mistakes fail for the
+//! intended reason. Only a private copy under target is ever modified.
+
+use crate::{Result, cargo, execute, test};
+use std::env;
+use std::fs;
+use std::path::Path;
+
+pub fn run() -> Result<()> {
+    let seed = env::var("KEST_SEED").map_or(Ok(1), |s| s.parse::<u64>())?;
+    println!("Replay with KEST_SEED={seed} cargo xtask stress");
+    test::run(None, None, None)?;
+
+    let root = env::current_dir()?;
+    let copy = root
+        .join("target/kest")
+        .join(format!("stress-{}", std::process::id()));
+    fs::create_dir(&copy)?;
+    test::copy_sources(&root, &copy)?;
+    if let Err(error) = exercise(&copy, &root, seed) {
+        return Err(format!("{error} (copy retained in {})", copy.display()).into());
+    }
+    Ok(fs::remove_dir_all(copy)?)
+}
+
+fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
+    let bundle = copy.join("boot/bundle.txt");
+    let original = fs::read(&bundle)?;
+    // Partial words, an arbitrary length and the last byte before a full page.
+    const PAGE: usize = crate::observe::PAGE;
+    for size in [7, 9, 1 + seed as usize % PAGE, PAGE - 1] {
+        let bytes: Vec<_> = seed.to_le_bytes().into_iter().cycle().take(size).collect();
+        fs::write(&bundle, bytes)?;
+        println!("\nBundle of {size} bytes");
+        execute(cargo().current_dir(copy).args(["xtask", "test", "guest"]))?;
+    }
+    fs::write(bundle, original)?;
+
+    let challenge = |file: &str, from: &str, to: &str, args: &[&str], reason: &str| -> Result<()> {
+        let path = copy.join(file);
+        let source = fs::read_to_string(&path)?;
+        if source.matches(from).count() != 1 || from == to {
+            return Err(format!("expected one mutation site in {file}: {from}").into());
+        }
+        fs::write(&path, source.replace(from, to))?;
+        let result = cargo()
+            .current_dir(copy)
+            .args(["xtask", "test"])
+            .args(args)
+            .output()?;
+        let output = String::from_utf8_lossy(&result.stdout);
+        let errors = String::from_utf8_lossy(&result.stderr);
+        if result.status.code() != Some(1) || !(output.contains(reason) || errors.contains(reason))
+        {
+            print!("{output}{errors}");
+            return Err(format!("mutation in {file} did not fail with `{reason}`").into());
+        }
+        fs::write(path, source)?;
+        println!("  caught  {file}: {reason}");
+        Ok(())
+    };
+
+    println!("\nDeliberate regressions");
+    challenge(
+        "kernel/core/src/frames.rs",
+        "self.free += 1;",
+        "self.free += 2;",
+        &["host"],
+        "mixed_requests_match_a_set_of_free_frames ... FAILED",
+    )?;
+    challenge(
+        "kernel/core/src/frames/tests.rs",
+        "fn all_or_nothing_allocation_rolls_back",
+        "#[ignore]\nfn all_or_nothing_allocation_rolls_back",
+        &["host"],
+        "all_or_nothing_allocation_rolls_back_when_frames_run_out ... ignored",
+    )?;
+    challenge(
+        "kernel/core/src/limine.rs",
+        "1..=PAGE_SIZE",
+        "2..=PAGE_SIZE",
+        &["guest", "bundle-one-byte"],
+        "reject module-size",
+    )?;
+    challenge(
+        "kernel/src/memory.rs",
+        "managed: inventory.frames,",
+        "managed: 1,",
+        &["guest", "boot"],
+        "implausible counts",
+    )?;
+    challenge(
+        "kernel/src/fatal.rs",
+        "address.to_be_bytes()",
+        "address.to_le_bytes()",
+        &["guest", "write-to-code"],
+        "unexpected write-to-code report",
+    )?;
+    challenge(
+        "kernel/src/selftest/checks.rs",
+        "let clean = Mapped::new(&mut frame).holds(0);",
+        "let clean = Mapped::new(&mut frame).holds(0); Mapped::new(&mut frame).fill(DIRT);",
+        &["guest", "checks"],
+        "reused frame contains nonzero bytes",
+    )?;
+    const FAULTS: &str = "kernel/src/selftest/faults.rs";
+    challenge(
+        FAULTS,
+        "Fault::Write(image::rodata_start)",
+        "Fault::Write(image::start)",
+        &["guest", "write-to-constants"],
+        "unexpected write-to-constants report",
+    )?;
+    challenge(
+        FAULTS,
+        "    (\"write-to-constants\", Fault::Write(image::rodata_start)),\n",
+        "",
+        &["--against", base.to_str().ok_or("non-UTF-8 checkout")?],
+        "missing tests from the base checkout:\nscenario fault-write-to-constants",
+    )
+}

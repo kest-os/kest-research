@@ -133,39 +133,41 @@ impl Scenario {
             memory_mib: self.memory_mib,
             fault,
         };
+        // Judge the records first. An unexpected rejection, for example,
+        // explains why the CPU is still using the loader's stack.
+        let mut observation = Err("machine state was not observed".into());
         let outcome = qemu::boot(
             &guest,
             |_| (),
             |monitor, dump, records| {
-                if matches!(self.expect, Expect::Reject(_)) {
-                    return Ok(());
-                }
-                let reused = if matches!(self.expect, Expect::Checks) {
-                    Some(reused_frame(records)?)
+                observation = if matches!(self.expect, Expect::Reject(_)) {
+                    Ok(())
                 } else {
-                    None
+                    let reused = matches!(self.expect, Expect::Checks)
+                        .then(|| reused_frame(records))
+                        .transpose()?;
+                    layout.verify(
+                        dump,
+                        fault,
+                        records.last().ok_or("no final record")?,
+                        guest.bundle.ok_or("no expected bundle")?,
+                        reused,
+                        |address| monitor.page(&self.name, address),
+                    )
                 };
-                layout.verify(
-                    dump,
-                    fault,
-                    records.last().ok_or("no final record")?,
-                    guest.bundle.ok_or("no expected bundle")?,
-                    reused,
-                    |address| monitor.page(&self.name, address),
-                )
+                Ok(())
             },
         )
         .map_err(|error| Failure {
             reason: error.to_string(),
             outcome: None,
         })?;
-        match self.judge(&outcome, build_id) {
-            Ok(faults) => Ok(faults),
-            Err(reason) => Err(Failure {
+        self.judge(&outcome, build_id)
+            .and_then(|faults| observation.map(|()| faults).map_err(|e| e.to_string()))
+            .map_err(|reason| Failure {
                 reason,
                 outcome: Some(outcome),
-            }),
-        }
+            })
     }
 
     fn judge(&self, outcome: &Outcome, build_id: &str) -> Result<Vec<String>, String> {
