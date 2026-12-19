@@ -1,11 +1,12 @@
-//! The kernel address space as numbers: what every entry of every page
-//! table must contain.
+//! The kernel and [program](user) address spaces as numbers: what every
+//! entry of every page table must contain.
 //!
 //! The image supplies the frames, writes these words and reads them back.
 //! It must also establish what no calculation can: that the frames exist,
 //! are exclusively owned and are reachable while they are written.
 
 pub mod transition;
+pub mod user;
 
 use crate::fits_span;
 use crate::inventory::{LiveSpans, PAGE_SIZE, RAM_BYTES};
@@ -53,6 +54,7 @@ const TAIL: u64 = tail::PAGES * PAGE_SIZE;
 
 const PRESENT: u64 = 1;
 const WRITE: u64 = 1 << 1;
+const USER: u64 = 1 << 2;
 const ACCESSED: u64 = 1 << 5;
 const DIRTY: u64 = 1 << 6;
 const NO_EXECUTE: u64 = 1 << 63;
@@ -62,8 +64,8 @@ const NO_EXECUTE: u64 = 1 << 63;
 const READ_EXECUTE: u64 = PRESENT | ACCESSED;
 const READ_ONLY: u64 = READ_EXECUTE | NO_EXECUTE;
 const READ_WRITE: u64 = READ_ONLY | WRITE | DIRTY;
-/// Entry pointing to a lower page table. Upper levels allow full access so
-/// the last level alone decides permissions.
+/// Supervisor link to a lower table. The last level selects write and
+/// execute permissions. A user mapping needs `USER` at every level.
 const LINK: u64 = PRESENT | WRITE | ACCESSED;
 
 /// Bit shifts that pick the 9-bit table index at each of the four levels
@@ -107,7 +109,7 @@ pub enum Error {
     Permissions,
     /// A frame lies outside RAM or is not page-aligned.
     Backing(u64),
-    /// A frame is used twice, or belongs to the image or the module.
+    /// A frame is already in use, or belongs to the image or the module.
     Alias(u64),
 }
 
@@ -190,6 +192,18 @@ fn check_backing(live: LiveSpans, base: u64) -> Result<(), Error> {
     Ok(())
 }
 
+/// New claims must be distinct from one another and from all frames
+/// already held by the kernel address space.
+fn check_claims(live: LiveSpans, claims: &[u64], held: &[u64]) -> Result<(), Error> {
+    for (slot, &base) in claims.iter().enumerate() {
+        check_backing(live, base)?;
+        if claims[..slot].contains(&base) || held.contains(&base) {
+            return Err(Error::Alias(base));
+        }
+    }
+    Ok(())
+}
+
 /// The window entry that maps the frame at `base` writable and not
 /// executable. The caller must own the frame exclusively.
 pub fn window_entry(live: LiveSpans, base: u64) -> Result<u64, Error> {
@@ -232,12 +246,7 @@ impl Layout {
     /// [`Table::slot`] assigns the tables and [`BUNDLE_SLOT`] holds the copy.
     /// All frames must be distinct and outside the image and module.
     pub fn bind(self, claims: [u64; CLAIM_COUNT]) -> Result<Plan, Error> {
-        for (slot, &base) in claims.iter().enumerate() {
-            check_backing(self.live, base)?;
-            if claims[..slot].contains(&base) {
-                return Err(Error::Alias(base));
-            }
-        }
+        check_claims(self.live, &claims, &[])?;
         Ok(Plan {
             layout: self,
             claims,

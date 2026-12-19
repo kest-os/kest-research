@@ -31,6 +31,18 @@ Setting [`module_string: program`](https://github.com/Limine-Bootloader/Limine/b
 
 The header stays in the bundle. Only the code range crosses the switch as metadata. The kernel reports the number of code bytes and halts without executing them.
 
+### Program address space
+
+[Core](../kernel/core/src/paging/user.rs) computes a private root table with two branches. The upper branch shares the kernel's tables with user access disabled, so exception handlers and their stacks stay reachable by the CPU. The lower branch exposes only two pages to the program.
+
+| Virtual address | Use | Program access |
+| --- | --- | --- |
+| `0x1000` | Code, starting at the entry point | Read and execute |
+| `0x2000` | Stack guard | Unmapped |
+| `0x3000` | Stack, growing down from `0x4000` | Read and write |
+
+The private tables, code and stack must occupy distinct frames outside the image, module and kernel's claims. Computing the entries does not install them.
+
 ## Memory
 
 ### Frames
