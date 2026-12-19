@@ -1,21 +1,11 @@
 # Security policy
 
-## Status
-
-Kest is pre-release software. It runs on one emulated machine and has no user mode. Do not use it to protect anything. There are no supported releases and no security updates.
-
-[Design](docs/design.md#what-is-trusted) states what the kernel trusts and what is out of scope.
+Kest is experimental. There are no supported releases or security updates. Do not rely on Kest to protect data or isolate workloads. See [what the kernel trusts](docs/design.md#what-is-trusted).
 
 ## Reporting a vulnerability
 
-Please report security problems privately, through **Report a vulnerability** on the [Security tab](https://github.com/kest-os/kest/security) of the repository. Do not open a public issue.
+Select **Report a vulnerability** on [Kest's Security tab](https://github.com/kest-os/kest/security). Keep security reports out of public issues, pull requests and the project board.
 
-Useful reports include a problem in:
+Include the commit, steps to reproduce, expected behaviour and what happened. A failing test or a relevant excerpt from the boot log helps. Remove sensitive information before sharing logs.
 
-- the kernel's validation of what the loader hands over,
-- memory ownership or page-table protection,
-- the build and test tooling, for example a way for a pinned input to be replaced unnoticed.
-
-Include the commit you tested, what you did and what happened. A failing test or a boot log from `target/kest/guests/` helps a great deal.
-
-You will get an acknowledgement, an assessment and, if the report is confirmed, credit in the fix unless you prefer otherwise.
+Reports can cover the kernel, the build process or the test tooling. We acknowledge and assess each report and credit you in the fix unless you prefer otherwise.
