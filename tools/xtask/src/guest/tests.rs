@@ -24,6 +24,7 @@ fn scenario(expect: Expect) -> Scenario {
         image: Image::Kernel,
         bundle: Some(BUNDLE.to_vec()),
         program: false,
+        stack: &[],
         memory_mib: 256,
         expect,
     }
@@ -240,7 +241,10 @@ fn the_scenario_selects_which_frames_to_inspect_before_qemu_stops() {
     let reused = [format!("test check {REUSE} ok frame=17")];
     assert!(matches!(
         program.inspection(&root),
-        Ok(Inspection::Program(0xab000))
+        Ok(Inspection::Program {
+            root: 0xab000,
+            stack: []
+        })
     ));
     assert!(matches!(
         checks.inspection(&reused),

@@ -19,6 +19,8 @@ pub struct Scenario {
     pub image: Image,
     bundle: Option<Vec<u8>>,
     program: bool,
+    /// Expected bytes at the bottom of the program stack. The rest must be zero.
+    stack: &'static [u8],
     memory_mib: u32,
     expect: Expect,
 }
@@ -38,11 +40,19 @@ enum Expect {
 
 /// Every scenario that needs no knowledge of what the test image contains.
 pub fn scenarios(bundle: &[u8], example: &[u8]) -> Vec<Scenario> {
+    // Page-fault error bits from the CPU, independent of the kernel.
+    const PROTECTION: u32 = 1;
+    const WRITE: u32 = 1 << 1;
+    const USER: u32 = 1 << 2;
+    const FETCH: u32 = 1 << 4;
+    const STACK_BASE: u64 = 0x3000;
+
     let scenario = |name: &str, image, bundle: Option<Vec<u8>>, memory_mib, expect| Scenario {
         name: name.to_owned(),
         image,
         bundle,
         program: false,
+        stack: &[],
         memory_mib,
         expect,
     };
@@ -115,6 +125,59 @@ pub fn scenarios(bundle: &[u8], example: &[u8]) -> Vec<Scenario> {
             b"\x48\xb8\x06\0\0\0\x01\0\0\0\xcd\x80",
             Stop::Exit(6),
         ),
+        // mov esp, ... / push 42 / pop rax / int 0x80. Move the push
+        // from the lowest stack word to the word immediately below it.
+        Scenario {
+            stack: &[42],
+            ..run(
+                "program-access-stack",
+                b"\xbc\x08\x30\0\0\x6a\x2a\x58\xcd\x80",
+                Stop::Exit(42),
+            )
+        },
+        run(
+            "program-access-guard",
+            b"\xbc\x00\x30\0\0\x6a\x2a\x58\xcd\x80",
+            Stop::PageFault {
+                rip: 0x1005,
+                error: USER | WRITE,
+                address: STACK_BASE - 8,
+            },
+        ),
+        // Read the first byte of the kernel image. UD2 catches a permitted read.
+        run(
+            "program-access-kernel",
+            b"\x8a\x04\x25\0\0\0\x80\x0f\x0b",
+            Stop::PageFault {
+                rip: observe::USER_ENTRY,
+                error: USER | PROTECTION,
+                address: observe::IMAGE,
+            },
+        ),
+        // Try to overwrite the first instruction with a NOP, then UD2.
+        run(
+            "program-access-write-code",
+            b"\xc6\x04\x25\0\x10\0\0\x90\x0f\x0b",
+            Stop::PageFault {
+                rip: observe::USER_ENTRY,
+                error: USER | WRITE | PROTECTION,
+                address: observe::USER_ENTRY,
+            },
+        ),
+        // Push UD2 to the bottom of the stack and jump there. The fetch
+        // must fault before the CPU can execute it.
+        Scenario {
+            stack: &[0x0f, 0x0b],
+            ..run(
+                "program-access-execute-stack",
+                b"\xbc\x08\x30\0\0\x68\x0f\x0b\0\0\xff\xe4",
+                Stop::PageFault {
+                    rip: STACK_BASE,
+                    error: USER | FETCH | PROTECTION,
+                    address: STACK_BASE,
+                },
+            )
+        },
         // std / ud2, hlt and div edx. Only the fault on hlt has an error code.
         run(
             "program-fault-invalid-opcode",
@@ -221,6 +284,7 @@ pub fn faults(names: &[String], bundle: &[u8]) -> Vec<Scenario> {
             image: Image::TestImage,
             bundle: Some(bundle.to_vec()),
             program: false,
+            stack: &[],
             memory_mib: MEMORY_MIB,
             expect: Expect::Fault(name.clone()),
         })
@@ -260,7 +324,7 @@ impl Scenario {
                 if !matches!(self.expect, Expect::Reject(_)) {
                     observation = self.inspection(records).and_then(|inspection| {
                         let bundle = guest.bundle.ok_or("no expected bundle")?;
-                        if let (Expect::Program(_, stop), Inspection::Program(root)) =
+                        if let (Expect::Program(_, stop), Inspection::Program { root, .. }) =
                             (&self.expect, &inspection)
                         {
                             let trace = std::fs::read_to_string(guest.trace())?;
@@ -297,7 +361,10 @@ impl Scenario {
             Expect::Program(..) => records
                 .iter()
                 .find_map(|r| prepared_root(r, self.memory_mib))
-                .map(Inspection::Program)
+                .map(|root| Inspection::Program {
+                    root,
+                    stack: self.stack,
+                })
                 .ok_or_else(|| "missing prepared root".into()),
             Expect::Checks => records
                 .iter()
@@ -339,7 +406,7 @@ impl Scenario {
                 };
                 let expected = match stop {
                     Stop::Exit(value) => format!("exit value={value}"),
-                    Stop::Fault { vector, .. } => format!("program fault vector={vector}"),
+                    _ => format!("program fault vector={}", stop.vector()),
                 };
                 exactly(&[result], &[&expected])?;
                 if prepared_root(prepared, self.memory_mib).is_none() {
