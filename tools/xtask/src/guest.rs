@@ -10,7 +10,7 @@
 //! of the bundle, and the build ID that every fatal report must carry.
 
 use crate::build::Image;
-use crate::observe::Counts;
+use crate::observe::{Counts, Inspection};
 use crate::qemu::{self, End, Guest, MEMORY_MIB, Outcome};
 use std::path::Path;
 
@@ -196,17 +196,16 @@ impl Scenario {
             |_| (),
             |monitor, dump, records| {
                 if !matches!(self.expect, Expect::Reject(_)) {
-                    // A failed check has no frame number. Only require one
-                    // when judging a successful run in `checked`.
-                    let reused = records.iter().find_map(|record| check_result(record)?.1);
-                    observation = layout.verify(
-                        dump,
-                        fault,
-                        records.last().ok_or("no final record")?,
-                        guest.bundle.ok_or("no expected bundle")?,
-                        reused,
-                        |address| monitor.page(&self.name, address),
-                    );
+                    observation = self.inspection(records).and_then(|inspection| {
+                        layout.verify(
+                            dump,
+                            fault,
+                            records.last().ok_or("no final record")?,
+                            guest.bundle.ok_or("no expected bundle")?,
+                            inspection,
+                            |address| monitor.page(&self.name, address),
+                        )
+                    });
                 }
                 Ok(())
             },
@@ -220,6 +219,24 @@ impl Scenario {
                 reason,
                 outcome: Some(outcome),
             })
+    }
+
+    /// Select the physical reads while QEMU is still available. The final
+    /// verdict also checks the order and uniqueness of the records.
+    fn inspection(&self, records: &[String]) -> crate::Result<Inspection> {
+        match self.expect {
+            Expect::Program(_) => records
+                .iter()
+                .find_map(|r| prepared_root(r, self.memory_mib))
+                .map(Inspection::Program)
+                .ok_or_else(|| "missing prepared root".into()),
+            Expect::Checks => records
+                .iter()
+                .find_map(|r| check_result(r)?.1)
+                .map(Inspection::ReusedFrame)
+                .ok_or_else(|| "missing reused frame number".into()),
+            _ => Ok(Inspection::Kernel),
+        }
     }
 
     fn judge(
@@ -246,6 +263,14 @@ impl Scenario {
             }
             Expect::Program(bytes) => {
                 let (memory, rest) = booted()?;
+                let [reported, prepared, "halt"] = rest else {
+                    return Err(format!(
+                        "expected a program, a prepared root and halt, found {rest:?}"
+                    ));
+                };
+                if prepared_root(prepared, self.memory_mib).is_none() {
+                    return Err(format!("invalid prepared root `{prepared}`"));
+                }
                 let available = memory_counts(memory, frames, observation)?;
                 // Four private tables, one code frame and one stack frame.
                 const REQUIRED: u64 = 4 + 1 + 1;
@@ -255,13 +280,7 @@ impl Scenario {
                 let program = format!(
                     "program bytes={bytes} required={REQUIRED} available={available} claimed={REQUIRED}"
                 );
-                let [reported, prepared, "halt"] = rest else {
-                    return Err(format!(
-                        "expected a program, a prepared root and halt, found {rest:?}"
-                    ));
-                };
                 exactly(&[reported], &[&program])?;
-                prepared_root(prepared, self.memory_mib)?;
                 return Ok(Vec::new());
             }
             Expect::Reject(reasons) => {
@@ -328,14 +347,13 @@ fn is_hex(text: &str, digits: usize) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn prepared_root(record: &str, memory_mib: u32) -> Result<u64, String> {
+fn prepared_root(record: &str, memory_mib: u32) -> Option<u64> {
     let ram = u64::from(memory_mib) << 20;
     record
         .strip_prefix("prepared root=")
         .filter(|text| is_hex(text, 16))
         .and_then(|text| u64::from_str_radix(text, 16).ok())
         .filter(|&root| root != 0 && root < ram && root.is_multiple_of(crate::observe::PAGE as u64))
-        .ok_or_else(|| format!("invalid prepared root `{record}`"))
 }
 
 /// Parse `words` as exactly the fields `keys`, in order, each a decimal

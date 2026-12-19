@@ -46,8 +46,8 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         Ok((path, source))
     };
 
-    // Moving on to the next word delays reuse even when the current word
-    // still has free frames. The same checks must pass in either order.
+    // Moving on to the next word delays reuse and spreads the program's
+    // frames apart. Every guest run also includes the frame checks.
     println!("\nRotate the frame pool's search after every allocation");
     let (path, source) = change(
         "kernel/core/src/frames.rs",
@@ -57,7 +57,7 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
     execute(
         cargo()
             .current_dir(copy)
-            .args(["xtask", "test", "guest", "checks"]),
+            .args(["xtask", "test", "guest", "program"]),
     )?;
     fs::write(path, source)?;
 
@@ -140,6 +140,23 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
             "kest: reject program-space",
         )?;
     }
+    // Change the plan itself so both the writes and the kernel's readback
+    // agree on the same mistake. Only the runner sees the discrepancy.
+    const PLAN: &str = "kernel/core/src/paging/user.rs";
+    challenge(
+        PLAN,
+        "(Table::Pt, STACK_PAGE)",
+        "(Table::Pt, 2 | STACK_PAGE)",
+        &["guest", "program-example"],
+        "unexpected mapping in slot 2",
+    )?;
+    challenge(
+        PLAN,
+        "READ_EXECUTE | USER,",
+        "READ_EXECUTE | USER | 2,",
+        &["guest", "program-example"],
+        "expected a frame with flags 0x25 in slot 1",
+    )?;
     // Dirt before the check must surface the kernel's reason. Dirt after
     // it must still be caught independently in physical memory at halt.
     const CHECKS: &str = "kernel/src/selftest/checks.rs";

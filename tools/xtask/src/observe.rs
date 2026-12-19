@@ -15,6 +15,13 @@ const WINDOW: u64 = 0xffff_ffff_0000_0000;
 const ENTRIES: u64 = SIZE / 8;
 const TAIL: u64 = 32 * SIZE;
 
+// Exact x86-64 flags, including the preset accessed and dirty bits.
+const LINK: u64 = 0x23;
+const CODE: u64 = 0x21;
+const CONSTANT: u64 = 0x8000_0000_0000_0021;
+const DATA: u64 = 0x8000_0000_0000_0063;
+const USER: u64 = 4;
+
 /// Bounds from the three ELF load segments. Only the layout emitted by
 /// Kest's linker script is accepted.
 pub struct Layout {
@@ -135,16 +142,34 @@ pub fn register(dump: &str, key: &str) -> Result<u64> {
 
 type Page = [u8; PAGE];
 
+/// The kernel is always inspected. A scenario may name additional memory
+/// that must still be intact at halt.
+pub enum Inspection {
+    Kernel,
+    ReusedFrame(u64),
+    Program(u64),
+}
+
+struct KernelMappings {
+    load: u64,
+    shared: u64,
+    owned: BTreeSet<u64>,
+}
+
 /// A table must have exactly the expected nonzero slots. Each address is
 /// checked before it becomes an argument to a physical memory read.
-fn table<const N: usize>(bytes: &Page, indices: [u64; N], flags: u64) -> Result<[u64; N]> {
+fn table<const N: usize>(bytes: &Page, entries: [(u64, u64); N]) -> Result<[u64; N]> {
     let mut addresses = [0; N];
     for (slot, word) in bytes.as_chunks::<8>().0.iter().enumerate() {
         let entry = u64::from_le_bytes(*word);
-        if let Some(i) = indices.iter().position(|&index| index == slot as u64) {
+        if let Some(i) = entries.iter().position(|&(index, _)| index == slot as u64) {
             let address = entry & (RAM - SIZE);
+            let flags = entries[i].1;
             if address == 0 || entry != (address | flags) {
-                return Err(format!("unexpected entry {entry:#x} in slot {slot}").into());
+                return Err(format!(
+                    "expected a frame with flags {flags:#x} in slot {slot}, found {entry:#x}"
+                )
+                .into());
             }
             addresses[i] = address;
         } else if entry != 0 {
@@ -152,6 +177,10 @@ fn table<const N: usize>(bytes: &Page, indices: [u64; N], flags: u64) -> Result<
         }
     }
     Ok(addresses)
+}
+
+fn padded(page: &Page, bytes: &[u8]) -> bool {
+    page.starts_with(bytes) && page[bytes.len()..].iter().all(|&b| b == 0)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -164,7 +193,11 @@ pub struct Counts {
 impl Layout {
     /// The request block starts the writable segment. The loader's responses
     /// stay in reserved RAM after the switch, outside the kernel's mappings.
-    fn counts(&self, requests: u64, mut read: impl FnMut(u64) -> Result<Page>) -> Result<Counts> {
+    fn counts(
+        &self,
+        requests: u64,
+        mut read: impl FnMut(u64) -> Result<Page>,
+    ) -> Result<(Counts, Vec<bool>)> {
         const USABLE: u64 = 0;
         const LOADER_RECLAIMABLE: u64 = 5;
         const MAX_ENTRIES: u64 = 256;
@@ -233,52 +266,46 @@ impl Layout {
         }
         reserved += u64::from(usable[0]);
         usable[0] = false;
-        Ok(Counts {
+        let counts = Counts {
             managed: usable.iter().filter(|&&free| free).count() as u64,
             reserved,
             extents: usable
                 .windows(2)
                 .filter(|pair| *pair == [false, true])
                 .count() as u64,
-        })
+        };
+        Ok((counts, usable))
     }
 
     fn memory(
         &self,
         root: u64,
         bundle: &[u8],
-        reused: Option<u64>,
         mut read: impl FnMut(u64) -> Result<Page>,
-    ) -> Result<u64> {
-        const LINK: u64 = 0x23;
-        const CODE: u64 = 0x21;
-        const CONSTANT: u64 = 0x8000_0000_0000_0021;
-        const DATA: u64 = 0x8000_0000_0000_0063;
+    ) -> Result<KernelMappings> {
         if root == 0 || root >= RAM || !root.is_multiple_of(SIZE) {
             return Err(format!("invalid root table {root:#x}").into());
         }
         let slot = |address: u64, shift| (address >> shift) % ENTRIES;
-        let [shared] = table(&read(root)?, [slot(IMAGE, 39)], LINK)?;
+        let [shared] = table(&read(root)?, [(slot(IMAGE, 39), LINK)])?;
         let dirs = table(
             &read(shared)?,
-            [WINDOW, BUNDLE, IMAGE].map(|a| slot(a, 30)),
-            LINK,
+            [WINDOW, BUNDLE, IMAGE].map(|a| (slot(a, 30), LINK)),
         )?;
         let mut owned = BTreeSet::from([root, shared]);
         let mut leaves = [0; 3];
         for (leaf, dir) in leaves.iter_mut().zip(dirs) {
-            [*leaf] = table(&read(dir)?, [0], LINK)?;
+            [*leaf] = table(&read(dir)?, [(0, LINK)])?;
             owned.extend([dir, *leaf]);
         }
         let [window, copy, image] = leaves;
-        table(&read(window)?, [], 0)?;
-        let [frame] = table(&read(copy)?, [0], CONSTANT)?;
+        table(&read(window)?, [])?;
+        let [frame] = table(&read(copy)?, [(0, CONSTANT)])?;
         owned.insert(frame);
         if owned.len() != 9 {
             return Err("page tables and bundle must occupy distinct frames".into());
         }
-        let contents = read(frame)?;
-        if !contents.starts_with(bundle) || contents[bundle.len()..].iter().any(|&b| b != 0) {
+        if !padded(&read(frame)?, bundle) {
             return Err("physical bundle bytes or padding differ".into());
         }
 
@@ -315,15 +342,11 @@ impl Layout {
                 .into());
             }
         }
-        if let Some(number) = reused {
-            if !(1..RAM / SIZE).contains(&number) || owned.contains(&(number * SIZE)) {
-                return Err("reused frame is outside RAM or still owned by the image".into());
-            }
-            if read(number * SIZE)? != [0; PAGE] {
-                return Err("reused frame contains nonzero bytes at halt".into());
-            }
-        }
-        Ok(load)
+        Ok(KernelMappings {
+            load,
+            shared,
+            owned,
+        })
     }
 
     /// Check the CPU where it actually stopped. A stack overflow is the
@@ -334,7 +357,7 @@ impl Layout {
         fault: Option<&str>,
         report: &str,
         bundle: &[u8],
-        reused: Option<u64>,
+        inspection: Inspection,
         mut read: impl FnMut(u64) -> Result<Page>,
     ) -> Result<Counts> {
         let [boot, double, _] = self.stacks();
@@ -361,8 +384,10 @@ impl Layout {
         if let Some(name) = fault {
             self.fault(name, report, register(dump, "CR2")?)?;
         }
-        let load = self.memory(register(dump, "CR3")?, bundle, reused, &mut read)?;
-        self.counts(load + (self.data - IMAGE), read)
+        let kernel = self.memory(register(dump, "CR3")?, bundle, &mut read)?;
+        let (counts, usable) = self.counts(kernel.load + (self.data - IMAGE), &mut read)?;
+        kernel.inspect(inspection, bundle, &usable, read)?;
+        Ok(counts)
     }
 
     /// A matching announcement and report can still name the wrong target.
@@ -425,6 +450,61 @@ impl Layout {
         };
         if detail != expected {
             return Err(mismatch().into());
+        }
+        Ok(())
+    }
+}
+
+impl KernelMappings {
+    fn inspect(
+        mut self,
+        inspection: Inspection,
+        bundle: &[u8],
+        usable: &[bool],
+        mut read: impl FnMut(u64) -> Result<Page>,
+    ) -> Result<()> {
+        // Check each address before asking QEMU for its bytes. Recording
+        // each visit also rules out aliases between private frames.
+        let mut private = |address: u64| -> Result<Page> {
+            if !(SIZE..RAM).contains(&address)
+                || !address.is_multiple_of(SIZE)
+                || usable.get((address / SIZE) as usize) != Some(&true)
+                || !self.owned.insert(address)
+            {
+                return Err(format!("invalid or shared frame at {address:#x}").into());
+            }
+            read(address)
+        };
+        match inspection {
+            Inspection::Kernel => (),
+            Inspection::ReusedFrame(number) => {
+                let address = number.checked_mul(SIZE).ok_or("invalid reused frame")?;
+                if private(address)? != [0; PAGE] {
+                    return Err("reused frame contains nonzero bytes at halt".into());
+                }
+            }
+            Inspection::Program(root) => {
+                let link = (0, LINK | USER);
+                let [pdpt, kernel] = table(&private(root)?, [link, (511, LINK)])?;
+                if kernel != self.shared {
+                    return Err("program does not share the active kernel tables".into());
+                }
+                let [pd] = table(&private(pdpt)?, [link])?;
+                let [pt] = table(&private(pd)?, [link])?;
+                let [code, stack] = table(&private(pt)?, [(1, CODE | USER), (3, DATA | USER)])?;
+                // Use the host's original payload, independent of both the
+                // kernel's parser and its copy of the bundle.
+                let payload = bundle
+                    .get(8..)
+                    .filter(|p| !p.is_empty())
+                    .ok_or("missing program payload")?;
+                if !padded(&private(code)?, payload) {
+                    return Err("program code or padding differs from the bundle".into());
+                }
+                if private(stack)? != [0; PAGE] {
+                    return Err("program stack contains nonzero bytes".into());
+                }
+            }
         }
         Ok(())
     }

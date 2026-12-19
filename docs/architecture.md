@@ -83,6 +83,8 @@ Each serial record starts with `kest: `. The [runner](../tools/xtask/src/guest.r
 
 For boots that reach the new address space, the runner also [inspects registers, page tables and physical memory](../tools/xtask/src/observe.rs). It reads the loader's original memory map from reserved RAM and counts usable frames and runs of adjacent usable frames. The reserved count includes loader memory, frame zero when marked usable, the image span from the ELF and one frame for the module.
 
+For a prepared program the runner walks the reported root separately from the active root in CR3. It checks every slot against the [program layout](#program-address-space), including the link to the active kernel tables. All six private frames must be distinct, come from usable RAM and lie outside the kernel's holdings. The runner compares the code with the host's original bundle and checks the padding and stack for zeroes. These bytes survive release because the program scenarios make no further allocations before halt.
+
 For a page fault, the intended target, CR2 and the report must agree.
 
 A snapshot cannot show intermediate states or prove that the reuse check dirtied the frame it names. The saved instruction pointer comes from the report. Emulating one CPU model gives no assurance about timing or real hardware.
