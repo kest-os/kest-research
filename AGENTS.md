@@ -110,6 +110,8 @@ The observation is a snapshot. It cannot show every intermediate state or establ
 
 `cargo xtask stress` repeats the scenarios with varied bundles and injects known mistakes into a disposable copy. Each mistake must fail for its expected reason. Reproduce a run with the `KEST_SEED` it prints.
 
+Scheduled and manual CI runs exercise the stress suite and compare both images with an independent build on another distribution release. Run the manual workflow on a release candidate before publishing it.
+
 ## Building
 
 Each external input is pinned in exactly one place: the compiler in [`rust-toolchain.toml`](rust-toolchain.toml), the loader by SHA-256 in [`tools/xtask/src/limine.rs`](tools/xtask/src/limine.rs) and the reference machine in [`tools/xtask/src/qemu.rs`](tools/xtask/src/qemu.rs). QEMU and the UEFI firmware come from the host's distribution and are not pinned.
@@ -130,13 +132,17 @@ Both images are built with the single `kernel` profile in [`Cargo.toml`](Cargo.t
 - Trace changes to machine access through the switch. Check ownership, mapping lifetime and failure paths against the independent observations.
 - Review the runner and CI as carefully as the image. A missing test, a stale result or a failure mistaken for the expected one must block a merge.
 
-## Merging
+## Pull requests
 
-Use a pull request against `main`. Require current CI, resolve review threads and request Codex review after the last push. Silence does not confirm a review. Explain changes to expectations and provide the failing case they cover.
+Get the maintainer's design approval **before** changing authority, isolation or the kernel boundary. Explain changes to test expectations and show the failing case they cover.
 
-For [sensitive changes](.github/workflows/ci.yml) the maintainer approves the `codex-review` environment only after checking the review on the current commit. Inspect changes to the workflow itself before trusting its checks. An agent must never give this approval. Changes to authority, isolation or the kernel boundary also need explicit design approval from the maintainer.
+Use a pull request against `main` for every change. A person or agent may merge the exact revision that meets all three conditions.
 
-The scheduled and manually dispatched runs exercise `cargo xtask stress` and compare both images with an independent build on another distribution release. Run the manual workflow on a release candidate before publishing it.
+1. The branch is up to date and [CI](.github/workflows/ci.yml) passes.
+2. [Codex reviewed the latest commit](.github/workflows/review.yml) and has no outstanding findings. If the review has not started, comment `@codex review`.
+3. Every review thread is resolved.
+
+Inspect changes to the workflows themselves before relying on their results. A new push needs fresh evidence.
 
 ## Commits
 
