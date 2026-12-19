@@ -1,0 +1,252 @@
+//! Host tests. The expected frame sets are built by listing every frame of
+//! every extent, independently of the bitmap layout under test.
+
+extern crate std;
+
+use super::{Exhausted, Frame, Pool, Storage};
+use crate::inventory::Extent;
+use std::boxed::Box;
+use std::collections::BTreeSet;
+use std::vec::Vec;
+
+/// One, 63, 64 and 65 frames: an extent smaller than a word, one that leaves
+/// padding, one that fills a word exactly and one that spills into a second.
+const EXTENTS: [Extent; 4] = [
+    Extent { first: 1, end: 2 },
+    Extent { first: 4, end: 67 },
+    Extent {
+        first: 68,
+        end: 132,
+    },
+    Extent {
+        first: 65_471,
+        end: 65_536,
+    },
+];
+
+fn every_frame(extents: &[Extent]) -> BTreeSet<u64> {
+    extents.iter().flat_map(|run| run.first..run.end).collect()
+}
+
+fn storage() -> Box<Storage> {
+    Box::new(Storage::new())
+}
+
+fn drain(pool: &mut Pool<'_>) -> Vec<Frame> {
+    let mut frames = Vec::new();
+    while let Ok(frame) = pool.allocate(|_| ()) {
+        frames.push(frame);
+    }
+    frames
+}
+
+#[test]
+fn starts_full_and_hands_out_exactly_the_managed_frames() {
+    let mut storage = storage();
+    let mut pool = Pool::new(&mut storage, &EXTENTS).unwrap();
+    assert!(pool.is_full());
+    assert_eq!(
+        (pool.managed(), pool.free(), pool.allocated()),
+        (193, 193, 0)
+    );
+
+    let frames = drain(&mut pool);
+    let numbers: BTreeSet<u64> = frames.iter().map(Frame::number).collect();
+    assert_eq!(frames.len(), 193, "a frame was handed out twice");
+    assert_eq!(numbers, every_frame(&EXTENTS));
+    assert_eq!((pool.free(), pool.allocated()), (0, 193));
+    assert!(!pool.is_full());
+
+    // Exhaustion is an ordinary error and can be reported repeatedly.
+    assert_eq!(
+        pool.allocate(|_| panic!("nothing to clear")).unwrap_err(),
+        Exhausted
+    );
+    assert_eq!(
+        pool.allocate(|_| panic!("nothing to clear")).unwrap_err(),
+        Exhausted
+    );
+    for frame in &frames {
+        assert_eq!(frame.address(), frame.number() * 4096);
+    }
+}
+
+#[test]
+fn an_empty_inventory_is_exhausted_from_the_start() {
+    let mut storage = storage();
+    let mut pool = Pool::new(&mut storage, &[]).unwrap();
+    assert!(pool.is_full());
+    assert_eq!(pool.managed(), 0);
+    assert_eq!(
+        pool.allocate(|_| panic!("nothing to clear")).unwrap_err(),
+        Exhausted
+    );
+}
+
+#[test]
+fn clears_each_frame_exactly_once_before_handing_it_over() {
+    let mut storage = storage();
+    let mut pool = Pool::new(&mut storage, &EXTENTS).unwrap();
+    for _ in 0..193 {
+        let mut cleared = Vec::new();
+        let frame = pool.allocate(|number| cleared.push(number)).unwrap();
+        assert_eq!(cleared, [frame.number()]);
+    }
+}
+
+#[test]
+fn release_in_any_order_restores_a_full_pool() {
+    let mut storage = storage();
+    let mut pool = Pool::new(&mut storage, &EXTENTS).unwrap();
+    for round in 0..3 {
+        let mut frames: Vec<Option<Frame>> = drain(&mut pool).into_iter().map(Some).collect();
+        assert_eq!(frames.len(), 193);
+        // 73 is coprime to 193, so this visits every index exactly once.
+        for step in 0..193 {
+            let frame = frames[(step * 73 + round) % 193].take().unwrap();
+            let free = pool.free();
+            pool.release(frame);
+            assert_eq!(pool.free(), free + 1);
+        }
+        assert!(pool.is_full());
+    }
+}
+
+#[test]
+fn a_released_frame_is_handed_out_again() {
+    let mut storage = storage();
+    let mut pool = Pool::new(&mut storage, &EXTENTS).unwrap();
+    let mut frames = drain(&mut pool);
+    let returned = frames.swap_remove(100);
+    let number = returned.number();
+    pool.release(returned);
+    assert_eq!(pool.allocate(|_| ()).unwrap().number(), number);
+    assert_eq!(pool.allocate(|_| ()).unwrap_err(), Exhausted);
+}
+
+#[test]
+fn finds_the_only_free_frame_wherever_the_search_starts() {
+    // The extents occupy five bitmap words. Start the search at each of
+    // them in turn, with the only free frame in each possible place.
+    for start in 0..5 {
+        for target in 0..193 {
+            let mut storage = storage();
+            let mut pool = Pool::new(&mut storage, &EXTENTS).unwrap();
+            let mut frames = drain(&mut pool);
+
+            // Taking the last free frame of a word moves the search on to
+            // the next word. Free and retake a frame in the word before
+            // `start` to place it there.
+            let before = (start + 4) % 5;
+            let stepping_stone = frames
+                .iter()
+                .position(|frame| usize::from(frame.word) == before)
+                .unwrap();
+            pool.release(frames.swap_remove(stepping_stone));
+            frames.push(pool.allocate(|_| ()).unwrap());
+            assert_eq!(pool.hint, start);
+
+            let returned = frames.swap_remove(target);
+            let number = returned.number();
+            pool.release(returned);
+            assert_eq!(pool.allocate(|_| ()).unwrap().number(), number);
+            assert_eq!(pool.allocate(|_| ()).unwrap_err(), Exhausted);
+        }
+    }
+}
+
+#[test]
+fn all_or_nothing_allocation_rolls_back_when_frames_run_out() {
+    for available in 0..8 {
+        let mut storage = storage();
+        let mut pool = Pool::new(&mut storage, &EXTENTS).unwrap();
+        let mut held = drain(&mut pool);
+        for frame in held.drain(..available) {
+            pool.release(frame);
+        }
+        let words = pool.storage.words;
+        let owners: BTreeSet<u64> = held.iter().map(Frame::number).collect();
+
+        let mut cleared = 0;
+        let result = pool.allocate_array::<8>(|_| cleared += 1);
+        assert_eq!(result.unwrap_err(), Exhausted);
+        assert_eq!(cleared, available);
+        assert_eq!(pool.free() as usize, available);
+        assert_eq!(pool.storage.words, words, "rollback changed the bitmap");
+
+        // Every earlier owner can still return its frame exactly once.
+        assert_eq!(owners.len(), 193 - available);
+        for frame in held {
+            pool.release(frame);
+        }
+        assert!(pool.is_full());
+    }
+}
+
+#[test]
+fn all_or_nothing_allocation_succeeds_with_distinct_frames() {
+    let mut storage = storage();
+    let mut pool = Pool::new(&mut storage, &EXTENTS).unwrap();
+    let mut cleared = Vec::new();
+    let frames = pool
+        .allocate_array::<8>(|number| cleared.push(number))
+        .unwrap();
+    let numbers: Vec<u64> = frames.iter().map(Frame::number).collect();
+    assert_eq!(numbers, cleared);
+    assert_eq!(numbers.iter().collect::<BTreeSet<_>>().len(), 8);
+    assert_eq!(pool.allocated(), 8);
+    pool.release_array(frames);
+    assert!(pool.is_full());
+}
+
+#[test]
+fn padding_and_holes_never_become_frames() {
+    let mut storage = storage();
+    let pool = Pool::new(&mut storage, &EXTENTS).unwrap();
+    // Word 0 holds the single frame of the first extent.
+    assert_eq!(pool.frame_at(0, 0), Some(1));
+    assert_eq!(pool.frame_at(0, 1), None);
+    // Word 1 holds 63 frames. Its last bit is padding.
+    assert_eq!(pool.frame_at(1, 62), Some(66));
+    assert_eq!(pool.frame_at(1, 63), None);
+    // The 65-frame extent spills one frame into a second word.
+    assert_eq!(pool.frame_at(4, 0), Some(65_535));
+    assert_eq!(pool.frame_at(4, 1), None);
+    assert_eq!(pool.frame_at(5, 0), None);
+    assert_eq!(pool.frame_at(0, 64), None);
+}
+
+#[test]
+#[should_panic(expected = "frame is already free")]
+fn refuses_to_free_a_frame_twice() {
+    let mut storage = storage();
+    let mut pool = Pool::new(&mut storage, &EXTENTS).unwrap();
+    let frame = pool.allocate(|_| ()).unwrap();
+    let copy = Frame { ..frame };
+    pool.release(frame);
+    pool.release(copy);
+}
+
+#[test]
+#[should_panic(expected = "frame does not belong to this pool")]
+fn refuses_a_token_for_a_padding_bit() {
+    let mut storage = storage();
+    let mut pool = Pool::new(&mut storage, &EXTENTS).unwrap();
+    pool.release(Frame {
+        number: 2,
+        word: 0,
+        bit: 1,
+    });
+}
+
+#[test]
+#[should_panic(expected = "frame does not belong to this pool")]
+fn refuses_a_token_whose_number_and_position_disagree() {
+    let mut storage = storage();
+    let mut pool = Pool::new(&mut storage, &EXTENTS).unwrap();
+    let frame = pool.allocate(|_| ()).unwrap();
+    pool.release(Frame {
+        number: frame.number + 3,
+        ..frame
+    });
+}

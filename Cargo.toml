@@ -1,0 +1,26 @@
+[workspace]
+members = ["kernel", "kernel/core", "tools/xtask"]
+# Plain `cargo build` and `cargo test` cover the crates that run on the host.
+# The kernel image only builds for its bare-metal target, through `cargo xtask`.
+default-members = ["kernel/core", "tools/xtask"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/kest-os/kest"
+publish = false
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+# The only profile the kernel image is built with. Overflow checks stay on so
+# that an arithmetic mistake stops the kernel instead of wrapping silently.
+[profile.kernel]
+inherits = "release"
+panic = "abort"
+overflow-checks = true
+debug = true

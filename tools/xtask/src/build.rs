@@ -1,0 +1,202 @@
+//! Building the images reproducibly.
+//!
+//! The same sources must produce the same bytes on any machine and from any
+//! checkout path. The build therefore ignores the environment variables
+//! that change code generation, and maps the two local paths that could
+//! leak into the image to fixed names. Cargo configuration files outside
+//! the repository still apply: a wrapper or flag set there is the one thing
+//! this cannot rule out.
+
+use crate::{Result, TARGET, cargo, execute, sha256};
+use std::env;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const PROFILE: &str = "kernel";
+
+/// Where finished images are published, relative to the workspace root.
+pub const OUTPUT: &str = "target/kest";
+
+#[derive(Clone, Copy)]
+pub enum Image {
+    /// The kernel.
+    Kernel,
+    /// The kernel with its checks and faults built in.
+    TestImage,
+}
+
+impl Image {
+    pub const ALL: [Self; 2] = [Self::Kernel, Self::TestImage];
+
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Self::Kernel => "kernel.elf",
+            Self::TestImage => "test-image.elf",
+        }
+    }
+}
+
+/// Build one image from the workspace at `root` and publish it under
+/// `root/target/kest`. Returns the published path. `environment` adds
+/// variables that a reproducible build must not be sensitive to.
+pub fn image(root: &Path, image: Image, environment: &[(&str, &str)]) -> Result<PathBuf> {
+    let output = root.join(OUTPUT);
+    fs::create_dir_all(&output)?;
+    // Both images are linked to the same path inside Cargo's target
+    // directory. Hold a lock from the build until the result is copied out.
+    let lock = File::create(output.join(".lock"))?;
+    lock.lock()?;
+
+    let mut build = cargo();
+    build
+        .current_dir(root)
+        .args(["--config", &remap_paths(root)?, "build", "--quiet"])
+        .arg("--target-dir")
+        .arg(root.join("target"))
+        .args(["--package", "kest-kernel", "--bin", "kest-kernel"])
+        .args(["--target", TARGET, "--profile", PROFILE]);
+    if matches!(image, Image::TestImage) {
+        build.args(["--features", "selftest"]);
+    }
+    // Nothing from the caller's environment may change the generated code.
+    for (key, _) in env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"CARGO_PROFILE_") {
+            build.env_remove(key);
+        }
+    }
+    for key in [
+        "CARGO_BUILD_RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_TARGET_DIR",
+        "CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "RUSTC_WRAPPER",
+        "RUSTFLAGS",
+    ] {
+        build.env_remove(key);
+    }
+    execute(
+        build
+            .env("CARGO_INCREMENTAL", "0")
+            .envs(environment.iter().copied()),
+    )?;
+
+    let linked = root
+        .join("target")
+        .join(TARGET)
+        .join(PROFILE)
+        .join("kest-kernel");
+    let published = output.join(image.file_name());
+    fs::copy(linked, &published)?;
+    Ok(published)
+}
+
+/// The build ID the linker stored in an image: the eight bytes after the
+/// header of its one GNU build-ID note.
+pub fn build_id(image: &Path) -> Result<String> {
+    // A note header: a four-byte name, an eight-byte ID, the build-ID type
+    // and the name itself.
+    const HEADER: [u8; 16] = [4, 0, 0, 0, 8, 0, 0, 0, 3, 0, 0, 0, b'G', b'N', b'U', 0];
+    let bytes = fs::read(image)?;
+    let mut notes = bytes
+        .windows(HEADER.len() + 8)
+        .filter(|window| window.starts_with(&HEADER));
+    match (notes.next(), notes.next()) {
+        (Some(note), None) => Ok(note[HEADER.len()..]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()),
+        _ => Err(format!("{} must hold exactly one build ID", image.display()).into()),
+    }
+}
+
+/// Build both images in the current workspace and print their digests.
+pub fn all() -> Result<()> {
+    let root = env::current_dir()?;
+    for kind in Image::ALL {
+        let path = image(&root, kind, &[])?;
+        println!("{}  {OUTPUT}/{}", sha256::of_file(&path)?, kind.file_name());
+    }
+    Ok(())
+}
+
+// Cargo parses each flag in the configuration override as a TOML string.
+fn remap_flag(from: &Path, to: &str) -> Result<String> {
+    let path = from.to_str().ok_or("build paths must be UTF-8")?;
+    if path.chars().any(char::is_control) {
+        return Err("build path contains a control character".into());
+    }
+    let path = path.replace('\\', "\\\\").replace('"', "\\\"");
+    Ok(format!(r#""--remap-path-prefix={path}={to}""#))
+}
+
+/// Compiler flags that replace the checkout path and the toolchain's source
+/// path with fixed names. Debug information and panic locations would
+/// otherwise differ from one machine to the next.
+fn remap_paths(root: &Path) -> Result<String> {
+    let rustc = |arguments: &[&str]| -> Result<String> {
+        let output = Command::new("rustc")
+            .current_dir(root)
+            .args(arguments)
+            .output()
+            .map_err(|error| format!("cannot run rustc: {error}"))?;
+        if !output.status.success() {
+            return Err(format!("rustc {arguments:?} failed").into());
+        }
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let sysroot = rustc(&["--print", "sysroot"])?;
+    let version = rustc(&["-vV"])?;
+    let commit = version
+        .lines()
+        .find_map(|line| line.strip_prefix("commit-hash: "))
+        .ok_or("rustc did not report its commit hash")?;
+    // With the rust-src component installed, the compiler names real files
+    // here. Without it, it already uses this virtual path.
+    let toolchain = remap_flag(
+        &Path::new(sysroot.trim_end()).join("lib/rustlib/src/rust"),
+        &format!("/rustc/{commit}"),
+    )?;
+    let source = remap_flag(root, "/kest")?;
+    Ok(format!("target.{TARGET}.rustflags=[{toolchain},{source}]"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn the_build_id_is_read_from_the_one_note_that_holds_it() -> Result<()> {
+        let path = env::temp_dir().join(format!("kest-xtask-{}-build-id", std::process::id()));
+        let note = [4, 0, 0, 0, 8, 0, 0, 0, 3, 0, 0, 0, b'G', b'N', b'U', 0];
+        let id = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
+
+        fs::write(
+            &path,
+            [&[9; 40][..], &note[..], &id[..], &[9; 40][..]].concat(),
+        )?;
+        assert_eq!(build_id(&path)?, "0123456789abcdef");
+
+        fs::write(&path, [9; 100])?;
+        assert!(build_id(&path).is_err(), "accepted an image without a note");
+        fs::write(&path, [&note[..], &id[..], &note[..], &id[..]].concat())?;
+        assert!(build_id(&path).is_err(), "accepted two notes");
+        fs::write(&path, [&note[..], &id[..7]].concat())?;
+        assert!(build_id(&path).is_err(), "accepted a truncated note");
+        Ok(fs::remove_file(path)?)
+    }
+
+    #[test]
+    fn a_remapped_path_stays_one_toml_string() {
+        let root = Path::new(r#"/a path/"b"\c"#);
+        assert_eq!(
+            remap_flag(root, "/kest").unwrap(),
+            r#""--remap-path-prefix=/a path/\"b\"\\c=/kest""#
+        );
+        assert!(remap_flag(Path::new("/bad\npath"), "/kest").is_err());
+        assert!(remap_flag(Path::new(OsStr::from_bytes(b"/bad\xff")), "/kest").is_err());
+    }
+}

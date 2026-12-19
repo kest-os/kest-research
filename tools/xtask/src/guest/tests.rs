@@ -1,0 +1,286 @@
+//! The verdicts must hold against output that is truncated, padded, out of
+//! order or subtly wrong, because a wrong kernel produces exactly that.
+
+use super::*;
+use std::path::PathBuf;
+
+const BUNDLE: &[u8] = b"123456789";
+const BUILD: &str = "0123456789abcdef";
+const BOOT: [&str; 3] = [
+    "boot",
+    "bundle bytes=9 crc32=cbf43926",
+    "memory managed=53016 allocated=8 reserved=10931 extents=10",
+];
+const ANNOUNCED: &str = "test fault invalid-opcode expects exception vector=6 rip=ffffffff80000100";
+const FATAL: &str =
+    "fatal build=0123456789abcdef phase=ready exception vector=6 rip=ffffffff80000100";
+
+fn scenario(expect: Expect) -> Scenario {
+    Scenario {
+        name: "test".into(),
+        image: Image::Kernel,
+        bundle: Some(BUNDLE.to_vec()),
+        memory_mib: 256,
+        expect,
+    }
+}
+
+fn judge_ended(expect: Expect, records: &[&str], end: End) -> Result<Vec<String>, String> {
+    let outcome = Outcome {
+        records: records.iter().map(|&record| record.to_owned()).collect(),
+        end,
+        directory: PathBuf::new(),
+    };
+    scenario(expect).judge(&outcome, BUILD)
+}
+
+fn judge(expect: Expect, records: &[&str]) -> Result<Vec<String>, String> {
+    judge_ended(expect, records, End::Halted)
+}
+
+/// The three records of a completed boot, followed by `rest`.
+fn after_boot<'a>(rest: &[&'a str]) -> Vec<&'a str> {
+    BOOT.iter().chain(rest).copied().collect()
+}
+
+#[test]
+fn checksum_matches_the_standard_check_value() {
+    assert_eq!(crc32(b""), 0);
+    assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+}
+
+#[test]
+fn a_complete_boot_passes() {
+    judge(Expect::Boot, &after_boot(&["halt"])).unwrap();
+}
+
+#[test]
+fn only_a_confirmed_halt_passes() {
+    for end in [End::Running, End::Exited, End::TimedOut] {
+        assert!(judge_ended(Expect::Boot, &after_boot(&["halt"]), end).is_err());
+    }
+}
+
+#[test]
+fn a_boot_must_be_exact_and_complete() {
+    let complete = after_boot(&["halt"]);
+    for cut in 0..complete.len() {
+        assert!(
+            judge(Expect::Boot, &complete[..cut]).is_err(),
+            "truncated at {cut}"
+        );
+    }
+    assert!(judge(Expect::Boot, &after_boot(&["halt", "halt"])).is_err());
+    assert!(judge(Expect::Boot, &after_boot(&["halt", "boot"])).is_err());
+    for (index, wrong) in [
+        (1, "bundle bytes=9 crc32=cbf43927"),
+        (1, "bundle bytes=8 crc32=cbf43926"),
+        (1, "bundle bytes=9 crc32=cbf43926 extra"),
+        (
+            2,
+            "memory managed=53016 allocated=9 reserved=10931 extents=10",
+        ),
+        (
+            2,
+            "memory managed=53016 allocated=7 reserved=10931 extents=10",
+        ),
+        (2, "memory managed=0 allocated=8 reserved=10931 extents=10"),
+        (
+            2,
+            "memory managed=53016 allocated=8 reserved=10931 extents=0",
+        ),
+        (
+            2,
+            "memory managed=60000 allocated=8 reserved=10931 extents=10",
+        ),
+        (2, "memory managed=53016 allocated=8 reserved=10931"),
+        (
+            2,
+            "memory managed=53016 allocated=8 reserved=10931 extents=10 junk",
+        ),
+        (
+            2,
+            "memory managed=1 managed=53016 allocated=8 reserved=10931 extents=10",
+        ),
+        (
+            2,
+            "memory allocated=8 managed=53016 reserved=10931 extents=10",
+        ),
+        (
+            2,
+            "memory managed=053016 allocated=8 reserved=10931 extents=10",
+        ),
+        (
+            2,
+            "memory managed=+53016 allocated=8 reserved=10931 extents=10",
+        ),
+        (
+            2,
+            "memory managed=18446744073709551615 allocated=8 reserved=1 extents=10",
+        ),
+        (
+            2,
+            "memory managed=99999999999999999999 allocated=8 reserved=1 extents=10",
+        ),
+        (3, "reject machine"),
+    ] {
+        let mut records = complete.clone();
+        records[index] = wrong;
+        assert!(judge(Expect::Boot, &records).is_err(), "accepted `{wrong}`");
+    }
+}
+
+#[test]
+fn a_rejection_must_be_well_formed_and_name_an_expected_reason() {
+    let expect = || Expect::Reject(&["map-beyond-ram", "kernel-range"]);
+    for record in [
+        "reject map-beyond-ram",
+        "reject map-beyond-ram index=12",
+        "reject kernel-range",
+        "reject kernel-range required=300 available=256",
+    ] {
+        judge(expect(), &["boot", record]).unwrap();
+    }
+    for records in [
+        &["boot", "reject map-beyond-ram-extra"][..],
+        &["boot", "reject map"],
+        &["boot", "reject map-beyond-ram anything"],
+        &["boot", "reject map-beyond-ram index=12 junk"],
+        &["boot", "reject map-beyond-ram index=x"],
+        &["boot", "reject map-beyond-ram required=300"],
+        &["boot", "reject map-beyond-ram available=256 required=300"],
+        &["boot", "reject Map-Beyond-Ram"],
+        &["boot", "reject"],
+        &["boot", "halt"],
+        &["boot"],
+        &["reject map-beyond-ram"],
+        &["boot", "reject map-beyond-ram", "halt"],
+    ] {
+        assert!(judge(expect(), records).is_err(), "accepted {records:?}");
+    }
+}
+
+#[test]
+fn checks_report_their_faults_and_must_all_pass() {
+    let run = [
+        "test plan checks=2 faults=2",
+        "test fault panic",
+        "test fault write-to-code",
+        "test check first ok",
+        "test check second ok",
+        "test summary passed=2 failed=0",
+        "halt",
+    ];
+    let faults = judge(Expect::Checks, &after_boot(&run)).unwrap();
+    assert_eq!(faults, ["panic", "write-to-code"]);
+
+    for (index, wrong) in [
+        (0, "test plan checks=2 faults=3"),
+        (0, "test plan checks=3 faults=2"),
+        (0, "test plan checks=0 faults=2"),
+        (0, "test plan checks=2 faults=2 more=1"),
+        (0, "test plan faults=2 checks=2"),
+        (0, "test plan checks=18446744073709551615 faults=2"),
+        (1, "test fault ../../escape"),
+        (1, "test fault Panic"),
+        (1, "test fault panic,net=on"),
+        (2, "test fault panic"),
+        (3, "test check first failed: a new frame was not zeroed"),
+        (4, "test check first ok"),
+        (5, "test summary passed=1 failed=1"),
+        (
+            6,
+            "fatal build=0123456789abcdef phase=ready panic at x.rs:1:1",
+        ),
+    ] {
+        let mut records = run;
+        records[index] = wrong;
+        let result = judge(Expect::Checks, &after_boot(&records));
+        assert!(result.is_err(), "accepted `{wrong}`");
+    }
+    for cut in 0..run.len() {
+        assert!(judge(Expect::Checks, &after_boot(&run[..cut])).is_err());
+    }
+}
+
+#[test]
+fn a_fault_must_match_its_own_announcement_and_the_build() {
+    let expect = || Expect::Fault("invalid-opcode".into());
+    judge(expect(), &after_boot(&[ANNOUNCED, FATAL])).unwrap();
+
+    let other_vector = FATAL.replace("vector=6", "vector=14");
+    let other_address = FATAL.replace("80000100", "80000101");
+    let other_phase = FATAL.replace("phase=ready", "phase=handoff");
+    let other_build = FATAL.replace("build=0", "build=f");
+    let extra_field = format!("{FATAL} cr2=0000000000000000");
+    let other_fault = ANNOUNCED.replace("invalid-opcode", "breakpoint");
+    for records in [
+        &[ANNOUNCED][..],
+        &[FATAL],
+        &[ANNOUNCED, FATAL, "halt"],
+        &[ANNOUNCED, "halt"],
+        &[ANNOUNCED, &other_vector],
+        &[ANNOUNCED, &other_address],
+        &[ANNOUNCED, &other_phase],
+        &[ANNOUNCED, &other_build],
+        &[ANNOUNCED, &extra_field],
+        &[&other_fault, FATAL],
+        &["test unknown invalid-opcode", "halt"],
+    ] {
+        let result = judge(expect(), &after_boot(records));
+        assert!(result.is_err(), "accepted {records:?}");
+    }
+}
+
+#[test]
+fn an_announcement_must_be_a_well_formed_fatal_detail() {
+    for detail in [
+        "panic at kernel/src/selftest/faults.rs:102:28",
+        "exception vector=6 rip=ffffffff80000100",
+        "exception vector=8 error=00000000",
+        "exception vector=13 rip=ffffffff80000100 error=00000028",
+        "exception vector=14 rip=ffffffff80000100 error=00000003 cr2=ffffffff80000000",
+    ] {
+        assert!(is_fatal_detail(detail), "refused `{detail}`");
+        // The same text on both sides passes: the kernel agrees with itself.
+        let announced = format!("test fault invalid-opcode expects {detail}");
+        let fatal = format!("fatal build={BUILD} phase=ready {detail}");
+        let expect = Expect::Fault("invalid-opcode".into());
+        judge(expect, &after_boot(&[&announced, &fatal])).unwrap();
+    }
+    for detail in [
+        "",
+        "panic",
+        "panic at",
+        "panic at file.rs:1",
+        "panic at file.rs:x:1",
+        "panic at two words.rs:1:1",
+        "exception",
+        "exception vector=32",
+        "exception vector=six",
+        "exception vector=6 rip=80000100",
+        "exception vector=6 rip=FFFFFFFF80000100",
+        "exception vector=14 cr2=ffffffff80000000 rip=ffffffff80000100",
+        "exception vector=14 error=00000003 error=00000003",
+        "exception vector=6 rip=ffffffff80000100 trailing",
+        "exception  vector=6",
+        "something else",
+    ] {
+        assert!(!is_fatal_detail(detail), "accepted `{detail}`");
+        // Even when the kernel agrees with itself, a malformed report fails.
+        let announced = format!("test fault invalid-opcode expects {detail}");
+        let fatal = format!("fatal build={BUILD} phase=ready {detail}");
+        let expect = Expect::Fault("invalid-opcode".into());
+        assert!(judge(expect, &after_boot(&[&announced, &fatal])).is_err());
+    }
+}
+
+#[test]
+fn names_are_lowercase_words_joined_by_hyphens() {
+    for name in ["boot", "write-to-code", "guard-below-nmi-stack", "a1"] {
+        assert!(is_name(name));
+    }
+    for name in ["", "Boot", "a b", "a/b", "..", "a,b", "a=b", "naïve"] {
+        assert!(!is_name(name), "accepted `{name}`");
+    }
+}

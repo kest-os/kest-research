@@ -1,0 +1,398 @@
+//! Guest scenarios: what to boot and what the kernel must report.
+//!
+//! A scenario passes only if the kernel's records are exactly the expected
+//! ones, in order, with nothing missing, nothing extra and no stray token,
+//! and the emulator confirms that the CPU halted afterwards. This module is
+//! the definition of the record formats: a record is valid if and only if
+//! the functions here accept it.
+//!
+//! Two values are computed here, independently of the kernel: the checksum
+//! of the bundle, and the build ID that every fatal report must carry.
+
+use crate::build::Image;
+use crate::qemu::{self, End, Guest, MEMORY_MIB, Outcome};
+use std::path::Path;
+
+pub struct Scenario {
+    pub name: String,
+    pub image: Image,
+    bundle: Option<Vec<u8>>,
+    memory_mib: u32,
+    expect: Expect,
+}
+
+enum Expect {
+    /// A complete boot.
+    Boot,
+    /// A rejection, for one of these reasons.
+    Reject(&'static [&'static str]),
+    /// The test image lists its tests and passes every check.
+    Checks,
+    /// The test image announces this fault and then reports exactly it.
+    Fault(String),
+}
+
+/// Every scenario that needs no knowledge of what the test image contains.
+pub fn scenarios(bundle: &[u8]) -> Vec<Scenario> {
+    let scenario = |name: &str, image, bundle: Option<Vec<u8>>, memory_mib, expect| Scenario {
+        name: name.to_owned(),
+        image,
+        bundle,
+        memory_mib,
+        expect,
+    };
+    let pattern = |length: usize| (0..length).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
+    vec![
+        scenario(
+            "boot",
+            Image::Kernel,
+            Some(bundle.to_vec()),
+            MEMORY_MIB,
+            Expect::Boot,
+        ),
+        scenario(
+            "bundle-fills-a-page",
+            Image::Kernel,
+            Some(pattern(4096)),
+            MEMORY_MIB,
+            Expect::Boot,
+        ),
+        scenario(
+            "bundle-too-large",
+            Image::Kernel,
+            Some(pattern(4097)),
+            MEMORY_MIB,
+            Expect::Reject(&["module-size"]),
+        ),
+        scenario(
+            "bundle-missing",
+            Image::Kernel,
+            None,
+            MEMORY_MIB,
+            Expect::Reject(&["missing-module"]),
+        ),
+        scenario(
+            "memory-too-large",
+            Image::Kernel,
+            Some(bundle.to_vec()),
+            2 * MEMORY_MIB,
+            // Which limit is hit first depends on where the loader places
+            // the image and the module in the larger memory.
+            Expect::Reject(&["map-beyond-ram", "kernel-range", "module-range"]),
+        ),
+        scenario(
+            "checks",
+            Image::TestImage,
+            Some(bundle.to_vec()),
+            MEMORY_MIB,
+            Expect::Checks,
+        ),
+    ]
+}
+
+/// One scenario per fault that the test image reported it contains.
+pub fn faults(names: &[String], bundle: &[u8]) -> Vec<Scenario> {
+    names
+        .iter()
+        .map(|name| Scenario {
+            name: format!("fault-{name}"),
+            image: Image::TestImage,
+            bundle: Some(bundle.to_vec()),
+            memory_mib: MEMORY_MIB,
+            expect: Expect::Fault(name.clone()),
+        })
+        .collect()
+}
+
+impl Scenario {
+    /// Boot the scenario. `build_id` is the ID read from the image file.
+    /// On success, return the fault names the scenario discovered.
+    pub fn run(
+        &self,
+        loader: &Path,
+        kernel: &Path,
+        build_id: &str,
+    ) -> Result<Vec<String>, Failure> {
+        let fault = match &self.expect {
+            Expect::Fault(name) => Some(name.as_str()),
+            _ => None,
+        };
+        let guest = Guest {
+            name: &self.name,
+            loader,
+            kernel,
+            bundle: self.bundle.as_deref(),
+            memory_mib: self.memory_mib,
+            fault,
+        };
+        let outcome = qemu::boot(&guest, |_| ()).map_err(|error| Failure {
+            reason: error.to_string(),
+            outcome: None,
+        })?;
+        match self.judge(&outcome, build_id) {
+            Ok(faults) => Ok(faults),
+            Err(reason) => Err(Failure {
+                reason,
+                outcome: Some(outcome),
+            }),
+        }
+    }
+
+    fn judge(&self, outcome: &Outcome, build_id: &str) -> Result<Vec<String>, String> {
+        match outcome.end {
+            End::Halted => (),
+            End::Running => return Err("the CPU kept running after the final record".into()),
+            End::Exited => return Err("the machine reset or exited".into()),
+            End::TimedOut => return Err("no final record before the deadline".into()),
+        }
+        let records: Vec<&str> = outcome.records.iter().map(String::as_str).collect();
+        let bundle = self.bundle.as_deref().unwrap_or_default();
+        let frames = u64::from(self.memory_mib) * 256;
+        match &self.expect {
+            Expect::Boot => {
+                let rest = booted(&records, bundle, frames)?;
+                exactly(rest, &["halt"])?;
+                Ok(Vec::new())
+            }
+            Expect::Reject(reasons) => {
+                let [boot, reject] = records[..] else {
+                    return Err(format!("expected two records, found {}", records.len()));
+                };
+                exactly(&[boot], &["boot"])?;
+                let reason = rejection(reject)?;
+                if !reasons.contains(&reason) {
+                    return Err(format!(
+                        "expected a rejection for {reasons:?}, found `{reject}`"
+                    ));
+                }
+                Ok(Vec::new())
+            }
+            Expect::Checks => checked(booted(&records, bundle, frames)?),
+            Expect::Fault(name) => {
+                faulted(booted(&records, bundle, frames)?, name, build_id)?;
+                Ok(Vec::new())
+            }
+        }
+    }
+}
+
+pub struct Failure {
+    pub reason: String,
+    /// Absent when the machine could not be started at all.
+    pub outcome: Option<Outcome>,
+}
+
+fn exactly(records: &[&str], expected: &[&str]) -> Result<(), String> {
+    if records == expected {
+        return Ok(());
+    }
+    Err(format!("expected {expected:?}, found {records:?}"))
+}
+
+/// A name in records and on the command line: lowercase letters, digits
+/// and hyphens. Anything else could change a QEMU option or a path.
+pub fn is_name(text: &str) -> bool {
+    let plain = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
+    !text.is_empty() && text.bytes().all(plain)
+}
+
+/// A decimal number as the kernel writes it: digits only, no leading zero.
+fn decimal(text: &str) -> Option<u64> {
+    let canonical = text == "0" || !text.starts_with('0');
+    (canonical && !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| text.parse().ok())
+        .flatten()
+}
+
+/// Exactly `digits` lowercase hexadecimal digits.
+fn is_hex(text: &str, digits: usize) -> bool {
+    text.len() == digits
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Parse `words` as exactly the fields `keys`, in order, each a decimal
+/// number written `key=value`.
+fn numbers<const N: usize>(words: &[&str], keys: [&str; N]) -> Option<[u64; N]> {
+    if words.len() != N {
+        return None;
+    }
+    let mut values = [0; N];
+    for ((value, word), key) in values.iter_mut().zip(words).zip(keys) {
+        *value = decimal(word.strip_prefix(key)?.strip_prefix('=')?)?;
+    }
+    Some(values)
+}
+
+/// Check the three records of a completed boot and return what follows.
+fn booted<'a>(records: &'a [&'a str], bundle: &[u8], frames: u64) -> Result<&'a [&'a str], String> {
+    let [boot, reported, memory, rest @ ..] = records else {
+        return Err(format!("boot did not complete: {records:?}"));
+    };
+    exactly(&[boot], &["boot"])?;
+    let expected = format!("bundle bytes={} crc32={:08x}", bundle.len(), crc32(bundle));
+    exactly(&[reported], &[&expected])?;
+
+    let words: Vec<&str> = memory.split(' ').collect();
+    let counts = match words.split_first() {
+        Some((&"memory", fields)) => {
+            numbers(fields, ["managed", "allocated", "reserved", "extents"])
+        }
+        _ => None,
+    };
+    let [managed, allocated, reserved, extents] =
+        counts.ok_or_else(|| format!("malformed memory record `{memory}`"))?;
+    // The address space owns seven page tables and the bundle's frame.
+    if allocated != 8 {
+        return Err(format!("expected 8 allocated frames: `{memory}`"));
+    }
+    let total = managed.checked_add(reserved);
+    if managed == 0 || extents == 0 || total.is_none_or(|total| total > frames) {
+        return Err(format!(
+            "implausible counts for a machine of {frames} frames: `{memory}`"
+        ));
+    }
+    Ok(rest)
+}
+
+/// The reason of a well-formed `reject` record.
+fn rejection(record: &str) -> Result<&str, String> {
+    let words: Vec<&str> = record.split(' ').collect();
+    let well_formed = match &words[..] {
+        ["reject", reason] => is_name(reason),
+        ["reject", reason, detail @ ..] => {
+            is_name(reason)
+                && (numbers(detail, ["index"]).is_some()
+                    || numbers(detail, ["required", "available"]).is_some())
+        }
+        _ => false,
+    };
+    if !well_formed {
+        return Err(format!("malformed reject record `{record}`"));
+    }
+    Ok(words[1])
+}
+
+/// Check the records of the test image's check run and return the names of
+/// the faults it lists.
+fn checked(records: &[&str]) -> Result<Vec<String>, String> {
+    let [plan, rest @ ..] = records else {
+        return Err("the test image reported no plan".into());
+    };
+    let words: Vec<&str> = plan.split(' ').collect();
+    let counts = match &words[..] {
+        ["test", "plan", fields @ ..] => numbers(fields, ["checks", "faults"]),
+        _ => None,
+    };
+    let [checks, faults] = counts.ok_or_else(|| format!("malformed test plan `{plan}`"))?;
+    let listed = faults
+        .checked_add(checks)
+        .and_then(|sum| sum.checked_add(2));
+    if checks == 0 || faults == 0 || listed != Some(rest.len() as u64) {
+        return Err(format!("the records do not match `{plan}`: {rest:?}"));
+    }
+    let (checks, faults) = (checks as usize, faults as usize);
+
+    let mut names = Vec::new();
+    for record in &rest[..faults] {
+        let name = record
+            .strip_prefix("test fault ")
+            .filter(|name| is_name(name))
+            .ok_or_else(|| format!("expected a fault name, found `{record}`"))?;
+        if names.iter().any(|known| known == name) {
+            return Err(format!("fault `{name}` is listed twice"));
+        }
+        names.push(name.to_owned());
+    }
+    let mut seen = Vec::new();
+    for record in &rest[faults..faults + checks] {
+        let name = record
+            .strip_prefix("test check ")
+            .and_then(|check| check.strip_suffix(" ok"))
+            .filter(|name| is_name(name))
+            .ok_or_else(|| format!("a check did not pass: `{record}`"))?;
+        if seen.contains(&name) {
+            return Err(format!("check `{name}` ran twice"));
+        }
+        seen.push(name);
+    }
+    let summary = format!("test summary passed={checks} failed=0");
+    exactly(&rest[faults + checks..], &[&summary, "halt"])?;
+    Ok(names)
+}
+
+/// Whether `detail` is a well-formed description of a fatal stop: a panic
+/// location, or an exception with its fields in their fixed order.
+fn is_fatal_detail(detail: &str) -> bool {
+    if let Some(location) = detail.strip_prefix("panic at ") {
+        let mut parts = location.rsplitn(3, ':');
+        let column = parts.next().and_then(decimal);
+        let line = parts.next().and_then(decimal);
+        let file = parts.next().unwrap_or_default();
+        let graphic = !file.is_empty() && file.bytes().all(|byte| byte.is_ascii_graphic());
+        return column.is_some() && line.is_some() && graphic;
+    }
+    let mut words = detail.split(' ');
+    if words.next() != Some("exception") {
+        return false;
+    }
+    let vector = words
+        .next()
+        .and_then(|word| word.strip_prefix("vector="))
+        .and_then(decimal);
+    if vector.is_none_or(|vector| vector >= 32) {
+        return false;
+    }
+    // The optional fields, each at most once and only in this order.
+    let mut optional = [("rip=", 16), ("error=", 8), ("cr2=", 16)].into_iter();
+    words.all(|word| {
+        optional.any(|(key, digits)| {
+            word.strip_prefix(key)
+                .is_some_and(|value| is_hex(value, digits))
+        })
+    })
+}
+
+/// Check that the test image announced a fault and that the kernel then
+/// reported exactly it, in the right phase and with the image's build ID.
+fn faulted(records: &[&str], name: &str, build_id: &str) -> Result<(), String> {
+    let [announced, fatal] = records else {
+        return Err(format!(
+            "expected an announcement and a fatal report: {records:?}"
+        ));
+    };
+    let expected = announced
+        .strip_prefix("test fault ")
+        .and_then(|rest| rest.strip_prefix(name))
+        .and_then(|rest| rest.strip_prefix(" expects "))
+        .ok_or_else(|| format!("expected the announcement of `{name}`, found `{announced}`"))?;
+    if !is_fatal_detail(expected) {
+        return Err(format!("malformed announcement `{announced}`"));
+    }
+    let wanted = format!("fatal build={build_id} phase=ready {expected}");
+    if *fatal != wanted {
+        return Err(format!("expected `{wanted}`, found `{fatal}`"));
+    }
+    Ok(())
+}
+
+/// CRC-32 by table lookup. The kernel computes the same value bit by bit.
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for (index, entry) in table.iter_mut().enumerate() {
+        *entry = (0..8).fold(index as u32, |value, _| {
+            if value & 1 == 1 {
+                (value >> 1) ^ 0xedb8_8320
+            } else {
+                value >> 1
+            }
+        });
+    }
+    !bytes.iter().fold(!0u32, |crc, &byte| {
+        table[usize::from(crc as u8 ^ byte)] ^ (crc >> 8)
+    })
+}
+
+#[cfg(test)]
+mod tests;

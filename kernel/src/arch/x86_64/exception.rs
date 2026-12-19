@@ -1,0 +1,144 @@
+//! CPU exceptions on the boot CPU.
+//!
+//! Every exception is fatal: the handler reports it once and halts. There
+//! are no privilege transitions, no external interrupts and no return to
+//! the interrupted code. Double faults and non-maskable interrupts run on
+//! their own stacks, so they can still report when the interrupted stack is
+//! unusable.
+
+use super::{halt, image};
+use crate::fatal;
+use core::arch::global_asm;
+use core::mem::{offset_of, size_of};
+use kest_kernel_core::descriptors::{
+    self, KERNEL_CODE, KERNEL_DATA, PAGE_FAULT, TASK_STATE, TASK_STATE_BYTES, VECTORS,
+};
+
+// 64-bit task-state segment (TSS). Ring stacks, unused IST slots and
+// reserved fields stay zero. Setting `io_map` past the end disables the
+// hardware I/O permission bitmap.
+#[repr(C, packed)]
+struct TaskState {
+    unused_ring_stacks: [u8; 36],
+    double_fault_stack: u64,
+    nmi_stack: u64,
+    unused_interrupt_stacks: [u8; 50],
+    io_map: u16,
+}
+
+#[repr(C, align(8))]
+struct AlignedTaskState(TaskState);
+
+const _: () = {
+    assert!(size_of::<TaskState>() == TASK_STATE_BYTES);
+    assert!(size_of::<AlignedTaskState>() == TASK_STATE_BYTES);
+    // The first two slots of the interrupt stack table.
+    assert!(offset_of!(TaskState, double_fault_stack) == 36);
+    assert!(offset_of!(TaskState, nmi_stack) == 44);
+    assert!(offset_of!(TaskState, io_map) == 102);
+};
+
+type DescriptorTable = [u64; 5];
+#[repr(C, align(16))]
+struct InterruptTable([[u64; 2]; VECTORS]);
+
+// The CPU reads these three tables for as long as the kernel runs. `install`
+// writes each once before loading it, without ever creating a Rust
+// reference. Loading the task register also makes the CPU mark the TSS
+// descriptor busy.
+static mut TASK_STATE_SEGMENT: AlignedTaskState = AlignedTaskState(TaskState {
+    unused_ring_stacks: [0; 36],
+    double_fault_stack: 0,
+    nmi_stack: 0,
+    unused_interrupt_stacks: [0; 50],
+    io_map: TASK_STATE_BYTES as u16,
+});
+static mut DESCRIPTOR_TABLE: DescriptorTable = [0; 5];
+static mut INTERRUPT_TABLE: InterruptTable = InterruptTable([[0; 2]; VECTORS]);
+
+// SAFETY: The assembly emits one immutable 64-bit address per vector, in
+// order, and the linker script asserts the count. The entries are hardware
+// targets, never callable Rust function pointers.
+unsafe extern "C" {
+    safe static KEST_VECTORS: [u64; VECTORS];
+
+    // Both packed operands must be valid for the call. The descriptors,
+    // tables and stacks they install must outlive every exception.
+    fn kest_load_tables(descriptors: *const TablePointer, interrupts: *const TablePointer);
+}
+
+/// The operand of the instructions that load a table: its last valid byte
+/// offset and its address.
+#[repr(C, packed)]
+struct TablePointer {
+    limit: u16,
+    base: *const (),
+}
+
+/// Install the kernel's segments, task state and exception handlers.
+///
+/// # Safety
+/// Call once on the boot CPU at CPL 0 with interrupts masked, before any
+/// other code uses these tables. The loaded image must remain mapped.
+pub(crate) unsafe fn install() {
+    let task_state = (&raw const TASK_STATE_SEGMENT).addr() as u64;
+    let descriptors = TablePointer {
+        limit: (size_of::<DescriptorTable>() - 1) as u16,
+        base: (&raw const DESCRIPTOR_TABLE).cast(),
+    };
+    let interrupts = TablePointer {
+        limit: (size_of::<InterruptTable>() - 1) as u16,
+        base: (&raw const INTERRUPT_TABLE).cast(),
+    };
+
+    // SAFETY: Exclusive first initialization with no references to
+    // hardware-owned memory. Each stack grows down from the end of its
+    // range. The interrupt table and the vector array have the same fixed
+    // entry count, and the tables are published only after every entry is
+    // written.
+    unsafe {
+        (&raw mut TASK_STATE_SEGMENT.0.double_fault_stack)
+            .write_unaligned(image::double_fault_stack().end);
+        (&raw mut TASK_STATE_SEGMENT.0.nmi_stack).write_unaligned(image::nmi_stack().end);
+        (&raw mut DESCRIPTOR_TABLE).write(descriptors::descriptor_table(task_state));
+        let gates = (&raw mut INTERRUPT_TABLE).cast::<[u64; 2]>();
+        for (vector, &handler) in KEST_VECTORS.iter().enumerate() {
+            gates
+                .add(vector)
+                .write(descriptors::interrupt_gate(vector as u32, handler));
+        }
+        kest_load_tables(&descriptors, &interrupts);
+    }
+}
+
+// `kest_load_tables` follows System V. Only the installed IDT gates enter
+// the non-returning vector stubs. The shared entry claims the same atomic
+// phase byte as the panic handler via a byte-wide XCHG, ensuring one fatal
+// report, then calls `report` with six integers on a 16-byte aligned stack.
+global_asm!(
+    include_str!("exception.s"),
+    code = const KERNEL_CODE,
+    data = const KERNEL_DATA,
+    task = const TASK_STATE,
+    double_fault = const descriptors::DOUBLE_FAULT,
+    machine_check = const descriptors::MACHINE_CHECK,
+    phase = sym fatal::PHASE,
+    reporting = const fatal::REPORTING,
+    halt = sym halt,
+    report = sym report,
+);
+
+/// Report an exception and halt. Entered only from the assembly stub, which
+/// passes plain integers and never a reference to the hardware frame.
+extern "C" fn report(vector: u32, has_error: u32, error: u32, rip: u64, cr2: u64, phase: u8) -> ! {
+    let exception = fatal::Exception {
+        vector,
+        rip: descriptors::saves_instruction_pointer(vector).then_some(rip),
+        error: (has_error != 0).then_some(error),
+        address: (vector == PAGE_FAULT).then_some(cr2),
+    };
+    let mut line = fatal::begin(phase);
+    exception.describe(&mut line);
+    line.finish();
+    halt()
+}

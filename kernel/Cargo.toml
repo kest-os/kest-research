@@ -1,0 +1,25 @@
+[package]
+name = "kest-kernel"
+version = "0.0.0"
+description = "The Kest kernel image for x86-64."
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# Builds the test image: the same kernel plus the checks and faults in
+# `src/selftest`.
+selftest = []
+
+[dependencies]
+kest-kernel-core = { path = "core" }
+
+[[bin]]
+name = "kest-kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[lints]
+workspace = true

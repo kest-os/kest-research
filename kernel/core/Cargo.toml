@@ -1,0 +1,11 @@
+[package]
+name = "kest-kernel-core"
+version = "0.0.0"
+description = "Portable kernel logic for Kest: pure calculations with host tests and no unsafe code."
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
