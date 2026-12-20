@@ -26,6 +26,10 @@ pub(super) const CHECKS: &[(&str, Run)] = &[
         second_program_runs_after_fault,
     ),
     (
+        "second-program-runs-after-forced-stop",
+        second_program_runs_after_forced_stop,
+    ),
+    (
         "repeated-launches-do-not-leak-frames",
         repeated_launches_do_not_leak_frames,
     ),
@@ -189,9 +193,21 @@ fn timer_gate_is_privileged(frames: &mut Frames<'_>) -> Verdict {
     Ok(None)
 }
 
+// Matches `user/return-42.s` (verified by host tests).
+const EXAMPLE: &[u8] = b"\xb8\x2a\0\0\0\xcd\x80";
+
+fn second_program_runs_after_forced_stop(frames: &mut Frames<'_>) -> Verdict {
+    // mov esp, 0 / std / jmp $. Only the timer can end this launch.
+    if run_inline(frames, b"\xbc\0\0\0\0\xfd\xeb\xfe")? != Outcome::Deadline {
+        return Err("the first program did not reach its deadline");
+    }
+    if run_inline(frames, EXAMPLE)? != Outcome::Exit(42) {
+        return Err("the example did not return 42 after a forced stop");
+    }
+    Ok(None)
+}
+
 fn second_program_runs_after_fault(frames: &mut Frames<'_>) -> Verdict {
-    // Matches `user/return-42.s` (verified by host tests).
-    const EXAMPLE: &[u8] = b"\xb8\x2a\0\0\0\xcd\x80";
     // Fault with an unusable zero stack and DF=1, both without and with a
     // hardware error code, then complete the example in the same boot.
     let faults: [(&[u8], u32); 2] = [
