@@ -1,6 +1,7 @@
 //! Checks: tests that inspect the running kernel and return a verdict.
 
 use crate::memory::Frames;
+use core::arch::asm;
 use core::iter::repeat_n;
 use kest_kernel_core::frames::Frame;
 use kest_kernel_core::inventory::{PAGE_SIZE, RAM_BYTES};
@@ -29,6 +30,14 @@ pub(super) const CHECKS: &[(&str, Run)] = &[
         "second-program-runs-after-forced-stop",
         second_program_runs_after_forced_stop,
     ),
+    ("pending-stop-after-exit", |frames| {
+        // int 0x80 with the initial EAX of zero.
+        pending_stop(frames, b"\xcd\x80", Outcome::Exit(0))
+    }),
+    ("pending-stop-after-fault", |frames| {
+        // ud2
+        pending_stop(frames, b"\x0f\x0b", Outcome::Fault(6))
+    }),
     (
         "repeated-launches-do-not-leak-frames",
         repeated_launches_do_not_leak_frames,
@@ -195,6 +204,40 @@ fn timer_gate_is_privileged(frames: &mut Frames<'_>) -> Verdict {
 
 // Matches `user/return-42.s` (verified by host tests).
 const EXAMPLE: &[u8] = b"\xb8\x2a\0\0\0\xcd\x80";
+
+/// Read the primary controller's request register without acknowledging IRQ0.
+fn timer_pending() -> bool {
+    const READ_REQUESTS: u8 = 0x0a;
+    const IRQ0: u8 = 1;
+    let requests: u8;
+    // SAFETY: The boot CPU owns the controller and delivery is masked.
+    // OCW3 selects the register for IN without changing the mask or latch.
+    unsafe {
+        asm!("out 0x20, al", "in al, 0x20", inout("al") READ_REQUESTS => requests,
+            options(nomem, nostack, preserves_flags));
+    }
+    requests & IRQ0 != 0
+}
+
+fn pending_stop(frames: &mut Frames<'_>, code: &[u8], expected: Outcome) -> Verdict {
+    if run_inline(frames, code)? != expected {
+        return Err("the first program did not finish as expected");
+    }
+    // Require a fresh edge after return. Bound the wait in case the
+    // timer never fires and leave the request pending for the next launch.
+    const POLLS: usize = 1_000_000;
+    if timer_pending() {
+        return Err("IRQ0 was already pending on return");
+    }
+    if !(0..POLLS).any(|_| timer_pending()) {
+        return Err("IRQ0 never became pending");
+    }
+    match run_inline(frames, EXAMPLE)? {
+        Outcome::Exit(42) => Ok(None),
+        Outcome::Deadline => Err("the pending stop interrupted the example"),
+        _ => Err("the example did not return 42"),
+    }
+}
 
 fn second_program_runs_after_forced_stop(frames: &mut Frames<'_>) -> Verdict {
     // mov esp, 0 / std / jmp $. Only the timer can end this launch.
