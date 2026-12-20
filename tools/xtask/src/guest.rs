@@ -33,6 +33,7 @@ pub struct Scenario {
 enum Expect {
     Prompt([u8; 2]),
     Service(u32),
+    ServiceRecovery,
     /// A complete boot.
     Boot,
     /// Code length and how the program must end.
@@ -151,6 +152,13 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
             )
         },
         recovery(example),
+        scenario(
+            "program-service-recovery",
+            Image::TestImage,
+            Some(service::recovery_input()),
+            MEMORY_MIB,
+            Expect::ServiceRecovery,
+        ),
         scenario(
             "program-service-17",
             Image::TestImage,
@@ -508,7 +516,9 @@ impl Scenario {
             memory_mib: self.memory_mib,
             test: match self.expect {
                 Expect::Service(_) => Some(qemu::Test::Check("program-service")),
-                Expect::Resident(_) => Some(qemu::Test::Check(&self.name)),
+                Expect::ServiceRecovery | Expect::Resident(_) => {
+                    Some(qemu::Test::Check(&self.name))
+                }
                 _ => fault.map(qemu::Test::Fault),
             },
         };
@@ -534,6 +544,10 @@ impl Scenario {
                             }
                             _ => unreachable!(),
                         });
+                    }
+                    if let Inspection::ServiceRecovery { roots, frame } = &mut inspection {
+                        let trace = std::fs::read_to_string(guest.trace())?;
+                        *frame = Some(observe::service::recovery(&trace, *roots, bundle)?);
                     }
                     if let Inspection::Service { roots, frame } = &mut inspection {
                         let trace = std::fs::read_to_string(guest.trace())?;
@@ -587,6 +601,13 @@ impl Scenario {
                     frame: None,
                 })
                 .ok_or_else(|| "missing prepared root".into()),
+            Expect::ServiceRecovery => {
+                let lines = records.iter().map(String::as_str).collect::<Vec<_>>();
+                Ok(Inspection::ServiceRecovery {
+                    roots: service::recovery_roots(&lines)?,
+                    frame: None,
+                })
+            }
             Expect::Service(_) => {
                 let roots = records
                     .iter()
@@ -628,9 +649,11 @@ impl Scenario {
             End::Failed(ref reason) => Err(reason.clone()),
         };
         match self.expect {
-            Expect::Program(..) | Expect::Recovery | Expect::Resident(_) | Expect::Service(_) => {
-                verdict.map_err(unverified)
-            }
+            Expect::Program(..)
+            | Expect::Recovery
+            | Expect::Resident(_)
+            | Expect::Service(_)
+            | Expect::ServiceRecovery => verdict.map_err(unverified),
             _ => verdict,
         }
     }
@@ -659,6 +682,11 @@ impl Scenario {
         };
         let (memory, verified) = match &self.expect {
             Expect::Prompt(_) => unreachable!(),
+            Expect::ServiceRecovery => {
+                let (memory, rest) = booted()?;
+                let available = memory_counts(memory, frames, &observation)?;
+                return service::recovery(rest, available);
+            }
             Expect::Service(count) => {
                 let (memory, rest) = booted()?;
                 let available = memory_counts(memory, frames, &observation)?;

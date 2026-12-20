@@ -364,6 +364,15 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         &["guest", "program-service-17"],
         "service data differs from input",
     )?;
+    // Without request matching the old prefix is accepted first. The
+    // client sees six old newlines and nineteen fresh ones instead of 29.
+    challenge(
+        "kernel/core/src/service.rs",
+        "generation != self.generation || client.generation != self.generation",
+        "client.generation != self.generation",
+        &["guest", "program-service-recovery"],
+        "expected exit value 29, QEMU saw 25",
+    )?;
     // A wrong reply can leave both children and every record unchanged.
     challenge(
         "kernel/src/selftest/checks/prompt.rs",
