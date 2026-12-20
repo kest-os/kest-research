@@ -21,6 +21,10 @@ pub(super) const CHECKS: &[(&str, Run)] = &[
         "reused-program-frame-starts-zeroed",
         reused_program_frame_starts_zeroed,
     ),
+    (
+        "second-program-runs-after-fault",
+        second_program_runs_after_fault,
+    ),
     ("frames-are-zeroed-on-reuse", frames_are_zeroed_on_reuse),
 ];
 
@@ -137,6 +141,42 @@ fn reused_program_frame_starts_zeroed(frames: &mut Frames<'_>) -> Verdict {
         }
         *byte |= bit;
     }
+}
+
+fn run_inline(frames: &mut Frames<'_>, code: &[u8]) -> Result<Outcome, &'static str> {
+    let available = frames.free();
+    let Ok(program) = Program::parse(8 + code.len(), |i| kex1_byte(code, i)) else {
+        return Err("invalid test program");
+    };
+    let reservation = frames.reserve(program).map_err(|_| EXHAUSTED)?;
+    let Ok(prepared) = frames.prepare_with(reservation, |i| kex1_byte(code, i)) else {
+        return Err("could not prepare test program");
+    };
+    let (outcome, reclaimed) = prepared.run(frames);
+    if reclaimed != user::CLAIM_COUNT as u32 || frames.free() != available {
+        return Err("program frames were not reclaimed");
+    }
+    Ok(outcome)
+}
+
+fn second_program_runs_after_fault(frames: &mut Frames<'_>) -> Verdict {
+    // Matches `user/return-42.s` (verified by host tests).
+    const EXAMPLE: &[u8] = b"\xb8\x2a\0\0\0\xcd\x80";
+    // Fault with an unusable zero stack and DF=1, both without and with a
+    // hardware error code, then complete the example in the same boot.
+    let faults: [(&[u8], u32); 2] = [
+        (b"\xbc\0\0\0\0\xfd\x0f\x0b", 6), // mov esp, 0 / std / ud2
+        (b"\xbc\0\0\0\0\xfd\x50", 14),    // mov esp, 0 / std / push rax
+    ];
+    for (faulting, vector) in faults {
+        if run_inline(frames, faulting)? != Outcome::Fault(vector) {
+            return Err("the first program did not fault as expected");
+        }
+        if run_inline(frames, EXAMPLE)? != Outcome::Exit(42) {
+            return Err("the example did not return 42 after a fault");
+        }
+    }
+    Ok(None)
 }
 
 fn frames_are_zeroed_on_reuse(frames: &mut Frames<'_>) -> Verdict {
