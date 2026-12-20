@@ -266,6 +266,8 @@ For a prepared program the runner walks the reported root separately from the ac
 
 The runner reads QEMU's trace in `program.log` in the scenario directory. It checks user privilege, the stack pointer and the private root at the first instruction of each turn and at the interrupt or exception that ends it. The last such event must match the frame the CPU saved at the top of the entry stack. For an exit, the runner locates `int 0x80` in the original code and compares `EAX` and the kernel's record separately with the expected result. For a program fault, the CPU must report the expected vector at the expected instruction.
 
+QEMU can log registers before a translated block starts. In traces covering the whole code page, the [runner](../tools/xtask/src/observe.rs) accepts a repeated entry only when QEMU reports stopping before that block and immediately retries it with identical registers. A return to the entry point after making progress fails the scenario.
+
 For a program page fault, the runner checks the [error code](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=145) to distinguish a missing mapping from a denied read, write or instruction fetch. The address in QEMU's trace and CR2 must both match the intended target. For a fatal page fault, the kernel's report must also name the target.
 
 A snapshot cannot show intermediate states or prove that the reuse check dirtied the frame it names. The saved instruction pointer comes from the report. Emulating one CPU model gives no assurance about timing or real hardware.
