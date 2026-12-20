@@ -126,6 +126,36 @@ fn inspection_failures(copy: &Path) -> Result<()> {
     Ok(())
 }
 
+fn reduced_failure(copy: &Path) -> Result<()> {
+    let run = |op: &str, name: &str| {
+        cargo()
+            .current_dir(copy)
+            .args(["xtask", "frames", op, name])
+            .output()
+    };
+    let trace = "extent 1 130\ntake 8\nrelease 8\ntake 7\nmeasure\ntake 2\nrelease 7\nrelease 2\n";
+    let reason = "Rotating measured step 1: premature exhaustion";
+    fs::write(copy.join("input.trace"), trace)?;
+    let reduced = run("reduce", "input.trace")?;
+    if !reduced.status.success()
+        || reduced.stdout != b"extent 1 130\ntake 7\nmeasure\ntake 2\n"
+        || fs::read_to_string(copy.join("input.trace"))? != trace
+    {
+        return Err("did not isolate the failing pair of allocations".into());
+    }
+    fs::write(copy.join("small.trace"), reduced.stdout)?;
+    for name in ["input.trace", "small.trace"] {
+        let result = run("replay", name)?;
+        if result.status.code() != Some(1)
+            || !String::from_utf8_lossy(&result.stderr).contains(reason)
+        {
+            return Err(format!("{name} did not reproduce {reason}").into());
+        }
+    }
+    println!("  caught  frame replay: {reason}");
+    Ok(())
+}
+
 fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
     let bundle = copy.join("boot/bundle.txt");
     let original = fs::read(&bundle)?;
@@ -196,6 +226,14 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
            inspect(monitor, dump, &records)"#,
     )?;
     inspection_failures(copy)?;
+    fs::write(path, source)?;
+    let (path, source) = change(
+        "kernel/core/src/frames.rs",
+        "let mut reads = 0;",
+        "if order == Search::Rotating && self.allocated() > 0 { return (Err(Exhausted), 0); }
+         let mut reads = 0;",
+    )?;
+    reduced_failure(copy)?;
     fs::write(path, source)?;
     challenge(
         "kernel/core/src/frames.rs",

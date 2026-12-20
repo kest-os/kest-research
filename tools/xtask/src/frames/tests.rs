@@ -236,3 +236,115 @@ fn different_frames_are_valid_but_a_different_outcome_or_step_is_not() {
     second[1] = attempt(2, Some(1));
     assert!(differences(&first, &second).is_err());
 }
+
+fn fault(step: usize) -> replay::Disagreement {
+    replay::Disagreement {
+        order: Search::Rotating,
+        phase: "measured",
+        step,
+        reason: "premature exhaustion",
+    }
+}
+
+#[test]
+fn reduction_keeps_the_search_phase_and_reason_even_if_the_step_changes() {
+    let mut trace = Trace::parse(
+        "extent 1 66\ntake 3\nrelease 3\ntake 2\nmeasure\ntake 8\ntake 4\ntake 6\ntake 9\ntake 5\nrelease 2\n",
+    ).unwrap();
+    let same = trace
+        .shorten(|t| {
+            let Some(index) = t.requests.iter().position(|r| *r == Take(9)) else {
+                return Ok(None);
+            };
+            let mut failure = fault(index + 1);
+            if !t.setup.contains(&Take(2)) {
+                failure.phase = "setup";
+            } else if !t.requests.contains(&Take(8)) {
+                failure.order = Search::Current;
+            } else if !t.requests.contains(&Take(6)) {
+                failure.reason = "frame already held";
+            }
+            Ok(Some(failure))
+        })
+        .unwrap();
+    assert_eq!(same.step, 3);
+    assert_eq!(
+        trace.text(),
+        "extent 1 66\ntake 2\nmeasure\ntake 8\ntake 6\ntake 9\n"
+    );
+}
+
+#[test]
+fn reduction_removes_matching_releases_across_measure_without_losing_reuse() {
+    let mut trace =
+        Trace::parse("extent 1 3\ntake 8\ntake 9\nmeasure\nrelease 8\nrelease 9\ntake 9\n")
+            .unwrap();
+    trace
+        .shorten(|t| {
+            t.replay(Search::Current)?;
+            Ok(
+                (t.setup.contains(&Take(9)) && t.requests.contains(&Take(9)))
+                    .then(|| fault(t.requests.len())),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        trace.text(),
+        "extent 1 3\ntake 9\nmeasure\nrelease 9\ntake 9\n"
+    );
+}
+
+#[test]
+fn exhaustion_leaves_the_handle_available_and_reduction_keeps_a_measured_take() {
+    let mut trace =
+        Trace::parse("extent 9 10\ntake 0\ntake 1\ntake 1\nrelease 0\nmeasure\ntake 1\n").unwrap();
+    let fail = |t: &Trace| {
+        Trace::parse(&t.text())?.replay(Search::Current)?;
+        Ok((!t.setup.is_empty()).then_some(replay::Disagreement {
+            phase: "setup",
+            ..fault(1)
+        }))
+    };
+    trace.shorten(fail).unwrap();
+    assert_eq!(trace.text(), "extent 9 10\ntake 0\nmeasure\ntake 1\n");
+    let again = trace.clone();
+    trace.shorten(fail).unwrap();
+    assert_eq!(trace, again);
+}
+
+#[test]
+fn a_passing_replay_or_invalid_suffix_cannot_be_a_reduced_failure() {
+    let mut pass = Trace::parse("extent 5 9\nmeasure\ntake 0\n").unwrap();
+    let err = pass.shorten(reduce::disagreement).unwrap_err();
+    assert!(err.to_string().contains("both searches passed"));
+    for (request, expected) in [
+        ("take 0", "already in use"),
+        ("release 1", "unknown handle 1"),
+    ] {
+        let mut trace = Trace::parse(&format!("extent 5 9\nmeasure\ntake 0\n{request}")).unwrap();
+        let err = trace.shorten(|_| Ok(Some(fault(1)))).unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+}
+
+#[test]
+fn a_full_pool_needs_only_one_trial_per_size_of_unreleased_setup_prefix() {
+    let mut trace = Trace {
+        extents: vec![Extent { first: 1, end: 129 }],
+        setup: (0..128).map(Take).collect(),
+        requests: vec![Take(128)],
+    };
+    let calls = std::cell::Cell::new(0);
+    trace
+        .shorten(|t| {
+            calls.set(calls.get() + 1);
+            Ok((t.setup.len() == 128).then_some(replay::Disagreement {
+                reason: "cleared on exhaustion",
+                ..fault(1)
+            }))
+        })
+        .unwrap();
+    assert_eq!(trace.setup.len(), 128);
+    // Original replay and widths 128, 64, ..., 1.
+    assert_eq!(calls.get(), 9);
+}
