@@ -9,7 +9,7 @@
 //!
 //! Nothing is ever skipped. A missing tool or a timeout is a failure.
 
-use crate::build::{self, Image};
+use crate::build::{self, Example, Image};
 use crate::guest::{self, Failure, Scenario};
 use crate::{Result, cargo, check, limine, observe::Layout, qemu, sha256};
 use std::collections::BTreeSet;
@@ -215,8 +215,9 @@ fn guests(filter: Option<&str>) -> Result<Names> {
     // The check run always happens: it is how the fault names are learned.
     let wanted = |scenario: &Scenario| scenario.name == "checks" || matches(scenario);
 
-    let example = fs::read(build::example(&root, &[])?)?;
-    let first: Vec<Scenario> = guest::scenarios(&bundle, &example)
+    let example = fs::read(build::example(&root, Example::Assembly, &[])?)?;
+    let rust = fs::read(build::example(&root, Example::Rust, &[])?)?;
+    let first: Vec<Scenario> = guest::scenarios(&bundle, &example, &rust)
         .into_iter()
         .filter(wanted)
         .collect();
@@ -319,9 +320,12 @@ fn reproducible() -> Result<()> {
             compare(kind.file_name(), &original, &rebuilt)?;
             println!("{}", Layout::read(&original)?.footprint(kind.file_name()));
         }
-        let original = fs::read(build::example(&root, &[])?)?;
-        let rebuilt = fs::read(build::example(&copy, &environment)?)?;
-        compare(build::EXAMPLE, &original, &rebuilt)
+        for kind in Example::ALL {
+            let original = fs::read(build::example(&root, kind, &[])?)?;
+            let rebuilt = fs::read(build::example(&copy, kind, &environment)?)?;
+            compare(kind.file_name(), &original, &rebuilt)?;
+        }
+        Ok(())
     })();
     let _ = fs::remove_dir_all(scratch);
     compared

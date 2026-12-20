@@ -8,7 +8,7 @@ The kernel boots on one [reference machine](docs/architecture.md#the-reference-m
 
 ## Quick start
 
-Use x86-64 Linux with Git and [rustup](https://rustup.rs). The runner needs `cc` to assemble and link the example, QEMU, UEFI firmware, `curl` and `tar` with xz support.
+Use x86-64 Linux with Git and [rustup](https://rustup.rs). The runner needs `cc` to assemble and link the examples, QEMU, UEFI firmware, `curl` and `tar` with xz support.
 
 | Distribution | Packages |
 | --- | --- |
@@ -21,6 +21,7 @@ cd kest
 rustup toolchain install
 cargo xtask run
 cargo xtask run example
+cargo xtask run rust
 cargo xtask run recovery
 cargo xtask test
 ```
@@ -29,13 +30,20 @@ A successful `cargo xtask run` prints the bundle checksum and memory counts, the
 
 `cargo xtask build` shows each image's memory use and prints checksums to standard output. The total rounds each segment up to a 4 KiB page boundary and includes zero-filled data and stack guards.
 
-The build also writes the [example program](user/return-42.s) to `target/kest/return-42.kex`. Its [linker script](user/kex.ld) adds the [program header](docs/architecture.md#programs). Run `cargo xtask run example` to boot the example, see its result (`42`) and see how much memory Kest reclaimed before halting. A normal `cargo xtask run` loads the data bundle.
+The build also writes two programs to `target/kest/`. Both use the same [linker script](user/kex.ld) and [program header](docs/architecture.md#programs). Each command rebuilds the selected program, boots it in QEMU and reports its result and how much memory Kest reclaimed. A plain `cargo xtask run` loads the data bundle.
+
+| Command | Program | Result |
+| --- | --- | --- |
+| `cargo xtask run example` | [Assembly](user/return-42.s) → `return-42.kex` | 42 |
+| `cargo xtask run rust` | [Rust](user/fibonacci.rs) → `fibonacci.kex` | Fibonacci(10) = 55 |
+
+Try changing `N` in [the Rust example](user/fibonacci.rs) to `11` and running `cargo xtask run rust` again. The result should be `89`. Restore `N` to `10` before running the suite. The `program-rust` scenario checks for `55` in both QEMU's CPU trace and the kernel's exit record.
 
 Run `cargo xtask test guest program` to see why each program stopped and how many private frames it still holds. Faults include the instruction address and CPU vector. The [memory limit check](docs/architecture.md#programs) shows a launch refused before it claimed any frames. The runner also checks malformed files. If it cannot verify a program’s result or reclamation, the scenario fails and reports the remaining count as unknown.
 
-Run `cargo xtask run recovery` to see [forced recovery](docs/architecture.md#forced-stops) in one QEMU boot. The test image stops an infinite loop, reclaims its six frames and runs the example. The runner verifies both launches before printing the summary.
+Run `cargo xtask run recovery` to see [forced recovery](docs/architecture.md#forced-stops) in one QEMU boot. The test image stops an infinite loop, reclaims its six frames and runs the assembly example. The runner verifies both launches before printing the summary.
 
-`cargo xtask test` runs static checks, host tests and QEMU scenarios. It also rebuilds both images and the example in a second directory and compares them byte for byte.
+`cargo xtask test` runs static checks, host tests and QEMU scenarios. It also rebuilds both images and both examples in a second directory and compares them byte for byte.
 
 ## How Kest works
 

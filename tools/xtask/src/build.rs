@@ -17,7 +17,23 @@ const PROFILE: &str = "kernel";
 
 /// Where finished images are published, relative to the workspace root.
 pub const OUTPUT: &str = "target/kest";
-pub const EXAMPLE: &str = "return-42.kex";
+
+#[derive(Clone, Copy)]
+pub enum Example {
+    Assembly,
+    Rust,
+}
+
+impl Example {
+    pub const ALL: [Self; 2] = [Self::Assembly, Self::Rust];
+
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Self::Assembly => "return-42.kex",
+            Self::Rust => "fibonacci.kex",
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub enum Image {
@@ -97,10 +113,32 @@ pub fn image(root: &Path, image: Image, environment: &[(&str, &str)]) -> Result<
     Ok(published)
 }
 
-/// Assemble the position-independent example as a flat Kest program.
-pub fn example(root: &Path, environment: &[(&str, &str)]) -> Result<PathBuf> {
+/// Link one freestanding object as a flat Kest program.
+pub fn example(root: &Path, kind: Example, environment: &[(&str, &str)]) -> Result<PathBuf> {
     let (output, _lock) = lock_output(root)?;
-    let path = output.join(EXAMPLE);
+    let input = match kind {
+        Example::Assembly => PathBuf::from("user/return-42.s"),
+        Example::Rust => {
+            let object = output.join("fibonacci.o");
+            execute(
+                Command::new("rustc")
+                    .current_dir(root)
+                    .envs(environment.iter().copied())
+                    .args([
+                        "--target",
+                        TARGET,
+                        "--edition=2024",
+                        "--crate-type=lib",
+                        "--emit=obj",
+                    ])
+                    .args(["-Copt-level=s", "-Cpanic=abort", "-Dwarnings"])
+                    .args(["user/fibonacci.rs", "-o"])
+                    .arg(&object),
+            )?;
+            object
+        }
+    };
+    let path = output.join(kind.file_name());
     execute(
         Command::new("cc")
             .current_dir(root)
@@ -108,9 +146,10 @@ pub fn example(root: &Path, environment: &[(&str, &str)]) -> Result<PathBuf> {
             .args([
                 "-nostdlib",
                 "-static",
-                "-Wl,--oformat=binary,--build-id=none,-T,user/kex.ld",
+                "-Wl,--oformat=binary,--build-id=none,--orphan-handling=error,-T,user/kex.ld",
             ])
-            .args(["user/return-42.s", "-o"])
+            .arg(input)
+            .arg("-o")
             .arg(&path),
     )?;
     Ok(path)
@@ -144,8 +183,10 @@ pub fn all() -> Result<()> {
         eprintln!("{}", Layout::read(&bytes)?.footprint(name));
         println!("{}  {OUTPUT}/{name}", sha256::of_bytes(&bytes));
     }
-    let path = example(&root, &[])?;
-    println!("{}  {OUTPUT}/{EXAMPLE}", sha256::of_file(&path)?);
+    for kind in Example::ALL {
+        let path = example(&root, kind, &[])?;
+        println!("{}  {OUTPUT}/{}", sha256::of_file(&path)?, kind.file_name());
+    }
     Ok(())
 }
 
@@ -199,15 +240,32 @@ mod tests {
     #[test]
     fn the_example_only_returns_42() -> Result<()> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let bytes = fs::read(example(&root, &[])?)?;
+        let bytes = fs::read(example(&root, Example::Assembly, &[])?)?;
         assert_eq!(&bytes, b"KEX1\x07\0\0\0\xb8\x2a\0\0\0\xcd\x80");
+        Ok(())
+    }
+
+    #[test]
+    fn the_rust_example_calls_into_the_kex_payload() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let bytes = fs::read(example(&root, Example::Rust, &[])?)?;
+        assert_eq!(&bytes[..4], b"KEX1");
+        let length = u32::from_le_bytes(bytes[4..8].try_into()?) as usize;
+        let code = &bytes[8..];
+        assert_eq!(length, code.len());
+        assert!(bytes.len() <= crate::observe::PAGE);
+        // mov edi, 10 / call rel32 / int 0x80. Leave the Rust body to the compiler.
+        assert_eq!(&code[..6], b"\xbf\x0a\0\0\0\xe8");
+        assert_eq!(&code[10..12], b"\xcd\x80");
+        let target = 10 + i64::from(i32::from_le_bytes(code[6..10].try_into()?));
+        assert!((12..length as i64).contains(&target));
         Ok(())
     }
 
     #[test]
     fn the_recovery_check_matches_the_built_example() -> Result<()> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let bytes = fs::read(example(&root, &[])?)?;
+        let bytes = fs::read(example(&root, Example::Assembly, &[])?)?;
         let checks = fs::read_to_string(root.join("kernel/src/selftest/checks.rs"))?;
         assert_eq!(&bytes[8..], b"\xb8\x2a\0\0\0\xcd\x80");
         assert!(checks.contains(r#"const EXAMPLE: &[u8] = b"\xb8\x2a\0\0\0\xcd\x80";"#));

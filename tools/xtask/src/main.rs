@@ -14,7 +14,7 @@ mod sha256;
 mod stress;
 mod test;
 
-use build::Image;
+use build::{Example, Image};
 use std::env;
 use std::error::Error;
 use std::fs;
@@ -28,9 +28,10 @@ const HELP: &str = "\
 Usage: cargo xtask <command>
 
   check                   Check formatting, lints, documentation and repository rules
-  build                   Build both images and the example program in target/kest/
+  build                   Build both images and both example programs in target/kest/
   run                     Boot the kernel in QEMU and print what it reports
-  run example             Boot the kernel with the example program and show its result
+  run example             Run the assembly example in QEMU and show its result
+  run rust                Run the Rust example in QEMU and show its result
   run recovery            Stop a user loop, reclaim its frames and run the example in one boot
   run test-image [FAULT]  Boot the test image: run its checks, or trigger one fault
   test                    Run the complete suite
@@ -62,7 +63,8 @@ fn run() -> Result<()> {
         ["stress"] => stress::run()?,
         ["build"] => build::all()?,
         ["run"] => boot(Run::Kernel)?,
-        ["run", "example"] => boot(Run::Example)?,
+        ["run", "example"] => boot(Run::Example(Example::Assembly))?,
+        ["run", "rust"] => boot(Run::Example(Example::Rust))?,
         ["run", "recovery"] => recovery()?,
         ["run", "test-image"] => boot(Run::TestImage(None))?,
         ["run", "test-image", fault] => boot(Run::TestImage(Some(fault)))?,
@@ -82,7 +84,7 @@ fn run() -> Result<()> {
 /// Use the same QEMU evidence and verdict as the recovery scenario in CI.
 fn recovery() -> Result<()> {
     let root = env::current_dir()?;
-    let example = fs::read(build::example(&root, &[])?)?;
+    let example = fs::read(build::example(&root, Example::Assembly, &[])?)?;
     let kernel = build::image(&root, Image::TestImage, &[])?;
     let scenario = guest::recovery(&example);
     let logs = root.join(build::OUTPUT).join("guests").join(&scenario.name);
@@ -111,7 +113,7 @@ fn recovery() -> Result<()> {
 
 enum Run<'a> {
     Kernel,
-    Example,
+    Example(Example),
     TestImage(Option<&'a str>),
 }
 
@@ -120,9 +122,9 @@ fn boot(mode: Run<'_>) -> Result<()> {
     let root = env::current_dir()?;
     let (image, bundle, program, fault) = match mode {
         Run::Kernel => (Image::Kernel, fs::read("boot/bundle.txt")?, false, None),
-        Run::Example => (
+        Run::Example(kind) => (
             Image::Kernel,
-            fs::read(build::example(&root, &[])?)?,
+            fs::read(build::example(&root, kind, &[])?)?,
             true,
             None,
         ),

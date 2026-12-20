@@ -3,6 +3,7 @@
 
 use crate::{Result, TARGET, cargo, execute, rules};
 use std::fs;
+use std::process::Command;
 
 /// A named check. It prints nothing unless it fails.
 pub type Step = (&'static str, fn() -> Result<()>);
@@ -44,7 +45,8 @@ fn dependencies() -> Result<()> {
 }
 
 fn formatting() -> Result<()> {
-    execute(cargo().args(["fmt", "--all", "--check"]))
+    execute(cargo().args(["fmt", "--all", "--check"]))?;
+    execute(Command::new("rustfmt").args(["--edition=2024", "--check", "user/fibonacci.rs"]))
 }
 
 fn host_lints() -> Result<()> {
