@@ -18,6 +18,7 @@ pub fn run(
     kernel: &Path,
     layout: &observe::Layout,
     bundle: &[u8],
+    clock: qemu::Clock,
     mut respond: impl FnMut(&str) -> crate::Result<Option<u8>>,
 ) -> Result<Verified, Failure> {
     let guest = Guest {
@@ -26,6 +27,7 @@ pub fn run(
         kernel,
         bundle: Some(bundle),
         program: false,
+        clock,
         memory_mib: MEMORY_MIB,
         test: Some(qemu::Test::Check("program-prompt")),
     };

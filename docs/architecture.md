@@ -173,7 +173,7 @@ In `program-switch`, Kest gives each counter two [timed turns](#forced-stops) an
 
 The [timer stub](../kernel/src/arch/x86_64/user.s) saves the general registers and data segment selectors beside the CPU's interrupt frame on the entry stack. It copies that state to the interrupted program's [kernel context](../kernel/src/arch/x86_64/exception.rs). Only the suspended kernel call supplies the destination. The [program](../kernel/src/memory/program.rs) keeps that context, its remaining turns and its six frames together. Kest restores the registers from a copy on the boot stack and returns through `iretq` at the interrupted instruction.
 
-In both `program-survives` scenarios, A reads 17 from its private stack on each of 2,500,000 additions. These boots and the output scenarios use [QEMU instruction counting](../tools/xtask/src/qemu.rs) at 16 ns per instruction. The loop takes about 80 ms of emulated time, so A can finish in two turns but cannot start over and finish in one.
+In both `program-survives` scenarios, A reads 17 from its private stack on each of 2,500,000 additions. The loop takes about 80 ms of [emulated time](#forced-stops), so A can finish in two turns but cannot start over and finish in one.
 
 While A is paused, B either faults on an invalid instruction with a turn to spare or loops until its only turn expires. Kest reclaims B's six frames. After a fault the test image waits for B's timer request to become pending so the next dispatch must clear it. A keeps its six frames and one remaining turn. The runner checks the interrupted instruction, partial sum, remaining count, stack pointer and flags against the first instruction after resumption, then verifies the result at exit.
 
@@ -182,6 +182,8 @@ Each scenario gets its own boot so no later allocation overwrites the evidence. 
 ### Forced stops
 
 Kest sets a deadline before every turn. A selected program gets one turn. [The timer](../kernel/src/arch/x86_64/timer.rs) counts 65,536 ticks of the reference machine's interval timer on channel 0, about 55 ms of emulated time. The primary interrupt controller admits only that channel (IRQ0) and delivers it at vector `0x20`. A program cannot invoke this gate or reprogram the timer.
+
+For noninteractive program runs, including the combined checks, the [runner](../tools/xtask/src/qemu.rs) advances QEMU's clock by 16 ns per instruction. A delay on the host while QEMU writes a trace cannot spend a program's turn. The [interactive prompt](#interactive-prompt) uses the host clock so its input timeout follows elapsed time.
 
 An exit or user fault that reaches Kest first keeps its result. A [deadline](../kernel/core/src/program.rs) counts only when the CPU interrupted the running program and the controller confirms IRQ0 was in service. A disagreement is fatal. Only the last deadline ends the program with `stopped reason=deadline`. Kest masks delivery and retires the timer at the end of each turn. Before starting another turn, Kest replaces the old count and clears any pending edge from the previous turn.
 

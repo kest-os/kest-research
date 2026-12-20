@@ -144,6 +144,7 @@ fn prompt() -> Result<()> {
         &kernel,
         &layout,
         &fs::read("boot/bundle.txt")?,
+        qemu::Clock::Host,
         |record| {
             if record.starts_with("prompt root=") {
                 available = record
@@ -264,6 +265,11 @@ fn boot(mode: Run<'_>) -> Result<()> {
         kernel: &kernel,
         bundle: Some(&bundle),
         program,
+        clock: if fault.is_some() {
+            qemu::Clock::Host
+        } else {
+            qemu::Clock::Instructions
+        },
         memory_mib: qemu::MEMORY_MIB,
         test: fault.map(qemu::Test::Fault),
     };

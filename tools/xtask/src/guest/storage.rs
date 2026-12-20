@@ -161,6 +161,7 @@ pub(super) fn run(
         kernel,
         bundle: Some(bundle),
         program: false,
+        clock: scenario.expect.clock(),
         memory_mib: MEMORY_MIB,
         test: Some(qemu::Test::Storage {
             disk: disk.as_deref(),

@@ -18,7 +18,7 @@ mod workload;
 
 use crate::build::Image;
 use crate::observe::{self, Counts, Inspection, Pair, Peer, Stop};
-use crate::qemu::{self, End, Guest, MEMORY_MIB, Outcome};
+use crate::qemu::{self, Clock, End, Guest, MEMORY_MIB, Outcome};
 use std::path::Path;
 
 pub struct Scenario {
@@ -56,6 +56,15 @@ enum Expect {
     Checks,
     /// The test image announces this fault and then reports exactly it.
     Fault(String),
+}
+
+impl Expect {
+    fn clock(&self) -> Clock {
+        match self {
+            Self::Boot | Self::Reject(_) | Self::SerialNumbers | Self::Fault(_) => Clock::Host,
+            _ => Clock::Instructions,
+        }
+    }
 }
 
 /// A plain data bundle, with the same inspection for manual runs and tests.
@@ -524,6 +533,7 @@ impl Scenario {
                 kernel,
                 layout,
                 self.bundle.as_deref().unwrap(),
+                self.expect.clock(),
                 |line| {
                     Ok(if line.starts_with("prompt input ticks=") {
                         input.next()
@@ -543,6 +553,7 @@ impl Scenario {
             kernel,
             bundle: self.bundle.as_deref(),
             program: self.program,
+            clock: self.expect.clock(),
             memory_mib: self.memory_mib,
             test: match self.expect {
                 Expect::Service(_) => Some(qemu::Test::Check("program-service")),
