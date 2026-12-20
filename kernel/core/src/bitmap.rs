@@ -150,17 +150,24 @@ pub fn search(
     if count == 0 {
         return None;
     }
-    let start = hint % count;
-    for word in (start..count).chain(0..start) {
+    // The pool always leaves a hint in range. Only an oversized hint
+    // needs a division to find the starting word.
+    let mut word = if hint < count { hint } else { hint % count };
+    for _ in 0..count {
         let bits = read(word);
+        let next = if word + 1 == count { 0 } else { word + 1 };
         if bits != 0 {
-            let advance = rotate || bits.is_power_of_two();
             return Some(Suggestion {
                 word,
                 bit: bits.trailing_zeros(),
-                next_hint: if advance { (word + 1) % count } else { word },
+                next_hint: if rotate || bits.is_power_of_two() {
+                    next
+                } else {
+                    word
+                },
             });
         }
+        word = next;
     }
     None
 }

@@ -3,7 +3,7 @@
 
 extern crate std;
 
-use super::{Error, Layout, MAX_WORDS, Suggestion, initialize, rotating, suggest};
+use super::{Error, Layout, MAX_WORDS, Suggestion, initialize, rotating, search, suggest};
 use crate::inventory::{Extent, MAX_EXTENTS};
 use std::vec;
 use std::vec::Vec;
@@ -239,4 +239,35 @@ fn search_wraps_around_to_a_word_before_the_hint() {
     words[2] = 0;
     assert_eq!(suggest(&words, 3), None);
     assert_eq!(suggest(&[], usize::MAX), None);
+}
+
+#[test]
+fn both_searches_read_each_word_once_up_to_the_first_hit_or_exhaustion() {
+    for count in 0..=9 {
+        for hint in (0..=count).chain([usize::MAX]) {
+            let mut order: Vec<_> = (0..count).collect();
+            if count != 0 {
+                order.rotate_left(hint % count);
+            }
+            // One possible hit at each distance, then a full failed scan.
+            for distance in 0..=count {
+                let hit = order.get(distance).copied();
+                for rotate in [false, true] {
+                    let mut visited = Vec::new();
+                    let found = search(rotate, count, hint, |i| {
+                        assert!(visited.len() < count);
+                        visited.push(i);
+                        if Some(i) == hit { 0b110 } else { 0 }
+                    });
+                    assert_eq!(visited, order[..(distance + 1).min(count)]);
+                    let expected = hit.map(|word| Suggestion {
+                        word,
+                        bit: 1,
+                        next_hint: if rotate { (word + 1) % count } else { word },
+                    });
+                    assert_eq!(found, expected);
+                }
+            }
+        }
+    }
 }
