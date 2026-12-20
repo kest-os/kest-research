@@ -10,6 +10,7 @@ use kest_kernel_core::output::{Accepted, Output};
 use kest_kernel_core::paging::ENTRIES;
 use kest_kernel_core::paging::user::{CODE_SLOT, Plan, STACK_SLOT, Table};
 use kest_kernel_core::program::{Outcome, Reservation};
+use kest_kernel_core::prompt::{Role, Wait};
 use kest_kernel_core::reject::Reject;
 
 /// Only a completed readback makes the private root available.
@@ -62,7 +63,59 @@ impl Prepared {
     }
 }
 
+/// A wait can keep the owner alive only while the program is eligible
+/// to resume. Cancellation and budget exhaustion release it immediately.
+type Dispatch = ControlFlow<(Result<Outcome, Wait>, u32, Option<Accepted>), (Wait, Runnable)>;
+
 impl Runnable {
+    /// Each suspension keeps its original context, root and charge.
+    /// A final return consumes the only way to resume this program.
+    pub(crate) fn dispatch(
+        mut self,
+        frames: &mut Frames<'_>,
+        role: Role<'_>,
+        reply: Option<u64>,
+        inspect: impl FnOnce(&mut Frames<'_>, &Reservation, Outcome),
+    ) -> Dispatch {
+        if let Some(value) = reply {
+            self.context.reply(value);
+        }
+        // A peer may have released frames since the last dispatch.
+        frames.assert_program_charged(&self.prepared.0);
+        // SAFETY: The boot CPU owns the verified frames with interrupts
+        // masked. The context and grants stay with this launch across
+        // waits. Only the result register can change before resumption.
+        let result = unsafe {
+            arch::run_program(
+                self.prepared.root(),
+                &mut self.context,
+                &mut self.output,
+                role,
+            )
+        };
+        frames.assert_program_inactive();
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(reason @ (Wait::Cancelled | Wait::Exhausted)) => {
+                let (count, output) = self.release(frames);
+                return ControlFlow::Break((Err(reason), count, output));
+            }
+            Err(wait) => return ControlFlow::Continue((wait, self)),
+        };
+        if let Some(left) = outcome.turns_left(self.remaining()) {
+            self.turns = left;
+            return ControlFlow::Continue((Wait::Paused, self));
+        }
+        inspect(frames, &self.prepared.0, outcome);
+        let (reclaimed, output) = self.release(frames);
+        ControlFlow::Break((Ok(outcome), reclaimed, output))
+    }
+
+    pub(crate) fn release(self, frames: &mut Frames<'_>) -> (u32, Option<Accepted>) {
+        let output = self.output.finish();
+        (frames.release_program(self.prepared.0), output)
+    }
+
     pub(crate) fn remaining(&self) -> NonZeroU8 {
         self.turns
     }
@@ -70,27 +123,17 @@ impl Runnable {
     /// Inspect the inactive frames only on permanent stop, just before
     /// release. A pause keeps the original reservation intact.
     pub(crate) fn turn(
-        mut self,
+        self,
         frames: &mut Frames<'_>,
         inspect: impl FnOnce(&mut Frames<'_>, &Reservation, Outcome),
     ) -> ControlFlow<(Outcome, u32, Option<Accepted>), Self> {
-        // Another program may have run and released its frames since
-        // preparation. Check every claim before loading the private root.
-        frames.assert_program_charged(&self.prepared.0);
-        // SAFETY: Only the boot CPU runs here, after the switch with
-        // interrupts masked. Preparation verified every private frame and
-        // the supervisor link to the kernel. We hold all six throughout.
-        // The context and output belong to this program across all turns.
-        let outcome =
-            unsafe { arch::run_program(self.prepared.root(), &mut self.context, &mut self.output) };
-        frames.assert_program_inactive();
-        if let Some(left) = outcome.turns_left(self.remaining()) {
-            self.turns = left;
-            return ControlFlow::Continue(self);
+        match self.dispatch(frames, Role::Ordinary, None, inspect) {
+            ControlFlow::Break((Ok(outcome), count, output)) => {
+                ControlFlow::Break((outcome, count, output))
+            }
+            ControlFlow::Continue((Wait::Paused, program)) => ControlFlow::Continue(program),
+            _ => unreachable!("an ordinary program cannot wait"),
         }
-        let output = self.output.finish();
-        inspect(frames, &self.prepared.0, outcome);
-        ControlFlow::Break((outcome, frames.release_program(self.prepared.0), output))
     }
 }
 

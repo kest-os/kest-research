@@ -41,6 +41,8 @@ Try changing `N` in [the Rust example](user/fibonacci.rs) to `11` and running `c
 
 Run `cargo xtask test guest program` to see why each program stopped and how many private frames it still holds. Faults include the instruction address and CPU vector. The [memory limit check](docs/architecture.md#programs) shows a launch refused before it claimed any frames. The runner also checks malformed files. If it cannot verify a program’s result or reclamation, the scenario fails and reports the remaining count as unknown.
 
+Run `cargo xtask run prompt` to try [two commands in one boot](docs/architecture.md#interactive-prompt). Type `f` and press Enter. After Kest reports the fault and the child's remaining frame count, type `r` and press Enter. The second child returns 42. Each byte except a line ending counts as a command, including an unknown one. The prompt times out after 30 seconds without input.
+
 Run `cargo xtask run recovery` to see [forced recovery](docs/architecture.md#forced-stops) in one QEMU boot. The test image stops an infinite loop, reclaims its six frames and runs the assembly example. The runner verifies both launches before printing the summary.
 
 Run `cargo xtask test guest program-resident` to keep [two programs in memory](docs/architecture.md#two-resident-programs) at once. The test image runs them to completion in both orders. The runner verifies that the first exit frees only its six frames and the second frees the remaining six.

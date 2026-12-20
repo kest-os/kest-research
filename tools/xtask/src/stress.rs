@@ -334,7 +334,7 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
     challenge(
         gate,
         denied,
-        "Err(AppendError::Denied) => u64::from(self.registers[RDI] == 1),",
+        "Err(AppendError::Denied) => u64::from(handle == 1),",
         &["guest", "program-output-limit"],
         "wrong output reply at 0x100f",
     )?;
@@ -346,6 +346,23 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         "Err(AppendError::Denied) => { super::timer::arm(); 1 },",
         &["guest", "program-output-deadline"],
         "missing hardware timer interrupt",
+    )?;
+    // The software balance can decrease even if the PIT always
+    // reloads a full turn. Require readback before entering user mode.
+    challenge(
+        "kernel/src/arch/x86_64/timer.rs",
+        "(ticks as u16).to_le_bytes()",
+        "[0, 0]",
+        &["guest", "checks"],
+        "phase=ready panic at kernel/src/arch/x86_64/timer.rs:",
+    )?;
+    // A wrong reply can leave both children and every record unchanged.
+    challenge(
+        "kernel/src/selftest/checks/prompt.rs",
+        "reply = Some(results[launches]);",
+        "reply = Some(results[launches] ^ 1);",
+        &["guest", "program-prompt"],
+        "wrong prompt request or reply at 0x1020",
     )?;
     // Advance the Fibonacci sequence by one term without changing the entry code.
     challenge(
@@ -402,7 +419,7 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
     // After the first exit, lose the outstanding charges in the bitmap
     // while preserving the free count. Trap just before the second entry
     // so a late failure during release cannot pass for a pre-entry check.
-    let enter = "arch::run_program(self.prepared.root(), &mut self.context, &mut self.output)";
+    let enter = "let result = unsafe {";
     let (path, source) = change(
         "kernel/src/memory/program.rs",
         enter,

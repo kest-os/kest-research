@@ -1,5 +1,7 @@
 //! Checks: tests that inspect the running kernel and return a verdict.
 
+mod prompt;
+
 use crate::arch::serial;
 use crate::memory::{Frames, Prepared};
 use core::arch::asm;
@@ -23,6 +25,7 @@ pub(super) const ISOLATED: &[(&str, Run)] = &[
     ("program-resident-a-first", |frames| resident(frames, false)),
     ("program-resident-b-first", |frames| resident(frames, true)),
     ("program-switch", switch_programs),
+    ("program-prompt", prompt::run),
     ("program-output-limit", output_limit),
     ("program-output-deadline", output_deadline),
     ("program-survives-fault", |frames| {
@@ -65,6 +68,7 @@ pub(super) const CHECKS: &[(&str, Run)] = &[
     ),
     ("timer-gate-is-privileged", timer_gate_is_privileged),
     ("output-ends-on-fault", output_ends_on_fault),
+    ("prompt-limits", prompt::limits),
     ("memory-allowance-at-launch", memory_allowance_at_launch),
     ("frames-are-zeroed-on-reuse", frames_are_zeroed_on_reuse),
 ];

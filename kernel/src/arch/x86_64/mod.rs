@@ -13,6 +13,7 @@ use core::arch::{asm, naked_asm};
 use kest_kernel_core::machine::{self, Cpu};
 use kest_kernel_core::output::Output;
 use kest_kernel_core::program::Outcome;
+use kest_kernel_core::prompt::{DENIED, Role, Wait};
 
 /// Model-specific register (MSR) holding long-mode and no-execute bits.
 const EFER: u32 = 0xc000_0080;
@@ -83,20 +84,49 @@ pub(crate) unsafe extern "C" fn switch(
 /// return. Both roots must share the kernel mappings.
 /// Use only this program's initial or last interrupted context, in
 /// supervisor memory shared by both roots.
-/// Supply only this launch's output grant.
-pub(crate) unsafe fn run_program(root: u64, context: &mut Context, output: &mut Output) -> Outcome {
-    timer::arm();
+/// Supply only this launch's grants. A suspended caller must retain
+/// its verified frames and context until completion or cancellation.
+pub(crate) unsafe fn run_program(
+    root: u64,
+    context: &mut Context,
+    output: &mut Output,
+    mut role: Role<'_>,
+) -> Result<Outcome, Wait> {
+    if let Role::Prompt(session) = &role {
+        if !timer::arm_for(session.ticks()) {
+            assert_eq!(timer::retire(), 0);
+            return Err(Wait::Exhausted);
+        }
+    } else {
+        timer::arm();
+    }
     loop {
         // SAFETY: The caller holds the verified address space and context.
-        // Each append saves this same program's state and changes only
-        // RAX before re-entry. Only user execution enables interrupts.
+        // A request saves this program's state and changes only RAX
+        // before re-entry. Only user execution enables interrupts.
         let raw = unsafe { exception::kest_run_program(root, context) };
-        if raw != exception::APPEND_RETURN {
-            return Outcome::decode(raw, timer::retire()).expect("invalid program result");
+        if !matches!(raw, exception::SESSION_RETURN | exception::APPEND_RETURN) {
+            return Ok(Outcome::decode(raw, timer::retire()).expect("invalid program result"));
         }
-        // Leave even a pending IRQ intact. IRETQ restores IF so the CPU
-        // can deliver it before the program makes another request.
-        context.append(output);
+        if matches!(role, Role::CancelOnEntry) {
+            assert_eq!(timer::retire(), 0);
+            return Err(Wait::Cancelled);
+        }
+        // Immediate replies, including denials, keep any pending IRQ.
+        if raw == exception::APPEND_RETURN {
+            context.append(output);
+        } else if let Role::Prompt(session) = &mut role {
+            let (handle, id) = context.arguments();
+            match session.request(handle, id, timer::remaining) {
+                Ok(wait) => {
+                    assert_eq!(timer::retire(), 0);
+                    return Err(wait);
+                }
+                Err(reply) => context.reply(reply),
+            }
+        } else {
+            context.reply(DENIED);
+        }
     }
 }
 

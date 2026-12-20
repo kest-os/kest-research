@@ -623,6 +623,11 @@ pub fn switching(mut trace: &str, roots: [u64; 2]) -> Result<EntryFrame> {
 /// The kernel is always inspected. A scenario may name additional memory
 /// that must still be intact at halt.
 pub enum Inspection {
+    Prompt {
+        root: u64,
+        last: Option<(u64, &'static [u8])>,
+        frame: EntryFrame,
+    },
     Kernel,
     ReusedFrame(u64),
     Residents {
@@ -952,6 +957,7 @@ impl Layout {
                 rflags: 2,
                 rsp: 0,
             }),
+            (_, Inspection::Prompt { frame, .. }) => Some(*frame),
             (_, Inspection::Program { frame, .. } | Inspection::Residents { frame, .. }) => {
                 Some(frame.ok_or("missing expected frame on the entry stack")?)
             }
@@ -1088,6 +1094,13 @@ impl KernelMappings {
             Ok(())
         };
         match inspection {
+            Inspection::Prompt { root, last, .. } => {
+                program(root, prompt::FILE, &[])?;
+                // A later child can overwrite every frame of the first.
+                if let Some((root, code)) = last {
+                    program(root, code, &[])?;
+                }
+            }
             Inspection::Kernel => (),
             Inspection::ReusedFrame(number) => {
                 let address = number.checked_mul(SIZE).ok_or("invalid reused frame")?;
@@ -1126,5 +1139,6 @@ impl KernelMappings {
 
 pub mod output;
 
+pub mod prompt;
 #[cfg(test)]
 mod tests;

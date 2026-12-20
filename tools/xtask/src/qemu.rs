@@ -248,7 +248,7 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
                 qemu.args(["-icount", "shift=4"]);
                 crate::observe::PAGE
             }
-            Some(Test::Check("program-switch")) => crate::observe::PAGE,
+            Some(Test::Check("program-switch" | "program-prompt")) => crate::observe::PAGE,
             _ => 1,
         };
         qemu.args(["-d", "int,cpu", "-dfilter"])
@@ -295,7 +295,13 @@ fn start(guest: &Guest<'_>, configure: impl FnOnce(&mut Command) -> Result<()>) 
     let emulator_log = File::create(directory.join("qemu.log"))?;
     let serial_log = File::create(directory.join("serial.log"))?;
     let mut child = qemu
-        .stdin(Stdio::null())
+        .stdin(
+            if matches!(guest.test, Some(Test::Check("program-prompt"))) {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            },
+        )
         .stdout(Stdio::piped())
         .stderr(emulator_log)
         .spawn()
@@ -327,6 +333,21 @@ pub fn boot(
     mut echo: impl FnMut(&str),
     inspect: impl FnOnce(&mut Monitor, &str, &[String]) -> Result<()>,
 ) -> Result<Outcome> {
+    boot_with_input(
+        guest,
+        |record, _, _| {
+            echo(record);
+            Ok(None)
+        },
+        inspect,
+    )
+}
+
+pub fn boot_with_input(
+    guest: &Guest<'_>,
+    mut respond: impl FnMut(&str, &[String], &Path) -> Result<Option<u8>>,
+    inspect: impl FnOnce(&mut Monitor, &str, &[String]) -> Result<()>,
+) -> Result<Outcome> {
     let control = socket("qmp");
     let mut machine = start(guest, |qemu| {
         qemu.arg("-qmp")
@@ -334,15 +355,33 @@ pub fn boot(
         Ok(())
     })?;
 
+    let deadline = if machine.child.stdin.is_some() {
+        DEADLINE + Duration::from_secs(60)
+    } else {
+        DEADLINE
+    };
     let started = Instant::now();
     let mut records = Vec::new();
     let end = loop {
-        let remaining = DEADLINE.saturating_sub(started.elapsed());
+        let remaining = deadline.saturating_sub(started.elapsed());
         match machine.records.recv_timeout(remaining) {
             Ok(record) => {
-                echo(&record);
                 let last = is_final(&record);
                 records.push(record);
+                let response = respond(records.last().unwrap(), &records, &control);
+                if let Err(error) = response.and_then(|byte| {
+                    if let Some(byte) = byte {
+                        machine
+                            .child
+                            .stdin
+                            .as_mut()
+                            .ok_or("no serial input")?
+                            .write_all(&[byte])?;
+                    }
+                    Ok(())
+                }) {
+                    break Err(error);
+                }
                 if last {
                     break confirm_halt(&mut machine.child, &control, |monitor, dump| {
                         fs::write(machine.directory.join("registers.json"), dump)?;
@@ -362,7 +401,7 @@ pub fn boot(
     });
     // Anything the kernel wrote after its final record is kept as evidence.
     for record in machine.records.try_iter() {
-        echo(&record);
+        let _ = respond(&record, &records, &control);
         records.push(record);
     }
     Ok(Outcome {
@@ -438,7 +477,7 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    fn connect(path: &Path) -> std::io::Result<Self> {
+    pub fn connect(path: &Path) -> std::io::Result<Self> {
         let stream = UnixStream::connect(path)?;
         stream.set_read_timeout(Some(HALT_DEADLINE))?;
         let mut monitor = Self {
@@ -468,7 +507,7 @@ impl Monitor {
         }
     }
 
-    fn registers(&mut self) -> std::io::Result<String> {
+    pub fn registers(&mut self) -> std::io::Result<String> {
         // QMP reports a halted CPU as "running". The human monitor's register
         // dump is what exposes the HLT=1 flag.
         self.execute(

@@ -77,6 +77,20 @@ The [append gate](../kernel/src/arch/x86_64/user.s) saves the same context as th
 
 The [runner](../tools/xtask/src/observe/output.rs) checks the arguments and the first instruction after each reply in QEMU. In `program-output-limit` both programs try an invalid handle and then 65 bytes with handle 1. Only A has a grant. In `program-output-deadline` each program tries to append A through E, with about 16 ms of emulated work after each request. The timer interrupts both during the fourth delay. A pauses, B runs out of time despite repeated denials, and A resumes to append E. The `output-ends-on-fault` check also verifies that a fault leaves accepted bytes available for reporting and that a later launch receives no access.
 
+### Interactive prompt
+
+In `cargo xtask run prompt`, the [test image](../kernel/src/selftest/checks/prompt.rs) supplies three fixed programs. The prompt runs in user mode. It reads two bytes, interpreting `f` as a request for the program that faults on an invalid instruction and `r` as a request for the program that returns 42. An unknown byte consumes a command without launching anything. The runner skips line endings and sends one byte over COM1 only when Kest requests input.
+
+Only the prompt receives [input and launch grants](../kernel/core/src/prompt.rs). Each `int 0x82` checks the full handle in `RDI` against the running owner's grants. Handle 2 reads one byte into `RAX`. Handle 3 spends the current command's one launch attempt. It takes a program ID in `RSI`, 1 for the fault or 2 for the return. An unlisted ID consumes the attempt before any frames are claimed. The caller supplies no addresses, permissions or budgets. A child gets six private frames, one timed turn and no grants.
+
+The prompt keeps its context and six frames while waiting. At each wait Kest latches the timer's status and count together, charges at least one tick and checks for expiry before admitting the wait. The prompt has [one turn](#forced-stops) in total. Each resume loads only the remaining ticks and checks the actual countdown before entry. An immediate denial or refusal leaves the timer running. While idle Kest polls the serial port with interrupt delivery masked. A read times out after 30 seconds of guest time rounded up to a whole timer interval.
+
+Kest runs one foreground child at a time. It verifies release before returning the result in `RAX`. Bits 0–31 hold the exit value or fault vector. Bits 32–39 give the reason (0 for exit, 1 for fault, 2 for deadline). Bits 40–47 give the reclaimed frame count. The upper bits are zero because no child frames remain charged. A denied request returns all ones and a refused launch returns one less. The prompt never receives access to the child's address space.
+
+Kest keeps two result slots and reports the final command, launch and frame counts independently of the prompt. An input timeout ends the session. Cancellation consumes the dependent at its next kernel entry, preserving any final outcome already reached. Each program releases its own reservation. The `prompt-limits` check exercises cancellation with an unrelated resident, denied child requests, a bad ID and exhaustion after a wait.
+
+Run `cargo xtask test guest program-prompt` to exercise a fault followed by a return and an unknown command followed by a return. The [runner](../tools/xtask/src/guest/prompt.rs) checks the [user instructions, arguments and replies](../tools/xtask/src/observe/prompt.rs) against QEMU's trace. It inspects the prompt and first child's mappings while waiting for the second command, before the next launch can reuse the frames. It checks memory again at halt and requires the original free count.
+
 ### Two resident programs
 
 The [test image](../kernel/src/selftest/checks.rs) prepares A and B before either runs. Each owns a [reservation](../kernel/core/src/program.rs) and a private root table. The `resident` record gives both roots and the free count after both claims. Before entering a program, Kest checks each frame against the pool again because another program may have run and released memory since preparation.
@@ -107,7 +121,7 @@ The [test image](../kernel/src/selftest/checks.rs) also lets the timer expire af
 
 ### Reclaiming memory
 
-On exit, fault or timer delivery the CPU switches to the [entry stack](#entry-from-user-mode). Kest clears the active user flags, checks the private root and consumes the saved kernel call exactly once. Only a pause preserves a way to resume. Exit, fault and the last deadline end the program permanently.
+On exit, fault, request or timer delivery the CPU switches to the [entry stack](#entry-from-user-mode). Kest clears the active user flags, checks the private root and consumes the saved kernel call exactly once. A pause or a pending request preserves a way to resume. Exit, fault, cancellation and the last deadline end the program permanently.
 
 Restoring the kernel root removes the private mappings from the only CPU and flushes their cached translations. Kest checks its root, boot stack, CPU controls and the entire [window](#the-window) before returning a paused program or releasing any private frame. If these checks fail, all six stay charged and Kest halts with a fatal report. After release, [core](../kernel/core/src/program.rs) checks the increase in the free count and looks up each former frame by number. The `reclaimed` record gives the number of frames returned and the new free count. The initial free count must be restored once all programs have finished.
 

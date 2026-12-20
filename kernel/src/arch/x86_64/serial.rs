@@ -11,7 +11,7 @@ use core::arch::asm;
 const COM1: u16 = 0x3f8;
 
 // Register offsets from the port base.
-const DATA: u16 = 0;
+pub(crate) const DATA: u16 = 0;
 /// Low baud-rate divisor byte when the divisor latch bit is set.
 const DIVISOR_LOW: u16 = 0;
 /// Interrupt enables, or the high divisor byte while the latch is open.
@@ -19,7 +19,7 @@ const INTERRUPTS: u16 = 1;
 const FIFO_CONTROL: u16 = 2;
 const LINE_CONTROL: u16 = 3;
 const MODEM_CONTROL: u16 = 4;
-const LINE_STATUS: u16 = 5;
+pub(crate) const LINE_STATUS: u16 = 5;
 
 /// Eight data bits, no parity, one stop bit.
 const FRAME_8N1: u8 = 0x03;
@@ -51,12 +51,13 @@ fn write(register: u16, byte: u8) {
     }
 }
 
-fn status() -> u8 {
+pub(crate) fn read(register: u16) -> u8 {
+    assert!(matches!(register, DATA | LINE_STATUS));
     let byte;
-    // SAFETY: At CPL 0 the line status register is readable. IN writes AL
+    // SAFETY: COM1 belongs to Kest and the divisor latch is closed. IN writes AL
     // only and neither accesses memory nor changes flags.
     unsafe {
-        asm!("in al, dx", in("dx") COM1 + LINE_STATUS, out("al") byte,
+        asm!("in al, dx", in("dx") COM1 + register, out("al") byte,
             options(nomem, nostack, preserves_flags));
     }
     byte
@@ -100,7 +101,7 @@ impl Record {
     fn wait(&mut self, ready: u8) {
         while self.remaining > 0 {
             self.remaining -= 1;
-            let state = status();
+            let state = read(LINE_STATUS);
             if state == NO_DEVICE {
                 break; // A missing port reads all ones, with ready bits set.
             }

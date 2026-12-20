@@ -61,8 +61,16 @@ kest_run_program:
     iretq
 .size kest_run_program, . - kest_run_program
 
-// Both gates can resume at the CPU's saved RIP. Save the user's RAX
+// These gates can resume at the CPU's saved RIP. Save the user's RAX
 // before selecting the return tag so no register can supply it.
+.global kest_session
+.type kest_session,@function
+kest_session:
+    push rax
+    mov rax, {session_return}
+    jmp .Lsave_context
+.size kest_session, . - kest_session
+
 .global kest_append
 .type kest_append,@function
 kest_append:
