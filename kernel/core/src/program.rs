@@ -11,7 +11,7 @@ use core::ops::Range;
 const HEADER: usize = 8;
 
 /// The program can supply only an exit value. The CPU supplies the vector.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Outcome {
     Exit(u32),
     Fault(u32),

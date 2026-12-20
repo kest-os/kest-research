@@ -4,7 +4,8 @@ use crate::memory::Frames;
 use core::iter::repeat_n;
 use kest_kernel_core::frames::Frame;
 use kest_kernel_core::inventory::{PAGE_SIZE, RAM_BYTES};
-use kest_kernel_core::paging::ENTRIES;
+use kest_kernel_core::paging::{ENTRIES, user};
+use kest_kernel_core::program::{Outcome, Program};
 
 /// The reuse check runs last, so its cleared frame stays available for
 /// the runner to inspect in physical memory after the halt.
@@ -16,10 +17,15 @@ pub(super) const CHECKS: &[(&str, Run)] = &[
         "frames-are-distinct-and-accounted",
         frames_are_distinct_and_accounted,
     ),
+    (
+        "reused-program-frame-starts-zeroed",
+        reused_program_frame_starts_zeroed,
+    ),
     ("frames-are-zeroed-on-reuse", frames_are_zeroed_on_reuse),
 ];
 
 const EXHAUSTED: &str = "the pool ran out of frames";
+const FRAME_COUNT: usize = (RAM_BYTES / PAGE_SIZE) as usize;
 
 fn frames_are_distinct_and_accounted(frames: &mut Frames<'_>) -> Verdict {
     const COUNT: usize = 64;
@@ -59,9 +65,82 @@ fn frames_are_distinct_and_accounted(frames: &mut Frames<'_>) -> Verdict {
     verdict
 }
 
+fn kex1_byte(code: &[u8], offset: usize) -> u8 {
+    if offset < 4 {
+        b"KEX1"[offset]
+    } else if offset < 8 {
+        (code.len() as u32).to_le_bytes()[offset - 4]
+    } else {
+        code[offset - 8]
+    }
+}
+
+fn reused_program_frame_starts_zeroed(frames: &mut Frames<'_>) -> Verdict {
+    const PATTERN: u64 = 0x5a5a_5a5a_5a5a_5a5a;
+    // mov edi, 0x3000 / mov ecx, 512 / movabs rax, 0x5a5a... /
+    // rep stosq / mov eax, 0x5a / int 0x80
+    const WRITER: &[u8] = b"\xbf\0\x30\0\0\xb9\0\x02\0\0\x48\xb8\x5a\x5a\x5a\x5a\x5a\x5a\x5a\x5a\xf3\x48\xab\xb8\x5a\0\0\0\xcd\x80";
+    // mov esi, 0x3000 / mov ecx, 512 / xor edx, edx /
+    // loop: or rdx, [rsi] / add rsi, 8 / dec ecx / jnz loop /
+    // mov rax, rdx / shr rdx, 32 / or eax, edx / xor eax, 42 / int 0x80
+    const READER: &[u8] = b"\xbe\0\x30\0\0\xb9\0\x02\0\0\x31\xd2\x48\x0b\x16\x48\x83\xc6\x08\xff\xc9\x75\xf5\x48\x89\xd0\x48\xc1\xea\x20\x09\xd0\x83\xf0\x2a\xcd\x80";
+
+    let Ok(writer) = Program::parse(8 + WRITER.len(), |i| kex1_byte(WRITER, i)) else {
+        return Err("invalid writer program");
+    };
+    let Ok(reader) = Program::parse(8 + READER.len(), |i| kex1_byte(READER, i)) else {
+        return Err("invalid reader program");
+    };
+
+    // Track every physical frame filled by a writer program. Regardless of
+    // pool search order, a later launch eventually receives one of them as
+    // its stack frame and checks every byte from user mode.
+    let mut dirty = [0_u8; FRAME_COUNT.div_ceil(8)];
+    loop {
+        let available = frames.free();
+        let mut reservation = frames.reserve(writer).map_err(|_| EXHAUSTED)?;
+        let stack = reservation.frames[user::STACK_SLOT].number();
+        let byte = &mut dirty[stack as usize / 8];
+        let bit = 1 << (stack % 8);
+        if *byte & bit != 0 {
+            reservation.program = reader;
+            let Ok(prepared) = frames.prepare_with(reservation, |i| kex1_byte(READER, i)) else {
+                return Err("a reused program stack was not zeroed before launch");
+            };
+            let (outcome, reclaimed) = prepared.run(frames);
+            if reclaimed != user::CLAIM_COUNT as u32 || frames.free() != available {
+                return Err("reused program frames were not reclaimed");
+            }
+            return if outcome == Outcome::Exit(42) {
+                Ok(None)
+            } else {
+                Err("the second program saw nonzero memory")
+            };
+        }
+
+        let Ok(prepared) = frames.prepare_with(reservation, |i| kex1_byte(WRITER, i)) else {
+            return Err("could not prepare the dirtying program");
+        };
+        let mut written = false;
+        let (outcome, reclaimed) = prepared.run_then(frames, |frames, reservation, outcome| {
+            written = outcome == Outcome::Exit(0x5a)
+                && frames.matches(
+                    &reservation.frames[user::STACK_SLOT],
+                    repeat_n(PATTERN, ENTRIES),
+                );
+        });
+        if reclaimed != user::CLAIM_COUNT as u32 || frames.free() != available {
+            return Err("dirtying program frames were not reclaimed");
+        }
+        if outcome != Outcome::Exit(0x5a) || !written {
+            return Err("the first program did not dirty its stack");
+        }
+        *byte |= bit;
+    }
+}
+
 fn frames_are_zeroed_on_reuse(frames: &mut Frames<'_>) -> Verdict {
     const DIRT: u64 = 0xdddd_dddd_dddd_dddd;
-    const FRAME_COUNT: usize = (RAM_BYTES / PAGE_SIZE) as usize;
     // Mark each physical frame we dirty and release. Even a pool that
     // visits every free frame before reusing one must eventually repeat.
     let mut dirty = [0_u8; FRAME_COUNT.div_ceil(8)];

@@ -263,6 +263,29 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
     // Dirt before the check must surface the kernel's reason. Dirt after
     // it must still be caught independently in physical memory at halt.
     const CHECKS: &str = "kernel/src/selftest/checks.rs";
+    // Program reuse: verify incomplete dirtying, pre-launch readback and
+    // user-mode scanning of the very last bit of the reused stack frame.
+    challenge(
+        CHECKS,
+        r#"b"\xbf\0\x30\0\0\xb9\0\x02\0\0"#,
+        r#"b"\xbf\0\x30\0\0\xb9\xff\x01\0\0"#,
+        &["guest", "checks"],
+        "a check did not pass: `test check reused-program-frame-starts-zeroed failed: the first program did not dirty its stack`",
+    )?;
+    challenge(
+        CHECKS,
+        "reservation.program = reader;",
+        "reservation.program = reader; frames.write(&mut reservation.frames[user::STACK_SLOT], repeat_n(PATTERN, ENTRIES));",
+        &["guest", "checks"],
+        "a check did not pass: `test check reused-program-frame-starts-zeroed failed: a reused program stack was not zeroed before launch`",
+    )?;
+    challenge(
+        "kernel/src/memory/program.rs",
+        "if self.populate(&mut reservation, read) {\n            Ok(Prepared(reservation))",
+        "if self.populate(&mut reservation, read) {\n            self.write(&mut reservation.frames[STACK_SLOT], repeat_n(0, ENTRIES - 1).chain([1_u64 << 63]));\n            Ok(Prepared(reservation))",
+        &["guest", "checks"],
+        "a check did not pass: `test check reused-program-frame-starts-zeroed failed: the second program saw nonzero memory`",
+    )?;
     let check = "let clean = frames.matches(&frame, repeat_n(0, ENTRIES));";
     let dirty = "frames.write(&mut frame, repeat_n(DIRT, ENTRIES));";
     challenge(
