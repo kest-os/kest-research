@@ -623,7 +623,11 @@ fn a_second_root_cannot_reuse_any_of_the_first_programs_frames() {
     let roots = [0x40000, 0x50000];
     let inspect = |alias: Option<u64>| {
         let kernel = LAYOUT.memory(SIZE, PROGRAM, |address| Ok(memory(address / SIZE, PROGRAM)))?;
-        let inspection = Inspection::Residents { roots, frame: None };
+        let inspection = Inspection::Residents {
+            roots,
+            pair: Pair::Exits { reverse: false },
+            frame: None,
+        };
         let mut seen = BTreeSet::new();
         kernel.inspect(inspection, PROGRAM, &[true; 96], |address| {
             assert!(seen.insert(address), "read a shared frame twice");
@@ -773,4 +777,51 @@ fn recovery_needs_the_timer_and_a_fresh_user_entry_before_exit() {
         assert!(check(&bad).is_err(), "accepted {bad}");
     }
     recovery(&trace.replace("a000", "9000"), 0x9000, 0x9000, example).unwrap();
+}
+
+#[test]
+fn each_turn_resumes_the_state_from_its_own_timer() {
+    let dump = |root: u64, ip, sp, flags, stride, count, fs, gs| {
+        format!(
+            "\nRAX={stride:x} RBX=0 RCX=0 RDX=0 RSI=0 RDI=0 RBP=0 RSP={sp:x}\n\
+         R8 =0 R9 =0 R10=0 R11=0 R12={count:x} R13=0 R14=0 R15=0\n\
+         RIP={ip:x} RFL={flags:x} CPL=3 CR3={root:x}\n\
+         CS =0033 SS =002b DS =002b ES =002b FS ={fs:04x} GS ={gs:04x}\n"
+        )
+    };
+    let a = |n| dump(0x9000, 0x100d, 0x3000, 0x602, 17, 17 * n, 0, 43);
+    let b = |n| dump(0xf000, 0x100b, 0x3008, 0x203, 29, 29 * n, 43, 0);
+    let fresh = |root| dump(root, 0x1000, 0x4000, 0x202, 0, 0, 43, 43);
+    let turn = |entry: &str, ip, end: &str| {
+        format!("{entry}Servicing hardware INT=0x20\n  1: v=20 e=0000 i=0 cpl=3 pc={ip:x}{end}")
+    };
+    let first = turn(&fresh(0x9000), 0x100d, &a(3));
+    let second = turn(&fresh(0xf000), 0x100b, &b(5));
+    let third = turn(&a(3).replace("RFL=602", "RFL=10602"), 0x100d, &a(4));
+    let fourth = turn(&b(5), 0x100b, &b(9));
+    let check = |log: &str| switching(log, [0x9000, 0xf000]);
+    let log = format!("{first}{second}{third}{fourth}");
+    assert_eq!(check(&log).unwrap().rip, 0x100b);
+    for broken in [
+        turn(&fresh(0x9000), 0x100d, &a(4)),
+        turn(&format!("{}{}", a(3), fresh(0x9000)), 0x100d, &a(4)),
+        turn(&a(2), 0x100d, &a(4)),
+        format!("{third} 2: v=20 e=0000 i=0 cpl=3 pc=100d\n"),
+        turn(&b(5), 0x100d, &a(4)),
+        turn(&a(3), 0x100d, &a(3)),
+        third.replace("RFL=10602", "RFL=10202"),
+        third.replace("RSP=3000", "RSP=3008"),
+        third.replace("FS =0000", "FS =002b"),
+        third.replace("R9 =0", "R9 =1"),
+        third.replace("pc=100d", "pc=1000"),
+        third.replace("i=0", "i=1"),
+        third.replace("Servicing hardware INT=0x20", ""),
+        format!("{third}{third}"),
+        String::new(),
+    ] {
+        assert!(
+            check(&format!("{first}{second}{broken}{fourth}")).is_err(),
+            "{broken}"
+        );
+    }
 }

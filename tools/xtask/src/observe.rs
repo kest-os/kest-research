@@ -181,26 +181,26 @@ fn has_error_code(vector: u32) -> bool {
 const TIMER_VECTOR: u32 = 0x20;
 const USER_FLAGS: u64 = 0x202;
 const DIRECTION_FLAG: u64 = 1 << 10;
+// QEMU can set RF in the saved frame. It clears on the next instruction.
+const RESUME: u64 = 1 << 16;
+
+// Firmware can raise the same exception before launch. Count all
+// events from user mode and every attempt to use the exit gate.
+fn user_events(trace: &str) -> impl Iterator<Item = usize> {
+    trace.match_indices(": v=").filter_map(|(start, _)| {
+        let header = trace[start..].lines().next().unwrap();
+        (header.starts_with(": v=80 ") || header.contains(" cpl=3 ")).then_some(start)
+    })
+}
 
 /// Find the interrupt and its register dump. Entry and delivery must
 /// both be in user mode under the same private root.
 fn user_event(trace: &str, root: u64, vector: u32) -> Result<(&str, &str)> {
-    // Firmware can raise the same exception before launch. Count all
-    // events from user mode and every attempt to use the exit gate.
-    let mut events = trace.match_indices(": v=").filter(|&(start, _)| {
-        let header = trace[start..].lines().next().unwrap();
-        header.starts_with(": v=80 ") || header.contains(" cpl=3 ")
-    });
-    let (Some((start, _)), None) = (events.next(), events.next()) else {
+    let mut events = user_events(trace);
+    let (Some(start), None) = (events.next(), events.next()) else {
         return Err(format!("expected one QEMU interrupt {vector:#x} from user mode").into());
     };
     let (before, event) = trace.split_at(start);
-    // Firmware can use this vector too. Require the hardware delivery
-    // immediately before this event, rather than anywhere in the trace.
-    if vector == TIMER_VECTOR && before.lines().rev().nth(1) != Some("Servicing hardware INT=0x20")
-    {
-        return Err("missing hardware timer interrupt".into());
-    }
     // Each 64-bit register dump starts with RAX. Ignore firmware activity
     // before entry and never borrow fields from the next interrupt.
     let entry = &before[before.rfind("\nRAX=").unwrap_or(0)..];
@@ -212,6 +212,19 @@ fn user_event(trace: &str, root: u64, vector: u32) -> Result<(&str, &str)> {
         || (vector == TIMER_VECTOR && register(entry, "RFL")? != USER_FLAGS)
     {
         return Err("unexpected CPU state at program entry".into());
+    }
+    delivery(before, event, root, vector)
+}
+
+fn delivery<'a>(
+    before: &str,
+    event: &'a str,
+    root: u64,
+    vector: u32,
+) -> Result<(&'a str, &'a str)> {
+    if vector == TIMER_VECTOR && before.lines().rev().nth(1) != Some("Servicing hardware INT=0x20")
+    {
+        return Err("missing hardware timer interrupt".into());
     }
     let (header, dump) = event
         .split_once('\n')
@@ -347,12 +360,133 @@ pub fn residents(trace: &str, roots: [u64; 2], reverse: bool) -> Result<EntryFra
     check(second, usize::from(!reverse))
 }
 
+#[derive(Clone, Copy)]
+pub enum Pair {
+    Exits { reverse: bool },
+    Switch,
+}
+
+// Both loops add the value from the bottom of the private stack to R12.
+// FS or GS is null and only the first program leaves the value pushed.
+const COUNTERS: [&[u8]; 2] = [
+    b"KEX1\x13\0\0\0\x8e\xe0\xbc\x08\x30\0\0\x6a\x11\x8b\x04\x24\xfd\x4d\x8d\x24\x04\xeb\xfa",
+    b"KEX1\x11\0\0\0\x8e\xe8\xbc\x08\x30\0\0\x6a\x1d\x58\xf9\x4d\x8d\x24\x04\xeb\xfa",
+];
+
+// Both counters leave every other general register zero. QEMU pads
+// two-character register names with a space before the equals sign.
+fn counter_state(dump: &str, root: u64, index: usize, frame: EntryFrame, count: u64) -> Result<()> {
+    let dump = dump.replace(" =", "=");
+    let running = count != 0;
+    let stride = if running { RESIDENT_VALUES[index] } else { 0 };
+    let data = 0x2b;
+    for (key, expected) in [
+        ("CPL", 3),
+        ("CR3", root),
+        ("RIP", frame.rip),
+        ("RSP", frame.rsp),
+        ("RAX", stride.into()),
+        ("R12", count),
+        ("CS", 0x33),
+        ("SS", data),
+        ("DS", data),
+        ("ES", data),
+        ("FS", if running && index == 0 { 0 } else { data }),
+        ("GS", if running && index == 1 { 0 } else { data }),
+    ] {
+        if register(&dump, key)? != expected {
+            return Err(format!("unexpected {key} for counter under root {root:#x}").into());
+        }
+    }
+    for key in [
+        "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "R8", "R9", "R10", "R11", "R13", "R14", "R15",
+    ] {
+        if register(&dump, key)? != 0 {
+            return Err(format!("unexpected nonzero {key} in counting program").into());
+        }
+    }
+    let flags = register(&dump, "RFL")?;
+    if flags != frame.rflags && !(running && flags == frame.rflags | RESUME) {
+        return Err("unexpected flags in counting program".into());
+    }
+    Ok(())
+}
+
+/// Compare the first instruction of each turn with the previous interrupt
+/// for that root. The loop may run any number of times between the two.
+pub fn switching(mut trace: &str, roots: [u64; 2]) -> Result<EntryFrame> {
+    if user_events(trace).count() != 4 {
+        return Err("expected exactly four user timer interrupts".into());
+    }
+    let initial = EntryFrame {
+        error: None,
+        rip: USER_ENTRY,
+        rflags: USER_FLAGS,
+        rsp: USER_STACK,
+    };
+    let mut saved = [(initial, 0); 2];
+    for index in [0, 1, 0, 1] {
+        let root = roots[index];
+        let start = user_events(trace).next().ok_or("missing timer turn")?;
+        let (run, event) = trace.split_at(start);
+        // The interrupt has its own dump. The next RAX line starts the
+        // next turn. Ignore any intermediate blocks inside this loop.
+        let (_, body) = event.split_once('\n').ok_or("missing timer dump")?;
+        let end = body.find("\nRAX=").unwrap_or(body.len());
+        let (event, rest) = event.split_at(event.len() - body.len() + end);
+        trace = rest;
+        let (header, dump) = delivery(run, event, root, TIMER_VECTOR)?;
+        let mut entries = run
+            .split("\nRAX=")
+            .skip(1)
+            .skip_while(|d| !d.contains(" CPL=3 "));
+        let entry = entries
+            .next()
+            .ok_or("missing first instruction of a turn")?;
+        let (previous, count) = saved[index];
+        counter_state(&format!("RAX={entry}"), root, index, previous, count)?;
+        for block in entries {
+            if register(block, "RIP")? == USER_ENTRY || register(block, "CR3")? != root {
+                return Err("unexpected program entry inside a turn".into());
+            }
+        }
+
+        let rip = register(dump, "RIP")?;
+        // Both end in a four-byte LEA and a two-byte backward jump.
+        let end = USER_ENTRY + COUNTERS[index].len() as u64 - 8;
+        if ![end - 6, end - 2].contains(&rip)
+            || register(header, "pc")? != rip
+            || register(header, "e")? != 0
+            || register(header, "i")? != 0
+        {
+            return Err("expected a hardware timer in the counting loop".into());
+        }
+        let frame = EntryFrame {
+            error: None,
+            rip,
+            rflags: USER_FLAGS | [DIRECTION_FLAG, 1][index],
+            rsp: [0x3000, 0x3008][index],
+        };
+        let next = register(dump, "R12")?;
+        if next <= count || !next.is_multiple_of(RESIDENT_VALUES[index].into()) {
+            return Err("counter did not advance by its own stride".into());
+        }
+        counter_state(dump, root, index, frame, next)?;
+        saved[index] = (frame, next);
+    }
+    if !trace.is_empty() {
+        return Err("unexpected execution after both counters stopped".into());
+    }
+    Ok(saved[1].0)
+}
+
 /// The kernel is always inspected. A scenario may name additional memory
 /// that must still be intact at halt.
 pub enum Inspection {
     Kernel,
     ReusedFrame(u64),
     Residents {
+        pair: Pair,
         roots: [u64; 2],
         frame: Option<EntryFrame>,
     },
@@ -400,7 +534,6 @@ fn padded(page: &Page, bytes: &[u8]) -> bool {
 /// In memory order the CPU saved the optional error code, RIP, CS,
 /// RFLAGS, RSP and SS. A fault may set the resume bit in the saved flags.
 fn entry_frame(page: &Page, expected: EntryFrame) -> Result<()> {
-    const RESUME: u64 = 1 << 16;
     let words = page.as_chunks::<8>().0;
     let end = words.len();
     let word = |from_end: usize| u64::from_le_bytes(words[end - from_end]);
@@ -823,9 +956,13 @@ impl KernelMappings {
                 }
             }
             Inspection::Program { root, stack, .. } => program(root, bundle, stack)?,
-            Inspection::Residents { roots, .. } => {
-                for (root, value) in roots.into_iter().zip(RESIDENT_VALUES) {
-                    program(root, &resident_program(value), &[value])?;
+            Inspection::Residents { roots, pair, .. } => {
+                for ((root, value), counter) in roots.into_iter().zip(RESIDENT_VALUES).zip(COUNTERS)
+                {
+                    match pair {
+                        Pair::Exits { .. } => program(root, &resident_program(value), &[value])?,
+                        Pair::Switch => program(root, counter, &[value])?,
+                    }
                 }
             }
         }

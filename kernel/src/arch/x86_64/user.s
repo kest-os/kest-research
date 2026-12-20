@@ -25,51 +25,82 @@ kest_run_program:
     push rax
     mov rax, cr3
     push rax
+    push rsi                         // exclusive Context pointer
     push rdi
     mov [rip + .Lkernel_stack], rsp
 
     mov eax, {user_cr0}
     mov cr0, rax
     mov cr3, rdi
-    mov ax, {user_data}
-    mov ds, ax
-    mov es, ax
-    mov fs, ax
-    mov gs, ax
-
-    // IRETQ supplies SS, RSP, flags (IF set, IOPL zero),
-    // CS and RIP. No general register carries kernel state across it.
-    push {user_data}
-    push {stack}
-    push 0x202
-    push {user_code}
-    push {entry}
-    xor eax, eax
-    xor ebx, ebx
-    xor ecx, ecx
-    xor edx, edx
-    xor esi, esi
-    xor edi, edi
-    xor ebp, ebp
-    xor r8d, r8d
-    xor r9d, r9d
-    xor r10d, r10d
-    xor r11d, r11d
-    xor r12d, r12d
-    xor r13d, r13d
-    xor r14d, r14d
-    xor r15d, r15d
+    // Copy to the boot stack so RSP stays on a kernel stack until
+    // IRETQ. Fresh and interrupted programs use exactly the same path.
+    sub rsp, {context_words} * 8
+    mov rdi, rsp
+    mov ecx, {context_words}
+    rep movsq
+    mov ds, word ptr [rsp]
+    mov es, word ptr [rsp + 2]
+    mov fs, word ptr [rsp + 4]
+    mov gs, word ptr [rsp + 6]
+    add rsp, 8
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
     iretq
 .size kest_run_program, . - kest_run_program
 
-// Only the privileged interrupt gate enters here. Discard the interrupted
-// context, even if the program has no stack. The shared path also checks
-// the suspended call and the private root before restoring the kernel.
+// Only the privileged interrupt gate enters here. The CPU has already
+// saved RIP, CS, flags, RSP and SS on the supervisor entry stack.
 .global kest_timer
 .type kest_timer,@function
 kest_timer:
     cmp word ptr [rsp + 8], {user_code}
     jne .Linvalid_exit
+    cmp word ptr [rsp + 32], {user_data}
+    jne .Linvalid_exit
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 8
+    mov word ptr [rsp], ds
+    mov word ptr [rsp + 2], es
+    mov word ptr [rsp + 4], fs
+    mov word ptr [rsp + 6], gs
+
+    // Only the suspended kernel call supplies the destination. Clear
+    // the user's direction flag before copying the entire Context.
+    cld
+    mov rdx, [rip + .Lkernel_stack]
+    test rdx, rdx
+    jz .Linvalid_exit
+    mov rdi, [rdx + 8]
+    mov rsi, rsp
+    mov ecx, {context_words}
+    rep movsq
     mov rax, {timer_return}
     jmp .Lreturn_to_kernel
 .size kest_timer, . - kest_timer
@@ -97,6 +128,7 @@ kest_user_exit:
     jne .Linvalid_exit
 
     // Never follow a user address. Restore the caller on the boot stack.
+    add rsp, 8                       // discard the Context pointer
     pop rdx
     mov cr3, rdx
     pop rdx

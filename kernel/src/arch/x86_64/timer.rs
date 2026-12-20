@@ -1,4 +1,4 @@
-//! One deadline per launch. Kest owns PIT channel 0 and the primary
+//! One deadline per turn. Kest owns PIT channel 0 and the primary
 //! interrupt controller on the reference machine. The kernel keeps IF
 //! clear throughout setup and teardown, including on exit and fault.
 

@@ -6,7 +6,7 @@ pub(crate) mod image;
 pub(crate) mod serial;
 pub(crate) mod timer;
 
-pub(crate) use exception::install as install_exceptions;
+pub(crate) use exception::{Context, install as install_exceptions};
 
 use core::arch::x86_64::__cpuid;
 use core::arch::{asm, naked_asm};
@@ -74,17 +74,20 @@ pub(crate) unsafe extern "C" fn switch(
     )
 }
 
-/// Run one launch with a private deadline and retire it before reuse.
+/// Run one turn with a private deadline and retire it before reuse.
 ///
 /// # Safety
 /// Call on the boot CPU after timer routing with interrupts masked.
 /// Hold the verified private root and its backing exclusively until
 /// return. Both roots must share the kernel mappings.
-pub(crate) unsafe fn run_program(root: u64) -> Outcome {
+/// Use only this program's initial or last interrupted context, in
+/// supervisor memory shared by both roots.
+pub(crate) unsafe fn run_program(root: u64, context: &mut Context) -> Outcome {
     timer::arm();
     // SAFETY: The caller holds the verified address space. Only user
     // execution enables interrupts, and all return gates mask them.
-    let raw = unsafe { exception::kest_run_program(root) };
+    // The exclusive context borrow lasts through the return gate.
+    let raw = unsafe { exception::kest_run_program(root, context) };
     Outcome::decode(raw, timer::retire()).expect("invalid program result")
 }
 

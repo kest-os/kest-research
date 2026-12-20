@@ -68,6 +68,37 @@ const _: () = {
     assert!(descriptors::TIMER_VECTOR < EXIT_VECTOR && (EXIT_VECTOR as usize) < IDT_ENTRIES);
 };
 
+/// The entry stack layout after the timer stub saves the registers.
+/// Only that stub can replace the initial state, using the CPU's own
+/// interrupt frame. No field comes from a user-supplied address.
+#[repr(C)]
+pub(crate) struct Context {
+    segments: [u16; 4],
+    registers: [u64; 15],
+    rip: u64,
+    cs: u64,
+    flags: u64,
+    rsp: u64,
+    ss: u64,
+}
+
+impl Context {
+    pub(crate) const INITIAL: Self = Self {
+        segments: [USER_DATA; 4],
+        registers: [0; 15],
+        rip: user::ENTRY,
+        cs: USER_CODE as u64,
+        flags: 0x202, // IF set, IOPL zero
+        rsp: user::STACK_TOP,
+        ss: USER_DATA as u64,
+    };
+}
+
+const _: () = {
+    assert!(offset_of!(Context, rip) == 16 * 8);
+    assert!(size_of::<Context>() == 21 * 8);
+};
+
 // SAFETY: The assembly emits one immutable 64-bit address per vector, in
 // order, and the linker script asserts the count. The entries are hardware
 // targets, never callable Rust function pointers.
@@ -85,7 +116,9 @@ unsafe extern "C" {
     /// the verified private root and all its backing exclusively held
     /// through return. Both roots must share the kernel mappings. Only
     /// the timer may be unmasked at the primary interrupt controller.
-    pub(super) fn kest_run_program(root: u64) -> u64;
+    /// The context must be exclusively writable in both roots and either
+    /// initial or captured by the timer during this program's last turn.
+    pub(super) fn kest_run_program(root: u64, context: &mut Context) -> u64;
 
     // Only the corresponding interrupt gate may enter each stub.
     fn kest_user_exit();
@@ -154,8 +187,7 @@ global_asm!(
     user_code = const USER_CODE,
     user_cr0 = const machine::USER_CR0,
     timer_return = const kest_kernel_core::program::TIMER_RETURN,
-    entry = const user::ENTRY,
-    stack = const user::STACK_TOP,
+    context_words = const size_of::<Context>() / 8,
     program_faults = const descriptors::PROGRAM_FAULTS,
     code = const KERNEL_CODE,
     data = const KERNEL_DATA,

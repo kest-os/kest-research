@@ -233,10 +233,14 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
         ))
         .args(["-device", "virtio-blk-pci,drive=esp,bootindex=1"]);
     if guest.program || matches!(guest.test, Some(Test::Check(_))) {
-        // Limit CPU dumps to the first program address. Interrupt events
-        // include their own register dump regardless of the filter.
+        // A resumed turn can start anywhere on the code page. Interrupt
+        // events include their own register dump regardless of the filter.
+        let length = match guest.test {
+            Some(Test::Check("program-switch")) => crate::observe::PAGE,
+            _ => 1,
+        };
         qemu.args(["-d", "int,cpu", "-dfilter"])
-            .arg(format!("{:#x}+1", crate::observe::USER_ENTRY))
+            .arg(format!("{:#x}+{length}", crate::observe::USER_ENTRY))
             .arg("-D")
             .arg(guest.trace());
     }
