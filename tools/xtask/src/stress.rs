@@ -320,6 +320,21 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         &["guest", "checks"],
         "a check did not pass: `test check second-program-runs-after-fault failed: the example did not return 42 after a fault`",
     )?;
+    // Leak a single frame only on a vector exercised by the repeated-launch check.
+    challenge(
+        "kernel/src/memory/program.rs",
+        "inspect(frames, &self.0, outcome);\n        (outcome, frames.release_program(self.0))",
+        "inspect(frames, &self.0, outcome);\n        if outcome == Outcome::Fault(13) { let _ = frames.allocate(); }\n        (outcome, frames.release_program(self.0))",
+        &["guest", "checks"],
+        "a check did not pass: `test check repeated-launches-do-not-leak-frames failed: program frames were not reclaimed`",
+    )?;
+    challenge(
+        CHECKS,
+        "if frames.free() != start_free || frames.allocated() != start_allocated {",
+        "let _ = frames.allocate();\n            if frames.free() != start_free || frames.allocated() != start_allocated {",
+        &["guest", "checks"],
+        "a check did not pass: `test check repeated-launches-do-not-leak-frames failed: a repeated launch changed the starting frame count`",
+    )?;
     let check = "let clean = frames.matches(&frame, repeat_n(0, ENTRIES));";
     let dirty = "frames.write(&mut frame, repeat_n(DIRT, ENTRIES));";
     challenge(
