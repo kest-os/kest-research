@@ -8,6 +8,7 @@ use core::num::NonZeroU8;
 use core::ops::ControlFlow;
 use kest_kernel_core::frames::Frame;
 use kest_kernel_core::inventory::{PAGE_SIZE, RAM_BYTES};
+use kest_kernel_core::output::Output;
 use kest_kernel_core::paging::{ENTRIES, user};
 use kest_kernel_core::program::{FRAME_LIMIT, Outcome, Program, Refusal, Reservation};
 
@@ -22,6 +23,8 @@ pub(super) const ISOLATED: &[(&str, Run)] = &[
     ("program-resident-a-first", |frames| resident(frames, false)),
     ("program-resident-b-first", |frames| resident(frames, true)),
     ("program-switch", switch_programs),
+    ("program-output-limit", output_limit),
+    ("program-output-deadline", output_deadline),
     ("program-survives-fault", |frames| {
         // mov esp, 0 / std / ud2. A fault discards the unused turn.
         survive(frames, b"\xbc\0\0\0\0\xfd\x0f\x0b", 2, Outcome::Fault(6))
@@ -61,6 +64,7 @@ pub(super) const CHECKS: &[(&str, Run)] = &[
         repeated_launches_do_not_leak_frames,
     ),
     ("timer-gate-is-privileged", timer_gate_is_privileged),
+    ("output-ends-on-fault", output_ends_on_fault),
     ("memory-allowance-at-launch", memory_allowance_at_launch),
     ("frames-are-zeroed-on-reuse", frames_are_zeroed_on_reuse),
 ];
@@ -307,7 +311,10 @@ fn switch_programs(frames: &mut Frames<'_>) -> Verdict {
     let [a, b] = prepare_pair(frames, A, B, Outcome::Deadline)?;
     alternate(
         frames,
-        [(a, 2, Outcome::Deadline), (b, 2, Outcome::Deadline)],
+        [
+            (a, 2, Outcome::Deadline, Output::default()),
+            (b, 2, Outcome::Deadline, Output::default()),
+        ],
     )
 }
 
@@ -319,15 +326,78 @@ fn survive(frames: &mut Frames<'_>, peer: &[u8], turns: u8, stop: Outcome) -> Ve
     let [a, b] = prepare_pair(frames, SUM, peer, Outcome::Deadline)?;
     alternate(
         frames,
-        [(a, 2, Outcome::Exit(2_500_000 * 17)), (b, turns, stop)],
+        [
+            (a, 2, Outcome::Exit(2_500_000 * 17), Output::default()),
+            (b, turns, stop, Output::default()),
+        ],
     )
 }
 
-fn alternate(frames: &mut Frames<'_>, pair: [(Prepared, u8, Outcome); 2]) -> Verdict {
-    let mut programs = pair.map(|(p, turns, expected)| {
+fn output_ends_on_fault(frames: &mut Frames<'_>) -> Verdict {
+    // Append with a zero stack pointer, then fault on UD2. A later
+    // launch tries the same handle and exits with the request status.
+    const FAULT: &[u8] = b"\x31\xe4\xbf\x01\0\0\0\xbeX\0\0\0\xcd\x81\x0f\x0b";
+    const RETRY: &[u8] = b"\x31\xe4\xbf\x01\0\0\0\xbeX\0\0\0\xcd\x81\xcd\x80";
+    let before = frames.free();
+    let reservation = reserve_inline(frames, FAULT)?;
+    let prepared = frames
+        .prepare_with(reservation, kex1(FAULT))
+        .map_err(|_| "could not prepare writer")?;
+    let (outcome, reclaimed, output) = prepared
+        .start(NonZeroU8::MIN, Output::granted())
+        .turn(frames, |_, _, _| {})
+        .break_value()
+        .unwrap();
+    if outcome != Outcome::Fault(6)
+        || reclaimed != user::CLAIM_COUNT as u32
+        || frames.free() != before
+        || output.is_none_or(|accepted| accepted.bytes() != b"X")
+    {
+        return Err("incorrect output or release after fault");
+    }
+    if run_inline(frames, RETRY)? != Outcome::Exit(1) {
+        return Err("later launch could use the previous grant");
+    }
+    Ok(None)
+}
+
+fn output_limit(frames: &mut Frames<'_>) -> Verdict {
+    // Try '?' with handle 0x100000001, then load 65 bytes from the
+    // code page in order with handle 1. Exit with the last reply.
+    const CODE: &[u8] = b"\x48\xbf\x01\0\0\0\x01\0\0\0\xbe?\0\0\0\xcd\x81\
+        \xbf\x01\0\0\0\xb9\x41\0\0\0\x48\x8d\x1d\x0c\0\0\0\
+        \x0f\xb6\x33\xcd\x81\x48\xff\xc3\xe2\xf6\xcd\x80\
+        Hello, Kest!\r\nkest: halt\r\n01234567890123456789012345678901234567!";
+    let [a, b] = prepare_pair(frames, CODE, CODE, Outcome::Exit(1))?;
+    alternate(
+        frames,
+        [
+            (a, 1, Outcome::Exit(2), Output::granted()),
+            (b, 1, Outcome::Exit(1), Output::default()),
+        ],
+    )
+}
+
+fn output_deadline(frames: &mut Frames<'_>) -> Verdict {
+    // STD / append A through E, delaying 500,000 NOP and LOOP pairs
+    // after each request. Only A has another turn after the fourth delay starts.
+    const CODE: &[u8] = b"\xfd\xbf\x01\0\0\0\xbe\x41\0\0\0\xbb\x05\0\0\0\
+        \xcd\x81\xb9\x20\xa1\x07\0\x90\xe2\xfd\xff\xc6\xff\xcb\x75\xf0\xcd\x80";
+    let [a, b] = prepare_pair(frames, CODE, CODE, Outcome::Deadline)?;
+    alternate(
+        frames,
+        [
+            (a, 2, Outcome::Exit(0), Output::granted()),
+            (b, 1, Outcome::Deadline, Output::default()),
+        ],
+    )
+}
+
+fn alternate(frames: &mut Frames<'_>, pair: [(Prepared, u8, Outcome, Output); 2]) -> Verdict {
+    let mut programs = pair.map(|(p, turns, expected, output)| {
         (
             p.root(),
-            Some(p.start(NonZeroU8::new(turns).unwrap())),
+            Some(p.start(NonZeroU8::new(turns).unwrap(), output)),
             turns,
             expected,
         )
@@ -354,7 +424,16 @@ fn alternate(frames: &mut Frames<'_>, pair: [(Prepared, u8, Outcome); 2]) -> Ver
                     line.finish();
                     *slot = Some(paused);
                 }
-                ControlFlow::Break((outcome, reclaimed)) => {
+                ControlFlow::Break((outcome, reclaimed, output)) => {
+                    if let Some(accepted) = output {
+                        // A program must never be able to inject a serial record.
+                        let mut line = serial::record();
+                        line.bytes(b"kest: output root=");
+                        line.hex(&root.to_be_bytes());
+                        line.bytes(b" hex=");
+                        line.hex(accepted.bytes());
+                        line.finish();
+                    }
                     assert_eq!(frames.free(), before + user::CLAIM_COUNT as u32);
                     crate::report_outcome(outcome, reclaimed, frames.free());
                     passed &= outcome == *expected && reclaimed == user::CLAIM_COUNT as u32;

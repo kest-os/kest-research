@@ -61,16 +61,26 @@ kest_run_program:
     iretq
 .size kest_run_program, . - kest_run_program
 
-// Only the privileged interrupt gate enters here. The CPU has already
-// saved RIP, CS, flags, RSP and SS on the supervisor entry stack.
+// Both gates can resume at the CPU's saved RIP. Save the user's RAX
+// before selecting the return tag so no register can supply it.
+.global kest_append
+.type kest_append,@function
+kest_append:
+    push rax
+    mov rax, {append_return}
+    jmp .Lsave_context
+.size kest_append, . - kest_append
+
 .global kest_timer
 .type kest_timer,@function
 kest_timer:
-    cmp word ptr [rsp + 8], {user_code}
-    jne .Linvalid_exit
-    cmp word ptr [rsp + 32], {user_data}
-    jne .Linvalid_exit
     push rax
+    mov rax, {timer_return}
+.Lsave_context:
+    cmp word ptr [rsp + 16], {user_code}
+    jne .Linvalid_exit
+    cmp word ptr [rsp + 40], {user_data}
+    jne .Linvalid_exit
     push rbx
     push rcx
     push rdx
@@ -101,7 +111,6 @@ kest_timer:
     mov rsi, rsp
     mov ecx, {context_words}
     rep movsq
-    mov rax, {timer_return}
     jmp .Lreturn_to_kernel
 .size kest_timer, . - kest_timer
 

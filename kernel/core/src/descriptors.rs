@@ -19,9 +19,10 @@ pub const TASK_STATE_BYTES: usize = 104;
 pub const VECTORS: usize = 32;
 /// The primary interrupt controller routes the interval timer to this gate.
 pub const TIMER_VECTOR: u32 = 0x20;
-/// The only software interrupt a program can request.
+/// Software interrupts available to programs. Only append returns.
 pub const EXIT_VECTOR: u32 = 0x80;
-pub const IDT_ENTRIES: usize = EXIT_VECTOR as usize + 1;
+pub const APPEND_VECTOR: u32 = 0x81;
+pub const IDT_ENTRIES: usize = APPEND_VECTOR as usize + 1;
 
 pub const NMI: u32 = 2;
 pub const DOUBLE_FAULT: u32 = 8;
@@ -112,7 +113,11 @@ pub fn interrupt_gate(vector: u32, handler: u64) -> [u64; 2] {
         NMI => NMI_STACK,
         _ => 0,
     };
-    let privilege = if vector == EXIT_VECTOR { RING_THREE } else { 0 };
+    let privilege = if matches!(vector, EXIT_VECTOR | APPEND_VECTOR) {
+        RING_THREE
+    } else {
+        0
+    };
     let offset_low = handler & 0xffff;
     let offset_middle = (handler & 0xffff_0000) << 32;
     [
@@ -207,11 +212,24 @@ mod tests {
     }
 
     #[test]
+    fn only_exit_and_append_accept_user_requests() {
+        assert_eq!(IDT_ENTRIES, 130);
+        assert_eq!(APPEND_VECTOR, 0x81);
+        for vector in 0..256 {
+            let [low, _] = interrupt_gate(vector, 0);
+            let user = matches!(vector, 0x80 | 0x81);
+            assert_eq!(low >> 45 & 3, if user { 3 } else { 0 }, "vector {vector}");
+        }
+    }
+
+    #[test]
     fn only_the_exit_gate_accepts_a_user_interrupt() {
-        assert_eq!(IDT_ENTRIES, 129);
+        // Exit and append must both use the kernel code selector
+        // and RSP0. Every other vector stays privileged.
+        assert_eq!(EXIT_VECTOR, 0x80);
         for vector in 0..256 {
             let [low, high] = interrupt_gate(vector, 0xffff_ffff_8000_1234);
-            if vector == 0x80 {
+            if matches!(vector, 0x80 | 0x81) {
                 // Kernel code, RSP0, present ring-3 interrupt gate.
                 assert_eq!([low, high], [0x8000_ee00_0008_1234, 0xffff_ffff]);
             } else {

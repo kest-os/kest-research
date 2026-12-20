@@ -55,11 +55,27 @@ After the switch, the [image](../kernel/src/memory/program.rs) copies the code f
 
 The [launch code](../kernel/src/arch/x86_64/user.s) saves the kernel call on the boot stack and loads the private root. On the first turn, `iretq` enters user mode at the entry point with the stack pointer above and all other general registers zero. Only user execution enables maskable interrupts. The program has no I/O permission or floating-point state of its own. [CR0.TS and CR0.MP](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=72) trap attempts to use x87 or MMX state.
 
-The program's only request is `int 0x80` with an unsigned 32-bit result in `EAX`. Kest discards the upper half of `RAX` and reports the result in an `exit` record. The [assembly example](../user/return-42.s) sets `EAX` directly.
+A program exits with `int 0x80` and an unsigned 32-bit result in `EAX`. Kest discards the upper half of `RAX` and reports the result in an `exit` record. The [assembly example](../user/return-42.s) sets `EAX` directly.
 
 The [Rust example](../user/fibonacci.rs) runs without a standard library or runtime. Its entry code passes the input in `EDI` and calls a Rust function using the System V calling convention. The call supplies a return address on the initially empty stack. The function returns its result in `EAX`, ready for `int 0x80`. The `program-rust` scenario checks that the return address is the only value left on the stack.
 
 A [synchronous exception](../kernel/core/src/descriptors.rs) such as division by zero ends the program with a `program fault` record naming the CPU vector. The [handler](../kernel/src/arch/x86_64/exception.s) requires a suspended launch and the user code selector saved by the CPU. A kernel exception during launch or return stays fatal. So do non-maskable interrupts, double faults and machine checks, even when they interrupt a program.
+
+### Program output
+
+Only trusted launch code can grant a program permission to append to its own [64-byte buffer](../kernel/core/src/output.rs). A selected program gets no grant. The test image grants output to specific launches before their first turn. Kest owns the buffer separately from the program's six private frames.
+
+To request an append, put handle `1` in `RDI`, the byte in `SIL` and execute `int 0x81`. Kest checks the full handle against the running program's grant on every request. Execution resumes after the interrupt with the result in `RAX`.
+
+| Result | Meaning |
+| --- | --- |
+| 0 | Kest accepted one byte into the buffer. This promises no device delivery. |
+| 1 | The launch has no grant or the handle is invalid. The buffer is unchanged. |
+| 2 | The buffer is full. The buffer is unchanged. |
+
+The [append gate](../kernel/src/arch/x86_64/user.s) saves the same context as the timer gate. Kest restores its own root and stack, processes the request and changes only the saved result register. The [turn](../kernel/src/arch/x86_64/mod.rs) keeps its original timer, including any pending interrupt. A pause preserves the grant, contents and remaining capacity. A permanent stop consumes the grant before frame release. The test image reports accepted bytes in hexadecimal with the owner's root so even a newline followed by `kest: halt` stays inside one `output` record.
+
+The [runner](../tools/xtask/src/observe/output.rs) checks the arguments and the first instruction after each reply in QEMU. In `program-output-limit` both programs try an invalid handle and then 65 bytes with handle 1. Only A has a grant. In `program-output-deadline` each program tries to append A through E, with about 16 ms of emulated work after each request. The timer interrupts both during the fourth delay. A pauses, B runs out of time despite repeated denials, and A resumes to append E. The `output-ends-on-fault` check also verifies that a fault leaves accepted bytes available for reporting and that a later launch receives no access.
 
 ### Two resident programs
 
@@ -71,7 +87,7 @@ In `program-switch`, Kest gives each counter two [timed turns](#forced-stops) an
 
 The [timer stub](../kernel/src/arch/x86_64/user.s) saves the general registers and data segment selectors beside the CPU's interrupt frame on the entry stack. It copies that state to the interrupted program's [kernel context](../kernel/src/arch/x86_64/exception.rs). Only the suspended kernel call supplies the destination. The [program](../kernel/src/memory/program.rs) keeps that context, its remaining turns and its six frames together. Kest restores the registers from a copy on the boot stack and returns through `iretq` at the interrupted instruction.
 
-In both `program-survives` scenarios, A reads 17 from its private stack on each of 2,500,000 additions. Only these two boots use [QEMU instruction counting](../tools/xtask/src/qemu.rs) at 16 ns per instruction. The loop takes about 80 ms of emulated time, so A can finish in two turns but cannot start over and finish in one.
+In both `program-survives` scenarios, A reads 17 from its private stack on each of 2,500,000 additions. These boots and the output scenarios use [QEMU instruction counting](../tools/xtask/src/qemu.rs) at 16 ns per instruction. The loop takes about 80 ms of emulated time, so A can finish in two turns but cannot start over and finish in one.
 
 While A is paused, B either faults on an invalid instruction with a turn to spare or loops until its only turn expires. Kest reclaims B's six frames. After a fault the test image waits for B's timer request to become pending so the next dispatch must clear it. A keeps its six frames and one remaining turn. The runner checks the interrupted instruction, partial sum, remaining count, stack pointer and flags against the first instruction after resumption, then verifies the result at exit.
 
@@ -81,7 +97,7 @@ Each scenario gets its own boot so no later allocation overwrites the evidence. 
 
 Kest sets a deadline before every turn. A selected program gets one turn. [The timer](../kernel/src/arch/x86_64/timer.rs) counts 65,536 ticks of the reference machine's interval timer on channel 0, about 55 ms of emulated time. The primary interrupt controller admits only that channel (IRQ0) and delivers it at vector `0x20`. A program cannot invoke this gate or reprogram the timer.
 
-An exit or user fault that reaches Kest first keeps its result. A [deadline](../kernel/core/src/program.rs) counts only when the CPU interrupted the running program and the controller confirms IRQ0 was in service. A disagreement is fatal. Only the last deadline ends the program with `stopped reason=deadline`. Kest masks delivery and retires the timer on every return. Before admitting another interrupt, Kest replaces the old count and clears any pending edge from the previous turn.
+An exit or user fault that reaches Kest first keeps its result. A [deadline](../kernel/core/src/program.rs) counts only when the CPU interrupted the running program and the controller confirms IRQ0 was in service. A disagreement is fatal. Only the last deadline ends the program with `stopped reason=deadline`. Kest masks delivery and retires the timer at the end of each turn. Before starting another turn, Kest replaces the old count and clears any pending edge from the previous turn.
 
 Run `cargo xtask test guest program-forced-stop` to exercise a program that clears its stack pointer, sets the direction flag and loops forever. The runner checks QEMU's hardware interrupt at the loop instruction under the private root, the saved state on entry and the return to the kernel root in the same boot. A host timeout fails the scenario.
 

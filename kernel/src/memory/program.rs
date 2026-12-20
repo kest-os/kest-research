@@ -6,6 +6,7 @@ use core::iter::repeat_n;
 use core::num::NonZeroU8;
 use core::ops::ControlFlow;
 use kest_kernel_core::frames::Frame;
+use kest_kernel_core::output::{Accepted, Output};
 use kest_kernel_core::paging::ENTRIES;
 use kest_kernel_core::paging::user::{CODE_SLOT, Plan, STACK_SLOT, Table};
 use kest_kernel_core::program::{Outcome, Reservation};
@@ -22,6 +23,7 @@ pub(crate) struct Runnable {
     prepared: Prepared,
     context: arch::Context,
     turns: NonZeroU8,
+    output: Output,
 }
 
 impl Prepared {
@@ -29,11 +31,12 @@ impl Prepared {
         self.0.frames[Table::Root.slot()].address()
     }
 
-    pub(crate) fn start(self, turns: NonZeroU8) -> Runnable {
+    pub(crate) fn start(self, turns: NonZeroU8, output: Output) -> Runnable {
         Runnable {
             prepared: self,
             context: arch::Context::INITIAL,
             turns,
+            output,
         }
     }
 
@@ -49,10 +52,13 @@ impl Prepared {
         frames: &mut Frames<'_>,
         inspect: impl FnOnce(&mut Frames<'_>, &Reservation, Outcome),
     ) -> (Outcome, u32) {
-        self.start(NonZeroU8::MIN)
+        let (outcome, reclaimed, output) = self
+            .start(NonZeroU8::MIN, Output::default())
             .turn(frames, inspect)
             .break_value()
-            .expect("a single turn must end the program")
+            .expect("a single turn must end the program");
+        assert!(output.is_none());
+        (outcome, reclaimed)
     }
 }
 
@@ -67,22 +73,24 @@ impl Runnable {
         mut self,
         frames: &mut Frames<'_>,
         inspect: impl FnOnce(&mut Frames<'_>, &Reservation, Outcome),
-    ) -> ControlFlow<(Outcome, u32), Self> {
+    ) -> ControlFlow<(Outcome, u32, Option<Accepted>), Self> {
         // Another program may have run and released its frames since
         // preparation. Check every claim before loading the private root.
         frames.assert_program_charged(&self.prepared.0);
         // SAFETY: Only the boot CPU runs here, after the switch with
         // interrupts masked. Preparation verified every private frame and
         // the supervisor link to the kernel. We hold all six throughout.
-        // Only this program's timer entry can replace its initial context.
-        let outcome = unsafe { arch::run_program(self.prepared.root(), &mut self.context) };
+        // The context and output belong to this program across all turns.
+        let outcome =
+            unsafe { arch::run_program(self.prepared.root(), &mut self.context, &mut self.output) };
         frames.assert_program_inactive();
         if let Some(left) = outcome.turns_left(self.remaining()) {
             self.turns = left;
             return ControlFlow::Continue(self);
         }
+        let output = self.output.finish();
         inspect(frames, &self.prepared.0, outcome);
-        ControlFlow::Break((outcome, frames.release_program(self.prepared.0)))
+        ControlFlow::Break((outcome, frames.release_program(self.prepared.0), output))
     }
 }
 

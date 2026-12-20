@@ -1,4 +1,4 @@
-//! CPU exceptions, timer delivery and program exit on the boot CPU.
+//! CPU exceptions, timer delivery and program requests on the boot CPU.
 //!
 //! Program faults return to the suspended kernel call. Other exceptions
 //! are fatal. Entry from user mode, double faults and non-maskable
@@ -9,9 +9,10 @@ use crate::fatal;
 use core::arch::global_asm;
 use core::mem::{offset_of, size_of};
 use kest_kernel_core::descriptors::{
-    self, EXIT_VECTOR, GDT_ENTRIES, IDT_ENTRIES, KERNEL_CODE, KERNEL_DATA, PAGE_FAULT, TASK_STATE,
-    TASK_STATE_BYTES, USER_CODE, USER_DATA, VECTORS,
+    self, APPEND_VECTOR, EXIT_VECTOR, GDT_ENTRIES, IDT_ENTRIES, KERNEL_CODE, KERNEL_DATA,
+    PAGE_FAULT, TASK_STATE, TASK_STATE_BYTES, USER_CODE, USER_DATA, VECTORS,
 };
+use kest_kernel_core::output::{AppendError, Output};
 use kest_kernel_core::{machine, paging::user};
 
 // The CPU uses RSP0 on entry from user mode unless a gate selects an
@@ -65,11 +66,17 @@ const _: () = {
     // BT indexes one 32-bit register by exception vector.
     assert!(VECTORS == u32::BITS as usize);
     assert!(VECTORS <= descriptors::TIMER_VECTOR as usize);
-    assert!(descriptors::TIMER_VECTOR < EXIT_VECTOR && (EXIT_VECTOR as usize) < IDT_ENTRIES);
+    assert!(
+        descriptors::TIMER_VECTOR < EXIT_VECTOR
+            && EXIT_VECTOR < APPEND_VECTOR
+            && (APPEND_VECTOR as usize) < IDT_ENTRIES
+    );
 };
 
-/// The entry stack layout after the timer stub saves the registers.
-/// Only that stub can replace the initial state, using the CPU's own
+/// Separate from exit (tag 0), fault (1) and timer (2).
+pub(super) const APPEND_RETURN: u64 = (3 << 32) | APPEND_VECTOR as u64;
+
+/// The timer and append gates save the registers beside the CPU's own
 /// interrupt frame. No field comes from a user-supplied address.
 #[repr(C)]
 pub(crate) struct Context {
@@ -83,6 +90,18 @@ pub(crate) struct Context {
 }
 
 impl Context {
+    pub(super) fn append(&mut self, output: &mut Output) {
+        // Register order follows the pops before IRETQ in user.s.
+        const RDI: usize = 9;
+        const RSI: usize = 10;
+        const RAX: usize = 14;
+        self.registers[RAX] = match output.append(self.registers[RDI], self.registers[RSI] as u8) {
+            Ok(()) => 0,
+            Err(AppendError::Denied) => 1,
+            Err(AppendError::Full) => 2,
+        };
+    }
+
     pub(crate) const INITIAL: Self = Self {
         segments: [USER_DATA; 4],
         registers: [0; 15],
@@ -109,7 +128,7 @@ unsafe extern "C" {
     // tables and stacks they install must outlive every exception.
     fn kest_load_tables(descriptors: *const TablePointer, interrupts: *const TablePointer);
 
-    /// Return the value decoded by [`kest_kernel_core::program::Outcome::decode`].
+    /// Return [`APPEND_RETURN`] or a value decoded by [`kest_kernel_core::program::Outcome::decode`].
     ///
     /// # Safety
     /// Call on the boot CPU after the switch with interrupts masked. Keep
@@ -117,11 +136,12 @@ unsafe extern "C" {
     /// through return. Both roots must share the kernel mappings. Only
     /// the timer may be unmasked at the primary interrupt controller.
     /// The context must be exclusively writable in both roots and either
-    /// initial or captured by the timer during this program's last turn.
+    /// initial or saved by this program's timer or append gate.
     pub(super) fn kest_run_program(root: u64, context: &mut Context) -> u64;
 
     // Only the corresponding interrupt gate may enter each stub.
     fn kest_user_exit();
+    fn kest_append();
     fn kest_timer();
 }
 
@@ -151,7 +171,7 @@ pub(crate) unsafe fn install() {
 
     // SAFETY: Exclusive first initialization with no references to
     // hardware-owned memory. Each stack grows down from the end of its
-    // range. The exception, timer and exit gates fit by construction.
+    // range. The exception, timer and program gates fit by construction.
     // Unused gates stay zero (absent) when the tables are published.
     unsafe {
         (&raw mut TASK_STATE_SEGMENT.0.rsp0).write_unaligned(image::entry_stack().end);
@@ -168,6 +188,7 @@ pub(crate) unsafe fn install() {
         for (vector, handler) in [
             (descriptors::TIMER_VECTOR, kest_timer as *const ()),
             (EXIT_VECTOR, kest_user_exit as *const ()),
+            (APPEND_VECTOR, kest_append as *const ()),
         ] {
             gates
                 .add(vector as usize)
@@ -186,6 +207,7 @@ global_asm!(
     user_data = const USER_DATA,
     user_code = const USER_CODE,
     user_cr0 = const machine::USER_CR0,
+    append_return = const APPEND_RETURN,
     timer_return = const kest_kernel_core::program::TIMER_RETURN,
     context_words = const size_of::<Context>() / 8,
     program_faults = const descriptors::PROGRAM_FAULTS,
