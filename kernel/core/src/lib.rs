@@ -29,6 +29,7 @@ pub mod program;
 pub mod prompt;
 pub mod reject;
 pub mod service;
+pub mod virtio;
 
 /// Whether `start` is aligned and `[start, start + size)` lies in `bounds`.
 /// An empty span may start at the exclusive end. Zero alignment never fits.

@@ -382,6 +382,24 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         &["guest", "program-service-workloads"],
         "wrong service request or reply at 0x1053",
     )?;
+    // The client never sees the rest of the sector. Only independent
+    // inspection can distinguish this disk from the right one.
+    challenge(
+        "tools/xtask/src/guest/storage.rs",
+        "file.resize(1024, 0xa5);",
+        "file.resize(1024, 0xa4);",
+        &["guest", "program-storage-17"],
+        "unexpected device frame byte at offset 576",
+    )?;
+    // An uncertain reset after submission must stop the check before
+    // any buffer can return to the pool, even after a valid completion.
+    challenge(
+        "kernel/src/selftest/checks/storage.rs",
+        "let frame = queue.retire(device.reset())?;",
+        "let mut reset = device.reset(); reset.enabled = 1; let frame = queue.retire(reset)?;",
+        &["guest", "program-storage-interrupt"],
+        "kest: reject block-active",
+    )?;
     // A wrong reply can leave both children and every record unchanged.
     challenge(
         "kernel/src/selftest/checks/prompt.rs",

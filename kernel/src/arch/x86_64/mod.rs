@@ -100,6 +100,12 @@ pub(crate) unsafe fn run_program(
             }
             Some(client.ticks())
         }
+        Role::Block(_, _, grant) => {
+            if let Some(words) = grant.take() {
+                context.complete_read(kest_kernel_core::service::Reply::Data(words));
+            }
+            Some(grant.ticks())
+        }
         Role::Member(port, owner) => {
             if port.client(*owner).admitted() {
                 context.complete_read(port.take(*owner).expect("client still waiting"));

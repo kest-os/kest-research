@@ -623,6 +623,12 @@ pub fn switching(mut trace: &str, roots: [u64; 2]) -> Result<EntryFrame> {
 /// The kernel is always inspected. A scenario may name additional memory
 /// that must still be intact at halt.
 pub enum Inspection {
+    Storage {
+        roots: [u64; 2],
+        reply: Option<&'static [u8; 64]>,
+        queue: Option<(u64, &'static [u8; 64])>,
+        frame: EntryFrame,
+    },
     Workloads {
         roots: [u64; 4],
         frame: Option<EntryFrame>,
@@ -969,7 +975,9 @@ impl Layout {
                 rflags: 2,
                 rsp: 0,
             }),
-            (_, Inspection::Prompt { frame, .. }) => Some(*frame),
+            (_, Inspection::Prompt { frame, .. } | Inspection::Storage { frame, .. }) => {
+                Some(*frame)
+            }
             (
                 _,
                 Inspection::Program { frame, .. }
@@ -984,6 +992,9 @@ impl Layout {
             entry_frame(&read(kernel.load + (entry.end - IMAGE) - SIZE)?, frame)?;
         }
         let (counts, usable) = self.counts(kernel.load + (self.data - IMAGE), &mut read)?;
+        if matches!(inspection, Inspection::Storage { .. }) {
+            self.released(&kernel, &usable, &mut read)?;
+        }
         kernel.inspect(inspection, bundle, &usable, read)?;
         Ok(counts)
     }
@@ -1111,6 +1122,22 @@ impl KernelMappings {
             Ok(())
         };
         match inspection {
+            Inspection::Storage {
+                roots: [client, provider],
+                reply,
+                queue,
+                ..
+            } => {
+                program(
+                    client,
+                    service::CLIENT,
+                    reply.map_or(&[], |bytes| bytes.as_slice()),
+                )?;
+                program(provider, storage::PROVIDER, &[])?;
+                if let Some((address, bytes)) = queue {
+                    storage::queue(&private(address)?, address, Some(bytes))?;
+                }
+            }
             Inspection::Prompt { root, last, .. } => {
                 program(root, prompt::FILE, &[])?;
                 // A later child can overwrite every frame of the first.
@@ -1181,6 +1208,7 @@ pub mod output;
 
 pub mod prompt;
 pub mod service;
+pub mod storage;
 #[cfg(test)]
 mod tests;
 pub mod workload;

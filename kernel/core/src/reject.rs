@@ -47,6 +47,13 @@ pub enum Reject {
     AddressSpace,
     /// A program's private frames did not match the plan on readback.
     ProgramSpace,
+    /// The dedicated read-only function failed a check.
+    BlockMissing,
+    BlockLayout,
+    BlockCapacity,
+    BlockSetup,
+    BlockCompletion,
+    BlockActive,
 }
 
 impl Reject {
@@ -84,6 +91,12 @@ impl Reject {
             Self::Inventory(Error::LiveConflict(_)) => "live-conflict",
             Self::AddressSpace => "address-space",
             Self::ProgramSpace => "program-space",
+            Self::BlockMissing => "block-missing",
+            Self::BlockLayout => "block-layout",
+            Self::BlockCapacity => "block-capacity",
+            Self::BlockSetup => "block-setup",
+            Self::BlockCompletion => "block-completion",
+            Self::BlockActive => "block-active",
         }
     }
 
@@ -129,7 +142,7 @@ mod tests {
     use super::Reject;
     use crate::inventory::Error;
 
-    const ALL: [Reject; 34] = [
+    const ALL: [Reject; 40] = [
         Reject::Revision,
         Reject::Machine,
         Reject::PhysicalWidth,
@@ -150,6 +163,12 @@ mod tests {
         Reject::MapEntry(7),
         Reject::AddressSpace,
         Reject::ProgramSpace,
+        Reject::BlockMissing,
+        Reject::BlockLayout,
+        Reject::BlockCapacity,
+        Reject::BlockSetup,
+        Reject::BlockCompletion,
+        Reject::BlockActive,
         Reject::Inventory(Error::PhysicalWidth(9)),
         Reject::Inventory(Error::EmptyMap),
         Reject::Inventory(Error::EntryCapacity {

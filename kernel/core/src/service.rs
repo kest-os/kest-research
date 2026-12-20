@@ -1,6 +1,7 @@
 //! One copied read at a time. The port keeps the request generation
 //! across service launches. A generation alone grants no access.
 
+pub mod block;
 pub mod shared;
 
 use crate::dispatch::{DENIED, TURN, Wait};
