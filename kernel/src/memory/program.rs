@@ -20,18 +20,38 @@ impl Prepared {
 
     /// Return the program's result and the number of frames reclaimed.
     pub(crate) fn run(self, frames: &mut Frames<'_>) -> (Outcome, u32) {
+        self.run_then(frames, |_, _, _| {})
+    }
+
+    /// Run the program, inspect its inactive frames while still owned, then
+    /// apply the standard release checks and reclaim every private frame.
+    pub(crate) fn run_then(
+        self,
+        frames: &mut Frames<'_>,
+        inspect: impl FnOnce(&mut Frames<'_>, &Reservation, Outcome),
+    ) -> (Outcome, u32) {
         // SAFETY: Only the boot CPU runs here, after the switch with
         // interrupts masked. Preparation verified every private frame and
         // the supervisor link to the kernel. We hold all six throughout.
         let raw = unsafe { arch::run_program(self.root()) };
         let outcome = Outcome::decode(raw).expect("invalid program result");
+        frames.assert_program_inactive();
+        inspect(frames, &self.0, outcome);
         (outcome, frames.release_program(self.0))
     }
 }
 
 impl Frames<'_> {
-    pub(crate) fn prepare(&mut self, mut reservation: Reservation) -> Result<Prepared, Reject> {
-        if self.populate(&mut reservation) {
+    pub(crate) fn prepare(&mut self, reservation: Reservation) -> Result<Prepared, Reject> {
+        self.prepare_with(reservation, bundle_byte)
+    }
+
+    pub(crate) fn prepare_with(
+        &mut self,
+        mut reservation: Reservation,
+        read: impl Fn(usize) -> u8,
+    ) -> Result<Prepared, Reject> {
+        if self.populate(&mut reservation, read) {
             Ok(Prepared(reservation))
         } else {
             // No private root was installed. Every temporary mapping has
@@ -41,13 +61,13 @@ impl Frames<'_> {
         }
     }
 
-    fn populate(&mut self, reservation: &mut Reservation) -> bool {
+    fn populate(&mut self, reservation: &mut Reservation, read: impl Fn(usize) -> u8) -> bool {
         let Reservation { program, frames } = reservation;
         let Ok(plan) = Plan::new(self.kernel, frames.each_ref().map(Frame::address)) else {
             // Contradictory ownership makes even a release unsafe.
             panic!("invalid backing for a program");
         };
-        let code = || program.words(bundle_byte);
+        let code = || program.words(&read);
         self.write(&mut frames[CODE_SLOT], code());
         for table in Table::BUILD_ORDER {
             self.write(&mut frames[table.slot()], plan.entries(table));

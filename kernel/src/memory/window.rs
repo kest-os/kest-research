@@ -39,12 +39,16 @@ impl<'a> Frames<'a> {
         program.reserve(self.pool, Self::clear(self.kernel))
     }
 
-    /// Check both paths to the private frames before releasing even one.
+    /// Check both paths to the private frames before inspecting or releasing them.
     /// With global pages and PCID disabled, restoring the kernel root
     /// also discards the only CPU's cached program translations.
-    pub(super) fn release_program(&mut self, reservation: Reservation) -> u32 {
+    pub(super) fn assert_program_inactive(&self) {
         arch::assert_switched(self.kernel.address(Table::Root));
         assert_empty();
+    }
+
+    pub(super) fn release_program(&mut self, reservation: Reservation) -> u32 {
+        self.assert_program_inactive();
         reservation.reclaim(self.pool)
     }
 
