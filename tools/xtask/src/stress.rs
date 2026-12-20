@@ -369,15 +369,33 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         &["guest", "checks"],
         "test check pending-stop-after-exit failed: IRQ0 never became pending",
     )?;
-    // With only five free frames after boot, the distinct-frame check runs
-    // out and must return its partial claims so the reuse check still passes.
+    // A late check can roll back the count after clearing private frames.
     challenge(
-        POOL,
-        "let words = &self.storage.words[..self.word_count];",
-        "if self.allocated() >= 13 { return Err(Exhausted); } let words = &self.storage.words[..self.word_count];",
-        &["guest", "checks"],
-        "| kest: test check frames-are-zeroed-on-reuse ok frame=",
+        "kernel/core/src/program.rs",
+        "return Err(Refusal::MemoryLimit);",
+        "if let Ok(frame) = pool.allocate(clear) { pool.release(frame); }
+         return Err(Refusal::MemoryLimit);",
+        &["host"],
+        "the_allowance_covers_all_private_frames_before_any_are_cleared ... FAILED",
     )?;
+    // With only five allocations left after boot, the distinct-frame check
+    // must return its partial claims. A launch that fits its allowance must
+    // report pool exhaustion and return its partial claims too.
+    for (scenario, evidence) in [
+        (
+            "checks",
+            "| kest: test check frames-are-zeroed-on-reuse ok frame=",
+        ),
+        ("program-example", "claimed=0 reason=pool-exhausted"),
+    ] {
+        challenge(
+            POOL,
+            "let words = &self.storage.words[..self.word_count];",
+            "if self.allocated() >= 13 { return Err(Exhausted); } let words = &self.storage.words[..self.word_count];",
+            &["guest", scenario],
+            evidence,
+        )?;
+    }
     // Program reuse: verify incomplete dirtying, pre-launch readback and
     // user-mode scanning of the very last bit of the reused stack frame.
     challenge(

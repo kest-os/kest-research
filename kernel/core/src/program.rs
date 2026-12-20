@@ -2,13 +2,16 @@
 //! of code after the header. The code itself is opaque.
 
 use crate::descriptors::{PROGRAM_FAULTS, TIMER_VECTOR};
-use crate::frames::{Exhausted, Frame, Pool};
+use crate::frames::{Frame, Pool};
 use crate::inventory::PAGE_SIZE;
 use crate::paging::user;
 use crate::reject::Reject;
 use core::ops::Range;
 
 const HEADER: usize = 8;
+
+/// Kest sets this independently of the cost of the private address space.
+pub const FRAME_LIMIT: u32 = 6;
 
 /// The timer entry supplies a distinct tag and its interrupt vector.
 pub const TIMER_RETURN: u64 = (2 << 32) | TIMER_VECTOR as u64;
@@ -43,6 +46,22 @@ impl Outcome {
 /// Where to find the code in the validated bundle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Program(usize);
+
+/// A launch can be refused even when the pool has ample free memory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Refusal {
+    MemoryLimit,
+    PoolExhausted,
+}
+
+impl Refusal {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::MemoryLimit => "memory-limit",
+            Self::PoolExhausted => "pool-exhausted",
+        }
+    }
+}
 
 /// A validated program and all the frames for its private address space.
 #[must_use = "a dropped reservation leaves its frames allocated"]
@@ -105,11 +124,18 @@ impl Program {
     pub fn reserve(
         self,
         pool: &mut Pool<'_>,
+        limit: u32,
         clear: impl FnMut(u64),
-    ) -> Result<Reservation, Exhausted> {
+    ) -> Result<Reservation, Refusal> {
+        // Check the entire charge before the pool can take or clear a frame.
+        if limit < user::CLAIM_COUNT as u32 {
+            return Err(Refusal::MemoryLimit);
+        }
         Ok(Reservation {
             program: self,
-            frames: pool.allocate_array(clear)?,
+            frames: pool
+                .allocate_array(clear)
+                .map_err(|_| Refusal::PoolExhausted)?,
         })
     }
 }

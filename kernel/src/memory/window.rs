@@ -11,7 +11,7 @@ use core::ptr::{read_volatile, without_provenance_mut, write_volatile};
 use kest_kernel_core::frames::{Exhausted, Frame, Pool};
 use kest_kernel_core::inventory::PAGE_SIZE;
 use kest_kernel_core::paging::{ENTRIES, Plan, Table, WINDOW, WindowAccess};
-use kest_kernel_core::program::{Program, Reservation};
+use kest_kernel_core::program::{Program, Refusal, Reservation};
 use kest_kernel_core::reject::Reject;
 
 /// # Safety
@@ -53,8 +53,8 @@ impl<'a> Frames<'a> {
     }
 
     /// Take every frame for a validated program or leave the pool unchanged.
-    pub(crate) fn reserve(&mut self, program: Program) -> Result<Reservation, Exhausted> {
-        program.reserve(self.pool, Self::clear(self.kernel))
+    pub(crate) fn reserve(&mut self, program: Program, limit: u32) -> Result<Reservation, Refusal> {
+        program.reserve(self.pool, limit, Self::clear(self.kernel))
     }
 
     /// Check both paths to the private frames before inspecting or releasing them.

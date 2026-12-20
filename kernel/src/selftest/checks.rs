@@ -6,7 +6,7 @@ use core::iter::repeat_n;
 use kest_kernel_core::frames::Frame;
 use kest_kernel_core::inventory::{PAGE_SIZE, RAM_BYTES};
 use kest_kernel_core::paging::{ENTRIES, user};
-use kest_kernel_core::program::{Outcome, Program};
+use kest_kernel_core::program::{FRAME_LIMIT, Outcome, Program, Refusal};
 
 /// The reuse check runs last, so its cleared frame stays available for
 /// the runner to inspect in physical memory after the halt.
@@ -43,6 +43,7 @@ pub(super) const CHECKS: &[(&str, Run)] = &[
         repeated_launches_do_not_leak_frames,
     ),
     ("timer-gate-is-privileged", timer_gate_is_privileged),
+    ("memory-allowance-at-launch", memory_allowance_at_launch),
     ("frames-are-zeroed-on-reuse", frames_are_zeroed_on_reuse),
 ];
 
@@ -141,7 +142,7 @@ fn reused_program_frame_starts_zeroed(frames: &mut Frames<'_>) -> Verdict {
     let mut dirty = [0_u8; FRAME_COUNT.div_ceil(8)];
     loop {
         let available = frames.free();
-        let mut reservation = frames.reserve(writer).map_err(|_| EXHAUSTED)?;
+        let mut reservation = frames.reserve(writer, FRAME_LIMIT).map_err(Refusal::name)?;
         let stack = reservation.frames[user::STACK_SLOT].number();
         let byte = &mut dirty[stack as usize / 8];
         let bit = 1 << (stack % 8);
@@ -187,7 +188,9 @@ fn run_inline(frames: &mut Frames<'_>, code: &[u8]) -> Result<Outcome, &'static 
     let Ok(program) = Program::parse(8 + code.len(), kex1(code)) else {
         return Err("invalid test program");
     };
-    let reservation = frames.reserve(program).map_err(|_| EXHAUSTED)?;
+    let reservation = frames
+        .reserve(program, FRAME_LIMIT)
+        .map_err(Refusal::name)?;
     let Ok(prepared) = frames.prepare_with(reservation, kex1(code)) else {
         return Err("could not prepare test program");
     };
@@ -208,6 +211,23 @@ fn timer_gate_is_privileged(frames: &mut Frames<'_>) -> Verdict {
 
 // Matches `user/return-42.s` (verified by host tests).
 const EXAMPLE: &[u8] = b"\xb8\x2a\0\0\0\xcd\x80";
+
+fn memory_allowance_at_launch(frames: &mut Frames<'_>) -> Verdict {
+    let available = frames.free();
+    let Ok(program) = Program::parse(8 + EXAMPLE.len(), kex1(EXAMPLE)) else {
+        return Err("invalid example");
+    };
+    let refused = crate::run_program(frames, program, 5, |_, _| {
+        panic!("over-budget program reached preparation")
+    });
+    if refused != Err(Refusal::MemoryLimit) || frames.free() != available {
+        return Err("expected a memory limit refusal with no claims");
+    }
+    if run_inline(frames, EXAMPLE)? != Outcome::Exit(42) {
+        return Err("the example did not return 42 after refusal");
+    }
+    Ok(None)
+}
 
 /// Read the primary controller's request register without acknowledging IRQ0.
 fn timer_pending() -> bool {
@@ -252,10 +272,10 @@ pub(crate) fn stop_loop(frames: &mut Frames<'_>) {
     let Ok(program) = Program::parse(8 + LOOP.len(), read) else {
         panic!("invalid loop");
     };
-    let outcome = crate::run_program(frames, program, |frames, reservation| {
+    let outcome = crate::run_program(frames, program, FRAME_LIMIT, |frames, reservation| {
         frames.prepare_with(reservation, read)
     });
-    assert!(outcome == Some(Outcome::Deadline));
+    assert!(outcome == Ok(Outcome::Deadline));
 }
 
 fn second_program_runs_after_forced_stop(frames: &mut Frames<'_>) -> Verdict {
