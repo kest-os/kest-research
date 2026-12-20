@@ -16,6 +16,7 @@ const UNMAPPED: u64 = 0x0000_1234_5678_9abc;
 const ENTRIES: u64 = SIZE / 8;
 const TAIL: u64 = 38 * SIZE;
 pub const USER_ENTRY: u64 = 0x1000;
+pub const USER_STACK: u64 = 0x4000;
 
 // Exact x86-64 flags, including the preset accessed and dirty bits.
 const LINK: u64 = 0x23;
@@ -162,6 +163,19 @@ impl Stop {
     }
 }
 
+/// The hardware interrupt frame the CPU saved at the top of the entry stack.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EntryFrame {
+    pub error: Option<u64>,
+    pub rip: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+}
+
+fn has_error_code(vector: u32) -> bool {
+    matches!(vector, 8 | 10..=14 | 17)
+}
+
 /// Find the interrupt and its register dump. Entry and delivery must
 /// both be in user mode under the same private root.
 fn user_event(trace: &str, root: u64, vector: u32) -> Result<(&str, &str)> {
@@ -181,7 +195,7 @@ fn user_event(trace: &str, root: u64, vector: u32) -> Result<(&str, &str)> {
     if register(entry, "RIP")? != USER_ENTRY
         || register(entry, "CPL")? != 3
         || register(entry, "CR3")? != root
-        || register(entry, "RSP")? != 0x4000
+        || register(entry, "RSP")? != USER_STACK
         || register(entry, "RAX")? != 0
     {
         return Err("unexpected CPU state at program entry".into());
@@ -200,11 +214,23 @@ fn user_event(trace: &str, root: u64, vector: u32) -> Result<(&str, &str)> {
     Ok((header, dump))
 }
 
-/// Check the cause independently of the program's serial result.
-pub fn user_stop(trace: &str, root: u64, bundle: &[u8], stop: Stop) -> Result<()> {
+/// Check the cause independently of the program's serial result and
+/// return the hardware frame the CPU must have saved on the entry stack.
+pub fn user_stop(
+    trace: &str,
+    root: u64,
+    bundle: &[u8],
+    stop: Stop,
+    expected_rsp: u64,
+) -> Result<EntryFrame> {
     let (header, dump) = user_event(trace, root, stop.vector())?;
     let rip = register(dump, "RIP")?;
-    let (software, error, expected_rip) = match stop {
+    let rsp = register(dump, "RSP")?;
+    if rsp != expected_rsp {
+        return Err(format!("expected user RSP={expected_rsp:#x}, QEMU saw {rsp:#x}").into());
+    }
+    let rflags = register(dump, "RFL")?;
+    let (software, error, expected_rip, saved_rip, saved_error) = match stop {
         Stop::Exit(value) => {
             let code = rip
                 .checked_sub(USER_ENTRY)
@@ -216,9 +242,9 @@ pub fn user_stop(trace: &str, root: u64, bundle: &[u8], stop: Stop) -> Result<()
             if eax != value {
                 return Err(format!("expected exit value {value}, QEMU saw {eax}").into());
             }
-            (1, 0, rip)
+            (1, 0, rip, rip + 2, None)
         }
-        Stop::Fault { rip, .. } => (0, 0, rip),
+        Stop::Fault { vector, rip } => (0, 0, rip, rip, has_error_code(vector).then_some(0)),
         Stop::PageFault {
             rip,
             address,
@@ -231,7 +257,7 @@ pub fn user_stop(trace: &str, root: u64, bundle: &[u8], stop: Stop) -> Result<()
                     "expected a page fault at {address:#x}, QEMU reported {target:#x} and CR2={cr2:#x}"
                 ).into());
             }
-            (0, error, rip)
+            (0, error, rip, rip, Some(u64::from(error)))
         }
     };
     if register(header, "i")? != software
@@ -243,7 +269,12 @@ pub fn user_stop(trace: &str, root: u64, bundle: &[u8], stop: Stop) -> Result<()
     if rip != expected_rip {
         return Err(format!("expected a fault at {expected_rip:#x}, QEMU saw {rip:#x}").into());
     }
-    Ok(())
+    Ok(EntryFrame {
+        error: saved_error,
+        rip: saved_rip,
+        rflags,
+        rsp,
+    })
 }
 
 /// The kernel is always inspected. A scenario may name additional memory
@@ -251,7 +282,11 @@ pub fn user_stop(trace: &str, root: u64, bundle: &[u8], stop: Stop) -> Result<()
 pub enum Inspection {
     Kernel,
     ReusedFrame(u64),
-    Program { root: u64, stack: &'static [u8] },
+    Program {
+        root: u64,
+        stack: &'static [u8],
+        frame: Option<EntryFrame>,
+    },
 }
 
 struct KernelMappings {
@@ -287,14 +322,26 @@ fn padded(page: &Page, bytes: &[u8]) -> bool {
     page.starts_with(bytes) && page[bytes.len()..].iter().all(|&b| b == 0)
 }
 
-/// In memory order the CPU saved the error code, RIP, CS, RFLAGS, RSP
-/// and SS. The fault may set the resume bit in the saved flags.
-fn user_entry_frame(page: &Page) -> Result<()> {
+/// In memory order the CPU saved the optional error code, RIP, CS,
+/// RFLAGS, RSP and SS. A fault may set the resume bit in the saved flags.
+fn entry_frame(page: &Page, expected: EntryFrame) -> Result<()> {
+    const RESUME: u64 = 1 << 16;
     let words = page.as_chunks::<8>().0;
-    let frame: [u64; 6] = std::array::from_fn(|i| u64::from_le_bytes(words[words.len() - 6 + i]));
-    match frame {
-        [0x14, UNMAPPED, 0x33, 2 | 0x10002, 0, 0x2b] => Ok(()),
-        _ => Err(format!("unexpected frame on the entry stack: {frame:#x?}").into()),
+    let end = words.len();
+    let word = |from_end: usize| u64::from_le_bytes(words[end - from_end]);
+    let (rip, cs, rflags, rsp, ss) = (word(5), word(4), word(3), word(2), word(1));
+    let error_ok = expected.error.is_none_or(|error| word(6) == error);
+    if error_ok
+        && rip == expected.rip
+        && cs == 0x33
+        && rflags & !RESUME == expected.rflags & !RESUME
+        && rsp == expected.rsp
+        && ss == 0x2b
+    {
+        Ok(())
+    } else {
+        let frame: [u64; 6] = std::array::from_fn(|i| word(6 - i));
+        Err(format!("unexpected frame on the entry stack: {frame:#x?}").into())
     }
 }
 
@@ -548,8 +595,20 @@ impl Layout {
         }
         let kernel = self.memory(register(dump, "CR3")?, bundle, &mut read)?;
         self.task_state(dump, kernel.load, &mut read)?;
-        if fault == Some("user-entry") {
-            user_entry_frame(&read(kernel.load + (entry.end - IMAGE) - SIZE)?)?;
+        let saved = match (fault, &inspection) {
+            (Some("user-entry"), _) => Some(EntryFrame {
+                error: Some(0x14),
+                rip: UNMAPPED,
+                rflags: 2,
+                rsp: 0,
+            }),
+            (_, Inspection::Program { frame, .. }) => {
+                Some(frame.ok_or("missing expected frame on the entry stack")?)
+            }
+            _ => None,
+        };
+        if let Some(frame) = saved {
+            entry_frame(&read(kernel.load + (entry.end - IMAGE) - SIZE)?, frame)?;
         }
         let (counts, usable) = self.counts(kernel.load + (self.data - IMAGE), &mut read)?;
         kernel.inspect(inspection, bundle, &usable, read)?;
@@ -660,6 +719,7 @@ impl KernelMappings {
             Inspection::Program {
                 root,
                 stack: expected,
+                ..
             } => {
                 let link = (0, LINK | USER);
                 let [pdpt, kernel] = table(&private(root)?, [link, (511, LINK)])?;

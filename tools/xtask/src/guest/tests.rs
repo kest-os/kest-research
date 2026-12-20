@@ -24,6 +24,7 @@ fn scenario(expect: Expect) -> Scenario {
         image: Image::Kernel,
         bundle: Some(BUNDLE.to_vec()),
         program: false,
+        rsp: observe::USER_STACK,
         stack: &[],
         memory_mib: 256,
         expect,
@@ -195,6 +196,19 @@ fn a_program_fault_must_name_its_vector_and_return_to_the_kernel() {
     assert!(check(&[cost, PREPARED, fault, "halt"]).is_err());
     assert!(check(&[cost, PREPARED, fault, EXIT, RECLAIMED, "halt"]).is_err());
     assert!(check(&[cost, PREPARED, fault, RECLAIMED]).is_err());
+    assert!(check(&[cost, PREPARED, RECLAIMED, fault, "halt"]).is_err());
+    assert!(check(&[cost, PREPARED, fault, RECLAIMED, RECLAIMED, "halt"]).is_err());
+    for wrong in [
+        "reclaimed frames=5 available=53007",
+        "reclaimed frames=5 available=53008",
+        "reclaimed frames=6 available=53007",
+        "reclaimed frames=6 available=53009",
+    ] {
+        assert!(
+            check(&[cost, PREPARED, fault, wrong, "halt"]).is_err(),
+            "accepted `{wrong}`"
+        );
+    }
 }
 
 #[test]
@@ -243,7 +257,8 @@ fn the_scenario_selects_which_frames_to_inspect_before_qemu_stops() {
         program.inspection(&root),
         Ok(Inspection::Program {
             root: 0xab000,
-            stack: []
+            stack: [],
+            frame: None,
         })
     ));
     assert!(matches!(
