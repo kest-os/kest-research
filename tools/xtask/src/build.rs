@@ -205,6 +205,16 @@ mod tests {
     }
 
     #[test]
+    fn the_recovery_check_matches_the_built_example() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let bytes = fs::read(example(&root, &[])?)?;
+        let checks = fs::read_to_string(root.join("kernel/src/selftest/checks.rs"))?;
+        assert_eq!(&bytes[8..], b"\xb8\x2a\0\0\0\xcd\x80");
+        assert!(checks.contains(r#"const EXAMPLE: &[u8] = b"\xb8\x2a\0\0\0\xcd\x80";"#));
+        Ok(())
+    }
+
+    #[test]
     fn the_build_id_is_read_from_the_one_note_that_holds_it() -> Result<()> {
         let path = env::temp_dir().join(format!("kest-xtask-{}-build-id", std::process::id()));
         let note = [4, 0, 0, 0, 8, 0, 0, 0, 3, 0, 0, 0, b'G', b'N', b'U', 0];

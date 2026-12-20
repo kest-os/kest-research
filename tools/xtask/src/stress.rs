@@ -286,6 +286,29 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         &["guest", "checks"],
         "a check did not pass: `test check reused-program-frame-starts-zeroed failed: the second program saw nonzero memory`",
     )?;
+    // Leaving the saved launch pointer behind passes every single-program
+    // boot and fails only when a second program launches in the same boot.
+    challenge(
+        USER,
+        "xchg [rip + .Lkernel_stack], rdx",
+        "mov rdx, [rip + .Lkernel_stack]",
+        &["guest", "checks"],
+        "phase=ready exception vector=6 rip=ffffffff",
+    )?;
+    challenge(
+        CHECKS,
+        r#"(b"\xbc\0\0\0\0\xfd\x0f\x0b", 6),"#,
+        r#"(b"\xb8\x2a\0\0\0\xcd\x80", 6),"#,
+        &["guest", "checks"],
+        "a check did not pass: `test check second-program-runs-after-fault failed: the first program did not fault as expected`",
+    )?;
+    challenge(
+        CHECKS,
+        r#"const EXAMPLE: &[u8] = b"\xb8\x2a\0\0\0\xcd\x80";"#,
+        r#"const EXAMPLE: &[u8] = b"\xb8\x29\0\0\0\xcd\x80";"#,
+        &["guest", "checks"],
+        "a check did not pass: `test check second-program-runs-after-fault failed: the example did not return 42 after a fault`",
+    )?;
     let check = "let clean = frames.matches(&frame, repeat_n(0, ENTRIES));";
     let dirty = "frames.write(&mut frame, repeat_n(DIRT, ENTRIES));";
     challenge(
