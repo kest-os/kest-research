@@ -225,6 +225,13 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         "loader map yields",
     )?;
     challenge(
+        "kernel/src/arch/x86_64/serial.rs",
+        "u64::MAX.ilog10() as usize + 1",
+        "u64::MAX.ilog10() as usize",
+        &["guest", "serial-numbers"],
+        " 8446744073709551615 hex=",
+    )?;
+    challenge(
         "kernel/src/fatal.rs",
         "address.to_be_bytes()",
         "address.to_le_bytes()",
