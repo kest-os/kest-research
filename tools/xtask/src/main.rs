@@ -138,7 +138,7 @@ fn boot(mode: Run<'_>) -> Result<()> {
         bundle: Some(&bundle),
         program,
         memory_mib: qemu::MEMORY_MIB,
-        fault,
+        test: fault.map(qemu::Test::Fault),
     };
     let outcome = qemu::boot(
         &guest,

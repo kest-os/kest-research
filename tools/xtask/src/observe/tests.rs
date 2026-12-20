@@ -619,6 +619,51 @@ fn program_reads_stay_in_distinct_usable_frames_outside_the_kernel() {
 }
 
 #[test]
+fn a_second_root_cannot_reuse_any_of_the_first_programs_frames() {
+    let roots = [0x40000, 0x50000];
+    let inspect = |alias: Option<u64>| {
+        let kernel = LAYOUT.memory(SIZE, PROGRAM, |address| Ok(memory(address / SIZE, PROGRAM)))?;
+        let inspection = Inspection::Residents { roots, frame: None };
+        let mut seen = BTreeSet::new();
+        kernel.inspect(inspection, PROGRAM, &[true; 96], |address| {
+            assert!(seen.insert(address), "read a shared frame twice");
+            let base = address & !0xffff;
+            let value = if base == roots[0] { 17 } else { 29 };
+            let mut page = [0; PAGE];
+            let mut put = |slot: usize, offset: u64, flags: u64| {
+                let shared = base == roots[1] && alias == Some(offset);
+                let frame = if shared { roots[0] } else { base } + offset;
+                page.as_chunks_mut::<8>().0[slot] = (frame | flags).to_le_bytes();
+            };
+            match address - base {
+                0 => {
+                    put(0, 0x1000, 0x27);
+                    page.as_chunks_mut::<8>().0[511] = 0x2023u64.to_le_bytes();
+                }
+                0x1000 => put(0, 0x2000, 0x27),
+                0x2000 => put(0, 0x3000, 0x27),
+                0x3000 => {
+                    put(1, 0x4000, 0x25);
+                    put(3, 0x5000, 0x8000_0000_0000_0067);
+                }
+                0x4000 => page[..10].copy_from_slice(&resident_program(value)[8..]),
+                0x5000 => page[0] = value,
+                _ => panic!("unexpected read at {address:#x}"),
+            }
+            Ok(page)
+        })
+    };
+    inspect(None).unwrap();
+    for offset in [0x1000, 0x2000, 0x3000, 0x4000, 0x5000] {
+        let error = inspect(Some(offset)).unwrap_err();
+        assert!(
+            error.to_string().contains("invalid or shared frame"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn the_stack_must_contain_exactly_the_value_the_program_pushed() {
     let check = |change: Option<usize>| {
         inspect_stack(ROOT, &[42], |address, page| {

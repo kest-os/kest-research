@@ -61,6 +61,14 @@ The [Rust example](../user/fibonacci.rs) runs without a standard library or runt
 
 A [synchronous exception](../kernel/core/src/descriptors.rs) such as division by zero ends the program with a `program fault` record naming the CPU vector. The [handler](../kernel/src/arch/x86_64/exception.s) requires a suspended launch and the user code selector saved by the CPU. A kernel exception during launch or return stays fatal. So do non-maskable interrupts, double faults and machine checks, even when they interrupt a program.
 
+### Two resident programs
+
+The [test image](../kernel/src/selftest/checks.rs) prepares A and B before either runs. Each owns a [reservation](../kernel/core/src/program.rs) and a private root table. The `resident` record gives both roots and the free count after both claims. Before entering a program, Kest checks each frame against the pool again because another program may have run and released memory since preparation.
+
+Both programs push a value to the same virtual address, pop it and return it. A writes 17 and B writes 29. Each runs to completion on the single CPU. The two [scenarios](../tools/xtask/src/guest.rs) vary which program runs first while keeping the preparation order fixed.
+
+Each order gets its own boot so no later allocation overwrites the evidence. At halt the runner walks both roots with one set of visited frames. All twelve private frames must be distinct. The runner checks each program's instructions and stack contents, matches both user entries and exits to their respective roots in QEMU's trace, and checks the last exit on the entry stack.
+
 ### Forced stops
 
 Kest sets a deadline before each launch. [The timer](../kernel/src/arch/x86_64/timer.rs) counts 65,536 ticks of the reference machine's interval timer on channel 0, about 55 ms of emulated time. The primary interrupt controller admits only that channel (IRQ0) and delivers it at vector `0x20`. A program cannot invoke this gate or reprogram the timer.
@@ -77,7 +85,7 @@ The [test image](../kernel/src/selftest/checks.rs) also lets the timer expire af
 
 On exit, fault or timer delivery the CPU switches to the [entry stack](#entry-from-user-mode). Kest discards the user flags, checks the active root and consumes the saved kernel call exactly once. There is no path back to the program.
 
-Restoring the kernel root removes the private mappings from the only CPU and flushes their cached translations. Kest checks its root, boot stack, CPU controls and the entire [window](#the-window) before releasing any private frame. If these checks fail, all six stay charged and Kest halts with a fatal report. After release, [core](../kernel/core/src/program.rs) checks the increase in the free count and looks up each former frame by number. The `reclaimed` record gives the number of frames returned and the new free count, which must match the count before launch.
+Restoring the kernel root removes the private mappings from the only CPU and flushes their cached translations. Kest checks its root, boot stack, CPU controls and the entire [window](#the-window) before releasing any private frame. If these checks fail, all six stay charged and Kest halts with a fatal report. After release, [core](../kernel/core/src/program.rs) checks the increase in the free count and looks up each former frame by number. The `reclaimed` record gives the number of frames returned and the new free count. The initial free count must be restored once all programs have finished.
 
 Run `cargo xtask test guest program-fault` to exercise faults with and without a hardware error code. Run `cargo xtask test guest checks` to verify that the example returns 42 in the same boot after a forced stop or a fault with an unusable stack. The [test image](../kernel/src/selftest/checks.rs) checks the free count after each launch, exercises repeated exits and faults and verifies that a program reusing a dirty stack frame sees only zeroes.
 
@@ -131,7 +139,7 @@ Each serial record starts with `kest: `. The [runner](../tools/xtask/src/guest.r
 
 For boots that reach the new address space, the runner also [inspects registers, page tables and physical memory](../tools/xtask/src/observe.rs). It reads the loader's original memory map from reserved RAM and counts usable frames and runs of adjacent usable frames. It checks that the seven page-table frames and the bundle copy all came from usable regions in that map. The reserved count includes loader memory, frame zero when marked usable, the image span from the ELF and one frame for the module.
 
-For a prepared program the runner walks the reported root separately from the active root in CR3. It checks every slot against the [program layout](#program-address-space), including the link to the active kernel tables. All six private frames must be distinct, come from usable RAM and lie outside the kernel's holdings. The runner compares the code with the host's original bundle and checks the padding for zeroes. The stack must contain exactly the bytes the scenario leaves behind, with every other byte zero. These bytes survive release because the program scenarios make no further allocations before halt.
+For a prepared program the runner walks the reported root separately from the active root in CR3. It checks every slot against the [program layout](#program-address-space), including the link to the active kernel tables. All six private frames must be distinct, come from usable RAM and lie outside the kernel's holdings. The runner compares the code with the original bundle or the expected instructions for a built-in program and checks the padding for zeroes. The stack must contain exactly the bytes the scenario leaves behind, with every other byte zero. The runner inspects only frames that have had no further use before halt.
 
 The runner reads QEMU's trace in `program.log` in the scenario directory. It checks user privilege, the stack pointer and the private root at the first instruction and at the single interrupt or exception that ends the program, and checks the matching frame the CPU saved at the top of the entry stack. For an exit, the runner locates `int 0x80` in the original code and compares `EAX` and the kernel's record separately with the expected result. For a program fault, the CPU must report the expected vector at the expected instruction.
 

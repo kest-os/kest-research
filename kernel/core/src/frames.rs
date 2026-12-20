@@ -239,13 +239,9 @@ impl<'a> Pool<'a> {
         }
     }
 
-    /// Make a frame free again. The caller must have ended every access to
-    /// it first: no mapping, cached translation or device may still reach it.
-    ///
-    /// Panics if the token does not describe an allocated frame. A token
-    /// carries no record of which pool issued it, so a kernel must only
-    /// ever have one pool.
-    pub fn release(&mut self, frame: Frame) {
+    /// Check a live token against the pool. The free count alone cannot
+    /// show whether a particular frame is still charged.
+    pub fn assert_allocated(&self, frame: &Frame) {
         let word = usize::from(frame.word);
         let mask = 1_u64 << frame.bit;
         assert!(
@@ -256,7 +252,17 @@ impl<'a> Pool<'a> {
             self.storage.words[word] & mask == 0 && self.free < self.managed,
             "frame is already free"
         );
-        self.storage.words[word] |= mask;
+    }
+
+    /// Make a frame free again. The caller must have ended every access to
+    /// it first: no mapping, cached translation or device may still reach it.
+    ///
+    /// Panics if the token does not describe an allocated frame. A token
+    /// carries no record of which pool issued it, so a kernel must only
+    /// ever have one pool.
+    pub fn release(&mut self, frame: Frame) {
+        self.assert_allocated(&frame);
+        self.storage.words[usize::from(frame.word)] |= 1_u64 << frame.bit;
         self.free += 1;
     }
 }

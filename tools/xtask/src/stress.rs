@@ -76,6 +76,10 @@ pub fn run() -> Result<()> {
 fn inspection_failures(copy: &Path) -> Result<()> {
     for (args, name) in [
         (&["test", "guest", "program-example"][..], "program-example"),
+        (
+            &["test", "guest", "program-resident-b-first"],
+            "program-resident-b-first",
+        ),
         (&["run", "example"], "run"),
         (&["run", "rust"], "run"),
         (&["run", "recovery"], "program-recovery"),
@@ -179,7 +183,7 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
     let (path, source) = change(
         "tools/xtask/src/qemu.rs",
         "inspect(monitor, dump, &records)",
-        r#"if guest.program { return Err("lost register dump".into()); }
+        r#"if guest.program || matches!(guest.test, Some(Test::Check(_))) { return Err("lost register dump".into()); }
            inspect(monitor, dump, &records)"#,
     )?;
     inspection_failures(copy)?;
@@ -356,9 +360,44 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         "expected exit value 42, QEMU saw 41",
     )?;
     fs::write(path, source)?;
+    const POOL: &str = "kernel/core/src/frames.rs";
+    // Leave five frames for B. A must still run and reclaim its own six
+    // before the isolated check can report the refusal.
+    challenge(
+        POOL,
+        "let words = &self.storage.words[..self.word_count];",
+        "if self.allocated() >= 19 { return Err(Exhausted); } let words = &self.storage.words[..self.word_count];",
+        &["guest", "program-resident-a-first"],
+        "test check program-resident-a-first failed: pool-exhausted",
+    )?;
+    // A failed readback with both programs resident must end the boot.
+    challenge(
+        "kernel/src/memory/program.rs",
+        readback,
+        &format!("self.allocated() != 20 && {readback}"),
+        &["guest", "program-resident-a-first"],
+        "kest: reject program-space",
+    )?;
+    // After the first exit, lose the outstanding charges in the bitmap
+    // while preserving the free count. Trap just before the second entry
+    // so a late failure during release cannot pass for a pre-entry check.
+    let enter = "let outcome = unsafe { arch::run_program(self.root()) };";
+    let (path, source) = change(
+        "kernel/src/memory/program.rs",
+        enter,
+        &format!("assert!(frames.allocated() != 14); {enter}"),
+    )?;
+    challenge(
+        POOL,
+        "for frame in frames.into_iter().rev() {\n            self.release(frame);\n        }",
+        "for frame in frames.into_iter().rev() { self.release(frame); }
+         if N == 6 && self.allocated() == 14 { self.storage.words.fill(u64::MAX); }",
+        &["guest", "program-resident-b-first"],
+        "phase=ready panic at kernel/core/src/frames.rs:",
+    )?;
+    fs::write(path, source)?;
     // Count the six private frames without returning any of their bits
     // on each path back from user mode.
-    const POOL: &str = "kernel/core/src/frames.rs";
     let release = "for frame in frames.into_iter().rev() {";
     let recovery = [
         "program-example",
@@ -399,6 +438,13 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
     }
     fs::write(path, source)?;
     const CHECKS: &str = "kernel/src/selftest/checks.rs";
+    challenge(
+        CHECKS,
+        "order.reverse();",
+        "order.reverse(); order.reverse();",
+        &["guest", "program-resident-b-first"],
+        "unexpected CPU state at program entry",
+    )?;
     // The loop in the test image must supply its own timer evidence.
     challenge(
         CHECKS,

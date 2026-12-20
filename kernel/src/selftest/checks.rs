@@ -1,17 +1,25 @@
 //! Checks: tests that inspect the running kernel and return a verdict.
 
+use crate::arch::serial;
 use crate::memory::Frames;
 use core::arch::asm;
 use core::iter::repeat_n;
 use kest_kernel_core::frames::Frame;
 use kest_kernel_core::inventory::{PAGE_SIZE, RAM_BYTES};
 use kest_kernel_core::paging::{ENTRIES, user};
-use kest_kernel_core::program::{FRAME_LIMIT, Outcome, Program, Refusal};
+use kest_kernel_core::program::{FRAME_LIMIT, Outcome, Program, Refusal, Reservation};
 
 /// The reuse check runs last, so its cleared frame stays available for
 /// the runner to inspect in physical memory after the halt.
-type Verdict = Result<Option<u64>, &'static str>;
+pub(super) type Verdict = Result<Option<u64>, &'static str>;
 pub(super) type Run = fn(&mut Frames<'_>) -> Verdict;
+
+/// The runner reads both sets of private frames at halt. A later allocation
+/// could overwrite either set once the programs have returned.
+pub(super) const ISOLATED: &[(&str, Run)] = &[
+    ("program-resident-a-first", |frames| resident(frames, false)),
+    ("program-resident-b-first", |frames| resident(frames, true)),
+];
 
 pub(super) const CHECKS: &[(&str, Run)] = &[
     (
@@ -183,14 +191,16 @@ fn reused_program_frame_starts_zeroed(frames: &mut Frames<'_>) -> Verdict {
     }
 }
 
-fn run_inline(frames: &mut Frames<'_>, code: &[u8]) -> Result<Outcome, &'static str> {
-    let available = frames.free();
+fn reserve_inline(frames: &mut Frames<'_>, code: &[u8]) -> Result<Reservation, &'static str> {
     let Ok(program) = Program::parse(8 + code.len(), kex1(code)) else {
         return Err("invalid test program");
     };
-    let reservation = frames
-        .reserve(program, FRAME_LIMIT)
-        .map_err(Refusal::name)?;
+    frames.reserve(program, FRAME_LIMIT).map_err(Refusal::name)
+}
+
+fn run_inline(frames: &mut Frames<'_>, code: &[u8]) -> Result<Outcome, &'static str> {
+    let available = frames.free();
+    let reservation = reserve_inline(frames, code)?;
     let Ok(prepared) = frames.prepare_with(reservation, kex1(code)) else {
         return Err("could not prepare test program");
     };
@@ -199,6 +209,61 @@ fn run_inline(frames: &mut Frames<'_>, code: &[u8]) -> Result<Outcome, &'static 
         return Err("program frames were not reclaimed");
     }
     Ok(outcome)
+}
+
+fn resident(frames: &mut Frames<'_>, reverse: bool) -> Verdict {
+    // mov esp, 0x3008 / push value / pop rax / int 0x80. Both write the
+    // same virtual stack slot, leaving distinguishable physical contents.
+    const A: &[u8] = b"\xbc\x08\x30\0\0\x6a\x11\x58\xcd\x80";
+    const B: &[u8] = b"\xbc\x08\x30\0\0\x6a\x1d\x58\xcd\x80";
+    let available = frames.free();
+    let cost = user::CLAIM_COUNT as u32;
+    // A failed readback leaves isolation uncertain. Only an admission
+    // refusal allows the other program to continue.
+    let prepare = |frames: &mut Frames<'_>, code: &[u8]| {
+        let reservation = reserve_inline(frames, code)?;
+        Ok(frames
+            .prepare_with(reservation, kex1(code))
+            .unwrap_or_else(|reason| crate::reject::report(reason)))
+    };
+    let a = prepare(frames, A)?;
+    let b = match prepare(frames, B) {
+        Ok(b) => b,
+        Err(reason) => {
+            // A refused peer must leave the original program runnable.
+            assert_eq!(frames.free(), available - cost);
+            assert_eq!(a.run(frames), (Outcome::Exit(17), cost));
+            assert_eq!(frames.free(), available);
+            return Err(reason);
+        }
+    };
+    assert_ne!(a.root(), b.root());
+    assert_eq!(frames.free(), available - 2 * cost);
+    let mut line = serial::record();
+    line.bytes(b"kest: resident a=");
+    line.hex(&a.root().to_be_bytes());
+    line.bytes(b" b=");
+    line.hex(&b.root().to_be_bytes());
+    line.bytes(b" available=");
+    line.decimal(frames.free().into());
+    line.finish();
+
+    let mut order = [(a, 17), (b, 29)];
+    if reverse {
+        order.reverse();
+    }
+    let mut passed = true;
+    for (program, value) in order {
+        let before = frames.free();
+        let (outcome, reclaimed) = program.run(frames);
+        assert_eq!(frames.free(), before + cost);
+        crate::report_outcome(outcome, reclaimed, frames.free());
+        passed &= outcome == Outcome::Exit(value) && reclaimed == cost;
+    }
+    if !passed {
+        return Err("unexpected resident program result");
+    }
+    Ok(None)
 }
 
 fn timer_gate_is_privileged(frames: &mut Frames<'_>) -> Verdict {

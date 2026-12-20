@@ -57,6 +57,12 @@ impl<'a> Frames<'a> {
         program.reserve(self.pool, limit, Self::clear(self.kernel))
     }
 
+    pub(super) fn assert_program_charged(&self, reservation: &Reservation) {
+        for frame in &reservation.frames {
+            self.pool.assert_allocated(frame);
+        }
+    }
+
     /// Check both paths to the private frames before inspecting or releasing them.
     /// With global pages and PCID disabled, restoring the kernel root
     /// also discards the only CPU's cached program translations.
