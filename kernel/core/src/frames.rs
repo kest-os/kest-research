@@ -303,9 +303,7 @@ impl<'a> Pool<'a> {
     /// Use the rotating search in a host comparison without counting probes.
     #[cfg(not(target_os = "none"))]
     pub fn allocate_rotating(&mut self, clear: impl FnOnce(u64)) -> Result<Frame, Exhausted> {
-        self.allocate_with(clear, |words, hint| {
-            bitmap::search(true, words.len(), hint, |i| words[i])
-        })
+        self.allocate_with(clear, bitmap::rotating)
     }
 }
 
