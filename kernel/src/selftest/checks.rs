@@ -104,13 +104,17 @@ fn frames_are_distinct_and_accounted(frames: &mut Frames<'_>) -> Verdict {
     verdict
 }
 
-fn kex1_byte(code: &[u8], offset: usize) -> u8 {
-    if offset < 4 {
-        b"KEX1"[offset]
-    } else if offset < 8 {
-        (code.len() as u32).to_le_bytes()[offset - 4]
-    } else {
-        code[offset - 8]
+/// Give every inline program the same reader type so the image needs
+/// only one copy of the code that prepares and verifies its frames.
+fn kex1(code: &[u8]) -> impl Fn(usize) -> u8 + Copy + '_ {
+    move |offset| {
+        if offset < 4 {
+            b"KEX1"[offset]
+        } else if offset < 8 {
+            (code.len() as u32).to_le_bytes()[offset - 4]
+        } else {
+            code[offset - 8]
+        }
     }
 }
 
@@ -124,10 +128,10 @@ fn reused_program_frame_starts_zeroed(frames: &mut Frames<'_>) -> Verdict {
     // mov rax, rdx / shr rdx, 32 / or eax, edx / xor eax, 42 / int 0x80
     const READER: &[u8] = b"\xbe\0\x30\0\0\xb9\0\x02\0\0\x31\xd2\x48\x0b\x16\x48\x83\xc6\x08\xff\xc9\x75\xf5\x48\x89\xd0\x48\xc1\xea\x20\x09\xd0\x83\xf0\x2a\xcd\x80";
 
-    let Ok(writer) = Program::parse(8 + WRITER.len(), |i| kex1_byte(WRITER, i)) else {
+    let Ok(writer) = Program::parse(8 + WRITER.len(), kex1(WRITER)) else {
         return Err("invalid writer program");
     };
-    let Ok(reader) = Program::parse(8 + READER.len(), |i| kex1_byte(READER, i)) else {
+    let Ok(reader) = Program::parse(8 + READER.len(), kex1(READER)) else {
         return Err("invalid reader program");
     };
 
@@ -143,7 +147,7 @@ fn reused_program_frame_starts_zeroed(frames: &mut Frames<'_>) -> Verdict {
         let bit = 1 << (stack % 8);
         if *byte & bit != 0 {
             reservation.program = reader;
-            let Ok(prepared) = frames.prepare_with(reservation, |i| kex1_byte(READER, i)) else {
+            let Ok(prepared) = frames.prepare_with(reservation, kex1(READER)) else {
                 return Err("a reused program stack was not zeroed before launch");
             };
             let (outcome, reclaimed) = prepared.run(frames);
@@ -157,7 +161,7 @@ fn reused_program_frame_starts_zeroed(frames: &mut Frames<'_>) -> Verdict {
             };
         }
 
-        let Ok(prepared) = frames.prepare_with(reservation, |i| kex1_byte(WRITER, i)) else {
+        let Ok(prepared) = frames.prepare_with(reservation, kex1(WRITER)) else {
             return Err("could not prepare the dirtying program");
         };
         let mut written = false;
@@ -180,11 +184,11 @@ fn reused_program_frame_starts_zeroed(frames: &mut Frames<'_>) -> Verdict {
 
 fn run_inline(frames: &mut Frames<'_>, code: &[u8]) -> Result<Outcome, &'static str> {
     let available = frames.free();
-    let Ok(program) = Program::parse(8 + code.len(), |i| kex1_byte(code, i)) else {
+    let Ok(program) = Program::parse(8 + code.len(), kex1(code)) else {
         return Err("invalid test program");
     };
     let reservation = frames.reserve(program).map_err(|_| EXHAUSTED)?;
-    let Ok(prepared) = frames.prepare_with(reservation, |i| kex1_byte(code, i)) else {
+    let Ok(prepared) = frames.prepare_with(reservation, kex1(code)) else {
         return Err("could not prepare test program");
     };
     let (outcome, reclaimed) = prepared.run(frames);
@@ -239,9 +243,23 @@ fn pending_stop(frames: &mut Frames<'_>, code: &[u8], expected: Outcome) -> Verd
     }
 }
 
+// mov esp, 0 / std / jmp $. Only the timer can end this launch.
+const LOOP: &[u8] = b"\xbc\0\0\0\0\xfd\xeb\xfe";
+
+/// Use the ordinary launch records for both halves of the demonstration.
+pub(crate) fn stop_loop(frames: &mut Frames<'_>) {
+    let read = kex1(LOOP);
+    let Ok(program) = Program::parse(8 + LOOP.len(), read) else {
+        panic!("invalid loop");
+    };
+    let outcome = crate::run_program(frames, program, |frames, reservation| {
+        frames.prepare_with(reservation, read)
+    });
+    assert!(outcome == Some(Outcome::Deadline));
+}
+
 fn second_program_runs_after_forced_stop(frames: &mut Frames<'_>) -> Verdict {
-    // mov esp, 0 / std / jmp $. Only the timer can end this launch.
-    if run_inline(frames, b"\xbc\0\0\0\0\xfd\xeb\xfe")? != Outcome::Deadline {
+    if run_inline(frames, LOOP)? != Outcome::Deadline {
         return Err("the first program did not reach its deadline");
     }
     if run_inline(frames, EXAMPLE)? != Outcome::Exit(42) {

@@ -32,12 +32,28 @@ enum Expect {
     Boot,
     /// Code length and how the program must end.
     Program(usize, Stop),
+    /// A timer stop followed by the built example in the same boot.
+    Recovery,
     /// A rejection, for one of these reasons.
     Reject(&'static [&'static str]),
     /// The test image lists its tests and passes every check.
     Checks,
     /// The test image announces this fault and then reports exactly it.
     Fault(String),
+}
+
+/// A selected program in the test image runs after the built-in loop.
+pub fn recovery(example: &[u8]) -> Scenario {
+    Scenario {
+        name: "program-recovery".into(),
+        image: Image::TestImage,
+        bundle: Some(example.to_vec()),
+        program: true,
+        rsp: observe::USER_STACK,
+        stack: &[],
+        memory_mib: MEMORY_MIB,
+        expect: Expect::Recovery,
+    }
 }
 
 /// Every scenario that needs no knowledge of what the test image contains.
@@ -104,15 +120,15 @@ pub fn scenarios(bundle: &[u8], example: &[u8]) -> Vec<Scenario> {
             &full,
             Expect::Program(4088, Stop::Exit(42)),
         ),
-        // mov esp, 0 / std / jmp $. No exit, fault or usable user stack.
         Scenario {
             rsp: 0,
-            ..run(
+            ..program(
                 "program-forced-stop",
-                b"\xbc\0\0\0\0\xfd\xeb\xfe",
-                Stop::Deadline,
+                observe::LOOP,
+                Expect::Program(8, Stop::Deadline),
             )
         },
+        recovery(example),
         // Change only the immediate in mov eax, imm32.
         run(
             "program-return-zero",
@@ -348,6 +364,7 @@ impl Scenario {
         kernel: &Path,
         build_id: &str,
         layout: &crate::observe::Layout,
+        echo: impl FnMut(&str),
     ) -> Result<Vec<String>, Failure> {
         let fault = match &self.expect {
             Expect::Fault(name) => Some(name.as_str()),
@@ -365,33 +382,38 @@ impl Scenario {
         // Judge the records first. An unexpected rejection, for example,
         // explains why the CPU is still using the loader's stack.
         let mut observation = Err("machine state was not observed".into());
-        let outcome = qemu::boot(
-            &guest,
-            |_| (),
-            |monitor, dump, records| {
-                if !matches!(self.expect, Expect::Reject(_)) {
-                    observation = self.inspection(records).and_then(|mut inspection| {
-                        let bundle = guest.bundle.ok_or("no expected bundle")?;
-                        if let (Expect::Program(_, stop), Inspection::Program { root, frame, .. }) =
-                            (&self.expect, &mut inspection)
-                        {
-                            let trace = std::fs::read_to_string(guest.trace())?;
-                            *frame =
-                                Some(observe::user_stop(&trace, *root, bundle, *stop, self.rsp)?);
-                        }
-                        layout.verify(
-                            dump,
-                            fault,
-                            records.last().ok_or("no final record")?,
-                            bundle,
-                            inspection,
-                            |address| monitor.page(&self.name, address),
-                        )
-                    });
-                }
-                Ok(())
-            },
-        )
+        let outcome = qemu::boot(&guest, echo, |monitor, dump, records| {
+            if !matches!(self.expect, Expect::Reject(_)) {
+                observation = self.inspection(records).and_then(|mut inspection| {
+                    let bundle = guest.bundle.ok_or("no expected bundle")?;
+                    if let Inspection::Program { root, frame, .. } = &mut inspection {
+                        let trace = std::fs::read_to_string(guest.trace())?;
+                        *frame = Some(match self.expect {
+                            Expect::Program(_, stop) => {
+                                observe::user_stop(&trace, *root, bundle, stop, self.rsp)?
+                            }
+                            Expect::Recovery => {
+                                let first = records
+                                    .iter()
+                                    .find_map(|r| prepared_root(r, self.memory_mib))
+                                    .ok_or("missing loop root")?;
+                                observe::recovery(&trace, first, *root, bundle)?
+                            }
+                            _ => unreachable!(),
+                        });
+                    }
+                    layout.verify(
+                        dump,
+                        fault,
+                        records.last().ok_or("no final record")?,
+                        bundle,
+                        inspection,
+                        |address| monitor.page(&self.name, address),
+                    )
+                });
+            }
+            Ok(())
+        })
         .map_err(|error| Failure {
             reason: error.to_string(),
             outcome: None,
@@ -407,8 +429,11 @@ impl Scenario {
     /// verdict also checks the order and uniqueness of the records.
     fn inspection(&self, records: &[String]) -> crate::Result<Inspection> {
         match self.expect {
-            Expect::Program(..) => records
+            // The last launch can overwrite both the previous private
+            // frames and the interrupt frame on the kernel entry stack.
+            Expect::Program(..) | Expect::Recovery => records
                 .iter()
+                .rev()
                 .find_map(|r| prepared_root(r, self.memory_mib))
                 .map(|root| Inspection::Program {
                     root,
@@ -441,42 +466,23 @@ impl Scenario {
         let bundle = self.bundle.as_deref().unwrap_or_default();
         let frames = u64::from(self.memory_mib) * 256;
         let booted = || booted(&records, bundle);
+        let programs = |launches: &[(usize, Stop)]| {
+            let (memory, mut rest) = booted()?;
+            let available = memory_counts(memory, frames, &observation)?;
+            for &(bytes, stop) in launches {
+                rest = launch(rest, self.memory_mib, available, bytes, stop)?;
+            }
+            exactly(rest, &["halt"])?;
+            Ok(Vec::new())
+        };
         let (memory, faults) = match &self.expect {
             Expect::Boot => {
                 let (memory, rest) = booted()?;
                 exactly(rest, &["halt"])?;
                 (memory, Vec::new())
             }
-            Expect::Program(bytes, stop) => {
-                let (memory, rest) = booted()?;
-                let [reported, prepared, result, reclaimed, "halt"] = rest else {
-                    return Err(format!(
-                        "expected a program, a prepared root, result, reclamation and halt, found {rest:?}"
-                    ));
-                };
-                let expected = match stop {
-                    Stop::Exit(value) => format!("exit value={value}"),
-                    Stop::Deadline => "stopped reason=deadline".to_owned(),
-                    _ => format!("program fault vector={}", stop.vector()),
-                };
-                exactly(&[result], &[&expected])?;
-                if prepared_root(prepared, self.memory_mib).is_none() {
-                    return Err(format!("invalid prepared root `{prepared}`"));
-                }
-                let available = memory_counts(memory, frames, observation)?;
-                // Four private tables, one code frame and one stack frame.
-                const REQUIRED: u64 = 4 + 1 + 1;
-                if available < REQUIRED {
-                    return Err(format!("only {available} frames free for the program"));
-                }
-                let program = format!(
-                    "program bytes={bytes} required={REQUIRED} available={available} claimed={REQUIRED}"
-                );
-                exactly(&[reported], &[&program])?;
-                let recovery = format!("reclaimed frames={REQUIRED} available={available}");
-                exactly(&[reclaimed], &[&recovery])?;
-                return Ok(Vec::new());
-            }
+            Expect::Program(bytes, stop) => return programs(&[(*bytes, *stop)]),
+            Expect::Recovery => return programs(&[(8, Stop::Deadline), (7, Stop::Exit(42))]),
             Expect::Reject(reasons) => {
                 let [boot, reject] = records[..] else {
                     return Err(format!("expected two records, found {}", records.len()));
@@ -500,7 +506,7 @@ impl Scenario {
                 (memory, Vec::new())
             }
         };
-        memory_counts(memory, frames, observation)?;
+        memory_counts(memory, frames, &observation)?;
         Ok(faults)
     }
 }
@@ -509,6 +515,41 @@ pub struct Failure {
     pub reason: String,
     /// Absent if starting or observing the machine failed.
     pub outcome: Option<Outcome>,
+}
+
+// Four private tables, one code frame and one stack frame.
+pub const REQUIRED: u64 = 4 + 1 + 1;
+
+/// Each launch must restore the free count from boot before another starts.
+fn launch<'a>(
+    records: &'a [&'a str],
+    memory_mib: u32,
+    available: u64,
+    bytes: usize,
+    stop: Stop,
+) -> Result<&'a [&'a str], String> {
+    let [reported, prepared, result, reclaimed, rest @ ..] = records else {
+        return Err(format!("expected a complete launch, found {records:?}"));
+    };
+    if prepared_root(prepared, memory_mib).is_none() {
+        return Err(format!("invalid prepared root `{prepared}`"));
+    }
+    if available < REQUIRED {
+        return Err(format!("only {available} frames free for the program"));
+    }
+    let program = format!(
+        "program bytes={bytes} required={REQUIRED} available={available} claimed={REQUIRED}"
+    );
+    exactly(&[reported], &[&program])?;
+    let expected = match stop {
+        Stop::Exit(value) => format!("exit value={value}"),
+        Stop::Deadline => "stopped reason=deadline".to_owned(),
+        _ => format!("program fault vector={}", stop.vector()),
+    };
+    exactly(&[result], &[&expected])?;
+    let recovery = format!("reclaimed frames={REQUIRED} available={available}");
+    exactly(&[reclaimed], &[&recovery])?;
+    Ok(rest)
 }
 
 fn exactly(records: &[&str], expected: &[&str]) -> Result<(), String> {
@@ -579,11 +620,11 @@ fn booted<'a>(records: &'a [&'a str], bundle: &[u8]) -> Result<(&'a str, &'a [&'
 fn memory_counts(
     memory: &str,
     frames: u64,
-    observation: crate::Result<Counts>,
+    observation: &crate::Result<Counts>,
 ) -> Result<u64, String> {
     let (reported, available) = parse_memory(memory, frames)?;
-    let expected = observation.map_err(|error| error.to_string())?;
-    if expected != reported {
+    let expected = observation.as_ref().map_err(|error| error.to_string())?;
+    if *expected != reported {
         let Counts {
             managed,
             reserved,
@@ -755,7 +796,6 @@ pub fn confirm_example(
     bundle: &[u8],
     memory_mib: u32,
 ) -> Result<ExampleRun, String> {
-    const REQUIRED: u64 = 4 + 1 + 1;
     let code_bytes = bundle
         .len()
         .checked_sub(8)
@@ -764,28 +804,14 @@ pub fn confirm_example(
     let records: Vec<_> = records.iter().map(String::as_str).collect();
     let (memory, rest) = booted(&records, bundle)?;
     let (_, available) = parse_memory(memory, u64::from(memory_mib) * 256)?;
-    let [reported, prepared, result, reclaimed, "halt"] = rest else {
-        return Err(format!(
-            "expected a program, a prepared root, result, reclamation and halt, found {rest:?}"
-        ));
-    };
-    if prepared_root(prepared, memory_mib).is_none() {
-        return Err(format!("invalid prepared root `{prepared}`"));
-    }
-    if available < REQUIRED {
-        return Err(format!("only {available} frames free for the program"));
-    }
-    let program = format!(
-        "program bytes={code_bytes} required={REQUIRED} available={available} claimed={REQUIRED}"
-    );
-    exactly(&[reported], &[&program])?;
+    let result = rest.get(2).ok_or("missing example result")?;
     let exit = result
         .strip_prefix("exit value=")
         .and_then(decimal)
         .and_then(|value| u32::try_from(value).ok())
         .ok_or_else(|| format!("expected an exit record, found `{result}`"))?;
-    let recovery = format!("reclaimed frames={REQUIRED} available={available}");
-    exactly(&[reclaimed], &[&recovery])?;
+    let rest = launch(rest, memory_mib, available, code_bytes, Stop::Exit(exit))?;
+    exactly(rest, &["halt"])?;
     Ok(ExampleRun {
         exit,
         reclaimed: REQUIRED,

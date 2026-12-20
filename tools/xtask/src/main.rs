@@ -31,6 +31,7 @@ Usage: cargo xtask <command>
   build                   Build both images and the example program in target/kest/
   run                     Boot the kernel in QEMU and print what it reports
   run example             Boot the kernel with the example program and show its result
+  run recovery            Stop a user loop, reclaim its frames and run the example in one boot
   run test-image [FAULT]  Boot the test image: run its checks, or trigger one fault
   test                    Run the complete suite
   test --against DIR      Also require all tests from a base checkout
@@ -62,6 +63,7 @@ fn run() -> Result<()> {
         ["build"] => build::all()?,
         ["run"] => boot(Run::Kernel)?,
         ["run", "example"] => boot(Run::Example)?,
+        ["run", "recovery"] => recovery()?,
         ["run", "test-image"] => boot(Run::TestImage(None))?,
         ["run", "test-image", fault] => boot(Run::TestImage(Some(fault)))?,
         ["test"] => test::run(None, None, None)?,
@@ -74,6 +76,34 @@ fn run() -> Result<()> {
         }
         _ => return Err(format!("unsupported arguments {arguments:?}\n\n{HELP}").into()),
     }
+    Ok(())
+}
+
+/// Use the same QEMU evidence and verdict as the recovery scenario in CI.
+fn recovery() -> Result<()> {
+    let root = env::current_dir()?;
+    let example = fs::read(build::example(&root, &[])?)?;
+    let kernel = build::image(&root, Image::TestImage, &[])?;
+    let scenario = guest::recovery(&example);
+    let logs = root.join(build::OUTPUT).join("guests").join(&scenario.name);
+    println!("Booting the test image in QEMU with a user loop and the example.\n");
+    scenario
+        .run(
+            &limine::loader()?,
+            &kernel,
+            &build::build_id(&kernel)?,
+            &observe::Layout::read(&fs::read(&kernel)?)?,
+            |record| println!("kest: {record}"),
+        )
+        .map_err(|failure| format!("{}. Logs: {}", failure.reason, logs.display()))?;
+
+    let frames = guest::REQUIRED;
+    println!("\n1. The timer stopped the loop. Kest reclaimed {frames} frames.");
+    println!("2. The example returned 42. Kest reclaimed {frames} frames.");
+    println!(
+        "Verified both launches in one boot. Logs: {}",
+        logs.display()
+    );
     Ok(())
 }
 

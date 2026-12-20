@@ -668,3 +668,46 @@ fn a_deadline_requires_a_distinct_result_reclamation_and_a_clean_halt() {
         .is_err()
     );
 }
+
+#[test]
+fn recovery_requires_two_complete_launches_in_one_boot() {
+    let first = "program bytes=8 required=6 available=53008 claimed=6";
+    let second = "program bytes=7 required=6 available=53008 claimed=6";
+    let stopped = "stopped reason=deadline";
+    let other = "prepared root=00000000000ac000";
+    let valid = after_boot(&[
+        first, PREPARED, stopped, RECLAIMED, second, other, EXIT, RECLAIMED, "halt",
+    ]);
+    let check = |records: &[&str]| judge(Expect::Recovery, records);
+    check(&valid).unwrap();
+    let mut reused = valid.clone();
+    reused[8] = PREPARED;
+    check(&reused).unwrap();
+    for index in 0..valid.len() {
+        let mut missing = valid.clone();
+        missing.remove(index);
+        assert!(check(&missing).is_err(), "omitted {index}");
+        let mut extra = valid.clone();
+        extra.insert(index, valid[index]);
+        assert!(check(&extra).is_err(), "duplicated {index}");
+    }
+    for (index, wrong) in [
+        (3, second),
+        (4, "prepared root=0000000000000000"),
+        (5, "program fault vector=32"),
+        (5, EXIT),
+        (6, "reclaimed frames=5 available=53008"),
+        (7, "program bytes=7 required=6 available=53002 claimed=6"),
+        (8, "prepared root=0000000000000001"),
+        (9, stopped),
+        (9, "exit value=41"),
+        (10, "reclaimed frames=6 available=53007"),
+    ] {
+        let mut changed = valid.clone();
+        changed[index] = wrong;
+        assert!(check(&changed).is_err(), "accepted {wrong} at {index}");
+    }
+    for end in [End::TimedOut, End::Exited, End::Running] {
+        assert!(judge_ended(Expect::Recovery, &valid, end).is_err());
+    }
+}

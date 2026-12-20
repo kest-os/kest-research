@@ -13,6 +13,7 @@ mod program;
 mod space;
 mod window;
 
+pub(crate) use program::Prepared;
 pub(crate) use window::Frames;
 
 use crate::arch::image;

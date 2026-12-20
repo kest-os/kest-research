@@ -247,9 +247,9 @@ pub fn user_stop(
         Stop::Deadline => {
             // The loop follows mov esp, 0 and std. Both IF and DF must
             // still be set at the backward jump, before kernel entry.
-            const LOOP: usize = 6;
-            let loop_ip = USER_ENTRY + LOOP as u64;
-            if bundle.get(8 + LOOP..) != Some(b"\xeb\xfe")
+            const JUMP: usize = 6;
+            let loop_ip = USER_ENTRY + JUMP as u64;
+            if bundle.get(8 + JUMP..) != Some(b"\xeb\xfe")
                 || rflags != (USER_FLAGS | DIRECTION_FLAG)
             {
                 return Err("expected the timer at the user loop with IF and DF set".into());
@@ -300,6 +300,21 @@ pub fn user_stop(
         rflags,
         rsp,
     })
+}
+
+// mov esp, 0 / std / jmp $. No exit, fault or usable user stack.
+pub const LOOP: &[u8] = b"KEX1\x08\0\0\0\xbc\0\0\0\0\xfd\xeb\xfe";
+
+/// Split at the example's entry dump so each launch must independently
+/// account for exactly one user interrupt, even if both use the same root.
+pub fn recovery(trace: &str, first: u64, second: u64, example: &[u8]) -> Result<EntryFrame> {
+    let exit = trace.rfind(": v=80 ").ok_or("missing example exit")?;
+    let entry = trace[..exit]
+        .rfind("\nRAX=")
+        .ok_or("missing example entry")?;
+    let (loop_trace, example_trace) = trace.split_at(entry);
+    user_stop(loop_trace, first, LOOP, Stop::Deadline, 0)?;
+    user_stop(example_trace, second, example, Stop::Exit(42), USER_STACK)
 }
 
 /// The kernel is always inspected. A scenario may name additional memory
