@@ -317,3 +317,75 @@ fn mixed_requests_match_a_set_of_free_frames() {
     }
     assert!(pool.is_full());
 }
+
+#[test]
+fn a_search_counts_the_match_skipped_words_and_exhaustion() {
+    let mut store = storage();
+    let mut empty = Pool::new(&mut store, &[]).unwrap();
+    let (result, words) = empty.allocate_counted(|_| panic!("nothing to clear"));
+    assert_eq!(result.unwrap_err(), Exhausted);
+    assert_eq!(words, 0);
+
+    // Separate one-frame extents make each choice occupy a whole word.
+    let runs = [1, 3, 5, 7].map(|first| Extent {
+        first,
+        end: first + 1,
+    });
+    let mut pool = Pool::new(&mut store, &runs).unwrap();
+    let mut held = Vec::new();
+    for run in runs {
+        let (result, words) = pool.allocate_counted(|n| assert_eq!(n, run.first));
+        let frame = result.unwrap();
+        assert_eq!((frame.number(), words), (run.first, 1));
+        held.push(frame);
+    }
+    let (result, words) = pool.allocate_counted(|_| panic!("nothing to clear"));
+    assert_eq!(result.unwrap_err(), Exhausted);
+    assert_eq!(words, 4);
+    // From word zero, skip two. From word three, wrap back to word two.
+    let mut frame = held.swap_remove(2);
+    for expected in [3, 4] {
+        pool.release(frame);
+        let (result, words) = pool.allocate_counted(|n| assert_eq!(n, 5));
+        frame = result.unwrap();
+        assert_eq!((frame.number(), words), (5, expected));
+    }
+}
+
+#[test]
+fn measuring_a_search_preserves_candidates_and_clearing() {
+    let (mut a, mut b) = (storage(), storage());
+    let mut plain = Pool::new(&mut a, &EXTENTS).unwrap();
+    let mut counted = Pool::new(&mut b, &EXTENTS).unwrap();
+    let mut pairs = Vec::new();
+    for _ in 0..3 {
+        loop {
+            let start = plain.hint;
+            let mut cleared = None;
+            let (measured, reads) = counted.allocate_counted(|n| cleared = Some(n));
+            let ordinary = plain.allocate(|_| ());
+            assert_eq!(cleared, ordinary.as_ref().ok().map(Frame::number));
+            // The ordinary result determines the distance from the hint,
+            // even when the counted search wraps to an earlier word.
+            let expected = ordinary
+                .as_ref()
+                .map_or(5, |f| (usize::from(f.word) + 5 - start) % 5 + 1);
+            assert_eq!(reads, expected);
+            assert_eq!(plain.hint, counted.hint);
+            assert_eq!(plain.storage.words, counted.storage.words);
+            match (ordinary, measured) {
+                (Ok(a), Ok(b)) => {
+                    assert_eq!(a.number(), b.number());
+                    pairs.push((a, b));
+                }
+                (Err(Exhausted), Err(Exhausted)) => break,
+                _ => panic!("different exhaustion results"),
+            }
+        }
+        for i in (0..pairs.len()).step_by(3).rev() {
+            let (a, b) = pairs.swap_remove(i);
+            plain.release(a);
+            counted.release(b);
+        }
+    }
+}
