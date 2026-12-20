@@ -274,6 +274,15 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
     // Dirt before the check must surface the kernel's reason. Dirt after
     // it must still be caught independently in physical memory at halt.
     const CHECKS: &str = "kernel/src/selftest/checks.rs";
+    // With only five free frames after boot, the distinct-frame check runs
+    // out and must return its partial claims so the reuse check still passes.
+    challenge(
+        POOL,
+        "let words = &self.storage.words[..self.word_count];",
+        "if self.allocated() >= 13 { return Err(Exhausted); } let words = &self.storage.words[..self.word_count];",
+        &["guest", "checks"],
+        "| kest: test check frames-are-zeroed-on-reuse ok frame=",
+    )?;
     // Program reuse: verify incomplete dirtying, pre-launch readback and
     // user-mode scanning of the very last bit of the reused stack frame.
     challenge(
