@@ -126,11 +126,20 @@ pub struct Suggestion {
 ///
 /// The result is a position, nothing more. The caller still has to check
 /// that it stands for a frame.
+#[cfg_attr(not(target_os = "none"), inline(never))]
 pub fn suggest(words: &[u64], hint: usize) -> Option<Suggestion> {
     search(ROTATE, words.len(), hint, |i| words[i])
 }
 
-/// Both callers supply the word reader so the host can count every
+// Keep both timed host searches behind the same call boundary. Inlining
+// just one of them also changes the cost of claiming the frame.
+#[cfg(not(target_os = "none"))]
+#[inline(never)]
+pub fn rotating(words: &[u64], hint: usize) -> Option<Suggestion> {
+    search(true, words.len(), hint, |i| words[i])
+}
+
+/// The caller supplies the word reader so the host can count every
 /// logical probe without a counter or an extra branch in the image.
 pub fn search(
     rotate: bool,

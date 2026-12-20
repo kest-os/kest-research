@@ -3,7 +3,7 @@
 
 extern crate std;
 
-use super::{Error, Layout, MAX_WORDS, Suggestion, initialize, suggest};
+use super::{Error, Layout, MAX_WORDS, Suggestion, initialize, rotating, suggest};
 use crate::inventory::{Extent, MAX_EXTENTS};
 use std::vec;
 use std::vec::Vec;
@@ -208,6 +208,16 @@ fn search_finds_what_a_bit_by_bit_scan_finds() {
             assert_eq!(
                 suggest(&words, hint),
                 expected,
+                "subset {subset}, hint {hint}"
+            );
+            // Rotation changes only where the following search starts.
+            let advanced = expected.map(|pick| Suggestion {
+                next_hint: (pick.word + 1) % words.len(),
+                ..pick
+            });
+            assert_eq!(
+                rotating(&words, hint),
+                advanced,
                 "subset {subset}, hint {hint}"
             );
         }
