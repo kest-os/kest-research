@@ -292,7 +292,14 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
             Some(Test::Storage { .. }) => crate::observe::PAGE,
             _ => 1,
         };
-        qemu.args(["-d", "int,cpu", "-dfilter"])
+        // A CPU dump precedes execution. For multi-turn traces we also
+        // need QEMU's notice that a block stopped before it started.
+        let log = if length == 1 {
+            "int,cpu"
+        } else {
+            "int,cpu,exec"
+        };
+        qemu.args(["-d", log, "-dfilter"])
             .arg(format!("{:#x}+{length}", crate::observe::USER_ENTRY))
             .arg("-D")
             .arg(guest.trace());

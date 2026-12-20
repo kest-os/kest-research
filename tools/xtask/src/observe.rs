@@ -409,19 +409,54 @@ struct Turn<'a> {
     dump: &'a str,
 }
 
+// QEMU dumps registers before running a translated block. Skip a stopped
+// attempt only at entry, with the same block and registers on the retry.
+fn skip_stopped_entries(mut run: &str) -> Result<&str> {
+    while let Some((before, stop)) = run.split_once("\nStopped execution of TB chain before ") {
+        let (target, retry) = stop.split_once('\n').ok_or("missing block after stop")?;
+        let pc = format!("{USER_ENTRY:016x}");
+        let Some(block) = target.trim_end().strip_suffix(&format!(" [{pc}]")) else {
+            break;
+        };
+        let (prior, attempt) = before
+            .rsplit_once("\nTrace 0: ")
+            .ok_or("missing stopped block")?;
+        let (label, dump) = attempt.split_once('\n').ok_or("missing stopped dump")?;
+        let pointer = block
+            .strip_prefix("0x")
+            .and_then(|n| u64::from_str_radix(n, 16).ok());
+        // EFER ends the x86-64 dump. A matching prefix isn't enough.
+        register(dump.lines().next_back().unwrap_or(""), "EFER")?;
+        if prior.contains(" CPL=3 ")
+            || pointer.is_none()
+            || !label.starts_with(&format!("{block} ["))
+            || label.split('/').nth(1) != Some(&pc)
+            || !dump.starts_with("RAX=")
+            || register(dump, "CPL")? != 3
+            || register(dump, "RIP")? != USER_ENTRY
+            || !retry.starts_with(&format!("Trace 0: {attempt}\n"))
+        {
+            return Err("unverified retry of a stopped entry block".into());
+        }
+        run = &stop[target.len()..]; // Keep the newline before Trace.
+    }
+    Ok(run)
+}
+
 /// Logging covers the whole user code page. Split at the first dump
 /// after delivery, keeping each turn's own entry.
 fn next_turn<'a>(trace: &mut &'a str, root: u64, vector: u32) -> Result<Turn<'a>> {
     let start = user_events(trace).next().ok_or("missing user turn")?;
     let (run, event) = trace.split_at(start);
-    // The interrupt has its own dump. The next RAX line starts the
-    // next turn. Ignore any intermediate blocks inside this loop.
+    // The interrupt has its own dump. Keep the next block's trace header
+    // with its registers so a retry can be verified on any turn.
     let (_, body) = event.split_once('\n').ok_or("missing interrupt dump")?;
     let end = body.find("\nRAX=").unwrap_or(body.len());
+    let end = body[..end].find("\nTrace 0: ").unwrap_or(end);
     let (event, rest) = event.split_at(event.len() - body.len() + end);
     *trace = rest;
     let (header, dump) = delivery(run, event, root, vector)?;
-    let mut entries = run
+    let mut entries = skip_stopped_entries(run)?
         .split("\nRAX=")
         .skip(1)
         .skip_while(|d| !d.contains(" CPL=3 "));

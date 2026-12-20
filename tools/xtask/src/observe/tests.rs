@@ -782,6 +782,55 @@ fn recovery_needs_the_timer_and_a_fresh_user_entry_before_exit() {
 }
 
 #[test]
+fn only_a_stopped_entry_block_can_repeat_before_a_request() {
+    let entry = concat!(
+        "\nTrace 0: 0xabc [00000000/0000000000001000/0000cab3/ff020000] ",
+        "\nRAX=0 RBX=0 RSP=4000 RIP=1000 RFL=202 CPL=3 CR3=9000\nEFER=d00",
+    );
+    let stop = "\nStopped execution of TB chain before 0xabc [0000000000001000] ";
+    let event = "\n  1: v=82 e=0000 i=1 cpl=3 pc=1005\nRAX=0 RIP=1005 CPL=3 CR3=9000";
+    let check = |run: &str| -> Result<()> {
+        // Keep the trace header with its dump even after a previous turn.
+        let log = format!("{entry}{event}{run}{event}");
+        let mut trace = log.as_str();
+        for _ in 0..2 {
+            let turn = next_turn(&mut trace, 0x9000, 0x82)?;
+            fresh_entry(&turn.entry, 0x9000, true)?;
+        }
+        assert!(trace.is_empty());
+        Ok(())
+    };
+    check(entry).unwrap();
+    let retry = format!("{entry}{stop}{entry}");
+    check(&retry).unwrap();
+    check(&format!("{entry}{stop}{entry}{stop}{entry}")).unwrap();
+    let progress = entry.replace("RIP=1000", "RIP=1003");
+    for bad in [
+        format!("{entry}{entry}"),
+        format!("{entry}{retry}"),
+        format!("{entry}{stop}{entry}{entry}"),
+        format!("{entry}{progress}{stop}{entry}"),
+        format!("{entry}{stop}"),
+        format!("{entry}{stop}{progress}"),
+        retry.replace("abc", "unknown"),
+        retry.replace("1000/", "1003/"),
+        retry.replace("\nEFER=d00", ""),
+        retry.replace("EFER=d00", "EFER=invalid"),
+        format!("{entry}{}{entry}", stop.replace("abc", "def")),
+        format!("{entry}{}{entry}", stop.replace("1000", "1003")),
+        format!("{}{stop}{entry}", entry.replace("abc", "def")),
+        format!("{}{stop}{entry}", entry.replace("CPL=3", "CPL=0")),
+        format!("{}{stop}{entry}", entry.replace("RAX=", "RBX=")),
+        format!("{entry}{stop}{}", entry.replace("abc", "def")),
+        format!("{entry}{stop}{}", entry.replace("RBX=0", "RBX=1")),
+        format!("{entry}{stop}{}", entry.replace("CR3=9000", "CR3=f000")),
+        format!("{entry}{stop}\nServicing hardware INT=0x20{entry}"),
+    ] {
+        assert!(check(&bad).is_err(), "accepted {bad}");
+    }
+}
+
+#[test]
 fn each_turn_resumes_the_state_from_its_own_timer() {
     let dump = |root: u64, ip, sp, flags, stride, count, fs, gs| {
         let [
