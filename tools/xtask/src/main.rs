@@ -44,7 +44,8 @@ Usage: cargo xtask <command>
   test host               ... only the unit tests that run on this machine
   test guest [FILTER]     ... only the QEMU scenarios, optionally filtered by name
   test repro              ... only the reproducible-build comparison
-  frames                  Count bitmap words read per frame allocation on the host
+  frames                  Compare frame searches on the host and save the requests
+  frames replay TRACE     Check both searches against one saved workload
   search ARCHIVE          Compare native search with sbase-0.1.tar.gz on Linux and Kest
   stress                  Repeat the suite with varied bundles and deliberate regressions
   debug                   Boot the kernel paused and wait for GDB";
@@ -67,7 +68,8 @@ fn run() -> Result<()> {
         [] | ["help" | "-h" | "--help"] => println!("{HELP}"),
         ["check"] => check::all()?,
         ["stress"] => stress::run()?,
-        ["frames"] => frames::run()?,
+        ["frames"] => frames::run(None)?,
+        ["frames", "replay", trace] => frames::run(Some(Path::new(trace)))?,
         ["search", archive] => search::run(Path::new(archive))?,
         ["build"] => build::all()?,
         ["locate", log, image] => {

@@ -3,7 +3,7 @@
 
 extern crate std;
 
-use super::{Exhausted, Frame, Pool, Storage};
+use super::{Exhausted, Frame, Pool, Search, Storage};
 use crate::inventory::Extent;
 use std::boxed::Box;
 use std::collections::BTreeSet;
@@ -322,7 +322,7 @@ fn mixed_requests_match_a_set_of_free_frames() {
 fn a_search_counts_the_match_skipped_words_and_exhaustion() {
     let mut store = storage();
     let mut empty = Pool::new(&mut store, &[]).unwrap();
-    let (result, words) = empty.allocate_counted(|_| panic!("nothing to clear"));
+    let (result, words) = empty.allocate_counted(Search::Current, |_| panic!("nothing to clear"));
     assert_eq!(result.unwrap_err(), Exhausted);
     assert_eq!(words, 0);
 
@@ -334,19 +334,19 @@ fn a_search_counts_the_match_skipped_words_and_exhaustion() {
     let mut pool = Pool::new(&mut store, &runs).unwrap();
     let mut held = Vec::new();
     for run in runs {
-        let (result, words) = pool.allocate_counted(|n| assert_eq!(n, run.first));
+        let (result, words) = pool.allocate_counted(Search::Current, |n| assert_eq!(n, run.first));
         let frame = result.unwrap();
         assert_eq!((frame.number(), words), (run.first, 1));
         held.push(frame);
     }
-    let (result, words) = pool.allocate_counted(|_| panic!("nothing to clear"));
+    let (result, words) = pool.allocate_counted(Search::Current, |_| panic!("nothing to clear"));
     assert_eq!(result.unwrap_err(), Exhausted);
     assert_eq!(words, 4);
     // From word zero, skip two. From word three, wrap back to word two.
     let mut frame = held.swap_remove(2);
     for expected in [3, 4] {
         pool.release(frame);
-        let (result, words) = pool.allocate_counted(|n| assert_eq!(n, 5));
+        let (result, words) = pool.allocate_counted(Search::Current, |n| assert_eq!(n, 5));
         frame = result.unwrap();
         assert_eq!((frame.number(), words), (5, expected));
     }
@@ -362,7 +362,8 @@ fn measuring_a_search_preserves_candidates_and_clearing() {
         loop {
             let start = plain.hint;
             let mut cleared = None;
-            let (measured, reads) = counted.allocate_counted(|n| cleared = Some(n));
+            let (measured, reads) =
+                counted.allocate_counted(Search::Current, |n| cleared = Some(n));
             let ordinary = plain.allocate(|_| ());
             assert_eq!(cleared, ordinary.as_ref().ok().map(Frame::number));
             // The ordinary result determines the distance from the hint,
@@ -387,5 +388,15 @@ fn measuring_a_search_preserves_candidates_and_clearing() {
             plain.release(a);
             counted.release(b);
         }
+    }
+}
+
+#[test]
+fn rotation_advances_even_if_the_word_has_more_free_frames() {
+    let mut store = storage();
+    let mut pool = Pool::new(&mut store, &[Extent { first: 1, end: 130 }]).unwrap();
+    for (expected, words) in [(1, 1), (65, 1), (129, 1), (2, 1), (66, 1), (3, 2)] {
+        let (frame, reads) = pool.allocate_counted(Search::Rotating, |n| assert_eq!(n, expected));
+        assert_eq!((frame.unwrap().number(), reads), (expected, words));
     }
 }

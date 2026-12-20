@@ -1,11 +1,12 @@
 //! Replay logical requests against the frame pool on the host.
 use crate::{Result, build};
-use kest_kernel_core::frames::{Pool, Storage};
+use kest_kernel_core::frames::Search;
 use kest_kernel_core::inventory::{Extent, MAX_EXTENTS, PAGE_SIZE, RAM_BYTES};
-use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::fs;
 use std::path::Path;
+
+mod replay;
 
 /// The handle identifies an allocation, independent of the frame it gets.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -15,12 +16,14 @@ enum Request {
 }
 use Request::{Release, Take};
 
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct Trace {
     extents: Vec<Extent>,
     setup: Vec<Request>,
     requests: Vec<Request>,
 }
 
+#[derive(Debug, Eq, PartialEq)]
 struct Attempt {
     step: usize,
     frame: Option<u64>,
@@ -46,45 +49,38 @@ impl Trace {
         text
     }
 
-    fn replay(&self) -> Result<Vec<Attempt>> {
-        let mut storage = Storage::new();
-        let mut pool = Pool::new(&mut storage, &self.extents)
-            .map_err(|error| format!("invalid extents: {error:?}"))?;
-        let mut held = BTreeMap::new();
-        let mut attempts = Vec::new();
-        for (index, request) in self.setup.iter().chain(&self.requests).enumerate() {
-            match *request {
-                Take(id) => {
-                    if held.contains_key(&id) {
-                        return Err(format!("handle {id} already in use").into());
-                    }
-                    let (result, words) = pool.allocate_counted(|_| ());
-                    if index >= self.setup.len() {
-                        attempts.push(Attempt {
-                            step: index - self.setup.len() + 1,
-                            frame: result.as_ref().ok().map(|f| f.number()),
-                            words,
-                        });
-                    }
-                    if let Ok(frame) = result {
-                        held.insert(id, frame);
-                    }
+    fn parse(text: &str) -> Result<Self> {
+        let mut extents = Vec::new();
+        let mut setup = Vec::new();
+        let mut requests = Vec::new();
+        let mut measuring = false;
+        for (index, line) in text.lines().enumerate() {
+            let invalid = || format!("invalid frame trace at line {}", index + 1);
+            let words: Vec<_> = line.split(' ').collect();
+            match words.as_slice() {
+                ["extent", first, end] if !measuring && setup.is_empty() => {
+                    extents.push(Extent {
+                        first: first.parse().map_err(|_| invalid())?,
+                        end: end.parse().map_err(|_| invalid())?,
+                    });
                 }
-                Release(id) => {
-                    let frame = held
-                        .remove(&id)
-                        .ok_or_else(|| format!("unknown handle {id}"))?;
-                    pool.release(frame);
+                ["measure"] if !measuring => measuring = true,
+                [op @ ("take" | "release"), handle] => {
+                    let id = handle.parse().map_err(|_| invalid())?;
+                    let list = if measuring { &mut requests } else { &mut setup };
+                    list.push(if *op == "take" { Take(id) } else { Release(id) });
                 }
+                _ => return Err(invalid().into()),
             }
         }
-        for frame in held.into_values() {
-            pool.release(frame);
+        if !requests.iter().any(|r| matches!(r, Take(_))) {
+            return Err("expected an allocation after measure".into());
         }
-        if !pool.is_full() {
-            return Err("replay did not restore the pool".into());
-        }
-        Ok(attempts)
+        Ok(Self {
+            extents,
+            setup,
+            requests,
+        })
     }
 }
 
@@ -152,20 +148,55 @@ fn workloads() -> Vec<(&'static str, Trace)> {
     ]
 }
 
-pub fn run() -> Result<()> {
+pub fn run(saved: Option<&Path>) -> Result<()> {
+    println!("Bitmap words read per allocation attempt (setup excluded)");
+    println!(
+        "Workload      Search       Attempts   Failed    Total     Mean      Max     Step  Different"
+    );
+    if let Some(path) = saved {
+        let trace = Trace::parse(&fs::read_to_string(path)?)?;
+        return compare("saved", &trace, None);
+    }
     let dir = Path::new(build::OUTPUT).join("frames");
     fs::create_dir_all(&dir)?;
-    println!("Bitmap words read per allocation attempt (setup excluded)");
-    println!("Workload       Attempts   Failed    Total     Mean      Max     Step");
     for (name, trace) in workloads() {
-        let attempts = trace.replay()?;
-        let (summary, rows) = report(&attempts)?;
-        fs::write(dir.join(format!("{name}.trace")), trace.text())?;
-        fs::write(dir.join(format!("{name}.tsv")), rows)?;
-        println!("{name:<14}{summary}");
+        // Keep even a failing input, independent of either search's choices.
+        let path = dir.join(format!("{name}.trace"));
+        fs::write(&path, trace.text())?;
+        compare(name, &trace, Some(&dir))
+            .map_err(|error| format!("{}: {error}", path.display()))?;
     }
     println!("Requests and per-attempt results in {}", dir.display());
     Ok(())
+}
+
+fn compare(name: &str, trace: &Trace, dir: Option<&Path>) -> Result<()> {
+    let current = trace.replay(Search::Current)?;
+    let rotating = trace.replay(Search::Rotating)?;
+    let changed = differences(&current, &rotating)?;
+    let (a, rows) = report(&current)?;
+    let (b, other) = report(&rotating)?;
+    if let Some(dir) = dir {
+        fs::write(dir.join(format!("{name}.tsv")), rows)?;
+        fs::write(dir.join(format!("{name}.rotating.tsv")), other)?;
+    }
+    println!("{name:<14}current     {a}");
+    println!("{name:<14}rotating    {b}{changed:>11}");
+    Ok(())
+}
+
+fn differences(a: &[Attempt], b: &[Attempt]) -> Result<usize> {
+    if a.len() != b.len() {
+        return Err("different numbers of allocation attempts".into());
+    }
+    let mut changed = 0;
+    for (left, right) in a.iter().zip(b) {
+        if left.step != right.step || left.frame.is_some() != right.frame.is_some() {
+            return Err(format!("different steps or exhaustion at step {}", left.step).into());
+        }
+        changed += usize::from(left.frame != right.frame);
+    }
+    Ok(changed)
 }
 
 fn report(attempts: &[Attempt]) -> Result<(String, String)> {

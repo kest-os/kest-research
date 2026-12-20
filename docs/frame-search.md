@@ -1,6 +1,8 @@
 # Frame search
 
-Run `cargo xtask frames` on the host. The [runner](../tools/xtask/src/frames.rs) makes single-frame requests through the [pool](../kernel/core/src/frames.rs). One unit of work is one 64-bit bitmap word read by the [search](architecture.md#frames). A match includes its last word. An unsuccessful attempt counts every word it reads. The count excludes ownership checks, clearing and release.
+Run `cargo xtask frames` on the host to compare the current search with the rotating search used by `cargo xtask stress`. Rotation advances to the next word after every successful allocation. The [runner](../tools/xtask/src/frames.rs) makes single-frame requests through the [pool](../kernel/core/src/frames.rs). One unit of work is one 64-bit bitmap word read by the [search](architecture.md#frames). A match includes its last word. An unsuccessful attempt counts every word it reads. The count excludes ownership checks, clearing and release.
+
+Each search starts with a new pool. The [ownership model](../tools/xtask/src/frames/replay.rs) lists the free frame numbers directly from the extents. It checks that each success claims a free frame and clears that same frame, and that exhaustion occurs only with no free frames and no clearing. It checks counts after every request, including setup, and the full pool after returning the remaining frames. The searches must agree on which requests succeed. `Different` counts measured successes that chose different frames.
 
 The mean includes failures. `Step` is the first request that reaches the maximum. The table measures logical reads. It says nothing about cache misses or elapsed time.
 
@@ -18,6 +20,8 @@ Every extent starts on a new word. With 256 extents, frame zero and 255 gaps lea
 
 ## Saved requests
 
+Use `cargo xtask frames replay target/kest/frames/fragmented.trace` to check a saved workload with both searches. Replay reads only the requests. It leaves the files untouched. A disagreement identifies the search, the setup or measured step and the failed check.
+
 Each `target/kest/frames/NAME.trace` starts with zero or more `extent FIRST END` lines. Frame numbers start at `FIRST` and stop before `END`. The pool starts with every frame free.
 
 ```text
@@ -33,4 +37,4 @@ take 2
 
 A successful `take ID` binds a free frame to a handle. Exhaustion leaves the handle unused. `release ID` returns the frame held by that handle. The requests therefore stay the same if a search chooses different frames.
 
-Setup before `measure` establishes the live handles and search hint. The companion `NAME.tsv` lists each subsequent allocation attempt, the resulting frame number or `exhausted`, and the words read. Step numbers start at one after `measure` and include releases. In the example the two attempts are at steps 2 and 3.
+Setup before `measure` establishes the live handles and search hint. The files `NAME.tsv` and `NAME.rotating.tsv` list the results of the current and rotating searches. Each row gives the allocation step, the resulting frame number or `exhausted`, and the words read. Step numbers start at one after `measure` and include releases. In the example the two attempts are at steps 2 and 3.

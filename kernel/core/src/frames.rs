@@ -14,6 +14,14 @@
 use crate::bitmap::{self, MAX_WORDS};
 use crate::inventory::{Extent, MAX_EXTENTS, PAGE_SIZE};
 
+/// The image has a fixed search order. Host runs can compare both.
+#[cfg(not(target_os = "none"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Search {
+    Current,
+    Rotating,
+}
+
 /// Storage for the largest inventory the kernel accepts.
 pub struct Storage {
     /// One bit per managed frame. A set bit (`1`) means free.
@@ -189,11 +197,12 @@ impl<'a> Pool<'a> {
     #[cfg(not(target_os = "none"))]
     pub fn allocate_counted(
         &mut self,
+        order: Search,
         clear: impl FnOnce(u64),
     ) -> (Result<Frame, Exhausted>, usize) {
         let mut reads = 0;
         let frame = self.allocate_with(clear, |words, hint| {
-            bitmap::search(words.len(), hint, |i| {
+            bitmap::search(order == Search::Rotating, words.len(), hint, |i| {
                 reads += 1;
                 words[i]
             })
