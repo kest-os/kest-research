@@ -1,5 +1,5 @@
-//! A single supervised, copied read. One port belongs to one service
-//! launch. Neither a register value nor a reused address grants access.
+//! One copied read at a time. The port keeps the request generation
+//! across service launches. A generation alone grants no access.
 
 use crate::dispatch::{DENIED, TURN, Wait};
 
@@ -9,6 +9,9 @@ pub const CANCELLED: u64 = DENIED - 3;
 const READ: u64 = 4;
 const RECEIVE: u64 = 5;
 const REPLY: u64 = 6;
+const PREFIX: u64 = 7;
+const SUFFIX: u64 = 8;
+const PREFIX_WORDS: usize = 3;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reply {
@@ -55,6 +58,7 @@ enum Phase {
     Idle,
     Queued,
     Delivered,
+    Partial([u64; PREFIX_WORDS]),
     Draining,
     Closed,
 }
@@ -66,6 +70,16 @@ pub struct Port {
 }
 
 impl Port {
+    /// Supply a fresh service only after retiring the old launch.
+    /// Its first request must not reuse an old generation.
+    pub fn restart(&mut self) -> bool {
+        if self.phase != Phase::Closed {
+            return false;
+        }
+        self.phase = Phase::Idle;
+        true
+    }
+
     pub fn charged(&self) -> bool {
         !matches!(self.phase, Phase::Idle | Phase::Closed)
     }
@@ -119,14 +133,26 @@ impl Port {
     }
 
     fn reply(&mut self, client: &mut Client, handle: u64, generation: u64, words: [u64; 8]) -> u64 {
-        if handle != REPLY
-            || self.phase != Phase::Delivered
-            || generation != self.generation
-            || client.generation != generation
-        {
+        if generation != self.generation || client.generation != self.generation {
             return DENIED;
         }
-        client.result = Some(Reply::Data(words));
+        // Only a complete result crosses into the waiting client.
+        let data = match (&self.phase, handle) {
+            (Phase::Delivered, REPLY) => words,
+            (Phase::Delivered, PREFIX) => {
+                self.phase = Phase::Partial(*words.first_chunk().unwrap());
+                return 0;
+            }
+            (Phase::Partial(prefix), SUFFIX) => {
+                let mut data = [0; 8];
+                let (head, tail) = data.split_at_mut(PREFIX_WORDS);
+                head.copy_from_slice(prefix);
+                tail.copy_from_slice(&words[..tail.len()]);
+                data
+            }
+            _ => return DENIED,
+        };
+        client.result = Some(Reply::Data(data));
         self.phase = Phase::Idle;
         0
     }
@@ -137,7 +163,7 @@ impl Port {
         }
         self.phase = match self.phase {
             Phase::Queued => Phase::Idle,
-            Phase::Delivered => Phase::Draining,
+            Phase::Delivered | Phase::Partial(_) => Phase::Draining,
             _ => return,
         };
         client.result = Some(Reply::Cancelled);
@@ -152,7 +178,10 @@ impl Port {
     /// Call after the service has verifiably stopped. A committed
     /// result stays in the client even when the service then faults.
     pub fn retire(&mut self, client: &mut Client) {
-        if matches!(self.phase, Phase::Queued | Phase::Delivered) {
+        if matches!(
+            self.phase,
+            Phase::Queued | Phase::Delivered | Phase::Partial(_)
+        ) {
             assert_eq!(client.generation, self.generation);
             client.result = Some(Reply::Lost);
         }
@@ -254,6 +283,78 @@ mod tests {
             }
             assert_eq!(client.take(), None);
             assert_eq!(port.read(&mut Client::default(), 4, || panic!()), Err(LOST));
+        }
+    }
+
+    #[test]
+    fn only_the_matching_suffix_can_complete_a_partial_read() {
+        let mut port = Port::default();
+        let mut client = Client::default();
+        assert_eq!(port.read(&mut client, 4, || 80), Ok(Wait::Read));
+        assert_eq!(port.provide(&mut client, 7, 1, [9; 8]), DENIED);
+        let id = port.receive(5);
+        assert_eq!(port.provide(&mut client, 8, id, [9; 8]), DENIED);
+        assert_eq!(
+            port.provide(&mut client, 7, id, [1, 2, 3, 9, 9, 9, 9, 9]),
+            0
+        );
+        for (handle, tag) in [(7, id), (6, id), (8, id + 1), (0x1_0000_0008, id), (5, id)] {
+            assert_eq!(port.provide(&mut client, handle, tag, [9; 8]), DENIED);
+            assert!(port.charged());
+            assert_eq!(client.take(), None);
+        }
+        assert_eq!(
+            port.provide(&mut client, 8, id, [4, 5, 6, 7, 8, 9, 9, 9]),
+            0
+        );
+        assert_eq!(port.provide(&mut client, 8, id, [9; 8]), DENIED);
+        assert!(!port.charged());
+        port.retire(&mut client);
+        assert_eq!(client.take(), Some(Reply::Data([1, 2, 3, 4, 5, 6, 7, 8])));
+        assert_eq!(client.take(), None);
+        assert_eq!(client.ticks(), 80);
+    }
+
+    #[test]
+    fn a_replacement_cannot_finish_or_inherit_a_lost_read() {
+        for action in 0..3 {
+            let mut port = Port::default();
+            let mut first = Client::default();
+            assert_eq!(port.read(&mut first, 4, || 99), Ok(Wait::Read));
+            let old = port.receive(5);
+            assert_eq!(port.provide(&mut first, 7, old, [1; 8]), 0);
+            let expected = match action {
+                0 => Some(Reply::Lost),
+                1 => {
+                    port.cancel(&mut first);
+                    Some(Reply::Cancelled)
+                }
+                _ => {
+                    port.stop(&mut first);
+                    None
+                }
+            };
+            if action != 0 {
+                assert_eq!(port.provide(&mut first, 8, old, [1; 8]), DENIED);
+            }
+            assert!(port.charged());
+            assert!(!port.restart());
+            port.retire(&mut first);
+            assert!(port.restart());
+            assert!(!port.restart());
+            let mut next = Client::default();
+            assert_eq!(port.read(&mut next, 4, || 88), Ok(Wait::Read));
+            let live = port.receive(5);
+            assert_ne!(old, live);
+            assert_eq!(port.provide(&mut next, 8, live, [2; 8]), DENIED);
+            assert_eq!(port.provide(&mut next, 7, old, [1; 8]), DENIED);
+            assert_eq!(port.provide(&mut first, 7, live, [1; 8]), DENIED);
+            assert_eq!(port.provide(&mut next, 7, live, [2; 8]), 0);
+            assert_eq!(port.provide(&mut next, 8, old, [1; 8]), DENIED);
+            assert_eq!(port.provide(&mut next, 8, live, [2; 8]), 0);
+            assert_eq!(first.take(), expected);
+            assert_eq!(first.take(), None);
+            assert_eq!(next.take(), Some(Reply::Data([2; 8])));
         }
     }
 

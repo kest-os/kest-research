@@ -623,6 +623,10 @@ pub fn switching(mut trace: &str, roots: [u64; 2]) -> Result<EntryFrame> {
 /// The kernel is always inspected. A scenario may name additional memory
 /// that must still be intact at halt.
 pub enum Inspection {
+    ServiceRecovery {
+        roots: [[u64; 2]; 3],
+        frame: Option<EntryFrame>,
+    },
     Service {
         roots: [u64; 3],
         frame: Option<EntryFrame>,
@@ -966,7 +970,8 @@ impl Layout {
                 _,
                 Inspection::Program { frame, .. }
                 | Inspection::Residents { frame, .. }
-                | Inspection::Service { frame, .. },
+                | Inspection::Service { frame, .. }
+                | Inspection::ServiceRecovery { frame, .. },
             ) => Some(frame.ok_or("missing expected frame on the entry stack")?),
             _ => None,
         };
@@ -1115,6 +1120,12 @@ impl KernelMappings {
                 program(client, service::CLIENT, bundle)?;
                 program(provider, &service::provider(bundle), &[])?;
                 program(peer, service::PEER, &[])?;
+            }
+            Inspection::ServiceRecovery { roots, .. } => {
+                // Earlier private frames can be reused after release.
+                let [client, provider] = roots[2];
+                program(client, service::CLIENT, &bundle[24..88])?;
+                program(provider, &service::replacement(bundle), &[])?;
             }
             Inspection::Kernel => (),
             Inspection::ReusedFrame(number) => {

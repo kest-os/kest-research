@@ -37,6 +37,12 @@ pub(crate) fn run(frames: &mut Frames<'_>, bundle_bytes: usize) {
                 checks::service::run(frames, bundle_bytes),
             );
         }
+        Some(select::Test::Check(b"program-service-recovery")) => {
+            report_check(
+                "program-service-recovery",
+                checks::service::recovery(frames, bundle_bytes),
+            );
+        }
         Some(select::Test::Check(name)) => {
             if let Some((name, run)) = checks::ISOLATED.iter().find(|(n, _)| n.as_bytes() == name) {
                 report_check(name, run(frames));

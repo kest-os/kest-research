@@ -93,7 +93,7 @@ Run `cargo xtask test guest program-prompt` to exercise a fault followed by a re
 
 ### Reading from a service
 
-Run `cargo xtask test guest program-service` to boot the same [test image](../kernel/src/selftest/checks/service.rs) with three [data bundles](../tools/xtask/src/guest/service.rs). Only the bundle changes. Kest checks its length and copies the 64 bytes after the service's instructions in its private read-only code page. The client gets the same instructions and a zeroed stack on every boot. It counts newline bytes, leaving the last incomplete line uncounted.
+Among the scenarios in `cargo xtask test guest program-service`, three boot the same [test image](../kernel/src/selftest/checks/service.rs) with different 64-byte [data bundles](../tools/xtask/src/guest/service.rs). Only the bundle changes. Kest checks its length and copies the 64 bytes after the service's instructions in its private read-only code page. The client gets the same instructions and a zeroed stack on every boot. It counts newline bytes, leaving the last incomplete line uncounted.
 
 Trusted launch code assigns the [roles](../kernel/core/src/dispatch.rs). The client and service each have a separate address space and one timed turn. The [service port](../kernel/core/src/service.rs) holds one outstanding read. Kest checks the running program's grant and the full handle in `RDI` on each `int 0x82`.
 
@@ -102,12 +102,28 @@ Trusted launch code assigns the [roles](../kernel/core/src/dispatch.rs). The cli
 | Client | 4 | Request one 64-byte read and wait | 64, with the bytes in `R8` through `R15` |
 | Service | 5 | Receive the pending read once | The request generation |
 | Service | 6 | Reply once with that generation in `RSI` and eight little-endian words in `R8` through `R15` | 0 |
+| Service | 7 | Stage a 24-byte prefix from `R8` through `R10` for the generation in `RSI` | 0 |
+| Service | 8 | Complete the same generation in `RSI` with a 40-byte suffix from `R8` through `R12` | 0 |
 
 The generation increases on admission and never wraps. Only the designated service can reply to the current client. A denied request returns all ones. A full slot returns one less and leaves the read grant unused. Both are immediate and preserve the running deadline. The client keeps its six frames, registers and remaining ticks while waiting. Kest copies the entire reply into the client's grant before releasing the slot. Resumption consumes that result once and reloads the remaining ticks.
 
-The first accepted reply, cancellation or service loss decides the wait. In `RAX`, cancellation returns `0xfffffffffffffffc` and loss of the service before a reply returns `0xfffffffffffffffd`. Stopping the client discards its continuation. Before delivery, cancellation frees the slot immediately. After delivery it revokes the reply right and keeps the operation charged until verified service stop. The `service-limits` check exercises a competing read, cancellation and a fault after receipt.
+The first complete reply, cancellation or service loss decides the wait. In `RAX`, cancellation returns `0xfffffffffffffffc` and loss of the service before a reply returns `0xfffffffffffffffd`. Stopping the client discards its continuation. Before delivery, cancellation frees the slot immediately. After delivery it revokes the reply right and keeps the operation charged until verified service stop. The `service-limits` check exercises a competing read, cancellation and a fault after receipt.
 
 The [runner](../tools/xtask/src/observe/service.rs) follows all three programs in QEMU. An unrelated peer guesses the right handle and generation, gets a denial and exits before the service runs. The runner matches the bundle against the service's reply registers, the client's resumed registers and the copy on its stack. It checks the exit value against a separate newline count, walks all three roots together and requires each release to restore exactly six frames. Reversing the bytes in each word preserves the count but fails the byte comparison.
+
+### Recovering a read
+
+A service can send one whole reply or two ordered pieces. The port keeps an accepted prefix private. It still charges the request to the caller and leaves the service timer running. Only the matching suffix can complete that read. A stale, repeated or out-of-order piece returns a denial without changing the data or waking the client. Cancellation or service loss discards the prefix. Kest can restart the port only after verified service stop, preserving its generation counter.
+
+Run `cargo xtask test guest program-service-recovery` to follow three reads in one boot.
+
+1. The service submits 24 bytes and faults on an invalid instruction. The client receives `service-lost` once with its data registers unchanged. An unrelated client keeps its six frames throughout the failure.
+2. That client reads from a fresh service and counts zero newlines.
+3. A replacement service receives generation 3. It submits the delayed prefix tagged with generation 1, sends the fresh prefix and suffix, then repeats the suffix. Only the two fresh pieces succeed. The client counts 29 newlines.
+
+The [runner](../tools/xtask/src/observe/service.rs) checks the requests, bytes, replies and stops in QEMU's CPU trace and checks each frame release separately. Earlier frames may be reused, so at halt it walks the last pair of roots and compares the client's stack with the fresh input. Removing the generation check in [stress](../tools/xtask/src/stress.rs) admits six old newlines in place of ten new ones. The runner must catch 25 at the client's exit.
+
+These reads have no external side effects. A client stop alone cannot establish the outcome of an external write.
 
 ### Two resident programs
 
