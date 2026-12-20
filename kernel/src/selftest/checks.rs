@@ -25,6 +25,10 @@ pub(super) const CHECKS: &[(&str, Run)] = &[
         "second-program-runs-after-fault",
         second_program_runs_after_fault,
     ),
+    (
+        "repeated-launches-do-not-leak-frames",
+        repeated_launches_do_not_leak_frames,
+    ),
     ("frames-are-zeroed-on-reuse", frames_are_zeroed_on_reuse),
 ];
 
@@ -174,6 +178,37 @@ fn second_program_runs_after_fault(frames: &mut Frames<'_>) -> Verdict {
         }
         if run_inline(frames, EXAMPLE)? != Outcome::Exit(42) {
             return Err("the example did not return 42 after a fault");
+        }
+    }
+    Ok(None)
+}
+
+fn repeated_launches_do_not_leak_frames(frames: &mut Frames<'_>) -> Verdict {
+    const ROUNDS: usize = 32;
+    let cases: [(&[u8], Outcome); 6] = [
+        // mov esp, 0x3008 / push 42 / pop rax / int 0x80
+        (b"\xbc\x08\x30\0\0\x6a\x2a\x58\xcd\x80", Outcome::Exit(42)),
+        // mov esp, 0 / std / mov eax, 0 / int 0x80
+        (b"\xbc\0\0\0\0\xfd\xb8\0\0\0\0\xcd\x80", Outcome::Exit(0)),
+        // mov esp, 0 / std / ud2
+        (b"\xbc\0\0\0\0\xfd\x0f\x0b", Outcome::Fault(6)),
+        // mov esp, 0 / std / push rax
+        (b"\xbc\0\0\0\0\xfd\x50", Outcome::Fault(14)),
+        // hlt
+        (b"\xf4", Outcome::Fault(13)),
+        // div edx
+        (b"\xf7\xf2", Outcome::Fault(0)),
+    ];
+    let start_free = frames.free();
+    let start_allocated = frames.allocated();
+    for _ in 0..ROUNDS {
+        for (code, expected) in cases {
+            if run_inline(frames, code)? != expected {
+                return Err("a repeated launch produced an unexpected outcome");
+            }
+            if frames.free() != start_free || frames.allocated() != start_allocated {
+                return Err("a repeated launch changed the starting frame count");
+            }
         }
     }
     Ok(None)
