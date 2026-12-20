@@ -1,33 +1,15 @@
 //! One prompt owns two reads and at most one launch per command.
 //! Only a blocking request may suspend its CPU budget.
 
+use crate::dispatch::{DENIED, TURN, Wait};
 use crate::program::Outcome;
 
-/// One full interval of the reference machine timer.
-pub const TURN: u32 = 65_536;
-pub const DENIED: u64 = u64::MAX;
 pub const REFUSED: u64 = u64::MAX - 1;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Child {
     Fault,
     Return,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum Wait {
-    Paused,
-    Input,
-    Launch(Child),
-    Exhausted,
-    Cancelled,
-}
-
-pub enum Role<'a> {
-    Ordinary,
-    Prompt(&'a mut Session),
-    /// The supervisor has withdrawn the dependent's next resume.
-    CancelOnEntry,
 }
 
 pub struct Session {

@@ -195,7 +195,7 @@ impl Memory {
     }
 }
 
-fn bundle_byte(offset: usize) -> u8 {
+pub(crate) fn bundle_byte(offset: usize) -> u8 {
     assert!(offset < PAGE_SIZE as usize);
     // SAFETY: Only activation and program preparation read the bundle.
     // Both run after the switch under the root that maps the entire

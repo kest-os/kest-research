@@ -90,7 +90,7 @@ unsafe extern "C" fn run(memory: &'static mut memory::Memory, root: u64) -> ! {
         let _ = run_program(&mut frames, program, FRAME_LIMIT, memory::Frames::prepare);
     } else {
         #[cfg(feature = "selftest")]
-        selftest::run(&mut frames);
+        selftest::run(&mut frames, summary.bundle_bytes);
     }
 
     serial::line(b"kest: halt");

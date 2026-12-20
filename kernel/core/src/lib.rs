@@ -18,6 +18,7 @@ use core::ops::Range;
 mod bitmap;
 pub mod checksum;
 pub mod descriptors;
+pub mod dispatch;
 pub mod frames;
 pub mod inventory;
 pub mod limine;
@@ -27,6 +28,7 @@ pub mod paging;
 pub mod program;
 pub mod prompt;
 pub mod reject;
+pub mod service;
 
 /// Whether `start` is aligned and `[start, start + size)` lies in `bounds`.
 /// An empty span may start at the exclusive end. Zero alignment never fits.

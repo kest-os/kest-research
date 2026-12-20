@@ -43,6 +43,8 @@ Run `cargo xtask test guest program` to see why each program stopped and how man
 
 Run `cargo xtask run prompt` to try [two commands in one boot](docs/architecture.md#interactive-prompt). Type `f` and press Enter. After Kest reports the fault and the child's remaining frame count, type `r` and press Enter. The second child returns 42. Each byte except a line ending counts as a command, including an unknown one. The prompt times out after 30 seconds without input.
 
+Run `cargo xtask test guest program-service` to see one [user-mode client read from another program](docs/architecture.md#reading-from-a-service). Three boots use the same client and different 64-byte inputs. The client counts 17, 29 and 0 newline bytes. An unrelated program runs while the client waits.
+
 Run `cargo xtask run recovery` to see [forced recovery](docs/architecture.md#forced-stops) in one QEMU boot. The test image stops an infinite loop, reclaims its six frames and runs the assembly example. The runner verifies both launches before printing the summary.
 
 Run `cargo xtask test guest program-resident` to keep [two programs in memory](docs/architecture.md#two-resident-programs) at once. The test image runs them to completion in both orders. The runner verifies that the first exit frees only its six frames and the second frees the remaining six.

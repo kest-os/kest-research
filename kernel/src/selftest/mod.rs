@@ -27,10 +27,16 @@ use crate::memory::Frames;
 /// Run the selected test, or list the faults and run the regular checks.
 /// Returns once the checks are done, so that the test image finishes boot
 /// exactly as the kernel does.
-pub(crate) fn run(frames: &mut Frames<'_>) {
+pub(crate) fn run(frames: &mut Frames<'_>, bundle_bytes: usize) {
     let mut buffer = [0; select::MAX_NAME];
     match select::requested(&mut buffer) {
         Some(select::Test::Fault(name)) => run_fault(name, frames),
+        Some(select::Test::Check(b"program-service")) => {
+            report_check(
+                "program-service",
+                checks::service::run(frames, bundle_bytes),
+            );
+        }
         Some(select::Test::Check(name)) => {
             if let Some((name, run)) = checks::ISOLATED.iter().find(|(n, _)| n.as_bytes() == name) {
                 report_check(name, run(frames));

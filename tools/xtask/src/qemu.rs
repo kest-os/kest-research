@@ -248,7 +248,9 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
                 qemu.args(["-icount", "shift=4"]);
                 crate::observe::PAGE
             }
-            Some(Test::Check("program-switch" | "program-prompt")) => crate::observe::PAGE,
+            Some(Test::Check("program-switch" | "program-prompt" | "program-service")) => {
+                crate::observe::PAGE
+            }
             _ => 1,
         };
         qemu.args(["-d", "int,cpu", "-dfilter"])

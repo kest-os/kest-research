@@ -10,6 +10,7 @@
 //! of the bundle, and the build ID that every fatal report must carry.
 
 pub mod prompt;
+mod service;
 
 use crate::build::Image;
 use crate::observe::{self, Counts, Inspection, Pair, Peer, Stop};
@@ -31,6 +32,7 @@ pub struct Scenario {
 
 enum Expect {
     Prompt([u8; 2]),
+    Service(u32),
     /// A complete boot.
     Boot,
     /// Code length and how the program must end.
@@ -149,6 +151,27 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
             )
         },
         recovery(example),
+        scenario(
+            "program-service-17",
+            Image::TestImage,
+            Some(service::INPUT_17.to_vec()),
+            MEMORY_MIB,
+            Expect::Service(17),
+        ),
+        scenario(
+            "program-service-29",
+            Image::TestImage,
+            Some(service::INPUT_29.to_vec()),
+            MEMORY_MIB,
+            Expect::Service(29),
+        ),
+        scenario(
+            "program-service-0",
+            Image::TestImage,
+            Some(service::INPUT_0.to_vec()),
+            MEMORY_MIB,
+            Expect::Service(0),
+        ),
         scenario(
             "program-prompt",
             Image::TestImage,
@@ -484,6 +507,7 @@ impl Scenario {
             program: self.program,
             memory_mib: self.memory_mib,
             test: match self.expect {
+                Expect::Service(_) => Some(qemu::Test::Check("program-service")),
                 Expect::Resident(_) => Some(qemu::Test::Check(&self.name)),
                 _ => fault.map(qemu::Test::Fault),
             },
@@ -510,6 +534,10 @@ impl Scenario {
                             }
                             _ => unreachable!(),
                         });
+                    }
+                    if let Inspection::Service { roots, frame } = &mut inspection {
+                        let trace = std::fs::read_to_string(guest.trace())?;
+                        *frame = Some(observe::service::verify(&trace, *roots, bundle)?);
                     }
                     if let Inspection::Residents { roots, pair, frame } = &mut inspection {
                         let trace = std::fs::read_to_string(guest.trace())?;
@@ -559,6 +587,13 @@ impl Scenario {
                     frame: None,
                 })
                 .ok_or_else(|| "missing prepared root".into()),
+            Expect::Service(_) => {
+                let roots = records
+                    .iter()
+                    .find_map(|line| service::roots(line))
+                    .ok_or("missing service roots")?;
+                Ok(Inspection::Service { roots, frame: None })
+            }
             Expect::Resident(pair) => {
                 let roots = records
                     .iter()
@@ -593,7 +628,7 @@ impl Scenario {
             End::Failed(ref reason) => Err(reason.clone()),
         };
         match self.expect {
-            Expect::Program(..) | Expect::Recovery | Expect::Resident(_) => {
+            Expect::Program(..) | Expect::Recovery | Expect::Resident(_) | Expect::Service(_) => {
                 verdict.map_err(unverified)
             }
             _ => verdict,
@@ -624,6 +659,11 @@ impl Scenario {
         };
         let (memory, verified) = match &self.expect {
             Expect::Prompt(_) => unreachable!(),
+            Expect::Service(count) => {
+                let (memory, rest) = booted()?;
+                let available = memory_counts(memory, frames, &observation)?;
+                return service::judge(rest, available, *count);
+            }
             Expect::Resident(pair) => {
                 let (memory, rest) = booted()?;
                 let available = memory_counts(memory, frames, &observation)?;
