@@ -29,7 +29,11 @@ The switch moves execution onto the kernel's boot stack and loads its root table
 
 Setting [`module_string: program`](https://github.com/Limine-Bootloader/Limine/blob/v12.12.0/CONFIG.md) in the loader configuration selects a program. Kest rejects other nonempty module strings. [Core](../kernel/core/src/program.rs) checks the eight-byte header for `KEX1` followed by a little-endian 32-bit code length. The code must be nonempty, fill the rest of the file exactly and fit with its header in one page.
 
-The header stays in the bundle. Only the code range crosses the switch as metadata. The kernel requests all the program's frames together. The `program` record gives the code length in bytes, the frames required, the frames available before the request and the number actually claimed. On exhaustion the pool returns every partial claim and the record shows `claimed=0`.
+The header stays in the bundle. Only the code range crosses the switch as metadata.
+
+Kest sets a six-frame allowance for each launch. The allowance reserves no memory. Before taking or clearing any frame, core compares the [number of private frames](#program-address-space) with the allowance. An exact fit can proceed. A larger request fails with `memory-limit` even if the pool is also short. If the request fits but the pool runs out, the pool returns every partial claim and Kest reports `pool-exhausted`.
+
+The `program` record gives the code length in bytes, frames required, limit, free count before the request and frames claimed. A refusal reports `claimed=0` and the reason. It ends the launch before preparation. Run `cargo xtask test guest checks` to see Kest refuse the example with a limit of five frames, then run it with six and check that it returns 42.
 
 ### Program address space
 

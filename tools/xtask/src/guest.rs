@@ -498,7 +498,8 @@ impl Scenario {
             }
             Expect::Checks => {
                 let (memory, rest) = booted()?;
-                (memory, checked(rest)?)
+                let (_, available) = parse_memory(memory, frames)?;
+                (memory, checked(rest, available)?)
             }
             Expect::Fault(name) => {
                 let (memory, rest) = booted()?;
@@ -538,7 +539,7 @@ fn launch<'a>(
         return Err(format!("only {available} frames free for the program"));
     }
     let program = format!(
-        "program bytes={bytes} required={REQUIRED} available={available} claimed={REQUIRED}"
+        "program bytes={bytes} required={REQUIRED} limit=6 available={available} claimed={REQUIRED}"
     );
     exactly(&[reported], &[&program])?;
     let expected = match stop {
@@ -691,6 +692,7 @@ fn rejection(record: &str) -> Result<&str, String> {
     Ok(words[1])
 }
 
+const ALLOWANCE_CHECK: &str = "memory-allowance-at-launch";
 const REUSE: &str = "frames-are-zeroed-on-reuse";
 
 fn check_result(record: &str) -> Option<(&str, Option<u64>)> {
@@ -704,7 +706,7 @@ fn check_result(record: &str) -> Option<(&str, Option<u64>)> {
 
 /// Check the records of the test image's check run and return the names of
 /// the faults it lists.
-fn checked(records: &[&str]) -> Result<Vec<String>, String> {
+fn checked(records: &[&str], available: u64) -> Result<Vec<String>, String> {
     let [plan, rest @ ..] = records else {
         return Err("the test image reported no plan".into());
     };
@@ -714,9 +716,10 @@ fn checked(records: &[&str]) -> Result<Vec<String>, String> {
         _ => None,
     };
     let [checks, faults] = counts.ok_or_else(|| format!("malformed test plan `{plan}`"))?;
+    // The allowance check emits one launch record before its verdict.
     let listed = faults
         .checked_add(checks)
-        .and_then(|sum| sum.checked_add(2));
+        .and_then(|sum| sum.checked_add(3));
     if checks == 0 || faults == 0 || listed != Some(rest.len() as u64) {
         return Err(format!("the records do not match `{plan}`: {rest:?}"));
     }
@@ -734,19 +737,36 @@ fn checked(records: &[&str]) -> Result<Vec<String>, String> {
         names.push(name.to_owned());
     }
     let mut seen = Vec::new();
-    for record in &rest[faults..faults + checks] {
+    let (results, end) = rest[faults..].split_at(checks + 1);
+    let mut results = results.iter().copied().peekable();
+    for _ in 0..checks {
+        let refusal = results.next_if(|line| line.starts_with("program "));
+        let record = results
+            .next()
+            .ok_or_else(|| format!("missing checks for `{plan}`"))?;
         let (name, _) =
             check_result(record).ok_or_else(|| format!("a check did not pass: `{record}`"))?;
+        if name == ALLOWANCE_CHECK {
+            let expected = format!(
+                "program bytes=7 required={REQUIRED} limit=5 available={available} claimed=0 reason=memory-limit"
+            );
+            exactly(refusal.as_slice(), &[&expected])?;
+        } else if let Some(report) = refusal {
+            return Err(format!("unexpected launch before `{name}`: `{report}`"));
+        }
         if seen.contains(&name) {
             return Err(format!("check `{name}` ran twice"));
         }
         seen.push(name);
     }
+    if !seen.contains(&ALLOWANCE_CHECK) {
+        return Err("missing memory allowance check".into());
+    }
     if !seen.contains(&REUSE) {
         return Err("missing reused frame number".into());
     }
     let summary = format!("test summary passed={checks} failed=0");
-    exactly(&rest[faults + checks..], &[&summary, "halt"])?;
+    exactly(end, &[&summary, "halt"])?;
     Ok(names)
 }
 

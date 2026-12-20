@@ -79,19 +79,22 @@ fn a_program_must_count_its_tables_and_report_free_frames_before_launch() {
             &after_boot(&[record, PREPARED, EXIT, RECLAIMED, "halt"]),
         )
     };
-    check("program bytes=1 required=6 available=53008 claimed=6").unwrap();
+    check("program bytes=1 required=6 limit=6 available=53008 claimed=6").unwrap();
     for wrong in [
         "program bytes=1",
-        "program bytes=9 required=6 available=53008 claimed=6",
-        "program bytes=1 required=2 available=53008 claimed=6",
-        "program bytes=1 required=14 available=53008 claimed=6",
-        "program bytes=1 required=6 available=53016 claimed=6",
-        "program bytes=1 required=6 available=53002 claimed=6",
-        "program bytes=1 required=6 available=53008",
-        "program bytes=1 required=6 available=53008 claimed=0",
-        "program bytes=1 required=6 available=53008 claimed=5",
-        "program bytes=1 required=6 available=53008 claimed=7",
-        "program bytes=1 required=6 available=53008 claimed=6 extra",
+        "program bytes=1 required=6 available=53008 claimed=6",
+        "program bytes=1 required=6 limit=5 available=53008 claimed=6",
+        "program bytes=1 required=6 limit=7 available=53008 claimed=6",
+        "program bytes=9 required=6 limit=6 available=53008 claimed=6",
+        "program bytes=1 required=2 limit=6 available=53008 claimed=6",
+        "program bytes=1 required=14 limit=6 available=53008 claimed=6",
+        "program bytes=1 required=6 limit=6 available=53016 claimed=6",
+        "program bytes=1 required=6 limit=6 available=53002 claimed=6",
+        "program bytes=1 required=6 limit=6 available=53008",
+        "program bytes=1 required=6 limit=6 available=53008 claimed=0",
+        "program bytes=1 required=6 limit=6 available=53008 claimed=5",
+        "program bytes=1 required=6 limit=6 available=53008 claimed=7",
+        "program bytes=1 required=6 limit=6 available=53008 claimed=6 extra",
     ] {
         assert!(check(wrong).is_err(), "accepted `{wrong}`");
     }
@@ -102,7 +105,7 @@ fn a_program_cannot_claim_more_frames_than_were_free() {
     for available in 1..=6 {
         let managed = 8 + available;
         let memory = format!("memory managed={managed} allocated=8 reserved=2 extents=1");
-        let program = format!("program bytes=1 required=6 available={available} claimed=6");
+        let program = format!("program bytes=1 required=6 limit=6 available={available} claimed=6");
         let reclaimed = format!("reclaimed frames=6 available={available}");
         let records = [
             BOOT[0], BOOT[1], &memory, &program, PREPARED, EXIT, &reclaimed, "halt",
@@ -122,7 +125,7 @@ fn a_program_cannot_claim_more_frames_than_were_free() {
 
 #[test]
 fn a_program_needs_one_prepared_root_in_ram() {
-    let cost = "program bytes=1 required=6 available=53008 claimed=6";
+    let cost = "program bytes=1 required=6 limit=6 available=53008 claimed=6";
     let check = |rest: &[&str]| judge(Expect::Program(1, Stop::Exit(42)), &after_boot(rest));
     check(&[cost, PREPARED, EXIT, RECLAIMED, "halt"]).unwrap();
     check(&[
@@ -153,7 +156,7 @@ fn a_program_needs_one_prepared_root_in_ram() {
 
 #[test]
 fn a_program_must_exit_once_with_the_expected_result_before_halt() {
-    let cost = "program bytes=1 required=6 available=53008 claimed=6";
+    let cost = "program bytes=1 required=6 limit=6 available=53008 claimed=6";
     let check = |rest: &[&str]| judge(Expect::Program(1, Stop::Exit(42)), &after_boot(rest));
     assert!(check(&[cost, PREPARED, RECLAIMED, "halt"]).is_err());
     check(&[cost, PREPARED, EXIT, RECLAIMED, "halt"]).unwrap();
@@ -177,7 +180,7 @@ fn a_program_must_exit_once_with_the_expected_result_before_halt() {
 
 #[test]
 fn a_program_fault_must_name_its_vector_and_return_to_the_kernel() {
-    let cost = "program bytes=3 required=6 available=53008 claimed=6";
+    let cost = "program bytes=3 required=6 limit=6 available=53008 claimed=6";
     let stop = Stop::Fault {
         vector: 6,
         rip: 0x1001,
@@ -213,7 +216,7 @@ fn a_program_fault_must_name_its_vector_and_return_to_the_kernel() {
 
 #[test]
 fn every_exit_must_restore_the_initial_free_count() {
-    let cost = "program bytes=1 required=6 available=53008 claimed=6";
+    let cost = "program bytes=1 required=6 limit=6 available=53008 claimed=6";
     let check = |rest: &[&str]| judge(Expect::Program(1, Stop::Exit(42)), &after_boot(rest));
     assert!(check(&[cost, PREPARED, EXIT, "halt"]).is_err());
     check(&[cost, PREPARED, EXIT, RECLAIMED, "halt"]).unwrap();
@@ -236,7 +239,7 @@ fn every_exit_must_restore_the_initial_free_count() {
 
 #[test]
 fn the_exit_value_belongs_to_the_selected_program() {
-    let cost = "program bytes=7 required=6 available=53008 claimed=6";
+    let cost = "program bytes=7 required=6 limit=6 available=53008 claimed=6";
     for value in [0, 42, u32::MAX] {
         for reported in [0, 42, u32::MAX] {
             let exit = format!("exit value={reported}");
@@ -400,26 +403,32 @@ fn a_rejection_must_be_well_formed_and_name_an_expected_reason() {
     }
 }
 
+const REFUSAL: &str =
+    "program bytes=7 required=6 limit=5 available=53008 claimed=0 reason=memory-limit";
+const ALLOWANCE: &str = "test check memory-allowance-at-launch ok";
+
 #[test]
 fn checks_report_their_faults_and_must_all_pass() {
     let run = [
-        "test plan checks=2 faults=2",
+        "test plan checks=3 faults=2",
         "test fault panic",
         "test fault write-to-code",
         "test check first ok",
         "test check frames-are-zeroed-on-reuse ok frame=17",
-        "test summary passed=2 failed=0",
+        REFUSAL,
+        ALLOWANCE,
+        "test summary passed=3 failed=0",
         "halt",
     ];
     let faults = judge(Expect::Checks, &after_boot(&run)).unwrap();
     assert_eq!(faults, ["panic", "write-to-code"]);
 
     for (index, wrong) in [
-        (0, "test plan checks=2 faults=3"),
-        (0, "test plan checks=3 faults=2"),
+        (0, "test plan checks=3 faults=3"),
+        (0, "test plan checks=4 faults=2"),
         (0, "test plan checks=0 faults=2"),
-        (0, "test plan checks=2 faults=2 more=1"),
-        (0, "test plan faults=2 checks=2"),
+        (0, "test plan checks=3 faults=2 more=1"),
+        (0, "test plan faults=2 checks=3"),
         (0, "test plan checks=18446744073709551615 faults=2"),
         (1, "test fault ../../escape"),
         (1, "test fault Panic"),
@@ -431,9 +440,9 @@ fn checks_report_their_faults_and_must_all_pass() {
         (4, "test check second ok"),
         (4, "test check frames-are-zeroed-on-reuse ok"),
         (4, "test check frames-are-zeroed-on-reuse ok frame=017"),
-        (5, "test summary passed=1 failed=1"),
+        (7, "test summary passed=2 failed=1"),
         (
-            6,
+            8,
             "fatal build=0123456789abcdef phase=ready panic at x.rs:1:1",
         ),
     ] {
@@ -448,14 +457,57 @@ fn checks_report_their_faults_and_must_all_pass() {
 }
 
 #[test]
+fn the_allowance_check_requires_a_refusal_before_preparation() {
+    let run = [
+        "test plan checks=2 faults=1",
+        "test fault panic",
+        REFUSAL,
+        ALLOWANCE,
+        "test check frames-are-zeroed-on-reuse ok frame=17",
+        "test summary passed=2 failed=0",
+        "halt",
+    ];
+    let check = |records: &[&str]| judge(Expect::Checks, &after_boot(records));
+    check(&run).unwrap();
+    for (field, wrong) in [
+        ("bytes=7", "bytes=1"),
+        ("required=6", "required=5"),
+        ("limit=5", "limit=6"),
+        ("available=53008", "available=53007"),
+        ("claimed=0", "claimed=1"),
+        ("reason=memory-limit", "reason=pool-exhausted"),
+        (" reason=memory-limit", ""),
+    ] {
+        let mut records = run;
+        let changed = REFUSAL.replace(field, wrong);
+        records[2] = &changed;
+        assert!(check(&records).is_err(), "accepted {changed}");
+    }
+    let mut missing = run.to_vec();
+    missing.remove(2);
+    assert!(check(&missing).is_err());
+    missing.remove(2);
+    missing[0] = "test plan checks=1 faults=1";
+    missing[3] = "test summary passed=1 failed=0";
+    assert!(check(&missing).is_err(), "omitted the allowance check");
+    for extra in [REFUSAL, PREPARED, EXIT, RECLAIMED] {
+        let mut records = run.to_vec();
+        records.insert(3, extra);
+        assert!(check(&records).is_err(), "accepted {extra}");
+    }
+}
+
+#[test]
 fn a_failed_check_explains_the_missing_frame() {
     let failure =
         "test check frames-are-zeroed-on-reuse failed: a reused frame kept its previous contents";
     let records = after_boot(&[
-        "test plan checks=1 faults=1",
+        "test plan checks=2 faults=1",
         "test fault panic",
+        REFUSAL,
+        ALLOWANCE,
         failure,
-        "test summary passed=0 failed=1",
+        "test summary passed=1 failed=1",
         "halt",
     ]);
     let observation = Err("machine state was not observed".into());
@@ -473,7 +525,7 @@ fn a_manual_example_run_must_exit_cleanly_and_reclaim_all_frames() {
         example.len(),
         crc32(example)
     );
-    let cost = "program bytes=7 required=6 available=53008 claimed=6";
+    let cost = "program bytes=7 required=6 limit=6 available=53008 claimed=6";
     let run = |rest: &[&str]| {
         let records: Vec<String> = [BOOT[0], bundle.as_str(), BOOT[2]]
             .into_iter()
@@ -644,7 +696,7 @@ fn only_the_reuse_check_can_name_a_frame() {
 
 #[test]
 fn a_deadline_requires_a_distinct_result_reclamation_and_a_clean_halt() {
-    let cost = "program bytes=8 required=6 available=53008 claimed=6";
+    let cost = "program bytes=8 required=6 limit=6 available=53008 claimed=6";
     let check = |result, end| {
         judge_ended(
             Expect::Program(8, Stop::Deadline),
@@ -671,8 +723,8 @@ fn a_deadline_requires_a_distinct_result_reclamation_and_a_clean_halt() {
 
 #[test]
 fn recovery_requires_two_complete_launches_in_one_boot() {
-    let first = "program bytes=8 required=6 available=53008 claimed=6";
-    let second = "program bytes=7 required=6 available=53008 claimed=6";
+    let first = "program bytes=8 required=6 limit=6 available=53008 claimed=6";
+    let second = "program bytes=7 required=6 limit=6 available=53008 claimed=6";
     let stopped = "stopped reason=deadline";
     let other = "prepared root=00000000000ac000";
     let valid = after_boot(&[
@@ -697,7 +749,10 @@ fn recovery_requires_two_complete_launches_in_one_boot() {
         (5, "program fault vector=32"),
         (5, EXIT),
         (6, "reclaimed frames=5 available=53008"),
-        (7, "program bytes=7 required=6 available=53002 claimed=6"),
+        (
+            7,
+            "program bytes=7 required=6 limit=6 available=53002 claimed=6",
+        ),
         (8, "prepared root=0000000000000001"),
         (9, stopped),
         (9, "exit value=41"),

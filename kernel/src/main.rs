@@ -21,7 +21,7 @@ mod selftest;
 use arch::serial;
 use fatal::Phase;
 use kest_kernel_core::paging::{transition::EntryState, user};
-use kest_kernel_core::program::{Outcome, Program, Reservation};
+use kest_kernel_core::program::{FRAME_LIMIT, Outcome, Program, Refusal, Reservation};
 use kest_kernel_core::reject::Reject;
 
 /// First Rust code, entered from `_start` on the loader's stack and page
@@ -87,7 +87,7 @@ unsafe extern "C" fn run(memory: &'static mut memory::Memory, root: u64) -> ! {
     if let Some(program) = summary.program {
         #[cfg(feature = "selftest")]
         selftest::stop_loop(&mut frames);
-        run_program(&mut frames, program, memory::Frames::prepare);
+        let _ = run_program(&mut frames, program, FRAME_LIMIT, memory::Frames::prepare);
     } else {
         #[cfg(feature = "selftest")]
         selftest::run(&mut frames);
@@ -100,25 +100,31 @@ unsafe extern "C" fn run(memory: &'static mut memory::Memory, root: u64) -> ! {
 fn run_program<'a>(
     frames: &mut memory::Frames<'a>,
     program: Program,
+    limit: u32,
     prepare: impl FnOnce(&mut memory::Frames<'a>, Reservation) -> Result<memory::Prepared, Reject>,
-) -> Option<Outcome> {
+) -> Result<Outcome, Refusal> {
     let available = frames.free();
-    let reservation = frames.reserve(program);
+    let reservation = frames.reserve(program, limit);
+    let claimed = available - frames.free();
+    assert!(reservation.is_ok() || claimed == 0);
     let mut line = serial::record();
     line.bytes(b"kest: program bytes=");
     line.decimal(program.code().len() as u64);
     line.bytes(b" required=");
     line.decimal(user::CLAIM_COUNT as u64);
+    line.bytes(b" limit=");
+    line.decimal(limit.into());
     line.bytes(b" available=");
     line.decimal(available.into());
     line.bytes(b" claimed=");
-    line.decimal((available - frames.free()).into());
+    line.decimal(claimed.into());
+    if let Err(reason) = reservation {
+        line.bytes(b" reason=");
+        line.bytes(reason.name().as_bytes());
+    }
     line.finish();
 
-    let Ok(reservation) = reservation else {
-        assert!(frames.free() == available);
-        return None;
-    };
+    let reservation = reservation?;
     let prepared = match prepare(frames, reservation) {
         Ok(prepared) => prepared,
         Err(reason) => {
@@ -151,5 +157,5 @@ fn run_program<'a>(
     line.bytes(b" available=");
     line.decimal(frames.free().into());
     line.finish();
-    Some(outcome)
+    Ok(outcome)
 }
