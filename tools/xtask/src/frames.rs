@@ -6,7 +6,10 @@ use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 
+mod reduce;
 mod replay;
+
+pub use reduce::reduce;
 
 /// The handle identifies an allocation, independent of the frame it gets.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -73,14 +76,19 @@ impl Trace {
                 _ => return Err(invalid().into()),
             }
         }
-        if !requests.iter().any(|r| matches!(r, Take(_))) {
-            return Err("expected an allocation after measure".into());
-        }
-        Ok(Self {
+        let trace = Self {
             extents,
             setup,
             requests,
-        })
+        };
+        if !trace.has_attempt() {
+            return Err("expected an allocation after measure".into());
+        }
+        Ok(trace)
+    }
+
+    fn has_attempt(&self) -> bool {
+        self.requests.iter().any(|r| matches!(r, Take(_)))
     }
 }
 

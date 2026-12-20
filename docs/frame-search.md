@@ -38,3 +38,16 @@ take 2
 A successful `take ID` binds a free frame to a handle. Exhaustion leaves the handle unused. `release ID` returns the frame held by that handle. The requests therefore stay the same if a search chooses different frames.
 
 Setup before `measure` establishes the live handles and search hint. The files `NAME.tsv` and `NAME.rotating.tsv` list the results of the current and rotating searches. Each row gives the allocation step, the resulting frame number or `exhausted`, and the words read. Step numbers start at one after `measure` and include releases. In the example the two attempts are at steps 2 and 3.
+
+## Reducing a failure
+
+Run the [reducer](../tools/xtask/src/frames/reduce.rs) on the revision that failed. Save its output to a separate file so you keep the original requests.
+
+```sh
+cargo xtask frames reduce failing.trace > small.trace
+cargo xtask frames replay small.trace
+```
+
+The reducer keeps the extents and tries deleting blocks of requests, then single requests. Deleting a successful take also deletes its matching release. Each shorter trace must still use valid handles through the end and contain a measured take. Replay must report the same search, phase and ownership failure. The step number can change.
+
+Only the trace goes to standard output. Standard error gives the request counts and the remaining failure. Equal counts mean no cut worked. A passing or invalid input returns an error and prints no trace.

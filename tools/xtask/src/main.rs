@@ -46,6 +46,7 @@ Usage: cargo xtask <command>
   test repro              ... only the reproducible-build comparison
   frames                  Compare frame searches on the host and save the requests
   frames replay TRACE     Check both searches against one saved workload
+  frames reduce TRACE     Print a shorter trace with the same ownership failure
   search ARCHIVE          Compare native search with sbase-0.1.tar.gz on Linux and Kest
   stress                  Repeat the suite with varied bundles and deliberate regressions
   debug                   Boot the kernel paused and wait for GDB";
@@ -70,6 +71,7 @@ fn run() -> Result<()> {
         ["stress"] => stress::run()?,
         ["frames"] => frames::run(None)?,
         ["frames", "replay", trace] => frames::run(Some(Path::new(trace)))?,
+        ["frames", "reduce", trace] => frames::reduce(Path::new(trace))?,
         ["search", archive] => search::run(Path::new(archive))?,
         ["build"] => build::all()?,
         ["locate", log, image] => {
