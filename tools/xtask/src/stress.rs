@@ -153,9 +153,9 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
     // frames apart. Every guest run also includes the frame checks.
     println!("\nRotate the frame pool's search after every allocation");
     let (path, source) = change(
-        "kernel/core/src/frames.rs",
-        "self.hint = pick.next_hint;",
-        "self.hint = (pick.word + 1) % self.word_count;",
+        "kernel/core/src/bitmap.rs",
+        "const ROTATE: bool = false;",
+        "const ROTATE: bool = true;",
     )?;
     execute(
         cargo()

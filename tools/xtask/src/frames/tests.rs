@@ -1,5 +1,6 @@
-use super::Request::{Release, Take};
+use super::replay::claim;
 use super::*;
+use std::collections::BTreeSet;
 
 #[test]
 fn setup_controls_the_hint_but_does_not_dilute_the_measured_cost() {
@@ -8,7 +9,7 @@ fn setup_controls_the_hint_but_does_not_dilute_the_measured_cost() {
         setup: vec![Take(0), Take(1)],
         requests: vec![Release(1), Take(1), Take(2), Release(0), Take(2)],
     };
-    let attempts = trace.replay().unwrap();
+    let attempts = trace.replay(Search::Current).unwrap();
     let costs: Vec<_> = attempts
         .iter()
         .map(|a| (a.step, a.frame, a.words))
@@ -38,7 +39,7 @@ fn the_baseline_includes_a_full_length_success_and_failure() {
             .find(|(n, _)| *n == name)
             .unwrap()
             .1
-            .replay()
+            .replay(Search::Current)
             .unwrap()
     };
     let worst = get("worst");
@@ -82,7 +83,9 @@ fn a_trace_cannot_replace_a_live_handle_or_release_an_absent_one() {
             setup: vec![],
             requests,
         };
-        let error = trace.replay().err().expect("accepted an invalid handle");
+        let error = trace
+            .replay(Search::Current)
+            .expect_err("accepted an invalid handle");
         assert!(error.to_string().contains(reason), "{error}");
     }
 }
@@ -116,4 +119,120 @@ fn results_include_exhaustion_and_identify_the_first_worst_step() {
         "step\tframe\twords\n1\t42\t1\n3\t7\t3\n4\texhausted\t3\n"
     );
     assert!(report(&[]).is_err());
+}
+
+#[test]
+fn replays_preserve_setup_and_ignore_valid_differences_in_frame_choice() {
+    let trace = Trace {
+        extents: vec![Extent { first: 1, end: 130 }],
+        setup: vec![Take(7)],
+        requests: vec![Take(3), Release(7), Take(0), Release(3), Take(3)],
+    };
+    let frames = |order| {
+        trace
+            .replay(order)
+            .unwrap()
+            .into_iter()
+            .map(|a| (a.step, a.frame.unwrap()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(frames(Search::Current), [(1, 2), (3, 1), (5, 2)]);
+    assert_eq!(frames(Search::Rotating), [(1, 65), (3, 129), (5, 1)]);
+}
+
+#[test]
+fn both_searches_replay_every_saved_request() {
+    for (name, trace) in workloads() {
+        let loaded = Trace::parse(&trace.text()).unwrap();
+        assert_eq!(loaded, trace);
+        let a = trace.replay(Search::Current).unwrap();
+        let b = loaded.replay(Search::Rotating).unwrap();
+        assert_eq!(a.len(), b.len());
+        for (left, right) in a.iter().zip(&b) {
+            assert_eq!(left.step, right.step);
+            assert_eq!(left.frame.is_some(), right.frame.is_some());
+        }
+        if name == "fresh" {
+            assert!(a.iter().zip(&b).any(|(l, r)| l.frame != r.frame));
+        }
+    }
+}
+
+#[test]
+fn a_search_can_only_claim_a_free_frame_it_cleared() {
+    let runs = [Extent { first: 2, end: 4 }, Extent { first: 6, end: 7 }];
+    let mut free = BTreeSet::from([2, 3, 6]);
+    for (frame, cleared, reason) in [
+        (None, None, "premature exhaustion"),
+        (None, Some(2), "cleared on exhaustion"),
+        (Some(4), Some(4), "frame outside the inventory"),
+        (Some(2), None, "frame was not cleared"),
+        (Some(3), Some(2), "cleared a different frame"),
+    ] {
+        assert_eq!(claim(&runs, &mut free, frame, cleared), Err(reason));
+        assert_eq!(free.len(), 3);
+    }
+    claim(&runs, &mut free, Some(6), Some(6)).unwrap();
+    assert_eq!(
+        claim(&runs, &mut free, Some(6), Some(6)),
+        Err("frame already held")
+    );
+    for n in [2, 3] {
+        claim(&runs, &mut free, Some(n), Some(n)).unwrap();
+    }
+    claim(&runs, &mut free, None, None).unwrap();
+    assert_eq!(
+        claim(&runs, &mut free, Some(2), Some(2)),
+        Err("frame already held")
+    );
+}
+
+#[test]
+fn malformed_traces_are_not_comparisons() {
+    for text in [
+        "",
+        "take 0",
+        "measure",
+        "measure\nrelease 0",
+        "measure\nmeasure\ntake 0",
+        "measure\ntake junk",
+        "measure\ntake 0 extra",
+        "measure\nclaim 0",
+        "measure\ntake -1",
+        "take 1\nextent 1 2\nmeasure\ntake 0",
+        "measure\nextent 1 2\ntake 0",
+        "extent 1 18446744073709551616\nmeasure\ntake 0",
+    ] {
+        assert!(Trace::parse(text).is_err(), "accepted {text:?}");
+    }
+    for text in [
+        "extent 0 9\nmeasure\ntake 0",
+        "extent 3 2\nmeasure\ntake 0",
+        "extent 1 3\nextent 2 4\nmeasure\ntake 0",
+        "extent 1 4\ntake 1\nmeasure\ntake 1",
+        "take 0\nmeasure\nrelease 0\ntake 1",
+    ] {
+        let trace = Trace::parse(text).unwrap();
+        for order in [Search::Current, Search::Rotating] {
+            assert!(trace.replay(order).is_err(), "accepted {text:?}");
+        }
+    }
+}
+
+#[test]
+fn different_frames_are_valid_but_a_different_outcome_or_step_is_not() {
+    let attempt = |step, frame| Attempt {
+        step,
+        frame,
+        words: 1,
+    };
+    let first = [attempt(1, Some(5)), attempt(2, None)];
+    let mut second = [attempt(1, Some(3)), attempt(2, None)];
+    assert_eq!(differences(&first, &second).unwrap(), 1);
+    assert_eq!(differences(&first, &first).unwrap(), 0);
+    assert!(differences(&first, &second[..1]).is_err());
+    second[1].step = 3;
+    assert!(differences(&first, &second).is_err());
+    second[1] = attempt(2, Some(1));
+    assert!(differences(&first, &second).is_err());
 }

@@ -109,13 +109,15 @@ pub fn initialize(
     })
 }
 
+// The stress run switches this in its private copy.
+const ROTATE: bool = false;
+
 /// A free position found by [`suggest`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Suggestion {
     pub word: usize,
     pub bit: u32,
-    /// Where the next search should start once this bit has been claimed:
-    /// the same word if it has more free bits, otherwise the word after it.
+    /// Where the next search should start once this bit has been claimed.
     pub next_hint: usize,
 }
 
@@ -125,12 +127,17 @@ pub struct Suggestion {
 /// The result is a position, nothing more. The caller still has to check
 /// that it stands for a frame.
 pub fn suggest(words: &[u64], hint: usize) -> Option<Suggestion> {
-    search(words.len(), hint, |i| words[i])
+    search(ROTATE, words.len(), hint, |i| words[i])
 }
 
 /// Both callers supply the word reader so the host can count every
 /// logical probe without a counter or an extra branch in the image.
-pub fn search(count: usize, hint: usize, mut read: impl FnMut(usize) -> u64) -> Option<Suggestion> {
+pub fn search(
+    rotate: bool,
+    count: usize,
+    hint: usize,
+    mut read: impl FnMut(usize) -> u64,
+) -> Option<Suggestion> {
     if count == 0 {
         return None;
     }
@@ -138,15 +145,11 @@ pub fn search(count: usize, hint: usize, mut read: impl FnMut(usize) -> u64) -> 
     for word in (start..count).chain(0..start) {
         let bits = read(word);
         if bits != 0 {
-            let last_free_bit = bits.is_power_of_two();
+            let advance = rotate || bits.is_power_of_two();
             return Some(Suggestion {
                 word,
                 bit: bits.trailing_zeros(),
-                next_hint: if last_free_bit {
-                    (word + 1) % count
-                } else {
-                    word
-                },
+                next_hint: if advance { (word + 1) % count } else { word },
             });
         }
     }
