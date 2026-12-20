@@ -696,3 +696,36 @@ fn the_timer_must_interrupt_the_loop_in_user_mode() {
     assert!(check(trace, &bundle[..15]).is_err());
     assert!(check(&trace.repeat(2), bundle).is_err());
 }
+
+#[test]
+fn recovery_needs_the_timer_and_a_fresh_user_entry_before_exit() {
+    let timer = concat!(
+        "RAX=0 RSP=4000 RIP=1000 RFL=202 CPL=3 CR3=9000\n",
+        "Servicing hardware INT=0x20\n",
+        "    1: v=20 e=0000 i=0 cpl=3 pc=1006\n",
+        "RAX=0 RSP=0 RIP=1006 RFL=602 CPL=3 CR3=9000\n",
+    );
+    let entry = "RAX=0 RSP=4000 RIP=1000 RFL=202 CPL=3 CR3=a000\n";
+    let exit = concat!(
+        "    2: v=80 e=0000 i=1 cpl=3 pc=1005\n",
+        "RAX=2a RSP=4000 RIP=1005 RFL=202 CPL=3 CR3=a000\n",
+    );
+    let example = b"KEX1\x07\0\0\0\xb8\x2a\0\0\0\xcd\x80";
+    let check = |log: &str| recovery(log, 0x9000, 0xa000, example);
+    let trace = format!("{timer}{entry}{exit}");
+    assert_eq!(check(&trace).unwrap().rip, 0x1007);
+    for bad in [
+        format!("{entry}{exit}"),
+        format!("{timer}{exit}"),
+        format!("{entry}{exit}{timer}"),
+        format!("{timer}{trace}"),
+        format!("{trace}{entry}{exit}"),
+        trace.replace("2a ", "29 "),
+        trace.replace("9000", "a000"),
+        trace.replace("a000", "9000"),
+        trace.replace("Servicing hardware INT=0x20", ""),
+    ] {
+        assert!(check(&bad).is_err(), "accepted {bad}");
+    }
+    recovery(&trace.replace("a000", "9000"), 0x9000, 0x9000, example).unwrap();
+}

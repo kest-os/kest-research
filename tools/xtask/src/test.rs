@@ -205,8 +205,10 @@ fn guests(filter: Option<&str>) -> Result<Names> {
     let kernel_layout = Layout::read(&fs::read(&kernel)?)?;
     let test_layout = Layout::read(&fs::read(&test_image)?)?;
     let boot = |scenario: &Scenario| match scenario.image {
-        Image::Kernel => scenario.run(&loader, &kernel, &kernel_id, &kernel_layout),
-        Image::TestImage => scenario.run(&loader, &test_image, &test_image_id, &test_layout),
+        Image::Kernel => scenario.run(&loader, &kernel, &kernel_id, &kernel_layout, |_| ()),
+        Image::TestImage => {
+            scenario.run(&loader, &test_image, &test_image_id, &test_layout, |_| ())
+        }
     };
     let bundle = fs::read("boot/bundle.txt")?;
     let matches = |scenario: &Scenario| filter.is_none_or(|filter| scenario.name.contains(filter));

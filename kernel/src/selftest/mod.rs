@@ -1,8 +1,8 @@
 //! Tests that exist only in the test image.
 //!
 //! The test image is the kernel built with the `selftest` feature. It boots
-//! exactly like the kernel and then runs one of two kinds of test before it
-//! halts:
+//! a selected program after stopping a built-in loop. With a data bundle
+//! it runs one of two kinds of test before it halts:
 //!
 //! - A **check** inspects the running kernel and returns a verdict. With no
 //!   fault selected, the image lists its tests and runs every check.
@@ -11,12 +11,14 @@
 //!   then causes it. The host selects one fault per boot and compares the
 //!   announcement with the report that follows.
 //!
-//! `main.rs` declares this module and calls [`run`]. Nothing else in the
+//! `main.rs` declares this module and calls it. Nothing else in the
 //! kernel knows that the tests exist.
 
 mod checks;
 mod faults;
 mod select;
+
+pub(crate) use checks::stop_loop;
 
 use crate::arch::serial;
 use crate::memory::Frames;

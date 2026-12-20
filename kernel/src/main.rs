@@ -21,7 +21,8 @@ mod selftest;
 use arch::serial;
 use fatal::Phase;
 use kest_kernel_core::paging::{transition::EntryState, user};
-use kest_kernel_core::program::{Outcome, Program};
+use kest_kernel_core::program::{Outcome, Program, Reservation};
+use kest_kernel_core::reject::Reject;
 
 /// First Rust code, entered from `_start` on the loader's stack and page
 /// tables with interrupts masked.
@@ -84,17 +85,23 @@ unsafe extern "C" fn run(memory: &'static mut memory::Memory, root: u64) -> ! {
     line.finish();
 
     if let Some(program) = summary.program {
-        run_program(&mut frames, program);
+        #[cfg(feature = "selftest")]
+        selftest::stop_loop(&mut frames);
+        run_program(&mut frames, program, memory::Frames::prepare);
+    } else {
+        #[cfg(feature = "selftest")]
+        selftest::run(&mut frames);
     }
-
-    #[cfg(feature = "selftest")]
-    selftest::run(&mut frames);
 
     serial::line(b"kest: halt");
     arch::halt()
 }
 
-fn run_program(frames: &mut memory::Frames<'_>, program: Program) {
+fn run_program<'a>(
+    frames: &mut memory::Frames<'a>,
+    program: Program,
+    prepare: impl FnOnce(&mut memory::Frames<'a>, Reservation) -> Result<memory::Prepared, Reject>,
+) -> Option<Outcome> {
     let available = frames.free();
     let reservation = frames.reserve(program);
     let mut line = serial::record();
@@ -110,9 +117,9 @@ fn run_program(frames: &mut memory::Frames<'_>, program: Program) {
 
     let Ok(reservation) = reservation else {
         assert!(frames.free() == available);
-        return;
+        return None;
     };
-    let prepared = match frames.prepare(reservation) {
+    let prepared = match prepare(frames, reservation) {
         Ok(prepared) => prepared,
         Err(reason) => {
             assert!(frames.free() == available);
@@ -144,4 +151,5 @@ fn run_program(frames: &mut memory::Frames<'_>, program: Program) {
     line.bytes(b" available=");
     line.decimal(frames.free().into());
     line.finish();
+    Some(outcome)
 }

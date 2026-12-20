@@ -33,16 +33,30 @@ pub fn run() -> Result<()> {
     test::run(None, None, None)?;
 
     let root = env::current_dir()?;
-    let run_example = cargo()
-        .current_dir(&root)
-        .args(["xtask", "run", "example"])
-        .output()?;
-    let stdout = String::from_utf8_lossy(&run_example.stdout);
-    if !run_example.status.success()
-        || !stdout.contains("Example returned 42 and Kest reclaimed 6 frames (24 KiB);")
-    {
-        print!("{stdout}{}", String::from_utf8_lossy(&run_example.stderr));
-        return Err("cargo xtask run example did not report the expected summary".into());
+    for (command, summary) in [
+        (
+            "example",
+            "Example returned 42 and Kest reclaimed 6 frames (24 KiB);",
+        ),
+        (
+            "recovery",
+            concat!(
+                "1. The timer stopped the loop. Kest reclaimed 6 frames.\n",
+                "2. The example returned 42. Kest reclaimed 6 frames."
+            ),
+        ),
+    ] {
+        let run = cargo()
+            .current_dir(&root)
+            .args(["xtask", "run", command])
+            .output()?;
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        if !run.status.success() || !stdout.contains(summary) {
+            print!("{stdout}{}", String::from_utf8_lossy(&run.stderr));
+            return Err(
+                format!("cargo xtask run {command} did not report the expected summary").into(),
+            );
+        }
     }
     let copy = root
         .join("target/kest")
@@ -236,7 +250,7 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
     )?;
     // Replacing STD with NOP leaves the records and loop address unchanged.
     challenge(
-        SCENARIOS,
+        "tools/xtask/src/observe.rs",
         r"\xfd\xeb\xfe",
         r"\x90\xeb\xfe",
         &["guest", "program-forced-stop"],
@@ -270,6 +284,13 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         "mov eax, eax",
         fixed,
         &["guest", "program-example"],
+        "expected exit value 42, QEMU saw 41",
+    )?;
+    challenge(
+        USER,
+        "mov eax, eax",
+        fixed,
+        &["guest", "program-recovery"],
         "expected exit value 42, QEMU saw 41",
     )?;
     fs::write(path, source)?;
@@ -316,6 +337,14 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
     }
     fs::write(path, source)?;
     const CHECKS: &str = "kernel/src/selftest/checks.rs";
+    // The loop in the test image must supply its own timer evidence.
+    challenge(
+        CHECKS,
+        r"\xfd\xeb\xfe",
+        r"\x90\xeb\xfe",
+        &["guest", "program-recovery"],
+        "expected the timer at the user loop with IF and DF set",
+    )?;
     // Initialise the primary controller only once. Reloading the timer
     // alone leaves the previous launch's edge latched across the next IRETQ.
     for event in ["exit", "fault"] {

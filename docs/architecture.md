@@ -23,7 +23,7 @@ At `_start` the loader's stack and page tables are still active. [`enter`](../ke
 3. Claim eight frames together. Copy the bundle into one and write seven page tables into the others. Read back every byte of the copy and every table entry.
 4. [Check the transition](../kernel/core/src/paging/transition.rs). Each image page that stays mapped must keep the same backing and permissions. Check the loader's direct map for the frames in use and the current stack. If preparation fails after allocation, return all eight frames.
 
-The switch moves execution onto the kernel's boot stack and loads its root table. [`run`](../kernel/src/main.rs) checks the stack, root table, empty window and bundle checksum. It allocates and releases one frame through the new mappings, prints the boot records and runs any selected program. The [test image](../kernel/src/selftest) runs its checks or triggers a selected fault before the final halt.
+The switch moves execution onto the kernel's boot stack and loads its root table. [`run`](../kernel/src/main.rs) checks the stack, root table, empty window and bundle checksum. It allocates and releases one frame through the new mappings, prints the boot records and runs any selected program. With a data bundle the [test image](../kernel/src/selftest) runs its checks or triggers a selected fault. With a selected program it first [stops a built-in loop](#forced-stops).
 
 ## Programs
 
@@ -62,6 +62,8 @@ Kest sets a deadline before each launch. [The timer](../kernel/src/arch/x86_64/t
 An exit or user fault that reaches Kest first keeps its result. Kest reports `stopped reason=deadline` only when the CPU interrupted the running program and the controller confirms IRQ0 was in service. A disagreement is fatal. Delivery stays masked after the program ends. Before admitting another interrupt, Kest replaces the old count and clears any pending edge from the previous launch.
 
 Run `cargo xtask test guest program-forced-stop` to exercise a program that clears its stack pointer, sets the direction flag and loops forever. The runner checks QEMU's hardware interrupt at the loop instruction under the private root, the saved state on entry and the return to the kernel root in the same boot. A host timeout fails the scenario.
+
+Run `cargo xtask run recovery` to follow the same loop with the built example in one boot. The runner checks the timer interrupt and the example's exit with 42 in QEMU's CPU trace, and requires both launches to restore the initial free count. The second launch can reuse the first program's frames, so only the example's mappings and saved entry state are inspected at halt. The records and trace are in `target/kest/guests/program-recovery/`.
 
 The [test image](../kernel/src/selftest/checks.rs) also lets the timer expire after a program exits or faults. In each case it observes IRQ0 change from clear to pending while delivery is masked. It leaves that request pending and launches the example, which must return 42.
 
