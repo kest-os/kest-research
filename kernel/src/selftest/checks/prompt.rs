@@ -20,7 +20,7 @@ const RETURN: &[u8] = b"\xbf\x02\0\0\0\xcd\x82\xb8\x2a\0\0\0\xcd\x80";
 
 // Idle on the only CPU with delivery masked. No other program is
 // runnable in this check. Each interval uses a fresh PIT countdown.
-fn input(intervals: usize) -> Result<Option<u8>, &'static str> {
+pub(super) fn input(intervals: usize) -> Result<Option<u8>, &'static str> {
     const DATA_READY: u8 = 1;
     // Overrun, parity, framing or break.
     const INPUT_ERRORS: u8 = 0x1e;

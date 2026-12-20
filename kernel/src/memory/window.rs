@@ -66,7 +66,7 @@ impl<'a> Frames<'a> {
     /// Check both paths to the private frames before inspecting or releasing them.
     /// With global pages and PCID disabled, restoring the kernel root
     /// also discards the only CPU's cached program translations.
-    pub(super) fn assert_program_inactive(&self) {
+    pub(crate) fn assert_program_inactive(&self) {
         arch::assert_switched(self.kernel.address(Table::Root));
         assert_empty();
     }
@@ -126,13 +126,23 @@ impl<'a> Frames<'a> {
 
     /// Compare a complete frame through a read-only mapping.
     pub(crate) fn matches(&mut self, frame: &Frame, words: impl Iterator<Item = u64>) -> bool {
+        self.inspect(frame, |read| (0..ENTRIES).map(read).eq(words))
+    }
+
+    /// The reader can observe individual words while the frame remains
+    /// charged. No address can escape the temporary read-only mapping.
+    pub(crate) fn inspect<T>(
+        &mut self,
+        frame: &Frame,
+        inspect: impl FnOnce(&dyn Fn(usize) -> u64) -> T,
+    ) -> T {
+        self.pool.assert_allocated(frame);
         self.mapped(frame, WindowAccess::Read, || {
-            (0..ENTRIES)
-                .map(|index| {
-                    // SAFETY: Each word lies inside the initialized, mapped frame.
-                    unsafe { read_volatile(pointer(index)) }
-                })
-                .eq(words)
+            inspect(&|index| {
+                // SAFETY: The bounds check in pointer keeps this aligned
+                // read inside the mapped frame, including a device update.
+                unsafe { read_volatile(pointer(index)) }
+            })
         })
     }
 

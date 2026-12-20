@@ -2,6 +2,7 @@
 
 mod prompt;
 pub(super) mod service;
+mod storage;
 pub(super) mod workload;
 
 use crate::arch::serial;
@@ -28,6 +29,10 @@ pub(super) const ISOLATED: &[(&str, Run)] = &[
     ("program-resident-b-first", |frames| resident(frames, true)),
     ("program-switch", switch_programs),
     ("program-prompt", prompt::run),
+    ("program-storage", |frames| storage::run(frames, false)),
+    ("program-storage-interrupt", |frames| {
+        storage::run(frames, true)
+    }),
     ("program-output-limit", output_limit),
     ("program-output-deadline", output_deadline),
     ("program-survives-fault", |frames| {

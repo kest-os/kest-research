@@ -11,6 +11,7 @@
 
 pub mod prompt;
 mod service;
+mod storage;
 mod workload;
 
 use crate::build::Image;
@@ -36,6 +37,7 @@ enum Expect {
     Service(u32),
     ServiceRecovery,
     Workloads,
+    Storage(storage::Case),
     /// A complete boot.
     Boot,
     /// Code length and how the program must end.
@@ -108,6 +110,15 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
         program(name, &file, Expect::Program(code.len(), stop))
     };
     let pattern = |length: usize| (0..length).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
+    let storage = |name, case| {
+        scenario(
+            name,
+            Image::TestImage,
+            Some(b"storage".to_vec()),
+            MEMORY_MIB,
+            Expect::Storage(case),
+        )
+    };
     // Pad the example with NOPs to the largest supported program size.
     let mut full = example.to_vec();
     full.resize(4096, 0x90);
@@ -154,6 +165,12 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
             )
         },
         recovery(example),
+        storage("program-storage-17", storage::Case::Read(service::INPUT_17)),
+        storage("program-storage-29", storage::Case::Read(service::INPUT_29)),
+        storage("program-storage-0", storage::Case::Read(service::INPUT_0)),
+        storage("program-storage-missing", storage::Case::Missing),
+        storage("program-storage-short", storage::Case::Short),
+        storage("program-storage-interrupt", storage::Case::Interrupt),
         scenario(
             "program-service-workloads",
             Image::TestImage,
@@ -495,6 +512,9 @@ impl Scenario {
         layout: &crate::observe::Layout,
         echo: impl FnMut(&str),
     ) -> Result<Verified, Failure> {
+        if let Expect::Storage(case) = self.expect {
+            return storage::run(self, case, loader, kernel, layout);
+        }
         if let Expect::Prompt(commands) = self.expect {
             let mut input = commands.into_iter();
             return prompt::run(
@@ -702,7 +722,7 @@ impl Scenario {
             })
         };
         let (memory, verified) = match &self.expect {
-            Expect::Prompt(_) => unreachable!(),
+            Expect::Prompt(_) | Expect::Storage(_) => unreachable!(),
             Expect::Workloads => {
                 let (memory, rest) = booted()?;
                 let available = memory_counts(memory, frames, &observation)?;

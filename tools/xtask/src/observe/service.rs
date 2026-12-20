@@ -58,7 +58,7 @@ pub(super) fn request(
     {
         return Err(format!("wrong service request or reply at {ip:#x}").into());
     }
-    if handle == 4 {
+    if matches!(handle, 4 | 10) {
         super::output::preserved_control(call.dump, &resume.entry)
     } else {
         super::output::preserved(call.dump, &resume.entry)

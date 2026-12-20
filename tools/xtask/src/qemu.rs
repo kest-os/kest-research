@@ -51,6 +51,10 @@ const FIRMWARE: [(&str, &str); 3] = [
 pub enum Test<'a> {
     Check(&'a str),
     Fault(&'a str),
+    Storage {
+        disk: Option<&'a [u8]>,
+        interrupt: bool,
+    },
 }
 
 /// One boot of one image.
@@ -169,6 +173,14 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
     let selection = match guest.test {
         Some(Test::Check(name)) => Some(("check", name)),
         Some(Test::Fault(name)) => Some(("fault", name)),
+        Some(Test::Storage { interrupt, .. }) => Some((
+            "check",
+            if interrupt {
+                "program-storage-interrupt"
+            } else {
+                "program-storage"
+            },
+        )),
         None => None,
     };
     if let Some((kind, name)) = selection
@@ -232,7 +244,28 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
             option(&partition)?
         ))
         .args(["-device", "virtio-blk-pci,drive=esp,bootindex=1"]);
-    if guest.program || matches!(guest.test, Some(Test::Check(_))) {
+    // The fixture is a different function from the firmware's disk.
+    // Only storage checks can name it and its backing is always read-only.
+    if let Some(Test::Storage {
+        disk: Some(bytes), ..
+    }) = guest.test
+    {
+        let path = directory.join("fixture.raw");
+        fs::write(&path, bytes)?;
+        qemu.arg("-drive")
+            .arg(format!(
+                "if=none,id=fixture,format=raw,readonly=on,file={}",
+                option(&path)?
+            ))
+            .args([
+                "-device",
+                concat!(
+                    "virtio-blk-pci,drive=fixture,id=storage,addr=05.0,disable-legacy=on,",
+                    "vectors=0,num-queues=1,queue-size=8,rombar=0"
+                ),
+            ]);
+    }
+    if guest.program || matches!(guest.test, Some(Test::Check(_) | Test::Storage { .. })) {
         // A resumed turn can start anywhere on the code page. Interrupt
         // events include their own register dump regardless of the filter.
         let length = match guest.test {
@@ -255,6 +288,7 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
                 | "program-service-recovery"
                 | "program-service-workloads",
             )) => crate::observe::PAGE,
+            Some(Test::Storage { .. }) => crate::observe::PAGE,
             _ => 1,
         };
         qemu.args(["-d", "int,cpu", "-dfilter"])
@@ -302,7 +336,10 @@ fn start(guest: &Guest<'_>, configure: impl FnOnce(&mut Command) -> Result<()>) 
     let serial_log = File::create(directory.join("serial.log"))?;
     let mut child = qemu
         .stdin(
-            if matches!(guest.test, Some(Test::Check("program-prompt"))) {
+            if matches!(
+                guest.test,
+                Some(Test::Check("program-prompt") | Test::Storage { .. })
+            ) {
                 Stdio::piped()
             } else {
                 Stdio::null()
@@ -511,6 +548,18 @@ impl Monitor {
                 return Err(std::io::Error::other(line));
             }
         }
+    }
+
+    pub fn storage(&mut self) -> Result<(String, String)> {
+        let device = self.execute(concat!(
+            r#"{"execute":"x-query-virtio-status","#,
+            r#""arguments":{"path":"/machine/peripheral/storage/virtio-backend"}}"#,
+        ))?;
+        let queue = self.execute(concat!(
+            r#"{"execute":"x-query-virtio-queue-status","#,
+            r#""arguments":{"path":"/machine/peripheral/storage/virtio-backend","queue":0}}"#,
+        ))?;
+        Ok((device, queue))
     }
 
     pub fn registers(&mut self) -> std::io::Result<String> {

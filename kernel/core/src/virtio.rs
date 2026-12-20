@@ -40,20 +40,15 @@ pub const READ_ONLY: u32 = 1 << 5;
 pub const VERSION_1: u32 = 1;
 pub const QUEUE_SIZE: u16 = 8;
 
-pub fn setup(
-    low: u32,
-    high: u32,
-    queues: u16,
-    size: u16,
-    notify: u16,
-    capacity: u64,
-) -> Result<(), Reject> {
-    if low & READ_ONLY == 0
-        || high & VERSION_1 == 0
-        || queues != 1
-        || size != QUEUE_SIZE
-        || notify != 0
-    {
+pub fn features(low: u32, high: u32) -> Result<(), Reject> {
+    if low & READ_ONLY == 0 || high & VERSION_1 == 0 {
+        return Err(Reject::BlockSetup);
+    }
+    Ok(())
+}
+
+pub fn setup(queues: u16, size: u16, notify: u16, capacity: u64) -> Result<(), Reject> {
+    if queues != 1 || size != QUEUE_SIZE || notify != 0 {
         return Err(Reject::BlockSetup);
     }
     if capacity != 2 {

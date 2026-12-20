@@ -111,6 +111,18 @@ The first complete reply, cancellation or service loss decides the wait. In `RAX
 
 The [runner](../tools/xtask/src/observe/service.rs) follows all three programs in QEMU. An unrelated peer guesses the right handle and generation, gets a denial and exits before the service runs. The runner matches the bundle against the service's reply registers, the client's resumed registers and the copy on its stack. It checks the exit value against a separate newline count, walks all three roots together and requires each release to restore exactly six frames. Reversing the bytes in each word preserves the count but fails the byte comparison.
 
+### Reading a sector
+
+Only the [storage scenarios](../tools/xtask/src/guest/storage.rs) attach a second read-only VirtIO block device at `00:05.0`. The first disk still serves the loader. The bundle is always the seven bytes `storage`. The second disk holds a sentinel sector followed by the same 64 bytes used in a [service read](#reading-from-a-service) and 448 bytes of padding.
+
+The client is unchanged. After receiving a request on handle 5, the [provider](../kernel/core/src/service/block.rs) can present its generation on handle 10 once. Both programs wait with their own frames and remaining ticks. Only the [test image](../kernel/src/selftest/checks/storage.rs) can choose a sector, submit work or reset the device. It copies the first 64 bytes into the provider's registers after retirement. The provider must reply on handle 6.
+
+The [PCI code](../kernel/src/selftest/checks/storage/pci.rs) checks the fixed function and uses its [VirtIO configuration capability](https://docs.oasis-open.org/virtio/virtio/v1.3/virtio-v1.3.html) through the PCI ports. It requires a modern read-only device with two sectors and one eight-entry split queue. INTx is masked, MSI-X is absent and polling is bounded. One additional frame holds the [queue, header, sector and status](../kernel/core/src/virtio.rs). Neither program maps it. Kest relies on the emulated device to respect the descriptors. There is no IOMMU isolation.
+
+Stopping the provider after submission returns its six frames. The request and device frame stay charged. Before release, Kest resets the function and checks status zero, queue disabled, bus mastering off and no pending interrupt. A failed check halts with `reject block-active` and leaves any exposed frame charged. A completion must name head zero, cover 513 bytes and report success. Kest discards it if the provider stopped. An absent or short disk fails before submission. In all three cases the client receives `service-lost` once.
+
+The [runner](../tools/xtask/src/observe/storage.rs) reads QEMU's queue state and the entire frame before submission and after completion. At halt it checks the reset device, walks both programs' tables, compares the register transfers and stack with the input and reconstructs the expected pool bitmap from the loader's map. Only the eight boot frames may remain charged.
+
 ### Recovering a read
 
 A service can send one whole reply or two ordered pieces. The port keeps an accepted prefix private. It still charges the request to the caller and leaves the service timer running. Only the matching suffix can complete that read. A stale, repeated or out-of-order piece returns a denial without changing the data or waking the client. Cancellation or service loss discards the prefix. Kest can restart the port only after verified service stop, preserving its generation counter.
@@ -197,7 +209,7 @@ The tail of the image holds the memory state, the window's page table and the fo
 
 Before the switch, the kernel clears frames through the loader's direct map. Immediately after the switch, Kest uses the [window](../kernel/src/memory/window.rs) to route the primary interrupt controller through the local APIC's LINT0 input. This one device mapping requires the boot CPU's enabled xAPIC at `0xfee00000` outside RAM and an uncacheable page attribute. Kest reads back the route and removes the mapping before the pool uses the window.
 
-The pool then maps one exclusively owned frame at a time. The mapping is writable for clearing or filling a frame and read-only for comparison. It always denies execution and user access. The CPU flushes the cached translation after installing and removing each mapping, even when a comparison fails. The window's page table is part of the image so using it never requires another allocation.
+The pool then maps one charged frame at a time. The mapping is writable for clearing or filling an exclusively owned frame and read-only for comparison or polling. It always denies execution and user access. The CPU flushes the cached translation after installing and removing each mapping, even when a comparison fails. The window's page table is part of the image so using it never requires another allocation.
 
 ## When things go wrong
 

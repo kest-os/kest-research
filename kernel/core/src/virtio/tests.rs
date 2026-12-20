@@ -42,7 +42,8 @@ fn only_the_dedicated_modern_function_can_be_programmed() {
 
 #[test]
 fn a_short_disk_or_unsupported_queue_never_gets_a_buffer() {
-    assert_eq!(setup(32, 1, 1, 8, 0, 2), Ok(()));
+    assert_eq!(features(32, 1), Ok(()));
+    assert_eq!(setup(1, 8, 0, 2), Ok(()));
     for (low, high, queues, size, notify) in [
         (0, 1, 1, 8, 0),
         (32, 0, 1, 8, 0),
@@ -52,12 +53,12 @@ fn a_short_disk_or_unsupported_queue_never_gets_a_buffer() {
         (32, 1, 1, 8, 1),
     ] {
         assert_eq!(
-            setup(low, high, queues, size, notify, 2),
+            features(low, high).and_then(|()| setup(queues, size, notify, 2)),
             Err(Reject::BlockSetup)
         );
     }
     for capacity in [0, 1, 3, u64::MAX] {
-        assert_eq!(setup(32, 1, 1, 8, 0, capacity), Err(Reject::BlockCapacity));
+        assert_eq!(setup(1, 8, 0, capacity), Err(Reject::BlockCapacity));
     }
 }
 
