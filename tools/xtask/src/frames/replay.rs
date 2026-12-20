@@ -47,6 +47,14 @@ pub(super) fn claim(
 
 impl Trace {
     pub(super) fn replay(&self, order: Search) -> Result<Vec<Attempt>> {
+        self.replay_with(order, |_| ())
+    }
+
+    pub(super) fn replay_with(
+        &self,
+        order: Search,
+        mut record: impl FnMut(Option<u64>),
+    ) -> Result<Vec<Attempt>> {
         let mut storage = Storage::new();
         let mut pool = Pool::new(&mut storage, &self.extents)
             .map_err(|error| format!("invalid extents: {error:?}"))?;
@@ -73,6 +81,7 @@ impl Trace {
                         let (result, words) = pool.allocate_counted(order, |n| cleared = Some(n));
                         let frame = result.as_ref().ok().map(Frame::number);
                         claim(&self.extents, &mut free, frame, cleared).map_err(mismatch)?;
+                        record(frame);
                         if phase == "measured" {
                             attempts.push(Attempt { step, frame, words });
                         }

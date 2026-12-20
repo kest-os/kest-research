@@ -4,7 +4,7 @@
 use crate::{Result, cargo, execute, test};
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 // The checks boot runs alongside every selected scenario and can fail
 // for the same reason. Only accept evidence from the requested boot.
@@ -156,6 +156,25 @@ fn reduced_failure(copy: &Path) -> Result<()> {
     Ok(())
 }
 
+fn replace(copy: &Path, file: &str, from: &str, to: &str) -> Result<(PathBuf, String)> {
+    let path = copy.join(file);
+    let source = fs::read_to_string(&path)?;
+    if source.matches(from).count() != 1 || from == to {
+        return Err(format!("expected one mutation site in {file}: {from}").into());
+    }
+    fs::write(&path, source.replace(from, to))?;
+    Ok((path, source))
+}
+
+pub(super) fn rotate(copy: &Path) -> Result<(PathBuf, String)> {
+    replace(
+        copy,
+        "kernel/core/src/bitmap.rs",
+        "const ROTATE: bool = false;",
+        "const ROTATE: bool = true;",
+    )
+}
+
 fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
     let bundle = copy.join("boot/bundle.txt");
     let original = fs::read(&bundle)?;
@@ -169,24 +188,12 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
     }
     fs::write(bundle, original)?;
 
-    let change = |file: &str, from: &str, to: &str| -> Result<_> {
-        let path = copy.join(file);
-        let source = fs::read_to_string(&path)?;
-        if source.matches(from).count() != 1 || from == to {
-            return Err(format!("expected one mutation site in {file}: {from}").into());
-        }
-        fs::write(&path, source.replace(from, to))?;
-        Ok((path, source))
-    };
+    let change = |file: &str, from: &str, to: &str| replace(copy, file, from, to);
 
     // Moving on to the next word delays reuse and spreads the program's
     // frames apart. Every guest run also includes the frame checks.
     println!("\nRotate the frame pool's search after every allocation");
-    let (path, source) = change(
-        "kernel/core/src/bitmap.rs",
-        "const ROTATE: bool = false;",
-        "const ROTATE: bool = true;",
-    )?;
+    let (path, source) = rotate(copy)?;
     execute(
         cargo()
             .current_dir(copy)

@@ -77,6 +77,8 @@ Run `cargo xtask test guest program-output` to see the same code run with and wi
 
 Run `cargo xtask frames` to [compare frame searches](docs/frame-search.md) on the host. It saves each workload and the words read per allocation attempt. Use `cargo xtask frames replay TRACE` to check the same requests again or [reduce a failure](docs/frame-search.md#reducing-a-failure) to a shorter trace.
 
+Run `cargo xtask frames bench` to compare [host timings and image code sizes](docs/frame-search.md#time-and-code-size) after both searches pass the QEMU scenarios.
+
 ## How Kest works
 
 Kest has three crates and no third-party dependencies in Cargo.

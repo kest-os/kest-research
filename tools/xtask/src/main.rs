@@ -45,6 +45,7 @@ Usage: cargo xtask <command>
   test guest [FILTER]     ... only the QEMU scenarios, optionally filtered by name
   test repro              ... only the reproducible-build comparison
   frames                  Compare frame searches on the host and save the requests
+  frames bench            Time checked searches and compare image code sizes
   frames replay TRACE     Check both searches against one saved workload
   frames reduce TRACE     Print a shorter trace with the same ownership failure
   search ARCHIVE          Compare native search with sbase-0.1.tar.gz on Linux and Kest
@@ -70,6 +71,19 @@ fn run() -> Result<()> {
         ["check"] => check::all()?,
         ["stress"] => stress::run()?,
         ["frames"] => frames::run(None)?,
+        ["frames", "bench"] => execute(build::optimized().args([
+            "run",
+            "--quiet",
+            "--profile",
+            build::PROFILE,
+            "-p",
+            "xtask",
+            "--",
+            "frames",
+            "bench",
+            "--optimized",
+        ]))?,
+        ["frames", "bench", "--optimized"] if !cfg!(debug_assertions) => frames::bench::run()?,
         ["frames", "replay", trace] => frames::run(Some(Path::new(trace)))?,
         ["frames", "reduce", trace] => frames::reduce(Path::new(trace))?,
         ["search", archive] => search::run(Path::new(archive))?,

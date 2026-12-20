@@ -13,7 +13,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const PROFILE: &str = "kernel";
+pub(super) const PROFILE: &str = "kernel";
 
 /// Where finished images are published, relative to the workspace root.
 pub const OUTPUT: &str = "target/kest";
@@ -64,22 +64,8 @@ fn lock_output(root: &Path) -> Result<(PathBuf, File)> {
     Ok((output, lock))
 }
 
-/// Build one image from the workspace at `root` and publish it under
-/// `root/target/kest`. Returns the published path. `environment` adds
-/// variables that a reproducible build must not be sensitive to.
-pub fn image(root: &Path, image: Image, environment: &[(&str, &str)]) -> Result<PathBuf> {
-    let (output, _lock) = lock_output(root)?;
+pub(super) fn optimized() -> Command {
     let mut build = cargo();
-    build
-        .current_dir(root)
-        .args(["--config", &remap_paths(root)?, "build", "--quiet"])
-        .arg("--target-dir")
-        .arg(root.join("target"))
-        .args(["--package", "kest-kernel", "--bin", "kest-kernel"])
-        .args(["--target", TARGET, "--profile", PROFILE]);
-    if matches!(image, Image::TestImage) {
-        build.args(["--features", "selftest"]);
-    }
     // Nothing from the caller's environment may change the generated code.
     for (key, _) in env::vars_os() {
         if key.as_encoded_bytes().starts_with(b"CARGO_PROFILE_") {
@@ -91,17 +77,34 @@ pub fn image(root: &Path, image: Image, environment: &[(&str, &str)]) -> Result<
         "CARGO_ENCODED_RUSTFLAGS",
         "CARGO_TARGET_DIR",
         "CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS",
+        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
         "RUSTC_WORKSPACE_WRAPPER",
         "RUSTC_WRAPPER",
         "RUSTFLAGS",
     ] {
         build.env_remove(key);
     }
-    execute(
-        build
-            .env("CARGO_INCREMENTAL", "0")
-            .envs(environment.iter().copied()),
-    )?;
+    build.env("CARGO_INCREMENTAL", "0");
+    build
+}
+
+/// Build one image from the workspace at `root` and publish it under
+/// `root/target/kest`. Returns the published path. `environment` adds
+/// variables that a reproducible build must not be sensitive to.
+pub fn image(root: &Path, image: Image, environment: &[(&str, &str)]) -> Result<PathBuf> {
+    let (output, _lock) = lock_output(root)?;
+    let mut build = optimized();
+    build
+        .current_dir(root)
+        .args(["--config", &remap_paths(root)?, "build", "--quiet"])
+        .arg("--target-dir")
+        .arg(root.join("target"))
+        .args(["--package", "kest-kernel", "--bin", "kest-kernel"])
+        .args(["--target", TARGET, "--profile", PROFILE]);
+    if matches!(image, Image::TestImage) {
+        build.args(["--features", "selftest"]);
+    }
+    execute(build.envs(environment.iter().copied()))?;
 
     let linked = root
         .join("target")

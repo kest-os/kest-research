@@ -400,3 +400,44 @@ fn rotation_advances_even_if_the_word_has_more_free_frames() {
         assert_eq!((frame.unwrap().number(), reads), (expected, words));
     }
 }
+
+#[test]
+fn both_uncounted_searches_claim_and_clear_the_frames_reported_by_replay() {
+    for order in [Search::Current, Search::Rotating] {
+        let (mut a, mut b) = (storage(), storage());
+        let mut plain = Pool::new(&mut a, &EXTENTS).unwrap();
+        let mut counted = Pool::new(&mut b, &EXTENTS).unwrap();
+        let mut free = every_frame(&EXTENTS);
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            loop {
+                let mut cleared = None;
+                let clear = |n| cleared = Some(n);
+                let result = match order {
+                    Search::Current => plain.allocate(clear),
+                    Search::Rotating => plain.allocate_rotating(clear),
+                }
+                .ok();
+                let measured = counted.allocate_counted(order, |_| ()).0.ok();
+                assert_eq!(result.is_none(), free.is_empty());
+                assert_eq!(cleared, result.as_ref().map(Frame::number));
+                assert_eq!(cleared, measured.as_ref().map(Frame::number));
+                assert_eq!(plain.hint, counted.hint);
+                let Some(frame) = result else { break };
+                assert!(free.remove(&frame.number()));
+                held.push((frame, measured.unwrap()));
+            }
+            for i in (0..held.len()).step_by(3).rev() {
+                let (x, y) = held.swap_remove(i);
+                assert!(free.insert(x.number()));
+                plain.release(x);
+                counted.release(y);
+            }
+        }
+        for (x, y) in held {
+            plain.release(x);
+            counted.release(y);
+        }
+        assert!(plain.is_full() && counted.is_full());
+    }
+}

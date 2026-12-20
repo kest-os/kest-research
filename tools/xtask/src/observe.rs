@@ -108,6 +108,10 @@ impl Layout {
         self.tail + TAIL - IMAGE
     }
 
+    pub fn code_bytes(&self) -> u64 {
+        self.sizes[0]
+    }
+
     pub fn footprint(&self, name: &str) -> String {
         let [code, constants, writable] = self.sizes;
         let mut report = format!("{name:<16} {:>8} {:>12}", "bytes", "4 KiB pages");
