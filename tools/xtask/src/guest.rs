@@ -467,6 +467,7 @@ impl Scenario {
             End::Running => Err("the CPU kept running after the final record".into()),
             End::Exited => Err("the machine reset or exited".into()),
             End::TimedOut => Err("no final record before the deadline".into()),
+            End::Failed(ref reason) => Err(reason.clone()),
         };
         match self.expect {
             Expect::Program(..) | Expect::Recovery => verdict.map_err(unverified),
@@ -539,7 +540,7 @@ pub fn unverified(reason: String) -> String {
 
 pub struct Failure {
     pub reason: String,
-    /// Absent if starting or observing the machine failed.
+    /// Absent only if the machine never started.
     pub outcome: Option<Outcome>,
 }
 

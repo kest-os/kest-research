@@ -166,7 +166,10 @@ fn boot(mode: Run<'_>) -> Result<()> {
             Ok(())
         }
         end => {
-            let reason = format!("the machine did not halt cleanly ({end:?})");
+            let reason = match end {
+                qemu::End::Failed(reason) => reason,
+                _ => format!("the machine did not halt cleanly ({end:?})"),
+            };
             let reason = if program {
                 guest::unverified(reason)
             } else {

@@ -69,6 +69,45 @@ pub fn run() -> Result<()> {
     Ok(fs::remove_dir_all(copy)?)
 }
 
+fn inspection_failures(copy: &Path) -> Result<()> {
+    for (args, name) in [
+        (&["test", "guest", "program-example"][..], "program-example"),
+        (&["run", "example"], "run"),
+        (&["run", "recovery"], "program-recovery"),
+    ] {
+        let result = cargo().current_dir(copy).arg("xtask").args(args).output()?;
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        let logs = copy.join("target/kest/guests").join(name);
+        let bytes = fs::read(logs.join("serial.log"))?;
+        let serial = String::from_utf8_lossy(&bytes);
+        let records = serial.lines().filter(|line| line.starts_with("kest: "));
+        let reason = "lost register dump. Private frame count unknown";
+        let reported = if args[0] == "test" {
+            guest_failed(&stdout, name, reason)
+                && guest_failed(&stdout, name, &format!("logs: {}", logs.display()))
+                && !guest_failed(&stdout, name, "0 held")
+        } else {
+            stderr.contains(&format!("{reason}. Logs: {}", logs.display()))
+                && !stdout.contains("0 held")
+        };
+        let echoed = stdout.lines().filter_map(|line| {
+            let line = line.strip_prefix("        | ").unwrap_or(line);
+            line.starts_with("kest: ").then_some(line)
+        });
+        if result.status.code() != Some(1)
+            || !reported
+            || !serial.lines().any(|line| line == "kest: halt")
+            || !records.eq(echoed)
+        {
+            print!("{stdout}{stderr}");
+            return Err(format!("{args:?} lost evidence after inspection failed").into());
+        }
+        println!("  caught  {args:?}: {reason}");
+    }
+    Ok(())
+}
+
 fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
     let bundle = copy.join("boot/bundle.txt");
     let original = fs::read(&bundle)?;
@@ -130,6 +169,16 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
     };
 
     println!("\nDeliberate regressions");
+    // Lose the final machine state after a complete program run. Even a
+    // plausible exit and reclamation record cannot establish success.
+    let (path, source) = change(
+        "tools/xtask/src/qemu.rs",
+        "inspect(monitor, dump, &records)",
+        r#"if guest.program { return Err("lost register dump".into()); }
+           inspect(monitor, dump, &records)"#,
+    )?;
+    inspection_failures(copy)?;
+    fs::write(path, source)?;
     challenge(
         "kernel/core/src/frames.rs",
         "self.free += 1;",
