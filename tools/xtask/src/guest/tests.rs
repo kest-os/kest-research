@@ -61,6 +61,26 @@ fn after_boot<'a>(rest: &[&'a str]) -> Vec<&'a str> {
 }
 
 #[test]
+fn program_deadlines_count_instructions_even_without_a_trace() {
+    for expect in [
+        Expect::Program(7, Stop::Exit(42)),
+        Expect::Recovery,
+        Expect::Resident(Pair::Switch),
+        Expect::Prompt(*b"fr"),
+        Expect::Storage(storage::Case::Interrupt),
+        Expect::Service(17),
+        Expect::ServiceRecovery,
+        Expect::Workloads,
+        Expect::Search(search::CASES[0]),
+        Expect::Checks,
+    ] {
+        assert_eq!(expect.clock(), Clock::Instructions);
+    }
+    assert_eq!(Expect::Boot.clock(), Clock::Host);
+    assert_eq!(Expect::Fault("invalid-opcode".into()).clock(), Clock::Host);
+}
+
+#[test]
 fn checksum_matches_the_standard_check_value() {
     assert_eq!(crc32(b""), 0);
     assert_eq!(crc32(b"123456789"), 0xcbf4_3926);

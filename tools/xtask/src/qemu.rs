@@ -57,6 +57,12 @@ pub enum Test<'a> {
     },
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum Clock {
+    Host,
+    Instructions,
+}
+
 /// One boot of one image.
 pub struct Guest<'a> {
     /// Names the run directory under `target/kest/guests`.
@@ -68,6 +74,7 @@ pub struct Guest<'a> {
     pub bundle: Option<&'a [u8]>,
     /// Explicitly select the bundle as a program in the loader configuration.
     pub program: bool,
+    pub clock: Clock,
     pub memory_mib: u32,
     pub test: Option<Test<'a>>,
 }
@@ -265,6 +272,11 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
                 ),
             ]);
     }
+    if guest.clock == Clock::Instructions {
+        // Charge 16 ns per instruction. Descheduling QEMU or draining a
+        // trace must not consume a program's turn.
+        qemu.args(["-icount", "shift=4"]);
+    }
     if guest.program || matches!(guest.test, Some(Test::Check(_) | Test::Storage { .. })) {
         // A resumed turn can start anywhere on the code page. Interrupt
         // events include their own register dump regardless of the filter.
@@ -273,16 +285,8 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
                 "program-survives-fault"
                 | "program-survives-forced-stop"
                 | "program-output-deadline"
-                | "program-output-limit",
-            )) => {
-                // Use a fixed instruction cost for finite loops and traced writes.
-                // At 16 ns per instruction, five million instructions take
-                // 80 ms of virtual time regardless of host load.
-                qemu.args(["-icount", "shift=4"]);
-                crate::observe::PAGE
-            }
-            Some(Test::Check(
-                "program-switch"
+                | "program-output-limit"
+                | "program-switch"
                 | "program-prompt"
                 | "program-search"
                 | "program-service"
@@ -601,6 +605,7 @@ pub fn debug(loader: &Path, kernel: &Path) -> Result<()> {
         kernel,
         bundle: Some(&fs::read("boot/bundle.txt")?),
         program: false,
+        clock: Clock::Host,
         memory_mib: MEMORY_MIB,
         test: None,
     };
