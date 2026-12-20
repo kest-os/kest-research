@@ -47,6 +47,8 @@ Run `cargo xtask test guest program-resident` to keep [two programs in memory](d
 
 Run `cargo xtask test guest program-switch` to see [two counters take turns on one CPU](docs/architecture.md#two-resident-programs). The runner checks that each resumes where it paused and keeps counting with its own state.
 
+Run `cargo xtask test guest program-survives` to see a program finish a calculation after its peer crashes or runs out of time. The runner checks that it resumes with its partial sum and returns 42,500,000 on its last turn.
+
 `cargo xtask test` runs static checks, host tests and QEMU scenarios. It also rebuilds both images and both examples in a second directory and compares them byte for byte.
 
 ## How Kest works

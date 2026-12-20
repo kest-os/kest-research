@@ -479,6 +479,26 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         &["guest", "program-switch"],
         "unexpected RBX for counter",
     )?;
+    // Dropping the partial sum leaves a valid exit instruction and the
+    // right stack. Catch the loss at the first resumed instruction.
+    challenge(
+        USER,
+        "pop rax\n    iretq",
+        "pop rax\n    xor eax, eax\n    iretq",
+        &["guest", "program-survives-forced-stop"],
+        "survivor resumed with a different RAX",
+    )?;
+    // Even a correct result cannot substitute for both private stacks.
+    challenge(
+        "kernel/src/memory/program.rs",
+        "inspect(frames, &self.prepared.0, outcome);",
+        "inspect(frames, &self.prepared.0, outcome);
+         if matches!(outcome, Outcome::Exit(_)) {
+             frames.write(&mut self.prepared.0.frames[STACK_SLOT], repeat_n(0, ENTRIES));
+         }",
+        &["guest", "program-survives-fault"],
+        "unexpected contents of the program stack",
+    )?;
     // The loop in the test image must supply its own timer evidence.
     challenge(
         CHECKS,
@@ -489,19 +509,27 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
     )?;
     // Initialise the primary controller only once. Reloading the timer
     // alone leaves the previous launch's edge latched across the next IRETQ.
+    let skip_reset = "use core::sync::atomic::{AtomicBool, Ordering};
+        static FIRST: AtomicBool = AtomicBool::new(true);
+        if FIRST.swap(false, Ordering::Relaxed) { write(PIC_COMMAND, INIT); }";
     for event in ["exit", "fault"] {
         challenge(
             "kernel/src/arch/x86_64/timer.rs",
             "write(PIC_COMMAND, INIT);",
-            "use core::sync::atomic::{AtomicBool, Ordering};
-             static FIRST: AtomicBool = AtomicBool::new(true);
-             if FIRST.swap(false, Ordering::Relaxed) { write(PIC_COMMAND, INIT); }",
+            skip_reset,
             &["guest", "checks"],
             &format!(
                 "| kest: test check pending-stop-after-{event} failed: the pending stop interrupted the example"
             ),
         )?;
     }
+    challenge(
+        "kernel/src/arch/x86_64/timer.rs",
+        "write(PIC_COMMAND, INIT);",
+        skip_reset,
+        &["guest", "program-survives-fault"],
+        "| kest: stopped reason=deadline",
+    )?;
     // Reading in-service interrupts instead of pending requests must
     // fail the setup even though the next example could still return 42.
     challenge(

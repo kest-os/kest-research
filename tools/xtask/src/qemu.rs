@@ -236,6 +236,13 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
         // A resumed turn can start anywhere on the code page. Interrupt
         // events include their own register dump regardless of the filter.
         let length = match guest.test {
+            Some(Test::Check("program-survives-fault" | "program-survives-forced-stop")) => {
+                // Only these two boots need a finite loop to span a timer.
+                // At 16 ns per instruction, five million instructions take
+                // 80 ms of virtual time regardless of host load.
+                qemu.args(["-icount", "shift=4"]);
+                crate::observe::PAGE
+            }
             Some(Test::Check("program-switch")) => crate::observe::PAGE,
             _ => 1,
         };

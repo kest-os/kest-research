@@ -71,6 +71,10 @@ In `program-switch`, Kest gives each counter two [timed turns](#forced-stops) an
 
 The [timer stub](../kernel/src/arch/x86_64/user.s) saves the general registers and data segment selectors beside the CPU's interrupt frame on the entry stack. It copies that state to the interrupted program's [kernel context](../kernel/src/arch/x86_64/exception.rs). Only the suspended kernel call supplies the destination. The [program](../kernel/src/memory/program.rs) keeps that context, its remaining turns and its six frames together. Kest restores the registers from a copy on the boot stack and returns through `iretq` at the interrupted instruction.
 
+In both `program-survives` scenarios, A reads 17 from its private stack on each of 2,500,000 additions. Only these two boots use [QEMU instruction counting](../tools/xtask/src/qemu.rs) at 16 ns per instruction. The loop takes about 80 ms of emulated time, so A can finish in two turns but cannot start over and finish in one.
+
+While A is paused, B either faults on an invalid instruction with a turn to spare or loops until its only turn expires. Kest reclaims B's six frames. After a fault the test image waits for B's timer request to become pending so the next dispatch must clear it. A keeps its six frames and one remaining turn. The runner checks the interrupted instruction, partial sum, remaining count, stack pointer and flags against the first instruction after resumption, then verifies the result at exit.
+
 Each scenario gets its own boot so no later allocation overwrites the evidence. At halt the runner walks both roots with one set of visited frames. All twelve private frames must be distinct. The runner checks both programs' instructions and stack contents, matches user execution to each root in QEMU's trace and checks the final interrupt frame on the entry stack. For the counters it also matches each resumed instruction, register set and flags to the previous timer interrupt for that root. Both counters must advance on both turns.
 
 ### Forced stops

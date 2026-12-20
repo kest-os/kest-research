@@ -22,6 +22,13 @@ pub(super) const ISOLATED: &[(&str, Run)] = &[
     ("program-resident-a-first", |frames| resident(frames, false)),
     ("program-resident-b-first", |frames| resident(frames, true)),
     ("program-switch", switch_programs),
+    ("program-survives-fault", |frames| {
+        // mov esp, 0 / std / ud2. A fault discards the unused turn.
+        survive(frames, b"\xbc\0\0\0\0\xfd\x0f\x0b", 2, Outcome::Fault(6))
+    }),
+    ("program-survives-forced-stop", |frames| {
+        survive(frames, LOOP, 1, Outcome::Deadline)
+    }),
 ];
 
 pub(super) const CHECKS: &[(&str, Run)] = &[
@@ -297,12 +304,42 @@ fn switch_programs(frames: &mut Frames<'_>) -> Verdict {
         \x6a\xb7\x41\x58\x6a\xb8\x41\x59\x6a\xb9\x41\x5a\x6a\xba\x41\x5b\
         \x6a\xbb\x41\x5d\x6a\xbc\x41\x5e\x6a\xbd\x41\x5f\
         \x6a\x1d\x58\xf9\x4d\x8d\x24\x04\xeb\xfa";
-    let pair = prepare_pair(frames, A, B, Outcome::Deadline)?;
-    let mut programs = pair.map(|p| (p.root(), Some(p.start(NonZeroU8::new(2).unwrap()))));
+    let [a, b] = prepare_pair(frames, A, B, Outcome::Deadline)?;
+    alternate(
+        frames,
+        [(a, 2, Outcome::Deadline), (b, 2, Outcome::Deadline)],
+    )
+}
+
+fn survive(frames: &mut Frames<'_>, peer: &[u8], turns: u8, stop: Outcome) -> Verdict {
+    // mov esp, 0x3008 / push 17 / mov ecx, 2500000 / add eax, [rsp] /
+    // loop back to ADD / int 0x80. RAX holds the sum, RCX the count
+    // remaining. Every addition reads the private stack.
+    const SUM: &[u8] = b"\xbc\x08\x30\0\0\x6a\x11\xb9\xa0\x25\x26\0\x03\x04\x24\xe2\xfb\xcd\x80";
+    let [a, b] = prepare_pair(frames, SUM, peer, Outcome::Deadline)?;
+    alternate(
+        frames,
+        [(a, 2, Outcome::Exit(2_500_000 * 17)), (b, turns, stop)],
+    )
+}
+
+fn alternate(frames: &mut Frames<'_>, pair: [(Prepared, u8, Outcome); 2]) -> Verdict {
+    let mut programs = pair.map(|(p, turns, expected)| {
+        (
+            p.root(),
+            Some(p.start(NonZeroU8::new(turns).unwrap())),
+            turns,
+            expected,
+        )
+    });
     let mut passed = true;
-    while programs.iter().any(|(_, p)| p.is_some()) {
-        for (root, slot) in &mut programs {
+    while programs.iter().any(|(_, p, ..)| p.is_some()) {
+        for (root, slot, remaining, expected) in &mut programs {
             let Some(program) = slot.take() else { continue };
+            // Count this owner's dispatches independently, including the
+            // first resume after its peer has released its frames.
+            assert_eq!(program.remaining().get(), *remaining);
+            *remaining -= 1;
             let before = frames.free();
             match program.turn(frames, |_, _, _| {}) {
                 ControlFlow::Continue(paused) => {
@@ -320,13 +357,17 @@ fn switch_programs(frames: &mut Frames<'_>) -> Verdict {
                 ControlFlow::Break((outcome, reclaimed)) => {
                     assert_eq!(frames.free(), before + user::CLAIM_COUNT as u32);
                     crate::report_outcome(outcome, reclaimed, frames.free());
-                    passed &= outcome == Outcome::Deadline && reclaimed == user::CLAIM_COUNT as u32;
+                    passed &= outcome == *expected && reclaimed == user::CLAIM_COUNT as u32;
+                    if matches!(outcome, Outcome::Fault(_)) {
+                        // Force the next dispatch to clear the failed peer's late IRQ.
+                        wait_for_pending_stop()?;
+                    }
                 }
             }
         }
     }
     if !passed {
-        return Err("unexpected end of a counting program");
+        return Err("unexpected result after switching programs");
     }
     Ok(None)
 }
@@ -373,10 +414,7 @@ fn timer_pending() -> bool {
     requests & IRQ0 != 0
 }
 
-fn pending_stop(frames: &mut Frames<'_>, code: &[u8], expected: Outcome) -> Verdict {
-    if run_inline(frames, code)? != expected {
-        return Err("the first program did not finish as expected");
-    }
+fn wait_for_pending_stop() -> Result<(), &'static str> {
     // Require a fresh edge after return. Bound the wait in case the
     // timer never fires and leave the request pending for the next launch.
     const POLLS: usize = 1_000_000;
@@ -386,6 +424,14 @@ fn pending_stop(frames: &mut Frames<'_>, code: &[u8], expected: Outcome) -> Verd
     if !(0..POLLS).any(|_| timer_pending()) {
         return Err("IRQ0 never became pending");
     }
+    Ok(())
+}
+
+fn pending_stop(frames: &mut Frames<'_>, code: &[u8], expected: Outcome) -> Verdict {
+    if run_inline(frames, code)? != expected {
+        return Err("the first program did not finish as expected");
+    }
+    wait_for_pending_stop()?;
     match run_inline(frames, EXAMPLE)? {
         Outcome::Exit(42) => Ok(None),
         Outcome::Deadline => Err("the pending stop interrupted the example"),
