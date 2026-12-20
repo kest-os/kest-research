@@ -10,7 +10,7 @@
 //! of the bundle, and the build ID that every fatal report must carry.
 
 use crate::build::Image;
-use crate::observe::{self, Counts, Inspection, Stop};
+use crate::observe::{self, Counts, Inspection, Pair, Stop};
 use crate::qemu::{self, End, Guest, MEMORY_MIB, Outcome};
 use std::path::Path;
 
@@ -35,7 +35,7 @@ enum Expect {
     /// A timer stop followed by the built example in the same boot.
     Recovery,
     /// Both programs are prepared before either runs.
-    Resident { reverse: bool },
+    Resident(Pair),
     /// A rejection, for one of these reasons.
     Reject(&'static [&'static str]),
     /// The test image lists its tests and passes every check.
@@ -151,14 +151,21 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
             Image::TestImage,
             Some(bundle.to_vec()),
             MEMORY_MIB,
-            Expect::Resident { reverse: false },
+            Expect::Resident(Pair::Exits { reverse: false }),
         ),
         scenario(
             "program-resident-b-first",
             Image::TestImage,
             Some(bundle.to_vec()),
             MEMORY_MIB,
-            Expect::Resident { reverse: true },
+            Expect::Resident(Pair::Exits { reverse: true }),
+        ),
+        scenario(
+            "program-switch",
+            Image::TestImage,
+            Some(bundle.to_vec()),
+            MEMORY_MIB,
+            Expect::Resident(Pair::Switch),
         ),
         // Change only the immediate in mov eax, imm32.
         run(
@@ -415,7 +422,7 @@ impl Scenario {
             program: self.program,
             memory_mib: self.memory_mib,
             test: match self.expect {
-                Expect::Resident { .. } => Some(qemu::Test::Check(&self.name)),
+                Expect::Resident(_) => Some(qemu::Test::Check(&self.name)),
                 _ => fault.map(qemu::Test::Fault),
             },
         };
@@ -442,12 +449,12 @@ impl Scenario {
                             _ => unreachable!(),
                         });
                     }
-                    if let Inspection::Residents { roots, frame } = &mut inspection {
-                        let Expect::Resident { reverse } = self.expect else {
-                            unreachable!()
-                        };
+                    if let Inspection::Residents { roots, pair, frame } = &mut inspection {
                         let trace = std::fs::read_to_string(guest.trace())?;
-                        *frame = Some(observe::residents(&trace, *roots, reverse)?);
+                        *frame = Some(match *pair {
+                            Pair::Exits { reverse } => observe::residents(&trace, *roots, reverse)?,
+                            Pair::Switch => observe::switching(&trace, *roots)?,
+                        });
                     }
                     layout.verify(
                         dump,
@@ -488,12 +495,16 @@ impl Scenario {
                     frame: None,
                 })
                 .ok_or_else(|| "missing prepared root".into()),
-            Expect::Resident { .. } => {
+            Expect::Resident(pair) => {
                 let roots = records
                     .iter()
                     .find_map(|record| resident_roots(record, self.memory_mib))
                     .ok_or("missing distinct resident roots")?;
-                Ok(Inspection::Residents { roots, frame: None })
+                Ok(Inspection::Residents {
+                    roots,
+                    pair,
+                    frame: None,
+                })
             }
             Expect::Checks => records
                 .iter()
@@ -518,7 +529,7 @@ impl Scenario {
             End::Failed(ref reason) => Err(reason.clone()),
         };
         match self.expect {
-            Expect::Program(..) | Expect::Recovery | Expect::Resident { .. } => {
+            Expect::Program(..) | Expect::Recovery | Expect::Resident(_) => {
                 verdict.map_err(unverified)
             }
             _ => verdict,
@@ -548,10 +559,10 @@ impl Scenario {
             })
         };
         let (memory, verified) = match &self.expect {
-            Expect::Resident { reverse } => {
+            Expect::Resident(pair) => {
                 let (memory, rest) = booted()?;
                 let available = memory_counts(memory, frames, &observation)?;
-                return resident(rest, &self.name, self.memory_mib, available, *reverse);
+                return resident(rest, &self.name, self.memory_mib, available, *pair);
             }
             Expect::Boot => {
                 let (memory, rest) = booted()?;
@@ -608,7 +619,7 @@ fn resident(
     name: &str,
     memory_mib: u32,
     available: u64,
-    reverse: bool,
+    pair: Pair,
 ) -> Result<Verified, String> {
     let [a, b] = records
         .first()
@@ -617,29 +628,58 @@ fn resident(
     let free = available
         .checked_sub(2 * REQUIRED)
         .ok_or("too few frames for both programs")?;
-    let [a_value, b_value] = observe::RESIDENT_VALUES;
-    let mut order = [('A', a_value), ('B', b_value)];
-    if reverse {
-        order.reverse();
-    }
-    let [(first, x), (second, y)] = order;
-    exactly(
-        records,
-        &[
-            &format!("resident a={a:016x} b={b:016x} available={free}"),
-            &format!("exit value={x}"),
-            &format!("reclaimed frames={REQUIRED} available={}", free + REQUIRED),
-            &format!("exit value={y}"),
-            &format!("reclaimed frames={REQUIRED} available={available}"),
-            &format!("test check {name} ok"),
-            "halt",
-        ],
-    )?;
+    let resident = format!("resident a={a:016x} b={b:016x} available={free}");
+    let first_release = format!("reclaimed frames={REQUIRED} available={}", free + REQUIRED);
+    let second_release = format!("reclaimed frames={REQUIRED} available={available}");
+    let passed = format!("test check {name} ok");
+    let summary = match pair {
+        Pair::Exits { reverse } => {
+            let [a_value, b_value] = observe::RESIDENT_VALUES;
+            let mut order = [('A', a_value), ('B', b_value)];
+            if reverse {
+                order.reverse();
+            }
+            let [(first, x), (second, y)] = order;
+            exactly(
+                records,
+                &[
+                    &resident,
+                    &format!("exit value={x}"),
+                    &first_release,
+                    &format!("exit value={y}"),
+                    &second_release,
+                    &passed,
+                    "halt",
+                ],
+            )?;
+            format!(
+                "Both resident with {} private frames. {first} returned {x}, {second} holds {REQUIRED}. {second} returned {y}, 0 held.",
+                2 * REQUIRED
+            )
+        }
+        Pair::Switch => {
+            exactly(
+                records,
+                &[
+                    &resident,
+                    &format!("paused root={a:016x} remaining=1 available={free}"),
+                    &format!("paused root={b:016x} remaining=1 available={free}"),
+                    "stopped reason=deadline",
+                    &first_release,
+                    "stopped reason=deadline",
+                    &second_release,
+                    &passed,
+                    "halt",
+                ],
+            )?;
+            format!(
+                "A and B each counted, paused and resumed counting. {} private frames held through both pauses, {REQUIRED} after A stopped, 0 after B stopped.",
+                2 * REQUIRED
+            )
+        }
+    };
     Ok(Verified {
-        summaries: vec![format!(
-            "Both resident with {} private frames. {first} returned {x}, {second} holds {REQUIRED}. {second} returned {y}, 0 held.",
-            2 * REQUIRED
-        )],
+        summaries: vec![summary],
         ..Verified::default()
     })
 }

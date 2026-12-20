@@ -73,6 +73,46 @@ fn a_complete_boot_passes() {
 }
 
 #[test]
+fn both_pauses_keep_the_twelve_frames_until_the_last_turns() {
+    let records = [
+        "resident a=00000000000ab000 b=00000000000cd000 available=52996",
+        "paused root=00000000000ab000 remaining=1 available=52996",
+        "paused root=00000000000cd000 remaining=1 available=52996",
+        "stopped reason=deadline",
+        "reclaimed frames=6 available=53002",
+        "stopped reason=deadline",
+        RECLAIMED,
+        "test check test ok",
+        "halt",
+    ];
+    let check = |run: &[&str]| judge(Expect::Resident(Pair::Switch), &after_boot(run));
+    check(&records).unwrap();
+    for (index, wrong) in [
+        (1, records[2]),
+        (
+            2,
+            "paused root=00000000000cd000 remaining=2 available=52996",
+        ),
+        (
+            1,
+            "paused root=00000000000ab000 remaining=1 available=53002",
+        ),
+        (3, records[1]),
+        (4, RECLAIMED),
+        (5, EXIT),
+        (6, records[4]),
+    ] {
+        let mut run = records;
+        run[index] = wrong;
+        assert!(
+            check(&run)
+                .unwrap_err()
+                .contains("Private frame count unknown")
+        );
+    }
+}
+
+#[test]
 fn both_programs_must_be_charged_before_either_exits() {
     let run = [
         "resident a=00000000000ab000 b=00000000000cd000 available=52996",
@@ -83,8 +123,12 @@ fn both_programs_must_be_charged_before_either_exits() {
         "test check test ok",
         "halt",
     ];
-    let check =
-        |records: &[&str], reverse| judge(Expect::Resident { reverse }, &after_boot(records));
+    let check = |records: &[&str], reverse| {
+        judge(
+            Expect::Resident(Pair::Exits { reverse }),
+            &after_boot(records),
+        )
+    };
     check(&run, false).unwrap();
     assert!(check(&run, true).is_err());
     let mut reversed = run;

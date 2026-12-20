@@ -6,6 +6,7 @@ use crate::frames::{Frame, Pool};
 use crate::inventory::PAGE_SIZE;
 use crate::paging::user;
 use crate::reject::Reject;
+use core::num::NonZeroU8;
 use core::ops::Range;
 
 const HEADER: usize = 8;
@@ -25,6 +26,15 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    /// The budget includes the current turn. Exit and fault are final
+    /// even when a timer request is pending.
+    pub fn turns_left(self, turns: NonZeroU8) -> Option<NonZeroU8> {
+        match self {
+            Self::Deadline => NonZeroU8::new(turns.get() - 1),
+            Self::Exit(_) | Self::Fault(_) => None,
+        }
+    }
+
     /// The entry stub zero-extends EAX on exit and sets bit 32 on a fault.
     /// Only timer delivery puts IRQ0 in service. A request still pending
     /// when the program exits or faults cannot change that outcome.
@@ -143,6 +153,21 @@ impl Program {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_intermediate_deadline_preserves_the_program() {
+        for count in 1..=u8::MAX {
+            let mut turns = NonZeroU8::new(count);
+            for elapsed in 0..count {
+                let current = turns.unwrap();
+                assert_eq!(current.get(), count - elapsed);
+                assert_eq!(Outcome::Exit(0).turns_left(current), None);
+                assert_eq!(Outcome::Fault(6).turns_left(current), None);
+                turns = Outcome::Deadline.turns_left(current);
+            }
+            assert_eq!(turns, None);
+        }
+    }
 
     #[test]
     fn every_exit_is_distinct_from_a_fault_even_for_vector_zero() {

@@ -80,6 +80,7 @@ fn inspection_failures(copy: &Path) -> Result<()> {
             &["test", "guest", "program-resident-b-first"],
             "program-resident-b-first",
         ),
+        (&["test", "guest", "program-switch"], "program-switch"),
         (&["run", "example"], "run"),
         (&["run", "rust"], "run"),
         (&["run", "recovery"], "program-recovery"),
@@ -381,7 +382,8 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
     // After the first exit, lose the outstanding charges in the bitmap
     // while preserving the free count. Trap just before the second entry
     // so a late failure during release cannot pass for a pre-entry check.
-    let enter = "let outcome = unsafe { arch::run_program(self.root()) };";
+    let enter =
+        "let outcome = unsafe { arch::run_program(self.prepared.root(), &mut self.context) };";
     let (path, source) = change(
         "kernel/src/memory/program.rs",
         enter,
@@ -444,6 +446,38 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         "order.reverse(); order.reverse();",
         &["guest", "program-resident-b-first"],
         "unexpected CPU state at program entry",
+    )?;
+    // These mutations still print the expected pauses and stops. Require
+    // the first instruction after resuming to carry the interrupted state.
+    challenge(
+        "kernel/src/memory/program.rs",
+        "self.turns = left;",
+        "self.turns = left; self.context = arch::Context::INITIAL;",
+        &["guest", "program-switch"],
+        "unexpected RIP for counter",
+    )?;
+    challenge(
+        USER,
+        "pop r12\n    pop r11",
+        "pop r12\n    xor r12d, r12d\n    pop r11",
+        &["guest", "program-switch"],
+        "unexpected R12 for counter",
+    )?;
+    // Swapping two saved registers or clearing one must fail even when
+    // neither register participates in the counting loop.
+    challenge(
+        USER,
+        "pop r14\n    pop r13\n    pop r12\n    pop r11",
+        "pop r13\n    pop r14\n    pop r12\n    pop r11",
+        &["guest", "program-switch"],
+        "unexpected R13 for counter",
+    )?;
+    challenge(
+        USER,
+        "pop rbx\n    pop rax",
+        "pop rbx\n    xor ebx, ebx\n    pop rax",
+        &["guest", "program-switch"],
+        "unexpected RBX for counter",
     )?;
     // The loop in the test image must supply its own timer evidence.
     challenge(
@@ -562,8 +596,8 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
     // Leak a single frame only on a vector exercised by the repeated-launch check.
     challenge(
         "kernel/src/memory/program.rs",
-        "inspect(frames, &self.0, outcome);\n        (outcome, frames.release_program(self.0))",
-        "inspect(frames, &self.0, outcome);\n        if outcome == Outcome::Fault(13) { let _ = frames.allocate(); }\n        (outcome, frames.release_program(self.0))",
+        "inspect(frames, &self.prepared.0, outcome);",
+        "inspect(frames, &self.prepared.0, outcome);\n        if outcome == Outcome::Fault(13) { let _ = frames.allocate(); }",
         &["guest", "checks"],
         "a check did not pass: `test check repeated-launches-do-not-leak-frames failed: program frames were not reclaimed`",
     )?;

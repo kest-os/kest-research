@@ -1,9 +1,11 @@
 //! Checks: tests that inspect the running kernel and return a verdict.
 
 use crate::arch::serial;
-use crate::memory::Frames;
+use crate::memory::{Frames, Prepared};
 use core::arch::asm;
 use core::iter::repeat_n;
+use core::num::NonZeroU8;
+use core::ops::ControlFlow;
 use kest_kernel_core::frames::Frame;
 use kest_kernel_core::inventory::{PAGE_SIZE, RAM_BYTES};
 use kest_kernel_core::paging::{ENTRIES, user};
@@ -19,6 +21,7 @@ pub(super) type Run = fn(&mut Frames<'_>) -> Verdict;
 pub(super) const ISOLATED: &[(&str, Run)] = &[
     ("program-resident-a-first", |frames| resident(frames, false)),
     ("program-resident-b-first", |frames| resident(frames, true)),
+    ("program-switch", switch_programs),
 ];
 
 pub(super) const CHECKS: &[(&str, Run)] = &[
@@ -211,11 +214,12 @@ fn run_inline(frames: &mut Frames<'_>, code: &[u8]) -> Result<Outcome, &'static 
     Ok(outcome)
 }
 
-fn resident(frames: &mut Frames<'_>, reverse: bool) -> Verdict {
-    // mov esp, 0x3008 / push value / pop rax / int 0x80. Both write the
-    // same virtual stack slot, leaving distinguishable physical contents.
-    const A: &[u8] = b"\xbc\x08\x30\0\0\x6a\x11\x58\xcd\x80";
-    const B: &[u8] = b"\xbc\x08\x30\0\0\x6a\x1d\x58\xcd\x80";
+fn prepare_pair(
+    frames: &mut Frames<'_>,
+    first: &[u8],
+    second: &[u8],
+    alone: Outcome,
+) -> Result<[Prepared; 2], &'static str> {
     let available = frames.free();
     let cost = user::CLAIM_COUNT as u32;
     // A failed readback leaves isolation uncertain. Only an admission
@@ -226,13 +230,13 @@ fn resident(frames: &mut Frames<'_>, reverse: bool) -> Verdict {
             .prepare_with(reservation, kex1(code))
             .unwrap_or_else(|reason| crate::reject::report(reason)))
     };
-    let a = prepare(frames, A)?;
-    let b = match prepare(frames, B) {
+    let a = prepare(frames, first)?;
+    let b = match prepare(frames, second) {
         Ok(b) => b,
         Err(reason) => {
             // A refused peer must leave the original program runnable.
             assert_eq!(frames.free(), available - cost);
-            assert_eq!(a.run(frames), (Outcome::Exit(17), cost));
+            assert_eq!(a.run(frames), (alone, cost));
             assert_eq!(frames.free(), available);
             return Err(reason);
         }
@@ -248,6 +252,16 @@ fn resident(frames: &mut Frames<'_>, reverse: bool) -> Verdict {
     line.decimal(frames.free().into());
     line.finish();
 
+    Ok([a, b])
+}
+
+fn resident(frames: &mut Frames<'_>, reverse: bool) -> Verdict {
+    // mov esp, 0x3008 / push value / pop rax / int 0x80. Both write the
+    // same virtual stack slot, leaving distinguishable physical contents.
+    const A: &[u8] = b"\xbc\x08\x30\0\0\x6a\x11\x58\xcd\x80";
+    const B: &[u8] = b"\xbc\x08\x30\0\0\x6a\x1d\x58\xcd\x80";
+    let [a, b] = prepare_pair(frames, A, B, Outcome::Exit(17))?;
+    let cost = user::CLAIM_COUNT as u32;
     let mut order = [(a, 17), (b, 29)];
     if reverse {
         order.reverse();
@@ -262,6 +276,57 @@ fn resident(frames: &mut Frames<'_>, reverse: bool) -> Verdict {
     }
     if !passed {
         return Err("unexpected resident program result");
+    }
+    Ok(None)
+}
+
+fn switch_programs(frames: &mut Frames<'_>) -> Verdict {
+    // PUSH imm8 / POP seeds RBX, RCX, RDX, RSI, RDI, RBP, R8..R11 and
+    // R13..R15 with sign-extended 0xa1..0xad for A and 0xb1..0xbd for B.
+    // Reuse one stack slot so only the final stride remains in memory.
+    // Both push a stride at 0x3000. A clears FS, reads without popping
+    // and sets DF. B clears GS, pops and sets CF. LEA preserves flags
+    // while adding the stride in RAX to R12 on every trip around the loop.
+    const A: &[u8] = b"\x8e\xe0\xbc\x08\x30\0\0\
+        \x6a\xa1\x5b\x6a\xa2\x59\x6a\xa3\x5a\x6a\xa4\x5e\x6a\xa5\x5f\x6a\xa6\x5d\
+        \x6a\xa7\x41\x58\x6a\xa8\x41\x59\x6a\xa9\x41\x5a\x6a\xaa\x41\x5b\
+        \x6a\xab\x41\x5d\x6a\xac\x41\x5e\x6a\xad\x41\x5f\
+        \x6a\x11\x8b\x04\x24\xfd\x4d\x8d\x24\x04\xeb\xfa";
+    const B: &[u8] = b"\x8e\xe8\xbc\x08\x30\0\0\
+        \x6a\xb1\x5b\x6a\xb2\x59\x6a\xb3\x5a\x6a\xb4\x5e\x6a\xb5\x5f\x6a\xb6\x5d\
+        \x6a\xb7\x41\x58\x6a\xb8\x41\x59\x6a\xb9\x41\x5a\x6a\xba\x41\x5b\
+        \x6a\xbb\x41\x5d\x6a\xbc\x41\x5e\x6a\xbd\x41\x5f\
+        \x6a\x1d\x58\xf9\x4d\x8d\x24\x04\xeb\xfa";
+    let pair = prepare_pair(frames, A, B, Outcome::Deadline)?;
+    let mut programs = pair.map(|p| (p.root(), Some(p.start(NonZeroU8::new(2).unwrap()))));
+    let mut passed = true;
+    while programs.iter().any(|(_, p)| p.is_some()) {
+        for (root, slot) in &mut programs {
+            let Some(program) = slot.take() else { continue };
+            let before = frames.free();
+            match program.turn(frames, |_, _, _| {}) {
+                ControlFlow::Continue(paused) => {
+                    assert_eq!(frames.free(), before);
+                    let mut line = serial::record();
+                    line.bytes(b"kest: paused root=");
+                    line.hex(&root.to_be_bytes());
+                    line.bytes(b" remaining=");
+                    line.decimal(paused.remaining().get().into());
+                    line.bytes(b" available=");
+                    line.decimal(frames.free().into());
+                    line.finish();
+                    *slot = Some(paused);
+                }
+                ControlFlow::Break((outcome, reclaimed)) => {
+                    assert_eq!(frames.free(), before + user::CLAIM_COUNT as u32);
+                    crate::report_outcome(outcome, reclaimed, frames.free());
+                    passed &= outcome == Outcome::Deadline && reclaimed == user::CLAIM_COUNT as u32;
+                }
+            }
+        }
+    }
+    if !passed {
+        return Err("unexpected end of a counting program");
     }
     Ok(None)
 }
