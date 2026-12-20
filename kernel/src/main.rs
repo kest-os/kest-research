@@ -138,6 +138,11 @@ fn run_program<'a>(
     line.finish();
     let (outcome, reclaimed) = prepared.run(frames);
     assert!(frames.free() == available);
+    report_outcome(outcome, reclaimed, frames.free());
+    Ok(outcome)
+}
+
+fn report_outcome(outcome: Outcome, reclaimed: u32, available: u32) {
     let mut line = serial::record();
     match outcome {
         Outcome::Exit(value) => {
@@ -155,7 +160,6 @@ fn run_program<'a>(
     line.bytes(b"kest: reclaimed frames=");
     line.decimal(reclaimed.into());
     line.bytes(b" available=");
-    line.decimal(frames.free().into());
+    line.decimal(available.into());
     line.finish();
-    Ok(outcome)
 }

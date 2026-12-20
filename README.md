@@ -43,6 +43,8 @@ Run `cargo xtask test guest program` to see why each program stopped and how man
 
 Run `cargo xtask run recovery` to see [forced recovery](docs/architecture.md#forced-stops) in one QEMU boot. The test image stops an infinite loop, reclaims its six frames and runs the assembly example. The runner verifies both launches before printing the summary.
 
+Run `cargo xtask test guest program-resident` to keep [two programs in memory](docs/architecture.md#two-resident-programs) at once. The test image runs them one at a time in both orders. The runner verifies that the first exit frees only its six frames and the second frees the remaining six.
+
 `cargo xtask test` runs static checks, host tests and QEMU scenarios. It also rebuilds both images and both examples in a second directory and compares them byte for byte.
 
 ## How Kest works

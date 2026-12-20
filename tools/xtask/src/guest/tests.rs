@@ -73,6 +73,53 @@ fn a_complete_boot_passes() {
 }
 
 #[test]
+fn both_programs_must_be_charged_before_either_exits() {
+    let run = [
+        "resident a=00000000000ab000 b=00000000000cd000 available=52996",
+        "exit value=17",
+        "reclaimed frames=6 available=53002",
+        "exit value=29",
+        RECLAIMED,
+        "test check test ok",
+        "halt",
+    ];
+    let check =
+        |records: &[&str], reverse| judge(Expect::Resident { reverse }, &after_boot(records));
+    check(&run, false).unwrap();
+    assert!(check(&run, true).is_err());
+    let mut reversed = run;
+    reversed.swap(1, 3);
+    check(&reversed, true).unwrap();
+    for (index, wrong) in [
+        (
+            0,
+            "resident a=00000000000ab000 b=00000000000ab000 available=52996",
+        ),
+        (
+            0,
+            "resident a=00000000000ab000 b=00000000000cd001 available=52996",
+        ),
+        (
+            0,
+            "resident a=00000000000ab000 b=00000000000cd000 available=53002",
+        ),
+        (1, "exit value=29"),
+        (2, RECLAIMED),
+        (3, "exit value=17"),
+        (4, "reclaimed frames=6 available=53002"),
+        (5, "test check other ok"),
+    ] {
+        let mut records = run;
+        records[index] = wrong;
+        let reason = check(&records, false).unwrap_err();
+        assert!(reason.contains("Private frame count unknown"), "{reason}");
+    }
+    for cut in 0..run.len() {
+        assert!(check(&run[..cut], false).is_err());
+    }
+}
+
+#[test]
 fn a_program_must_count_its_tables_and_report_free_frames_before_launch() {
     let check = |record| {
         judge(

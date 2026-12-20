@@ -5,7 +5,8 @@
 //! it runs one of two kinds of test before it halts:
 //!
 //! - A **check** inspects the running kernel and returns a verdict. With no
-//!   fault selected, the image lists its tests and runs every check.
+//!   test selected, the image lists its faults and runs the regular checks.
+//!   Checks whose frames must survive until halt get their own boot.
 //! - A **fault** does something the kernel must stop, such as writing to
 //!   its own code. It first announces the exact fatal report it expects and
 //!   then causes it. The host selects one fault per boot and compares the
@@ -23,13 +24,20 @@ pub(crate) use checks::stop_loop;
 use crate::arch::serial;
 use crate::memory::Frames;
 
-/// Trigger the selected fault, or list the tests and run every check.
+/// Run the selected test, or list the faults and run the regular checks.
 /// Returns once the checks are done, so that the test image finishes boot
 /// exactly as the kernel does.
 pub(crate) fn run(frames: &mut Frames<'_>) {
     let mut buffer = [0; select::MAX_NAME];
     match select::requested(&mut buffer) {
-        Some(name) => run_fault(name, frames),
+        Some(select::Test::Fault(name)) => run_fault(name, frames),
+        Some(select::Test::Check(name)) => {
+            if let Some((name, run)) = checks::ISOLATED.iter().find(|(n, _)| n.as_bytes() == name) {
+                report_check(name, run(frames));
+            } else {
+                unknown(name);
+            }
+        }
         None => run_checks(frames),
     }
 }
@@ -41,6 +49,10 @@ fn run_fault(name: &[u8], frames: &mut Frames<'_>) {
     if let Some((name, fault)) = found {
         fault.trigger(name, frames)
     }
+    unknown(name);
+}
+
+fn unknown(name: &[u8]) {
     let mut line = serial::record();
     line.bytes(b"kest: test unknown ");
     for &byte in name {
@@ -65,25 +77,9 @@ fn run_checks(frames: &mut Frames<'_>) {
 
     let mut failed = 0;
     for (name, run) in checks::CHECKS {
-        let outcome = run(frames);
-        let mut line = serial::record();
-        line.bytes(b"kest: test check ");
-        line.bytes(name.as_bytes());
-        match outcome {
-            Ok(frame) => {
-                line.bytes(b" ok");
-                if let Some(number) = frame {
-                    line.bytes(b" frame=");
-                    line.decimal(number);
-                }
-            }
-            Err(reason) => {
-                failed += 1;
-                line.bytes(b" failed: ");
-                line.bytes(reason.as_bytes());
-            }
+        if !report_check(name, run(frames)) {
+            failed += 1;
         }
-        line.finish();
     }
     let mut line = serial::record();
     line.bytes(b"kest: test summary passed=");
@@ -91,4 +87,25 @@ fn run_checks(frames: &mut Frames<'_>) {
     line.bytes(b" failed=");
     line.decimal(failed);
     line.finish();
+}
+
+fn report_check(name: &str, outcome: checks::Verdict) -> bool {
+    let mut line = serial::record();
+    line.bytes(b"kest: test check ");
+    line.bytes(name.as_bytes());
+    match outcome {
+        Ok(frame) => {
+            line.bytes(b" ok");
+            if let Some(number) = frame {
+                line.bytes(b" frame=");
+                line.decimal(number);
+            }
+        }
+        Err(reason) => {
+            line.bytes(b" failed: ");
+            line.bytes(reason.as_bytes());
+        }
+    }
+    line.finish();
+    outcome.is_ok()
 }

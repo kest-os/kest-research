@@ -48,6 +48,66 @@ fn reclaiming_a_program_returns_exactly_its_frames() {
 }
 
 #[test]
+fn resident_programs_keep_separate_charges_in_either_release_order() {
+    let parse = |bytes: &[u8]| Program::parse(bytes.len(), |i| bytes[i]).unwrap();
+    let a = parse(b"KEX1\x01\0\0\0\x90");
+    let b = parse(b"KEX1\x02\0\0\0\xcd\x80");
+    let extents = [Extent { first: 1, end: 6 }, Extent { first: 91, end: 98 }];
+    for reverse in [false, true] {
+        let mut storage = Storage::new();
+        let mut pool = Pool::new(&mut storage, &extents).unwrap();
+        let first = a.reserve(&mut pool, 6, |_| ()).unwrap();
+        let mut free: BTreeSet<_> = (1..6).chain(91..98).collect();
+        for frame in &first.frames {
+            assert!(free.remove(&frame.number()));
+        }
+        assert_eq!(pool.free(), 6);
+
+        // A refused peer must leave every frame of the first program alone.
+        assert!(matches!(
+            b.reserve(&mut pool, 5, |_| panic!("cleared past the limit")),
+            Err(Refusal::MemoryLimit)
+        ));
+        let held = pool.allocate(|_| ()).unwrap();
+        assert!(free.remove(&held.number()));
+        let mut cleared = BTreeSet::new();
+        let refused = b.reserve(&mut pool, 6, |n| assert!(cleared.insert(n)));
+        assert!(matches!(refused, Err(Refusal::PoolExhausted)));
+        assert_eq!(cleared, free);
+        assert_eq!(pool.free(), 5);
+        free.insert(held.number());
+        pool.release(held);
+
+        let second = b
+            .reserve(&mut pool, 6, |n| assert!(free.remove(&n)))
+            .unwrap();
+        assert!(free.is_empty());
+        assert_eq!((first.program, second.program), (a, b));
+        assert_eq!((pool.allocated(), pool.free()), (12, 0));
+        let (ended, live) = if reverse {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        let returned = BTreeSet::from(ended.frames.each_ref().map(Frame::number));
+        assert_eq!(ended.reclaim(&mut pool), 6);
+        assert_eq!((pool.allocated(), pool.free()), (6, 6));
+        // Exhaust the pool again. A correct count could hide a swapped frame.
+        let reused = pool.allocate_array::<6>(|_| ()).unwrap();
+        assert_eq!(
+            BTreeSet::from(reused.each_ref().map(Frame::number)),
+            returned
+        );
+        for frame in &live.frames {
+            assert!(!returned.contains(&frame.number()));
+        }
+        pool.release_array(reused);
+        assert_eq!(live.reclaim(&mut pool), 6);
+        assert!(pool.is_full());
+    }
+}
+
+#[test]
 fn a_failed_launch_preserves_every_owner_and_can_be_retried() {
     let bytes = b"KEX1\x01\0\0\0\x90";
     let program = Program::parse(bytes.len(), |i| bytes[i]).unwrap();

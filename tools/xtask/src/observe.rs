@@ -305,16 +305,46 @@ pub fn user_stop(
 // mov esp, 0 / std / jmp $. No exit, fault or usable user stack.
 pub const LOOP: &[u8] = b"KEX1\x08\0\0\0\xbc\0\0\0\0\xfd\xeb\xfe";
 
-/// Split at the example's entry dump so each launch must independently
+/// Split at the second entry dump so each launch must independently
 /// account for exactly one user interrupt, even if both use the same root.
-pub fn recovery(trace: &str, first: u64, second: u64, example: &[u8]) -> Result<EntryFrame> {
-    let exit = trace.rfind(": v=80 ").ok_or("missing example exit")?;
+fn two_launches(trace: &str) -> Result<(&str, &str)> {
+    let exit = trace.rfind(": v=80 ").ok_or("missing second exit")?;
     let entry = trace[..exit]
         .rfind("\nRAX=")
-        .ok_or("missing example entry")?;
-    let (loop_trace, example_trace) = trace.split_at(entry);
+        .ok_or("missing second entry")?;
+    Ok(trace.split_at(entry))
+}
+
+pub fn recovery(trace: &str, first: u64, second: u64, example: &[u8]) -> Result<EntryFrame> {
+    let (loop_trace, example_trace) = two_launches(trace)?;
     user_stop(loop_trace, first, LOOP, Stop::Deadline, 0)?;
     user_stop(example_trace, second, example, Stop::Exit(42), USER_STACK)
+}
+
+pub const RESIDENT_VALUES: [u8; 2] = [17, 29];
+
+// Each program pushes its own value to the same virtual address, then
+// pops it into RAX. The bytes remain in the lowest word of its stack.
+fn resident_program(value: u8) -> [u8; 18] {
+    let mut file = *b"KEX1\x0a\0\0\0\xbc\x08\x30\0\0\x6a\0\x58\xcd\x80";
+    file[14] = value;
+    file
+}
+
+pub fn residents(trace: &str, roots: [u64; 2], reverse: bool) -> Result<EntryFrame> {
+    let (first, second) = two_launches(trace)?;
+    let check = |log, index: usize| {
+        let value = RESIDENT_VALUES[index];
+        user_stop(
+            log,
+            roots[index],
+            &resident_program(value),
+            Stop::Exit(value.into()),
+            0x3008,
+        )
+    };
+    check(first, usize::from(reverse))?;
+    check(second, usize::from(!reverse))
 }
 
 /// The kernel is always inspected. A scenario may name additional memory
@@ -322,6 +352,10 @@ pub fn recovery(trace: &str, first: u64, second: u64, example: &[u8]) -> Result<
 pub enum Inspection {
     Kernel,
     ReusedFrame(u64),
+    Residents {
+        roots: [u64; 2],
+        frame: Option<EntryFrame>,
+    },
     Program {
         root: u64,
         stack: &'static [u8],
@@ -645,7 +679,7 @@ impl Layout {
                 rflags: 2,
                 rsp: 0,
             }),
-            (_, Inspection::Program { frame, .. }) => {
+            (_, Inspection::Program { frame, .. } | Inspection::Residents { frame, .. }) => {
                 Some(frame.ok_or("missing expected frame on the entry stack")?)
             }
             _ => None,
@@ -756,6 +790,30 @@ impl KernelMappings {
             }
             read(address)
         };
+        // A single ownership set covers every walk, including both resident roots.
+        let mut program = |root: u64, file: &[u8], expected: &[u8]| -> Result<()> {
+            let link = (0, LINK | USER);
+            let [pdpt, kernel] = table(&private(root)?, [link, (511, LINK)])?;
+            if kernel != self.shared {
+                return Err("program does not share the active kernel tables".into());
+            }
+            let [pd] = table(&private(pdpt)?, [link])?;
+            let [pt] = table(&private(pd)?, [link])?;
+            let [code, stack] = table(&private(pt)?, [(1, CODE | USER), (3, DATA | USER)])?;
+            // Use the host's expected payload, independent of both the
+            // kernel's parser and its copy of the bundle.
+            let payload = file
+                .get(8..)
+                .filter(|p| !p.is_empty())
+                .ok_or("missing program payload")?;
+            if !padded(&private(code)?, payload) {
+                return Err("program code or padding differs from the bundle".into());
+            }
+            if !padded(&private(stack)?, expected) {
+                return Err("unexpected contents of the program stack".into());
+            }
+            Ok(())
+        };
         match inspection {
             Inspection::Kernel => (),
             Inspection::ReusedFrame(number) => {
@@ -764,30 +822,10 @@ impl KernelMappings {
                     return Err("reused frame contains nonzero bytes at halt".into());
                 }
             }
-            Inspection::Program {
-                root,
-                stack: expected,
-                ..
-            } => {
-                let link = (0, LINK | USER);
-                let [pdpt, kernel] = table(&private(root)?, [link, (511, LINK)])?;
-                if kernel != self.shared {
-                    return Err("program does not share the active kernel tables".into());
-                }
-                let [pd] = table(&private(pdpt)?, [link])?;
-                let [pt] = table(&private(pd)?, [link])?;
-                let [code, stack] = table(&private(pt)?, [(1, CODE | USER), (3, DATA | USER)])?;
-                // Use the host's original payload, independent of both the
-                // kernel's parser and its copy of the bundle.
-                let payload = bundle
-                    .get(8..)
-                    .filter(|p| !p.is_empty())
-                    .ok_or("missing program payload")?;
-                if !padded(&private(code)?, payload) {
-                    return Err("program code or padding differs from the bundle".into());
-                }
-                if !padded(&private(stack)?, expected) {
-                    return Err("unexpected contents of the program stack".into());
+            Inspection::Program { root, stack, .. } => program(root, bundle, stack)?,
+            Inspection::Residents { roots, .. } => {
+                for (root, value) in roots.into_iter().zip(RESIDENT_VALUES) {
+                    program(root, &resident_program(value), &[value])?;
                 }
             }
         }

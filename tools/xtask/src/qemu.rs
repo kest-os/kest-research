@@ -26,8 +26,6 @@ const DEADLINE: Duration = Duration::from_secs(60);
 const HALT_DEADLINE: Duration = Duration::from_secs(2);
 /// Every record starts with this prefix on a line of its own.
 const PREFIX: &str = "kest: ";
-/// The firmware configuration file that names the fault to trigger.
-const FAULT_FILE: &str = "opt/kest/fault";
 
 /// Where supported Linux distributions install OVMF (UEFI firmware) and its
 /// variable template.
@@ -49,6 +47,12 @@ const FIRMWARE: [(&str, &str); 3] = [
     ),
 ];
 
+/// The test image can run one check in isolation or trigger one fault.
+pub enum Test<'a> {
+    Check(&'a str),
+    Fault(&'a str),
+}
+
 /// One boot of one image.
 pub struct Guest<'a> {
     /// Names the run directory under `target/kest/guests`.
@@ -61,8 +65,7 @@ pub struct Guest<'a> {
     /// Explicitly select the bundle as a program in the loader configuration.
     pub program: bool,
     pub memory_mib: u32,
-    /// The fault the test image should trigger.
-    pub fault: Option<&'a str>,
+    pub test: Option<Test<'a>>,
 }
 
 impl Guest<'_> {
@@ -163,8 +166,15 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
     if !guest::is_name(guest.name) {
         return Err(format!("`{}` is not a scenario name", guest.name).into());
     }
-    if guest.fault.is_some_and(|fault| !guest::is_name(fault)) {
-        return Err(format!("`{}` is not a fault name", guest.fault.unwrap_or_default()).into());
+    let selection = match guest.test {
+        Some(Test::Check(name)) => Some(("check", name)),
+        Some(Test::Fault(name)) => Some(("fault", name)),
+        None => None,
+    };
+    if let Some((kind, name)) = selection
+        && !guest::is_name(name)
+    {
+        return Err(format!("`{name}` is not a {kind} name").into());
     }
     let directory = env::current_dir()?.join(guest.directory());
     if directory.try_exists()? {
@@ -222,7 +232,7 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
             option(&partition)?
         ))
         .args(["-device", "virtio-blk-pci,drive=esp,bootindex=1"]);
-    if guest.program {
+    if guest.program || matches!(guest.test, Some(Test::Check(_))) {
         // Limit CPU dumps to the first program address. Interrupt events
         // include their own register dump regardless of the filter.
         qemu.args(["-d", "int,cpu", "-dfilter"])
@@ -230,9 +240,9 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
             .arg("-D")
             .arg(guest.trace());
     }
-    if let Some(fault) = guest.fault {
+    if let Some((kind, name)) = selection {
         qemu.arg("-fw_cfg")
-            .arg(format!("name={FAULT_FILE},string={fault}"));
+            .arg(format!("name=opt/kest/{kind},string={name}"));
     }
     Ok((directory, qemu))
 }
@@ -474,7 +484,7 @@ pub fn debug(loader: &Path, kernel: &Path) -> Result<()> {
         bundle: Some(&fs::read("boot/bundle.txt")?),
         program: false,
         memory_mib: MEMORY_MIB,
-        fault: None,
+        test: None,
     };
     let stub = socket("gdb");
     let machine = start(&guest, |qemu| {

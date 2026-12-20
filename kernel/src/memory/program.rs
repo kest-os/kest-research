@@ -30,6 +30,9 @@ impl Prepared {
         frames: &mut Frames<'_>,
         inspect: impl FnOnce(&mut Frames<'_>, &Reservation, Outcome),
     ) -> (Outcome, u32) {
+        // Another program may have run and released its frames since
+        // preparation. Check every claim before loading the private root.
+        frames.assert_program_charged(&self.0);
         // SAFETY: Only the boot CPU runs here, after the switch with
         // interrupts masked. Preparation verified every private frame and
         // the supervisor link to the kernel. We hold all six throughout.

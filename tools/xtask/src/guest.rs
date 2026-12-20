@@ -34,6 +34,8 @@ enum Expect {
     Program(usize, Stop),
     /// A timer stop followed by the built example in the same boot.
     Recovery,
+    /// Both programs are prepared before either runs.
+    Resident { reverse: bool },
     /// A rejection, for one of these reasons.
     Reject(&'static [&'static str]),
     /// The test image lists its tests and passes every check.
@@ -144,6 +146,20 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
             )
         },
         recovery(example),
+        scenario(
+            "program-resident-a-first",
+            Image::TestImage,
+            Some(bundle.to_vec()),
+            MEMORY_MIB,
+            Expect::Resident { reverse: false },
+        ),
+        scenario(
+            "program-resident-b-first",
+            Image::TestImage,
+            Some(bundle.to_vec()),
+            MEMORY_MIB,
+            Expect::Resident { reverse: true },
+        ),
         // Change only the immediate in mov eax, imm32.
         run(
             "program-return-zero",
@@ -398,7 +414,10 @@ impl Scenario {
             bundle: self.bundle.as_deref(),
             program: self.program,
             memory_mib: self.memory_mib,
-            fault,
+            test: match self.expect {
+                Expect::Resident { .. } => Some(qemu::Test::Check(&self.name)),
+                _ => fault.map(qemu::Test::Fault),
+            },
         };
         // Judge the records first. An unexpected rejection, for example,
         // explains why the CPU is still using the loader's stack.
@@ -422,6 +441,13 @@ impl Scenario {
                             }
                             _ => unreachable!(),
                         });
+                    }
+                    if let Inspection::Residents { roots, frame } = &mut inspection {
+                        let Expect::Resident { reverse } = self.expect else {
+                            unreachable!()
+                        };
+                        let trace = std::fs::read_to_string(guest.trace())?;
+                        *frame = Some(observe::residents(&trace, *roots, reverse)?);
                     }
                     layout.verify(
                         dump,
@@ -462,6 +488,13 @@ impl Scenario {
                     frame: None,
                 })
                 .ok_or_else(|| "missing prepared root".into()),
+            Expect::Resident { .. } => {
+                let roots = records
+                    .iter()
+                    .find_map(|record| resident_roots(record, self.memory_mib))
+                    .ok_or("missing distinct resident roots")?;
+                Ok(Inspection::Residents { roots, frame: None })
+            }
             Expect::Checks => records
                 .iter()
                 .find_map(|r| check_result(r)?.1)
@@ -485,7 +518,9 @@ impl Scenario {
             End::Failed(ref reason) => Err(reason.clone()),
         };
         match self.expect {
-            Expect::Program(..) | Expect::Recovery => verdict.map_err(unverified),
+            Expect::Program(..) | Expect::Recovery | Expect::Resident { .. } => {
+                verdict.map_err(unverified)
+            }
             _ => verdict,
         }
     }
@@ -513,6 +548,11 @@ impl Scenario {
             })
         };
         let (memory, verified) = match &self.expect {
+            Expect::Resident { reverse } => {
+                let (memory, rest) = booted()?;
+                let available = memory_counts(memory, frames, &observation)?;
+                return resident(rest, &self.name, self.memory_mib, available, *reverse);
+            }
             Expect::Boot => {
                 let (memory, rest) = booted()?;
                 exactly(rest, &["halt"])?;
@@ -562,6 +602,47 @@ pub struct Failure {
 // Four private tables, one code frame and one stack frame.
 const REQUIRED: u64 = 4 + 1 + 1;
 const CHECK_LIMIT: u64 = 5;
+
+fn resident(
+    records: &[&str],
+    name: &str,
+    memory_mib: u32,
+    available: u64,
+    reverse: bool,
+) -> Result<Verified, String> {
+    let [a, b] = records
+        .first()
+        .and_then(|r| resident_roots(r, memory_mib))
+        .ok_or("missing distinct resident roots")?;
+    let free = available
+        .checked_sub(2 * REQUIRED)
+        .ok_or("too few frames for both programs")?;
+    let [a_value, b_value] = observe::RESIDENT_VALUES;
+    let mut order = [('A', a_value), ('B', b_value)];
+    if reverse {
+        order.reverse();
+    }
+    let [(first, x), (second, y)] = order;
+    exactly(
+        records,
+        &[
+            &format!("resident a={a:016x} b={b:016x} available={free}"),
+            &format!("exit value={x}"),
+            &format!("reclaimed frames={REQUIRED} available={}", free + REQUIRED),
+            &format!("exit value={y}"),
+            &format!("reclaimed frames={REQUIRED} available={available}"),
+            &format!("test check {name} ok"),
+            "halt",
+        ],
+    )?;
+    Ok(Verified {
+        summaries: vec![format!(
+            "Both resident with {} private frames. {first} returned {x}, {second} holds {REQUIRED}. {second} returned {y}, 0 held.",
+            2 * REQUIRED
+        )],
+        ..Verified::default()
+    })
+}
 
 /// Only a complete launch with the original free count restored gets a summary.
 fn summary(stop: Stop) -> String {
@@ -650,11 +731,23 @@ fn is_hex(text: &str, digits: usize) -> bool {
 }
 
 fn prepared_root(record: &str, memory_mib: u32) -> Option<u64> {
+    root_address(record.strip_prefix("prepared root=")?, memory_mib)
+}
+
+fn resident_roots(record: &str, memory_mib: u32) -> Option<[u64; 2]> {
+    let (a, rest) = record.strip_prefix("resident a=")?.split_once(" b=")?;
+    let (b, _) = rest.split_once(" available=")?;
+    let roots = [root_address(a, memory_mib)?, root_address(b, memory_mib)?];
+    (roots[0] != roots[1]).then_some(roots)
+}
+
+fn root_address(text: &str, memory_mib: u32) -> Option<u64> {
+    if !is_hex(text, 16) {
+        return None;
+    }
     let ram = u64::from(memory_mib) << 20;
-    record
-        .strip_prefix("prepared root=")
-        .filter(|text| is_hex(text, 16))
-        .and_then(|text| u64::from_str_radix(text, 16).ok())
+    u64::from_str_radix(text, 16)
+        .ok()
         .filter(|&root| root != 0 && root < ram && root.is_multiple_of(crate::observe::PAGE as u64))
 }
 
