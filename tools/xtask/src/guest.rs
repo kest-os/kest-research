@@ -355,9 +355,15 @@ pub fn faults(names: &[String], bundle: &[u8]) -> Vec<Scenario> {
         .collect()
 }
 
+#[derive(Debug, Default)]
+pub struct Verified {
+    pub faults: Vec<String>,
+    pub summaries: Vec<String>,
+}
+
 impl Scenario {
     /// Boot the scenario. `build_id` is the ID read from the image file.
-    /// On success, return the fault names the scenario discovered.
+    /// Return summaries and discovered faults only after the full verdict.
     pub fn run(
         &self,
         loader: &Path,
@@ -365,7 +371,7 @@ impl Scenario {
         build_id: &str,
         layout: &crate::observe::Layout,
         echo: impl FnMut(&str),
-    ) -> Result<Vec<String>, Failure> {
+    ) -> Result<Verified, Failure> {
         let fault = match &self.expect {
             Expect::Fault(name) => Some(name.as_str()),
             _ => None,
@@ -455,14 +461,26 @@ impl Scenario {
         outcome: &Outcome,
         build_id: &str,
         observation: crate::Result<Counts>,
-    ) -> Result<Vec<String>, String> {
-        match outcome.end {
-            End::Halted => (),
-            End::Running => return Err("the CPU kept running after the final record".into()),
-            End::Exited => return Err("the machine reset or exited".into()),
-            End::TimedOut => return Err("no final record before the deadline".into()),
+    ) -> Result<Verified, String> {
+        let verdict = match outcome.end {
+            End::Halted => self.halted(&outcome.records, build_id, observation),
+            End::Running => Err("the CPU kept running after the final record".into()),
+            End::Exited => Err("the machine reset or exited".into()),
+            End::TimedOut => Err("no final record before the deadline".into()),
+        };
+        match self.expect {
+            Expect::Program(..) | Expect::Recovery => verdict.map_err(unverified),
+            _ => verdict,
         }
-        let records: Vec<&str> = outcome.records.iter().map(String::as_str).collect();
+    }
+
+    fn halted(
+        &self,
+        records: &[String],
+        build_id: &str,
+        observation: crate::Result<Counts>,
+    ) -> Result<Verified, String> {
+        let records: Vec<&str> = records.iter().map(String::as_str).collect();
         let bundle = self.bundle.as_deref().unwrap_or_default();
         let frames = u64::from(self.memory_mib) * 256;
         let booted = || booted(&records, bundle);
@@ -473,13 +491,16 @@ impl Scenario {
                 rest = launch(rest, self.memory_mib, available, bytes, stop)?;
             }
             exactly(rest, &["halt"])?;
-            Ok(Vec::new())
+            Ok(Verified {
+                summaries: launches.iter().map(|&(_, stop)| summary(stop)).collect(),
+                ..Verified::default()
+            })
         };
-        let (memory, faults) = match &self.expect {
+        let (memory, verified) = match &self.expect {
             Expect::Boot => {
                 let (memory, rest) = booted()?;
                 exactly(rest, &["halt"])?;
-                (memory, Vec::new())
+                (memory, Verified::default())
             }
             Expect::Program(bytes, stop) => return programs(&[(*bytes, *stop)]),
             Expect::Recovery => return programs(&[(8, Stop::Deadline), (7, Stop::Exit(42))]),
@@ -494,7 +515,7 @@ impl Scenario {
                         "expected a rejection for {reasons:?}, found `{reject}`"
                     ));
                 }
-                return Ok(Vec::new());
+                return Ok(Verified::default());
             }
             Expect::Checks => {
                 let (memory, rest) = booted()?;
@@ -504,12 +525,16 @@ impl Scenario {
             Expect::Fault(name) => {
                 let (memory, rest) = booted()?;
                 faulted(rest, name, build_id)?;
-                (memory, Vec::new())
+                (memory, Verified::default())
             }
         };
         memory_counts(memory, frames, &observation)?;
-        Ok(faults)
+        Ok(verified)
     }
+}
+
+pub fn unverified(reason: String) -> String {
+    format!("{reason}. Private frame count unknown")
 }
 
 pub struct Failure {
@@ -519,7 +544,32 @@ pub struct Failure {
 }
 
 // Four private tables, one code frame and one stack frame.
-pub const REQUIRED: u64 = 4 + 1 + 1;
+const REQUIRED: u64 = 4 + 1 + 1;
+const CHECK_LIMIT: u64 = 5;
+
+/// Only a complete launch with the original free count restored gets a summary.
+fn summary(stop: Stop) -> String {
+    let reason = match stop {
+        Stop::Exit(value) => format!("Returned {value}"),
+        Stop::Deadline => "Stopped at the timer deadline".to_owned(),
+        Stop::Fault { vector, rip } => {
+            let name = match vector {
+                0 => "Divide error",
+                6 => "Invalid opcode",
+                13 => "General protection fault",
+                _ => "Program fault",
+            };
+            format!("{name} at {rip:#x} (vector {vector})")
+        }
+        Stop::PageFault { rip, address, .. } => {
+            format!(
+                "Page fault at {rip:#x} accessing {address:#x} (vector {})",
+                stop.vector()
+            )
+        }
+    };
+    format!("{reason}. {REQUIRED} private frames reclaimed, 0 held.")
+}
 
 /// Each launch must restore the free count from boot before another starts.
 fn launch<'a>(
@@ -704,9 +754,8 @@ fn check_result(record: &str) -> Option<(&str, Option<u64>)> {
     }
 }
 
-/// Check the records of the test image's check run and return the names of
-/// the faults it lists.
-fn checked(records: &[&str], available: u64) -> Result<Vec<String>, String> {
+/// Verify the check run, including its fault list and refused launch.
+fn checked(records: &[&str], available: u64) -> Result<Verified, String> {
     let [plan, rest @ ..] = records else {
         return Err("the test image reported no plan".into());
     };
@@ -748,7 +797,7 @@ fn checked(records: &[&str], available: u64) -> Result<Vec<String>, String> {
             check_result(record).ok_or_else(|| format!("a check did not pass: `{record}`"))?;
         if name == ALLOWANCE_CHECK {
             let expected = format!(
-                "program bytes=7 required={REQUIRED} limit=5 available={available} claimed=0 reason=memory-limit"
+                "program bytes=7 required={REQUIRED} limit={CHECK_LIMIT} available={available} claimed=0 reason=memory-limit"
             );
             exactly(refusal.as_slice(), &[&expected])?;
         } else if let Some(report) = refusal {
@@ -767,7 +816,13 @@ fn checked(records: &[&str], available: u64) -> Result<Vec<String>, String> {
     }
     let summary = format!("test summary passed={checks} failed=0");
     exactly(end, &[&summary, "halt"])?;
-    Ok(names)
+    let refusal = format!(
+        "Example refused in the memory limit check ({REQUIRED} frames required, {CHECK_LIMIT} allowed). 0 private frames claimed, 0 held."
+    );
+    Ok(Verified {
+        faults: names,
+        summaries: vec![refusal],
+    })
 }
 
 /// Whether `detail` is a well-formed description of a fatal stop: a panic

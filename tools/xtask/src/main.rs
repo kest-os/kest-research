@@ -87,7 +87,7 @@ fn recovery() -> Result<()> {
     let scenario = guest::recovery(&example);
     let logs = root.join(build::OUTPUT).join("guests").join(&scenario.name);
     println!("Booting the test image in QEMU with a user loop and the example.\n");
-    scenario
+    let verified = scenario
         .run(
             &limine::loader()?,
             &kernel,
@@ -97,9 +97,11 @@ fn recovery() -> Result<()> {
         )
         .map_err(|failure| format!("{}. Logs: {}", failure.reason, logs.display()))?;
 
-    let frames = guest::REQUIRED;
-    println!("\n1. The timer stopped the loop. Kest reclaimed {frames} frames.");
-    println!("2. The example returned 42. Kest reclaimed {frames} frames.");
+    let [stopped, returned] = verified.summaries.as_slice() else {
+        return Err("expected both recovery summaries".into());
+    };
+    println!("\n1. Loop    | {stopped}");
+    println!("2. Example | {returned}");
     println!(
         "Verified both launches in one boot. Logs: {}",
         logs.display()
@@ -146,10 +148,11 @@ fn boot(mode: Run<'_>) -> Result<()> {
         qemu::End::Halted => {
             if program {
                 let run = guest::confirm_example(&outcome.records, &bundle, qemu::MEMORY_MIB)
+                    .map_err(guest::unverified)
                     .map_err(|reason| format!("{reason}. Logs: {logs}"))?;
                 let kib = run.reclaimed * (observe::PAGE as u64 / 1024);
                 println!(
-                    "\nExample returned {} and Kest reclaimed {} frames ({kib} KiB); {} frames free.",
+                    "\nExample returned {}. Kest reclaimed {} private frames ({kib} KiB). 0 held, {} frames free.",
                     run.exit, run.reclaimed, run.available
                 );
                 println!("The kernel halted. Logs: {logs}");
@@ -162,7 +165,15 @@ fn boot(mode: Run<'_>) -> Result<()> {
             println!("\nThe kernel halted. Logs: {logs}");
             Ok(())
         }
-        end => Err(format!("the machine did not halt cleanly ({end:?}). Logs: {logs}").into()),
+        end => {
+            let reason = format!("the machine did not halt cleanly ({end:?})");
+            let reason = if program {
+                guest::unverified(reason)
+            } else {
+                reason
+            };
+            Err(format!("{reason}. Logs: {logs}").into())
+        }
     }
 }
 

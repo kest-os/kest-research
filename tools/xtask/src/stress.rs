@@ -36,13 +36,13 @@ pub fn run() -> Result<()> {
     for (command, summary) in [
         (
             "example",
-            "Example returned 42 and Kest reclaimed 6 frames (24 KiB);",
+            "Example returned 42. Kest reclaimed 6 private frames (24 KiB). 0 held,",
         ),
         (
             "recovery",
             concat!(
-                "1. The timer stopped the loop. Kest reclaimed 6 frames.\n",
-                "2. The example returned 42. Kest reclaimed 6 frames."
+                "1. Loop    | Stopped at the timer deadline. 6 private frames reclaimed, 0 held.\n",
+                "2. Example | Returned 42. 6 private frames reclaimed, 0 held."
             ),
         ),
     ] {

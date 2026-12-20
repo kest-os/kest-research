@@ -29,7 +29,9 @@ A successful `cargo xtask run` prints the bundle checksum and memory counts, the
 
 `cargo xtask build` shows each image's memory use and prints checksums to standard output. The total rounds each segment up to a 4 KiB page boundary and includes zero-filled data and stack guards.
 
-The build also writes the [example program](user/return-42.s) to `target/kest/return-42.kex`. Its [linker script](user/kex.ld) adds the [program header](docs/architecture.md#programs). Run `cargo xtask run example` to boot the example, see its result (`42`) and see how much memory Kest reclaimed before halting. Run `cargo xtask test guest program` to check all program scenarios, including faults and malformed files. A normal `cargo xtask run` loads the data bundle.
+The build also writes the [example program](user/return-42.s) to `target/kest/return-42.kex`. Its [linker script](user/kex.ld) adds the [program header](docs/architecture.md#programs). Run `cargo xtask run example` to boot the example, see its result (`42`) and see how much memory Kest reclaimed before halting. A normal `cargo xtask run` loads the data bundle.
+
+Run `cargo xtask test guest program` to see why each program stopped and how many private frames it still holds. Faults include the instruction address and CPU vector. The [memory limit check](docs/architecture.md#programs) shows a launch refused before it claimed any frames. The runner also checks malformed files. If it cannot verify a program’s result or reclamation, the scenario fails and reports the remaining count as unknown.
 
 Run `cargo xtask run recovery` to see [forced recovery](docs/architecture.md#forced-stops) in one QEMU boot. The test image stops an infinite loop, reclaims its six frames and runs the example. The runner verifies both launches before printing the summary.
 
