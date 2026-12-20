@@ -22,6 +22,7 @@ pub mod frames;
 pub mod inventory;
 pub mod limine;
 pub mod machine;
+pub mod output;
 pub mod paging;
 pub mod program;
 pub mod reject;
