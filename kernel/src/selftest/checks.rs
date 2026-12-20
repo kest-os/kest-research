@@ -41,8 +41,25 @@ fn frames_are_distinct_and_accounted(frames: &mut Frames<'_>) -> Verdict {
     const EVERY_BYTE: u64 = 0x0101_0101_0101_0101;
     let before = frames.allocated();
     let mut held: [Option<Frame>; COUNT] = [const { None }; COUNT];
+    let mut exhausted = false;
     for slot in &mut held {
-        *slot = Some(frames.allocate().map_err(|_| EXHAUSTED)?);
+        match frames.allocate() {
+            Ok(frame) => *slot = Some(frame),
+            Err(_) => {
+                exhausted = true;
+                break;
+            }
+        }
+    }
+    if exhausted {
+        for frame in held.into_iter().rev().flatten() {
+            frames.release(frame);
+        }
+        return Err(if frames.allocated() == before {
+            EXHAUSTED
+        } else {
+            "releases were not counted"
+        });
     }
     let mut verdict = Ok(None);
     if frames.allocated() != before + COUNT as u32 {
