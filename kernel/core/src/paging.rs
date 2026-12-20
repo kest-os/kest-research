@@ -14,7 +14,7 @@ use crate::inventory::{LiveSpans, PAGE_SIZE, RAM_BYTES};
 /// Start of the upper canonical half of 48-bit virtual addresses. Every
 /// loader and kernel mapping lives at or above this address.
 pub const HIGH_HALF: u64 = 0xffff_8000_0000_0000;
-/// Temporary mapping for clearing, filling and checking owned frames.
+/// Temporary mapping for the local APIC at setup and owned frames thereafter.
 pub const WINDOW: u64 = 0xffff_ffff_0000_0000;
 /// Virtual address of the kernel's private, read-only copy of the bundle.
 pub const BUNDLE: u64 = 0xffff_ffff_4000_0000;
@@ -316,8 +316,8 @@ impl Plan {
     }
 
     /// All 512 words of a table, including the zeroes of absent entries.
-    /// The window's table is empty: nothing is mapped there until a frame
-    /// is being cleared.
+    /// The window starts empty. The image installs its first mapping
+    /// only after checking the switch.
     pub fn entries(&self, table: Table) -> impl ExactSizeIterator<Item = u64> + '_ {
         (0..ENTRIES).map(move |entry| match table {
             Table::ImagePt => self.layout.image_entry(entry),
@@ -330,6 +330,18 @@ impl Plan {
             },
         })
     }
+}
+
+/// The one device page permitted in the window. Require the boot CPU's
+/// enabled xAPIC at its fixed address, outside RAM. PCD and PWT together
+/// select PAT entry 3, which must specify uncacheable memory.
+pub fn apic_entry(base: u64, pat3: u8) -> Option<u64> {
+    const APIC: u64 = 0xfee0_0000;
+    const ENABLED: u64 = 1 << 11;
+    const BOOT_CPU: u64 = 1 << 8;
+    const PAT3: u64 = (1 << 4) | (1 << 3);
+    const _: () = assert!(APIC >= RAM_BYTES);
+    (base == (APIC | ENABLED | BOOT_CPU) && pat3 == 0).then_some(APIC | READ_WRITE | PAT3)
 }
 
 #[cfg(test)]

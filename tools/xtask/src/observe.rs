@@ -149,6 +149,7 @@ type Page = [u8; PAGE];
 #[derive(Clone, Copy)]
 pub enum Stop {
     Exit(u32),
+    Deadline,
     Fault { vector: u32, rip: u64 },
     PageFault { rip: u64, error: u32, address: u64 },
 }
@@ -157,6 +158,7 @@ impl Stop {
     pub fn vector(self) -> u32 {
         match self {
             Self::Exit(_) => 0x80,
+            Self::Deadline => TIMER_VECTOR,
             Self::Fault { vector, .. } => vector,
             Self::PageFault { .. } => 14,
         }
@@ -176,6 +178,10 @@ fn has_error_code(vector: u32) -> bool {
     matches!(vector, 8 | 10..=14 | 17)
 }
 
+const TIMER_VECTOR: u32 = 0x20;
+const USER_FLAGS: u64 = 0x202;
+const DIRECTION_FLAG: u64 = 1 << 10;
+
 /// Find the interrupt and its register dump. Entry and delivery must
 /// both be in user mode under the same private root.
 fn user_event(trace: &str, root: u64, vector: u32) -> Result<(&str, &str)> {
@@ -189,6 +195,12 @@ fn user_event(trace: &str, root: u64, vector: u32) -> Result<(&str, &str)> {
         return Err(format!("expected one QEMU interrupt {vector:#x} from user mode").into());
     };
     let (before, event) = trace.split_at(start);
+    // Firmware can use this vector too. Require the hardware delivery
+    // immediately before this event, rather than anywhere in the trace.
+    if vector == TIMER_VECTOR && before.lines().rev().nth(1) != Some("Servicing hardware INT=0x20")
+    {
+        return Err("missing hardware timer interrupt".into());
+    }
     // Each 64-bit register dump starts with RAX. Ignore firmware activity
     // before entry and never borrow fields from the next interrupt.
     let entry = &before[before.rfind("\nRAX=").unwrap_or(0)..];
@@ -197,6 +209,7 @@ fn user_event(trace: &str, root: u64, vector: u32) -> Result<(&str, &str)> {
         || register(entry, "CR3")? != root
         || register(entry, "RSP")? != USER_STACK
         || register(entry, "RAX")? != 0
+        || (vector == TIMER_VECTOR && register(entry, "RFL")? != USER_FLAGS)
     {
         return Err("unexpected CPU state at program entry".into());
     }
@@ -231,6 +244,18 @@ pub fn user_stop(
     }
     let rflags = register(dump, "RFL")?;
     let (software, error, expected_rip, saved_rip, saved_error) = match stop {
+        Stop::Deadline => {
+            // The loop follows mov esp, 0 and std. Both IF and DF must
+            // still be set at the backward jump, before kernel entry.
+            const LOOP: usize = 6;
+            let loop_ip = USER_ENTRY + LOOP as u64;
+            if bundle.get(8 + LOOP..) != Some(b"\xeb\xfe")
+                || rflags != (USER_FLAGS | DIRECTION_FLAG)
+            {
+                return Err("expected the timer at the user loop with IF and DF set".into());
+            }
+            (0, 0, loop_ip, loop_ip, None)
+        }
         Stop::Exit(value) => {
             let code = rip
                 .checked_sub(USER_ENTRY)
@@ -267,7 +292,7 @@ pub fn user_stop(
         return Err(format!("unexpected program interrupt: {header}").into());
     }
     if rip != expected_rip {
-        return Err(format!("expected a fault at {expected_rip:#x}, QEMU saw {rip:#x}").into());
+        return Err(format!("expected an event at {expected_rip:#x}, QEMU saw {rip:#x}").into());
     }
     Ok(EntryFrame {
         error: saved_error,

@@ -500,3 +500,15 @@ fn the_tables_map_exactly_the_planned_pages_and_nothing_else() {
         assert_maps_exactly_the_plan(1, pages - TAIL - 1, TAIL);
     }
 }
+
+#[test]
+fn the_local_apic_requires_the_reference_base_mode_and_uncached_pat_entry() {
+    let enabled = 0xfee0_0900;
+    assert_eq!(super::apic_entry(enabled, 0), Some(0x8000_0000_fee0_007b));
+    for bit in 0..64 {
+        assert_eq!(super::apic_entry(enabled ^ (1 << bit), 0), None);
+    }
+    for pat in 1..=255 {
+        assert_eq!(super::apic_entry(enabled, pat), None);
+    }
+}

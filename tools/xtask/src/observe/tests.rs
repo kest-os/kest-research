@@ -650,3 +650,49 @@ fn the_program_matches_the_payload_with_zero_padding_and_a_clean_stack() {
         }
     }
 }
+
+#[test]
+fn the_timer_must_interrupt_the_loop_in_user_mode() {
+    let trace = concat!(
+        "RAX=0 RSP=4000 RIP=1000 RFL=202 CPL=3 CR3=9000\n",
+        "Servicing hardware INT=0x20\n",
+        "    1: v=20 e=0000 i=0 cpl=3 pc=1006\n",
+        "RAX=0 RSP=0 RIP=1006 RFL=602 CPL=3 CR3=9000\n",
+    );
+    let bundle = b"KEX1\x08\0\0\0\xbc\0\0\0\0\xfd\xeb\xfe";
+    let check = |log: &str, file: &[u8]| user_stop(log, 0x9000, file, Stop::Deadline, 0);
+    assert_eq!(
+        check(trace, bundle).unwrap(),
+        EntryFrame {
+            error: None,
+            rip: 0x1006,
+            rflags: 0x602,
+            rsp: 0,
+        }
+    );
+    for (from, to) in [
+        ("1006", "1005"),
+        ("1006", "1000"),
+        ("1006", "ffff"),
+        ("RFL=202", "RFL=002"),
+        ("RFL=602", "RFL=402"),
+        ("RFL=602", "RFL=202"),
+        ("RSP=0", "RSP=4000"),
+        ("v=20", "v=21"),
+        ("i=0", "i=1"),
+        ("cpl=3", "cpl=0"),
+        ("602 CPL=3", "602 CPL=0"),
+        ("602 CPL=3 CR3=9000", "602 CPL=3 CR3=1000"),
+        ("Servicing hardware INT=0x20", ""),
+    ] {
+        assert!(
+            check(&trace.replace(from, to), bundle).is_err(),
+            "accepted {from} -> {to}"
+        );
+    }
+    let mut wrong = *bundle;
+    wrong[15] = 0xff;
+    assert!(check(trace, &wrong).is_err());
+    assert!(check(trace, &bundle[..15]).is_err());
+    assert!(check(&trace.repeat(2), bundle).is_err());
+}

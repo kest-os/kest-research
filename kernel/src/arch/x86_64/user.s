@@ -37,11 +37,11 @@ kest_run_program:
     mov fs, ax
     mov gs, ax
 
-    // IRETQ supplies SS, RSP, flags (interrupts masked, IOPL zero),
+    // IRETQ supplies SS, RSP, flags (IF set, IOPL zero),
     // CS and RIP. No general register carries kernel state across it.
     push {user_data}
     push {stack}
-    push 2
+    push 0x202
     push {user_code}
     push {entry}
     xor eax, eax
@@ -62,13 +62,25 @@ kest_run_program:
     iretq
 .size kest_run_program, . - kest_run_program
 
+// Only the privileged interrupt gate enters here. Discard the interrupted
+// context, even if the program has no stack. The shared path also checks
+// the suspended call and the private root before restoring the kernel.
+.global kest_timer
+.type kest_timer,@function
+kest_timer:
+    cmp word ptr [rsp + 8], {user_code}
+    jne .Linvalid_exit
+    mov rax, {timer_return}
+    jmp .Lreturn_to_kernel
+.size kest_timer, . - kest_timer
+
 .global kest_user_exit
 .type kest_user_exit,@function
 kest_user_exit:
     // The CPU saved RIP, CS, flags, RSP and SS on the entry stack.
     cmp word ptr [rsp + 8], {user_code}
     jne .Linvalid_exit
-    // Only the exception entry may set bit 32 of the kernel result.
+    // Only the kernel may set the upper bits of the result.
     mov eax, eax
 .Lreturn_to_kernel:
     // Discard user flags (including DF) and consume the saved call once.

@@ -17,6 +17,8 @@ pub const GDT_ENTRIES: usize = 7;
 pub const TASK_STATE_BYTES: usize = 104;
 /// Architectural x86 exception vectors (0..31). Kest handles all of them.
 pub const VECTORS: usize = 32;
+/// The primary interrupt controller routes the interval timer to this gate.
+pub const TIMER_VECTOR: u32 = 0x20;
 /// The only software interrupt a program can request.
 pub const EXIT_VECTOR: u32 = 0x80;
 pub const IDT_ENTRIES: usize = EXIT_VECTOR as usize + 1;
@@ -193,6 +195,15 @@ mod tests {
                 assert_eq!(stack, expected, "vector {vector}");
             }
         }
+    }
+
+    #[test]
+    fn the_timer_uses_a_privileged_interrupt_gate_on_the_entry_stack() {
+        assert_eq!(TIMER_VECTOR, 0x20);
+        assert_eq!(
+            interrupt_gate(TIMER_VECTOR, 0xffff_ffff_8000_1234),
+            [0x8000_8e00_0008_1234, 0xffff_ffff]
+        );
     }
 
     #[test]

@@ -12,6 +12,24 @@ use kest_kernel_core::frames::{Exhausted, Frame, Pool};
 use kest_kernel_core::inventory::PAGE_SIZE;
 use kest_kernel_core::paging::{ENTRIES, Plan, Table, WINDOW, WindowAccess};
 use kest_kernel_core::program::{Program, Reservation};
+use kest_kernel_core::reject::Reject;
+
+/// # Safety
+/// The switch has finished, the boot CPU exclusively owns the empty
+/// window and no other mapping of the local APIC exists.
+pub(super) unsafe fn route_timer() -> Result<(), Reject> {
+    let entry = arch::timer::apic_entry().ok_or(Reject::Machine)?;
+    assert_empty();
+    // SAFETY: The checked entry maps only the boot CPU's device page.
+    // No APIC pointer survives removal, even if the route fails readback.
+    let ready = unsafe {
+        set_entry(entry);
+        let ready = arch::timer::route();
+        set_entry(0);
+        ready
+    };
+    ready.then_some(()).ok_or(Reject::Machine)
+}
 
 /// The pool and the verified kernel mappings in use after the switch.
 pub(crate) struct Frames<'a> {
@@ -133,7 +151,8 @@ fn pointer(index: usize) -> *mut u64 {
 
 /// # Safety
 /// Only the sole owner of the window may change the mapping. Install a
-/// checked entry for an exclusively held frame or zero to end access.
+/// checked entry for an exclusively held frame or the local APIC, or zero
+/// to end access.
 unsafe fn set_entry(entry: u64) {
     // SAFETY: The active kernel maps this aligned table writable. Flush the
     // translation on the only CPU before any use or reuse of the slot.

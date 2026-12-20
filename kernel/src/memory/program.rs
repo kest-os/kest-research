@@ -33,8 +33,7 @@ impl Prepared {
         // SAFETY: Only the boot CPU runs here, after the switch with
         // interrupts masked. Preparation verified every private frame and
         // the supervisor link to the kernel. We hold all six throughout.
-        let raw = unsafe { arch::run_program(self.root()) };
-        let outcome = Outcome::decode(raw).expect("invalid program result");
+        let outcome = unsafe { arch::run_program(self.root()) };
         frames.assert_program_inactive();
         inspect(frames, &self.0, outcome);
         (outcome, frames.release_program(self.0))

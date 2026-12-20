@@ -1,7 +1,7 @@
 //! A KEX1 program occupies one bundle. Its entry point is the first byte
 //! of code after the header. The code itself is opaque.
 
-use crate::descriptors::PROGRAM_FAULTS;
+use crate::descriptors::{PROGRAM_FAULTS, TIMER_VECTOR};
 use crate::frames::{Exhausted, Frame, Pool};
 use crate::inventory::PAGE_SIZE;
 use crate::paging::user;
@@ -10,16 +10,25 @@ use core::ops::Range;
 
 const HEADER: usize = 8;
 
+/// The timer entry supplies a distinct tag and its interrupt vector.
+pub const TIMER_RETURN: u64 = (2 << 32) | TIMER_VECTOR as u64;
+
 /// The program can supply only an exit value. The CPU supplies the vector.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Outcome {
     Exit(u32),
     Fault(u32),
+    Deadline,
 }
 
 impl Outcome {
     /// The entry stub zero-extends EAX on exit and sets bit 32 on a fault.
-    pub fn decode(raw: u64) -> Option<Self> {
+    /// Only timer delivery puts IRQ0 in service. A request still pending
+    /// when the program exits or faults cannot change that outcome.
+    pub fn decode(raw: u64, in_service: u8) -> Option<Self> {
+        if in_service != 0 {
+            return (in_service == 1 && raw == TIMER_RETURN).then_some(Self::Deadline);
+        }
         let value = raw as u32;
         match raw >> u32::BITS {
             0 => Some(Self::Exit(value)),
@@ -112,13 +121,34 @@ mod tests {
     #[test]
     fn every_exit_is_distinct_from_a_fault_even_for_vector_zero() {
         for value in [0, 6, 13, 14, u32::MAX] {
-            assert_eq!(Outcome::decode(value.into()), Some(Outcome::Exit(value)));
+            assert_eq!(Outcome::decode(value.into(), 0), Some(Outcome::Exit(value)));
         }
         for vector in [0, 6, 13, 14] {
             assert_eq!(
-                Outcome::decode(0x1_0000_0000 + u64::from(vector)),
+                Outcome::decode(0x1_0000_0000 + u64::from(vector), 0),
                 Some(Outcome::Fault(vector))
             );
+        }
+    }
+
+    #[test]
+    fn only_a_timer_return_with_irq_zero_in_service_can_stop_a_program() {
+        for irq in 0..=u8::MAX {
+            assert_eq!(
+                Outcome::decode(0x2_0000_0020, irq),
+                (irq == 1).then_some(Outcome::Deadline)
+            );
+            assert_eq!(
+                Outcome::decode(0x20, irq),
+                (irq == 0).then_some(Outcome::Exit(32))
+            );
+            assert_eq!(
+                Outcome::decode(0x1_0000_0006, irq),
+                (irq == 0).then_some(Outcome::Fault(6))
+            );
+            for bad in [0x1_0000_0020, 0x2_0000_0000, 0x2_0000_0021, 0x3_0000_0020] {
+                assert_eq!(Outcome::decode(bad, irq), None);
+            }
         }
     }
 
@@ -131,7 +161,7 @@ mod tests {
             0x2_0000_0000,
             u64::MAX,
         ] {
-            assert_eq!(Outcome::decode(raw), None);
+            assert_eq!(Outcome::decode(raw, 0), None);
         }
     }
 
