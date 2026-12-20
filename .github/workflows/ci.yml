@@ -62,13 +62,14 @@ jobs:
             *) exit 1 ;;
           esac
 
-      - name: Record image and example digests
+      - name: Record digests for both images and both examples
         id: digests
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |
           {
             echo 'images<<EOF'
-            sha256sum target/kest/kernel.elf target/kest/test-image.elf target/kest/return-42.kex
+            sha256sum target/kest/kernel.elf target/kest/test-image.elf \
+              target/kest/return-42.kex target/kest/fibonacci.kex
             echo 'EOF'
           } >> "$GITHUB_OUTPUT"
 
@@ -92,7 +93,7 @@ jobs:
     steps:
       - *checkout
       - *setup
-      - name: Run the suite and compare both images and the example
+      - name: Run the suite and compare both images and both examples
         env:
           IMAGES: ${{ needs.test.outputs.images }}
         run: |

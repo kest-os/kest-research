@@ -39,6 +39,10 @@ pub fn run() -> Result<()> {
             "Example returned 42. Kest reclaimed 6 private frames (24 KiB). 0 held,",
         ),
         (
+            "rust",
+            "Example returned 55. Kest reclaimed 6 private frames (24 KiB). 0 held,",
+        ),
+        (
             "recovery",
             concat!(
                 "1. Loop    | Stopped at the timer deadline. 6 private frames reclaimed, 0 held.\n",
@@ -73,6 +77,7 @@ fn inspection_failures(copy: &Path) -> Result<()> {
     for (args, name) in [
         (&["test", "guest", "program-example"][..], "program-example"),
         (&["run", "example"], "run"),
+        (&["run", "rust"], "run"),
         (&["run", "recovery"], "program-recovery"),
     ] {
         let result = cargo().current_dir(copy).arg("xtask").args(args).output()?;
@@ -317,6 +322,14 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
             "phase=ready exception vector=6 rip=ffffffff",
         )?;
     }
+    // Advance the Fibonacci sequence by one term without changing the entry code.
+    challenge(
+        "user/fibonacci.rs",
+        "(0u32, 1u32)",
+        "(1u32, 1u32)",
+        &["guest", "program-rust"],
+        "expected exit value 55, QEMU saw 89",
+    )?;
     // Run the program, but replace its result. Catch both a wrong record
     // and a correct-looking record that disagrees with the CPU.
     let fixed = "mov eax, 42";

@@ -57,13 +57,20 @@ pub fn recovery(example: &[u8]) -> Scenario {
 }
 
 /// Every scenario that needs no knowledge of what the test image contains.
-pub fn scenarios(bundle: &[u8], example: &[u8]) -> Vec<Scenario> {
+pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
     // Page-fault error bits from the CPU, independent of the kernel.
     const PROTECTION: u32 = 1;
     const WRITE: u32 = 1 << 1;
     const USER: u32 = 1 << 2;
     const FETCH: u32 = 1 << 4;
     const STACK_BASE: u64 = 0x3000;
+    // The five-byte MOV and CALL put the exit instruction at offset 10.
+    // RET restores RSP but leaves that address in the top stack slot.
+    const RUST_STACK: [u8; observe::PAGE] = {
+        let mut stack = [0; observe::PAGE];
+        *stack.last_chunk_mut().unwrap() = (observe::USER_ENTRY + 10).to_le_bytes();
+        stack
+    };
 
     let scenario = |name: &str, image, bundle: Option<Vec<u8>>, memory_mib, expect| Scenario {
         name: name.to_owned(),
@@ -115,6 +122,14 @@ pub fn scenarios(bundle: &[u8], example: &[u8]) -> Vec<Scenario> {
             example,
             Expect::Program(7, Stop::Exit(42)),
         ),
+        Scenario {
+            stack: &RUST_STACK,
+            ..program(
+                "program-rust",
+                rust,
+                Expect::Program(rust.len().saturating_sub(8), Stop::Exit(55)),
+            )
+        },
         program(
             "program-fills-a-page",
             &full,
