@@ -17,7 +17,7 @@ pub(super) fn provider(input: &[u8]) -> Vec<u8> {
     [prefix.as_slice(), input].concat()
 }
 
-fn payload(dump: &str, input: &[u8]) -> Result<()> {
+pub(super) fn payload(dump: &str, input: &[u8]) -> Result<()> {
     let dump = dump.replace(" =", "=");
     for (n, word) in input.as_chunks::<8>().0.iter().enumerate() {
         if register(&dump, &format!("R{}", 8 + n))?.to_le_bytes() != *word {
@@ -27,14 +27,7 @@ fn payload(dump: &str, input: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn request(
-    call: &Turn<'_>,
-    resume: &Turn<'_>,
-    offset: u64,
-    handle: u64,
-    generation: u64,
-    status: u64,
-) -> Result<()> {
+pub(super) fn arguments(call: &Turn<'_>, offset: u64, handle: u64, generation: u64) -> Result<()> {
     let ip = USER_ENTRY + offset;
     if register(call.header, "i")? != 1
         || register(call.header, "e")? != 0
@@ -43,7 +36,23 @@ fn request(
         || register(call.dump, "RSP")? != USER_STACK
         || register(call.dump, "RDI")? != handle
         || register(call.dump, "RSI")? != generation
-        || register(&resume.entry, "RIP")? != ip + 2
+    {
+        return Err(format!("wrong service request at {ip:#x}").into());
+    }
+    Ok(())
+}
+
+pub(super) fn request(
+    call: &Turn<'_>,
+    resume: &Turn<'_>,
+    offset: u64,
+    handle: u64,
+    generation: u64,
+    status: u64,
+) -> Result<()> {
+    arguments(call, offset, handle, generation)?;
+    let ip = USER_ENTRY + offset;
+    if register(&resume.entry, "RIP")? != ip + 2
         || register(&resume.entry, "RAX")? != status
         || register(&resume.entry, "RFL")? != register(call.dump, "RFL")?
     {

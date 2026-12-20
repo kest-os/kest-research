@@ -9,7 +9,7 @@
 //! No exception or fatal path reads any of this state.
 
 mod direct;
-mod program;
+pub(crate) mod program;
 mod space;
 mod window;
 

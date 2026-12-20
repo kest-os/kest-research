@@ -2,6 +2,7 @@
 
 mod prompt;
 pub(super) mod service;
+pub(super) mod workload;
 
 use crate::arch::serial;
 use crate::memory::{Frames, Prepared};

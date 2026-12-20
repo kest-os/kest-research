@@ -125,6 +125,14 @@ The [runner](../tools/xtask/src/observe/service.rs) checks the requests, bytes, 
 
 These reads have no external side effects. A client stop alone cannot establish the outcome of an external write.
 
+### Workload limits
+
+In `program-service-workloads`, [one provider](../kernel/src/selftest/checks/workload.rs) owns two 64-byte buffers in its private code page. Trusted launch code assigns each client to workload A or B. [Core](../kernel/core/src/service/shared.rs) keeps one port per workload and a common increasing generation. Each workload pays for at most one outstanding read, even across child restarts. Each launch still owns six private frames and one timed turn.
+
+The provider receives the oldest queued read on handle 5 or waits with its remaining ticks. It replies with a whole buffer on handle 6. Only this provider can relinquish an abandoned, delivered read on handle 9 with its generation in `RSI`. This ends that charge once. A live read must complete by reply, cancellation or loss. Stopping a caller before delivery withdraws the read immediately. After delivery the caller's frames can be reclaimed independently while its workload keeps the charge until relinquishment or verified provider stop.
+
+The [runner](../tools/xtask/src/observe/workload.rs) follows four launches in one boot. A stops after delivery. Its replacement gets `busy` and pauses with the refusal in its saved registers and the grant unspent. B reads the second buffer and counts 17 newlines. After the service relinquishes A's old use, the replacement explicitly requests another read and counts 29. The service tries both the old retirement and the old reply during that read. QEMU must show two denials and the fresh bytes. The runner checks both workload charges, decreasing budgets, each release and the last three sets of private frames. The first child's frames may already have been reused.
+
 ### Two resident programs
 
 The [test image](../kernel/src/selftest/checks.rs) prepares A and B before either runs. Each owns a [reservation](../kernel/core/src/program.rs) and a private root table. The `resident` record gives both roots and the free count after both claims. Before entering a program, Kest checks each frame against the pool again because another program may have run and released memory since preparation.

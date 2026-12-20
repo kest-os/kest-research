@@ -11,6 +11,7 @@
 
 pub mod prompt;
 mod service;
+mod workload;
 
 use crate::build::Image;
 use crate::observe::{self, Counts, Inspection, Pair, Peer, Stop};
@@ -34,6 +35,7 @@ enum Expect {
     Prompt([u8; 2]),
     Service(u32),
     ServiceRecovery,
+    Workloads,
     /// A complete boot.
     Boot,
     /// Code length and how the program must end.
@@ -152,6 +154,13 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
             )
         },
         recovery(example),
+        scenario(
+            "program-service-workloads",
+            Image::TestImage,
+            Some([service::INPUT_29.as_slice(), service::INPUT_17].concat()),
+            MEMORY_MIB,
+            Expect::Workloads,
+        ),
         scenario(
             "program-service-recovery",
             Image::TestImage,
@@ -516,7 +525,7 @@ impl Scenario {
             memory_mib: self.memory_mib,
             test: match self.expect {
                 Expect::Service(_) => Some(qemu::Test::Check("program-service")),
-                Expect::ServiceRecovery | Expect::Resident(_) => {
+                Expect::Workloads | Expect::ServiceRecovery | Expect::Resident(_) => {
                     Some(qemu::Test::Check(&self.name))
                 }
                 _ => fault.map(qemu::Test::Fault),
@@ -544,6 +553,10 @@ impl Scenario {
                             }
                             _ => unreachable!(),
                         });
+                    }
+                    if let Inspection::Workloads { roots, frame } = &mut inspection {
+                        let trace = std::fs::read_to_string(guest.trace())?;
+                        *frame = Some(observe::workload::verify(&trace, *roots, bundle)?);
                     }
                     if let Inspection::ServiceRecovery { roots, frame } = &mut inspection {
                         let trace = std::fs::read_to_string(guest.trace())?;
@@ -601,6 +614,13 @@ impl Scenario {
                     frame: None,
                 })
                 .ok_or_else(|| "missing prepared root".into()),
+            Expect::Workloads => {
+                let lines = records.iter().map(String::as_str).collect::<Vec<_>>();
+                Ok(Inspection::Workloads {
+                    roots: workload::roots(&lines)?,
+                    frame: None,
+                })
+            }
             Expect::ServiceRecovery => {
                 let lines = records.iter().map(String::as_str).collect::<Vec<_>>();
                 Ok(Inspection::ServiceRecovery {
@@ -653,6 +673,7 @@ impl Scenario {
             | Expect::Recovery
             | Expect::Resident(_)
             | Expect::Service(_)
+            | Expect::Workloads
             | Expect::ServiceRecovery => verdict.map_err(unverified),
             _ => verdict,
         }
@@ -682,6 +703,11 @@ impl Scenario {
         };
         let (memory, verified) = match &self.expect {
             Expect::Prompt(_) => unreachable!(),
+            Expect::Workloads => {
+                let (memory, rest) = booted()?;
+                let available = memory_counts(memory, frames, &observation)?;
+                return workload::judge(rest, available);
+            }
             Expect::ServiceRecovery => {
                 let (memory, rest) = booted()?;
                 let available = memory_counts(memory, frames, &observation)?;

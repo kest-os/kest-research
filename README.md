@@ -47,6 +47,8 @@ Run `cargo xtask test guest program-service` to see one [user-mode client read f
 
 Run `cargo xtask test guest program-service-recovery` to see [a service fault partway through a read](docs/architecture.md#recovering-a-read). The waiting client gets an error, an unrelated client finishes and the replacement counts 29 newlines despite a delayed fragment and a duplicate reply.
 
+Run `cargo xtask test guest program-service-workloads` to check [limits across client restarts](docs/architecture.md#workload-limits). The service still holds a read for a stopped client. Its replacement gets `busy` while another workload finishes. After the service gives up the old read, the replacement can ask again.
+
 Run `cargo xtask run recovery` to see [forced recovery](docs/architecture.md#forced-stops) in one QEMU boot. The test image stops an infinite loop, reclaims its six frames and runs the assembly example. The runner verifies both launches before printing the summary.
 
 Run `cargo xtask test guest program-resident` to keep [two programs in memory](docs/architecture.md#two-resident-programs) at once. The test image runs them to completion in both orders. The runner verifies that the first exit frees only its six frames and the second frees the remaining six.

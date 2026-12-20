@@ -252,7 +252,8 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
                 "program-switch"
                 | "program-prompt"
                 | "program-service"
-                | "program-service-recovery",
+                | "program-service-recovery"
+                | "program-service-workloads",
             )) => crate::observe::PAGE,
             _ => 1,
         };
