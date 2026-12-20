@@ -75,6 +75,8 @@ Run `cargo xtask test guest program-output` to see the same code run with and wi
 
 `cargo xtask test` runs static checks, host tests and QEMU scenarios. It also rebuilds both images, both examples and the native search program in a second directory and compares them byte for byte.
 
+Run `cargo xtask frames` to [measure frame searches](docs/frame-search.md) on the host. It saves each workload and the words read per allocation attempt.
+
 ## How Kest works
 
 Kest has three crates and no third-party dependencies in Cargo.

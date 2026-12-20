@@ -217,6 +217,8 @@ The [pool](../kernel/core/src/frames.rs) uses one bit per managed frame. It mark
 
 A request for several frames either succeeds in full or releases every frame it took before reporting exhaustion. The [memory rules](design.md#memory) apply regardless of search order.
 
+The pool [searches](../kernel/core/src/bitmap.rs) from a hint, wrapping once. It takes the lowest free bit in the first nonempty word. If that word still has a free bit, the next search starts there. Otherwise it starts at the following word. The [host workloads](frame-search.md) measure the number of words read.
+
 ### The address space
 
 The kernel maps the image and a read-only copy of the bundle. A temporary window takes the place of the loader's direct map. The [linker script](../kernel/src/arch/x86_64/kernel.ld) separates code, constants and writable data at page boundaries.

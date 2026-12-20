@@ -125,19 +125,25 @@ pub struct Suggestion {
 /// The result is a position, nothing more. The caller still has to check
 /// that it stands for a frame.
 pub fn suggest(words: &[u64], hint: usize) -> Option<Suggestion> {
-    if words.is_empty() {
+    search(words.len(), hint, |i| words[i])
+}
+
+/// Both callers supply the word reader so the host can count every
+/// logical probe without a counter or an extra branch in the image.
+pub fn search(count: usize, hint: usize, mut read: impl FnMut(usize) -> u64) -> Option<Suggestion> {
+    if count == 0 {
         return None;
     }
-    let start = hint % words.len();
-    for word in (start..words.len()).chain(0..start) {
-        let bits = words[word];
+    let start = hint % count;
+    for word in (start..count).chain(0..start) {
+        let bits = read(word);
         if bits != 0 {
             let last_free_bit = bits.is_power_of_two();
             return Some(Suggestion {
                 word,
                 bit: bits.trailing_zeros(),
                 next_hint: if last_free_bit {
-                    (word + 1) % words.len()
+                    (word + 1) % count
                 } else {
                     word
                 },

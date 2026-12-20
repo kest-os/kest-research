@@ -181,8 +181,33 @@ impl<'a> Pool<'a> {
     /// exists, so no owner sees a previous owner's bytes. If `clear` cannot
     /// finish it must not return, leaving the frame allocated.
     pub fn allocate(&mut self, clear: impl FnOnce(u64)) -> Result<Frame, Exhausted> {
+        self.allocate_with(clear, bitmap::suggest)
+    }
+
+    /// Count the words read by the search on the host. This includes a
+    /// successful word or the entire unsuccessful scan, before validation.
+    #[cfg(not(target_os = "none"))]
+    pub fn allocate_counted(
+        &mut self,
+        clear: impl FnOnce(u64),
+    ) -> (Result<Frame, Exhausted>, usize) {
+        let mut reads = 0;
+        let frame = self.allocate_with(clear, |words, hint| {
+            bitmap::search(words.len(), hint, |i| {
+                reads += 1;
+                words[i]
+            })
+        });
+        (frame, reads)
+    }
+
+    fn allocate_with(
+        &mut self,
+        clear: impl FnOnce(u64),
+        find: impl FnOnce(&[u64], usize) -> Option<bitmap::Suggestion>,
+    ) -> Result<Frame, Exhausted> {
         let words = &self.storage.words[..self.word_count];
-        let Some(pick) = bitmap::suggest(words, self.hint) else {
+        let Some(pick) = find(words, self.hint) else {
             assert!(self.free == 0, "free count disagrees with an empty bitmap");
             return Err(Exhausted);
         };
