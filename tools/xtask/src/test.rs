@@ -67,7 +67,7 @@ fn checks() -> Result<()> {
     Ok(())
 }
 
-type Names = BTreeSet<String>;
+pub(super) type Names = BTreeSet<String>;
 
 fn host(root: &Path) -> Result<Names> {
     heading("host", "unit tests on this machine");
@@ -121,14 +121,19 @@ fn host_results(text: &str) -> Option<Names> {
 /// names catches a lost test even when an unrelated test takes its place.
 fn baseline(base: &Path) -> Result<Names> {
     let mut names = host(base)?;
+    names.extend(guest_results(base, "base")?);
+    Ok(names)
+}
+
+pub(super) fn guest_results(root: &Path, label: &str) -> Result<Names> {
     let output = cargo()
-        .current_dir(base)
+        .current_dir(root)
         .args(["xtask", "test", "guest"])
         .output()?;
     let text = String::from_utf8(output.stdout)?;
     if !output.status.success() {
-        print!("{text}{}", String::from_utf8_lossy(&output.stderr));
-        return Err("base scenarios failed".into());
+        eprint!("{text}{}", String::from_utf8_lossy(&output.stderr));
+        return Err(format!("{label} scenarios failed").into());
     }
     let mut scenarios = Names::new();
     for line in text
@@ -140,15 +145,14 @@ fn baseline(base: &Path) -> Result<Names> {
             .next()
             .ok_or("missing scenario name")?;
         if !guest::is_name(name) || !scenarios.insert(format!("scenario {name}")) {
-            return Err(format!("invalid base scenario `{name}`").into());
+            return Err(format!("invalid {label} scenario `{name}`").into());
         }
     }
     if !scenarios.contains("scenario boot") || !scenarios.contains("scenario checks") {
-        return Err("missing base scenarios".into());
+        return Err(format!("missing {label} scenarios").into());
     }
-    names.extend(scenarios);
-    names.extend(checks_run(base)?);
-    Ok(names)
+    scenarios.extend(checks_run(root)?);
+    Ok(scenarios)
 }
 
 fn checks_run(root: &Path) -> Result<Names> {

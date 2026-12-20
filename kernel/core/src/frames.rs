@@ -299,6 +299,14 @@ impl<'a> Pool<'a> {
         self.storage.words[usize::from(frame.word)] |= 1_u64 << frame.bit;
         self.free += 1;
     }
+
+    /// Use the rotating search in a host comparison without counting probes.
+    #[cfg(not(target_os = "none"))]
+    pub fn allocate_rotating(&mut self, clear: impl FnOnce(u64)) -> Result<Frame, Exhausted> {
+        self.allocate_with(clear, |words, hint| {
+            bitmap::search(true, words.len(), hint, |i| words[i])
+        })
+    }
 }
 
 #[cfg(test)]

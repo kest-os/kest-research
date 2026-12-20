@@ -223,7 +223,9 @@ fn the_footprint_counts_zero_fill_and_rounds_each_segment_separately() {
             *word = value.to_le_bytes();
         }
     }
-    let report = Layout::read(&elf).unwrap().footprint("example.elf");
+    let layout = Layout::read(&elf).unwrap();
+    assert_eq!(layout.code_bytes(), 4097);
+    let report = layout.footprint("example.elf");
     let rows: Vec<_> = report
         .lines()
         .map(|line| line.split_whitespace().collect::<Vec<_>>())

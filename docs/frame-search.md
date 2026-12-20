@@ -18,6 +18,14 @@ The mean includes failures. `Step` is the first request that reaches the maximum
 
 Every extent starts on a new word. With 256 extents, frame zero and 255 gaps leave at most 65,280 frames on the [reference machine](architecture.md#the-reference-machine). Each extent adds at most 63 padding bits. This gives a maximum of 1,272 words. Fewer extents save one gap each but lose up to 63 padding bits each. The worst case reaches the bound with 255 single-frame extents followed by one long extent.
 
+## Time and code size
+
+Run `cargo xtask frames bench` on a quiet host. The [runner](../tools/xtask/src/frames/bench.rs) builds both searches in separate copies and runs every QEMU scenario for each. Both must pass the same named scenarios and checks. Code size comes from the [executable segment](../tools/xtask/src/observe.rs) of each checked image, as in `cargo xtask build`. This includes all the code linked into that image.
+
+The timings cover the host pool built with the [kernel profile](../Cargo.toml). Each sample times the measured requests, including releases, handle updates and recording the returned and cleared frame numbers. The host records a clear without writing a frame. Setup, word counting, the ownership model and cleanup are outside the timer. Every batch must match its search's checked replay and restore every pool before the runner prints either table.
+
+After one warmup per search, nine samples alternate which search runs first. Each row gives the attempts per sample, the median nanoseconds per attempt and the individual samples in run order. A batch can use several independently prepared pools to spread the cost of reading the clock. Only a sequence of failed takes can repeat on one unchanged pool. Compare repeated runs on the same host. These timings can vary with host load and do not measure a boot in QEMU.
+
 ## Saved requests
 
 Use `cargo xtask frames replay target/kest/frames/fragmented.trace` to check a saved workload with both searches. Replay reads only the requests. It leaves the files untouched. A disagreement identifies the search, the setup or measured step and the failed check.
