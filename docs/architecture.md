@@ -63,6 +63,8 @@ An exit or user fault that reaches Kest first keeps its result. Kest reports `st
 
 Run `cargo xtask test guest program-forced-stop` to exercise a program that clears its stack pointer, sets the direction flag and loops forever. The runner checks QEMU's hardware interrupt at the loop instruction under the private root, the saved state on entry and the return to the kernel root in the same boot. A host timeout fails the scenario.
 
+The [test image](../kernel/src/selftest/checks.rs) also lets the timer expire after a program exits or faults. In each case it observes IRQ0 change from clear to pending while delivery is masked. It leaves that request pending and launches the example, which must return 42.
+
 ### Reclaiming memory
 
 On exit, fault or timer delivery the CPU switches to the [entry stack](#entry-from-user-mode). Kest discards the user flags, checks the active root and consumes the saved kernel call exactly once. There is no path back to the program.

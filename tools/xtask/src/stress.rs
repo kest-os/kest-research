@@ -315,9 +315,31 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         )?;
     }
     fs::write(path, source)?;
-    // Dirt before the check must surface the kernel's reason. Dirt after
-    // it must still be caught independently in physical memory at halt.
     const CHECKS: &str = "kernel/src/selftest/checks.rs";
+    // Initialise the primary controller only once. Reloading the timer
+    // alone leaves the previous launch's edge latched across the next IRETQ.
+    for event in ["exit", "fault"] {
+        challenge(
+            "kernel/src/arch/x86_64/timer.rs",
+            "write(PIC_COMMAND, INIT);",
+            "use core::sync::atomic::{AtomicBool, Ordering};
+             static FIRST: AtomicBool = AtomicBool::new(true);
+             if FIRST.swap(false, Ordering::Relaxed) { write(PIC_COMMAND, INIT); }",
+            &["guest", "checks"],
+            &format!(
+                "| kest: test check pending-stop-after-{event} failed: the pending stop interrupted the example"
+            ),
+        )?;
+    }
+    // Reading in-service interrupts instead of pending requests must
+    // fail the setup even though the next example could still return 42.
+    challenge(
+        CHECKS,
+        "const READ_REQUESTS: u8 = 0x0a;",
+        "const READ_REQUESTS: u8 = 0x0b;",
+        &["guest", "checks"],
+        "test check pending-stop-after-exit failed: IRQ0 never became pending",
+    )?;
     // With only five free frames after boot, the distinct-frame check runs
     // out and must return its partial claims so the reuse check still passes.
     challenge(
@@ -397,6 +419,8 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         &["guest", "checks"],
         "a check did not pass: `test check repeated-launches-do-not-leak-frames failed: a repeated launch changed the starting frame count`",
     )?;
+    // Dirt before the check must surface the kernel's reason. Dirt after
+    // it must still be caught independently in physical memory at halt.
     let check = "let clean = frames.matches(&frame, repeat_n(0, ENTRIES));";
     let dirty = "frames.write(&mut frame, repeat_n(DIRT, ENTRIES));";
     challenge(
