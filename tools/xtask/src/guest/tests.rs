@@ -39,7 +39,7 @@ fn outcome(records: &[&str], end: End) -> Outcome {
     }
 }
 
-fn judge_ended(expect: Expect, records: &[&str], end: End) -> Result<Vec<String>, String> {
+fn judge_ended(expect: Expect, records: &[&str], end: End) -> Result<Verified, String> {
     scenario(expect).judge(
         &outcome(records, end),
         BUILD,
@@ -51,7 +51,7 @@ fn judge_ended(expect: Expect, records: &[&str], end: End) -> Result<Vec<String>
     )
 }
 
-fn judge(expect: Expect, records: &[&str]) -> Result<Vec<String>, String> {
+fn judge(expect: Expect, records: &[&str]) -> Result<Verified, String> {
     judge_ended(expect, records, End::Halted)
 }
 
@@ -68,7 +68,8 @@ fn checksum_matches_the_standard_check_value() {
 
 #[test]
 fn a_complete_boot_passes() {
-    judge(Expect::Boot, &after_boot(&["halt"])).unwrap();
+    let boot = judge(Expect::Boot, &after_boot(&["halt"])).unwrap();
+    assert!(boot.summaries.is_empty());
 }
 
 #[test]
@@ -420,8 +421,8 @@ fn checks_report_their_faults_and_must_all_pass() {
         "test summary passed=3 failed=0",
         "halt",
     ];
-    let faults = judge(Expect::Checks, &after_boot(&run)).unwrap();
-    assert_eq!(faults, ["panic", "write-to-code"]);
+    let verified = judge(Expect::Checks, &after_boot(&run)).unwrap();
+    assert_eq!(verified.faults, ["panic", "write-to-code"]);
 
     for (index, wrong) in [
         (0, "test plan checks=3 faults=3"),
@@ -468,7 +469,12 @@ fn the_allowance_check_requires_a_refusal_before_preparation() {
         "halt",
     ];
     let check = |records: &[&str]| judge(Expect::Checks, &after_boot(records));
-    check(&run).unwrap();
+    assert_eq!(
+        check(&run).unwrap().summaries,
+        [
+            "Example refused in the memory limit check (6 frames required, 5 allowed). 0 private frames claimed, 0 held."
+        ]
+    );
     for (field, wrong) in [
         ("bytes=7", "bytes=1"),
         ("required=6", "required=5"),
@@ -731,7 +737,13 @@ fn recovery_requires_two_complete_launches_in_one_boot() {
         first, PREPARED, stopped, RECLAIMED, second, other, EXIT, RECLAIMED, "halt",
     ]);
     let check = |records: &[&str]| judge(Expect::Recovery, records);
-    check(&valid).unwrap();
+    assert_eq!(
+        check(&valid).unwrap().summaries,
+        [
+            "Stopped at the timer deadline. 6 private frames reclaimed, 0 held.",
+            "Returned 42. 6 private frames reclaimed, 0 held.",
+        ]
+    );
     let mut reused = valid.clone();
     reused[8] = PREPARED;
     check(&reused).unwrap();
@@ -764,5 +776,84 @@ fn recovery_requires_two_complete_launches_in_one_boot() {
     }
     for end in [End::TimedOut, End::Exited, End::Running] {
         assert!(judge_ended(Expect::Recovery, &valid, end).is_err());
+    }
+}
+
+#[test]
+fn a_verified_launch_explains_the_stop_and_remaining_charge() {
+    let cost = "program bytes=7 required=6 limit=6 available=53008 claimed=6";
+    for (stop, result, explanation) in [
+        (
+            Stop::Exit(u32::MAX),
+            "exit value=4294967295",
+            "Returned 4294967295.",
+        ),
+        (
+            Stop::Deadline,
+            "stopped reason=deadline",
+            "Stopped at the timer deadline.",
+        ),
+        (
+            Stop::Fault {
+                vector: 0,
+                rip: 0x1000,
+            },
+            "program fault vector=0",
+            "Divide error at 0x1000 (vector 0).",
+        ),
+        (
+            Stop::Fault {
+                vector: 6,
+                rip: 0x1001,
+            },
+            "program fault vector=6",
+            "Invalid opcode at 0x1001 (vector 6).",
+        ),
+        (
+            Stop::Fault {
+                vector: 13,
+                rip: 0x1000,
+            },
+            "program fault vector=13",
+            "General protection fault at 0x1000 (vector 13).",
+        ),
+        (
+            Stop::PageFault {
+                rip: 0x1005,
+                error: 6,
+                address: 0x2ff8,
+            },
+            "program fault vector=14",
+            "Page fault at 0x1005 accessing 0x2ff8 (vector 14).",
+        ),
+    ] {
+        let records = after_boot(&[cost, PREPARED, result, RECLAIMED, "halt"]);
+        let verified = judge(Expect::Program(7, stop), &records).unwrap();
+        assert_eq!(
+            verified.summaries,
+            [format!("{explanation} 6 private frames reclaimed, 0 held.")]
+        );
+    }
+}
+
+#[test]
+fn unverified_programs_leave_the_remaining_charge_unknown() {
+    let cost = "program bytes=7 required=6 limit=6 available=53008 claimed=6";
+    let valid = after_boot(&[cost, PREPARED, EXIT, RECLAIMED, "halt"]);
+    let incomplete = after_boot(&[cost, PREPARED, EXIT, "halt"]);
+    let program = || Expect::Program(7, Stop::Exit(42));
+    for error in [
+        judge(program(), &incomplete).unwrap_err(),
+        judge_ended(program(), &valid, End::TimedOut).unwrap_err(),
+        scenario(program())
+            .judge(
+                &outcome(&valid, End::Halted),
+                BUILD,
+                Err("unconfirmed QEMU trace".into()),
+            )
+            .unwrap_err(),
+    ] {
+        assert!(error.contains("Private frame count unknown"), "{error}");
+        assert!(!error.contains("0 held"), "{error}");
     }
 }

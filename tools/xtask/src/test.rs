@@ -249,7 +249,7 @@ fn guests(filter: Option<&str>) -> Result<Names> {
 /// Boot the scenarios on a few machines at once.
 fn run_all(
     scenarios: &[Scenario],
-    boot: impl Fn(&Scenario) -> std::result::Result<Vec<String>, Failure> + Sync,
+    boot: impl Fn(&Scenario) -> std::result::Result<guest::Verified, Failure> + Sync,
 ) -> Tally {
     let workers = thread::available_parallelism()
         .map_or(2, usize::from)
@@ -264,11 +264,14 @@ fn run_all(
                     let result = boot(scenario);
                     let mut tally = tally.lock().unwrap();
                     match result {
-                        Ok(faults) => {
+                        Ok(verified) => {
                             let seconds = started.elapsed().as_secs_f64();
                             println!("  ok    {:<40} {seconds:>5.1}s", scenario.name);
                             tally.passed += 1;
-                            tally.faults.extend(faults);
+                            tally.faults.extend(verified.faults);
+                            for summary in verified.summaries {
+                                println!("        {summary}");
+                            }
                         }
                         Err(failure) => {
                             report(scenario, &failure);
