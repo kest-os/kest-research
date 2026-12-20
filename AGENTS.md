@@ -5,7 +5,7 @@ These rules apply to people and coding agents. Follow the [quick start](README.m
 ## Before you start
 
 - Stay within scope. For changes larger than a fix, find or open an issue first. Report [security issues](SECURITY.md) privately.
-- Maintainers and their agents keep plans, dependencies and issue status in [Linear](https://linear.app/kest-os/issue/KES-60) (Kest OS, `KES`). Public contributors use [GitHub Issues](https://github.com/kest-os/kest/issues). Keep the original issue up to date without duplicating it across trackers.
+- Maintainers and their agents use the [Linear roadmap](https://linear.app/kest-os/initiative/make-kest-a-general-purpose-alternative-to-linux-6b2856fb367a) (Kest OS, `KES`). Group work by outcome in projects. Track status and blockers on the issues. Public contributors use [GitHub Issues](https://github.com/kest-os/kest/issues). Keep the original issue up to date without duplicating it across trackers.
 - In Linear, give each issue one outcome, one area and one type. Start the title with a verb and add at most one sentence of context. Keep implementation details in the PR.
 - Get the maintainer's design approval before changing authority, isolation or the kernel boundary.
 - Ask before adding a dependency, changing a pinned input or the reference machine, or editing a licence. Raise any conflict with these rules.
