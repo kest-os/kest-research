@@ -155,8 +155,13 @@ pub fn example(root: &Path, kind: Example, environment: &[(&str, &str)]) -> Resu
     Ok(path)
 }
 
-/// The search program needs no runtime outside its two user pages.
-pub fn search(root: &Path, environment: &[(&str, &str)]) -> Result<PathBuf> {
+/// Keep all C state in the two existing user pages. The optional
+/// source port also reserves the bottom of its stack for zeroed data.
+pub fn search(
+    root: &Path,
+    upstream: Option<&Path>,
+    environment: &[(&str, &str)],
+) -> Result<PathBuf> {
     let (output, _lock) = lock_output(root)?;
     let mut cc = Command::new("cc");
     cc.current_dir(root)
@@ -181,8 +186,15 @@ pub fn search(root: &Path, environment: &[(&str, &str)]) -> Result<PathBuf> {
             "-Wl,--oformat=binary,--build-id=none,--orphan-handling=error",
             "user/search/start.s",
         ]);
-    cc.args(["-Wl,-T,user/kex.ld", "user/search/native.c"]);
-    let path = output.join("search.kex");
+    let name = if let Some(source) = upstream {
+        cc.args(["-Wl,-T,user/search/port.ld", "user/search/port.c", "-I"])
+            .arg(source);
+        "search-port.kex"
+    } else {
+        cc.args(["-Wl,-T,user/kex.ld", "user/search/native.c"]);
+        "search.kex"
+    };
+    let path = output.join(name);
     execute(cc.arg("-o").arg(&path))?;
     Ok(path)
 }

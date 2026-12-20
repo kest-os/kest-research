@@ -133,6 +133,14 @@ On `int 0x82`, handle 11 in `RDI` selects the [input grant](../kernel/core/src/d
 
 The program tags ASCII diagnostics with bit seven in its [output](#program-output). The [runner](../tools/xtask/src/observe/search.rs) checks each request and reply against the [operands and file bytes](../tools/xtask/src/guest/search.rs), including the order of reads and appends. At exit it checks the cleared stack, output, result and pool bitmap. The test image supplies only this named set of inputs. It has no filesystem or directory traversal.
 
+### Search comparison
+
+The optional [comparison](../tools/xtask/src/search.rs) checks the [release checksum](https://dl.suckless.org/sbase/sha256sums.txt) before unpacking sbase in a temporary directory. It builds Linux grep and includes the same unmodified `grep.c` in a [freestanding program](../user/search/port.c). The runner keeps the upstream notices in `target/kest/search-port-notices/`. The regular suite runs the native version without any upstream source.
+
+The Linux command is `LC_ALL=C grep -Fl PATTERN PATH...`. It reads real files, including one present with mode `000`. When the runner starts as root it drops privileges for grep. The [same seven cases](../tools/xtask/src/guest/search.rs) run on both Kest implementations. All three must agree with the independent expectations for stdout, stderr and exit status. The runner waits for each Linux process and checks reclamation in Kest. Linux timings include process launch and collection. QEMU timings also include firmware, boot and inspection, so they cannot establish relative search speed.
+
+The port keeps upstream argument parsing, line selection, path iteration and error handling. It supplies one pattern, one input stream at a time, bounded string operations, diagnostics and output. The [linker](../user/search/port.ld) reserves at most 1 KiB at the bottom of the zeroed stack for static storage. Calls needed only by unsupported modes trap. The port accepts the fixed text workload. It has no general heap, regular expressions, standard input or arbitrary file access.
+
 ### Recovering a read
 
 A service can send one whole reply or two ordered pieces. The port keeps an accepted prefix private. It still charges the request to the caller and leaves the service timer running. Only the matching suffix can complete that read. A stale, repeated or out-of-order piece returns a denial without changing the data or waking the client. Cancellation or service loss discards the prefix. Kest can restart the port only after verified service stop, preserving its generation counter.

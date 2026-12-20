@@ -49,6 +49,14 @@ Run `cargo xtask test guest program-storage` to read [the same inputs from a rea
 
 Run `cargo xtask test guest program-search` to [search a small project](docs/architecture.md#project-search) in user mode. The runner checks the selected paths, diagnostics and exit status, including a denied read followed by a match.
 
+To compare the native program with [sbase grep](https://dl.suckless.org/sbase/) on Linux and its [source port](docs/architecture.md#search-comparison) on Kest, install `make` and use these commands. The optional comparison needs a writable temporary directory that permits running programs.
+
+```sh
+mkdir -p target
+curl -fL https://dl.suckless.org/sbase/sbase-0.1.tar.gz -o target/sbase-0.1.tar.gz
+cargo xtask search target/sbase-0.1.tar.gz
+```
+
 Run `cargo xtask test guest program-service-recovery` to see [a service fault partway through a read](docs/architecture.md#recovering-a-read). The waiting client gets an error, an unrelated client finishes and the replacement counts 29 newlines despite a delayed fragment and a duplicate reply.
 
 Run `cargo xtask test guest program-service-workloads` to check [limits across client restarts](docs/architecture.md#workload-limits). The service still holds a read for a stopped client. Its replacement gets `busy` while another workload finishes. After the service gives up the old read, the replacement can ask again.
