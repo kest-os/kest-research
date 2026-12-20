@@ -217,7 +217,7 @@ The [pool](../kernel/core/src/frames.rs) uses one bit per managed frame. It mark
 
 A request for several frames either succeeds in full or releases every frame it took before reporting exhaustion. The [memory rules](design.md#memory) apply regardless of search order.
 
-The pool [searches](../kernel/core/src/bitmap.rs) from a hint, wrapping once. It takes the lowest free bit in the first nonempty word. If that word still has a free bit, the next search starts there. Otherwise it starts at the following word. The [host workloads](frame-search.md) measure the number of words read.
+The pool [searches](../kernel/core/src/bitmap.rs) from a hint and wraps at the end of the bitmap. If no frame is free, the pool reads each word exactly once. The pool takes the lowest free bit in the first nonempty word. If that word still has a free bit, the next search starts there. Otherwise it starts at the following word. The [host workloads](frame-search.md) measure the number of words read.
 
 ### The address space
 
