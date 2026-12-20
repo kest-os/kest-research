@@ -1023,3 +1023,35 @@ fn unverified_programs_leave_the_remaining_charge_unknown() {
         assert!(!error.contains("0 held"), "{error}");
     }
 }
+
+#[test]
+fn fatal_fields_match_the_saved_state_of_each_vector() {
+    let rip = " rip=ffffffff80000100";
+    let error = " error=00000000";
+    let cr2 = " cr2=ffffffff80002000";
+    let with_error = format!("{rip}{error}");
+    let page_fault = format!("{with_error}{cr2}");
+    let fields = [
+        "",
+        rip,
+        error,
+        cr2,
+        &with_error,
+        &page_fault,
+        &format!("{rip}{cr2}"),
+        &format!("{error}{cr2}"),
+    ];
+    for vector in 0..32 {
+        let expected = match vector {
+            8 => error,
+            10 | 11 | 12 | 13 | 17 | 21 => &with_error,
+            14 => &page_fault,
+            18 => "",
+            _ => rip,
+        };
+        for suffix in fields {
+            let report = format!("exception vector={vector}{suffix}");
+            assert_eq!(is_fatal_detail(&report), suffix == expected, "{report}");
+        }
+    }
+}

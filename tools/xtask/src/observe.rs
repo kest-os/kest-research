@@ -36,6 +36,11 @@ pub struct Layout {
 
 impl Layout {
     pub fn read(bytes: &[u8]) -> Result<Self> {
+        Ok(Self::segments(bytes)?.0)
+    }
+
+    /// The bytes stored in the file, excluding alignment and zero fill.
+    pub fn segments(bytes: &[u8]) -> Result<(Self, [&[u8]; 3])> {
         const HEADER: usize = 64;
         const SEGMENT: usize = 56;
         const LOAD: u32 = 1;
@@ -57,6 +62,7 @@ impl Layout {
         }
         let mut next = IMAGE;
         let mut starts = [0; 3];
+        let mut segments = [&[][..]; 3];
         let mut sizes = [0; 3];
         for (index, flags) in [RX, R, RW].into_iter().enumerate() {
             let offset = HEADER + index * SEGMENT;
@@ -76,6 +82,7 @@ impl Layout {
             {
                 return Err(bad.into());
             }
+            segments[index] = &bytes[file as usize..(file + saved) as usize];
             starts[index] = next;
             sizes[index] = size;
             next += size.next_multiple_of(SIZE);
@@ -84,12 +91,15 @@ impl Layout {
         if next > IMAGE + ENTRIES * SIZE || next < data + TAIL {
             return Err(bad.into());
         }
-        Ok(Self {
-            constants,
-            data,
-            tail: next - TAIL,
-            sizes,
-        })
+        Ok((
+            Self {
+                constants,
+                data,
+                tail: next - TAIL,
+                sizes,
+            },
+            segments,
+        ))
     }
 
     /// The loader reserves each segment up to the next page boundary,

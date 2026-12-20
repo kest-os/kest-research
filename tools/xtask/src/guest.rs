@@ -9,6 +9,7 @@
 //! Two values are computed here, independently of the kernel: the checksum
 //! of the bundle, and the build ID that every fatal report must carry.
 
+pub mod locate;
 pub mod prompt;
 pub mod search;
 mod service;
@@ -1290,17 +1291,27 @@ fn is_fatal_detail(detail: &str) -> bool {
         .next()
         .and_then(|word| word.strip_prefix("vector="))
         .and_then(decimal);
-    if vector.is_none_or(|vector| vector >= 32) {
+    let Some(vector @ 0..=31) = vector else {
         return false;
+    };
+    // Double faults and machine checks have no reliable instruction
+    // address. The entry stubs know which vectors push an error code.
+    let fields = [
+        ("rip=", 16, !matches!(vector, 8 | 18)),
+        ("error=", 8, matches!(vector, 8 | 10..=14 | 17 | 21)),
+        ("cr2=", 16, vector == 14),
+    ];
+    for (key, digits, present) in fields {
+        if present
+            && !words
+                .next()
+                .and_then(|s| s.strip_prefix(key))
+                .is_some_and(|s| is_hex(s, digits))
+        {
+            return false;
+        }
     }
-    // The optional fields, each at most once and only in this order.
-    let mut optional = [("rip=", 16), ("error=", 8), ("cr2=", 16)].into_iter();
-    words.all(|word| {
-        optional.any(|(key, digits)| {
-            word.strip_prefix(key)
-                .is_some_and(|value| is_hex(value, digits))
-        })
-    })
+    words.next().is_none()
 }
 
 #[derive(Debug, Eq, PartialEq)]

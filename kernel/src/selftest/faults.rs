@@ -270,42 +270,57 @@ fn forbidden_read(name: &str, address: u64) -> ! {
 // under test is known: it is the function's first instruction, except in
 // `overflow_stack`, whose double fault reports no instruction at all.
 
+// Rust emits no line table for naked assembly. Give the instruction
+// sequence its call site's location without adding a prologue.
+macro_rules! trigger {
+    ($($args:tt)*) => {
+        naked_asm!(
+            ".ifndef .Lkest_fault_file",
+            ".set .Lkest_fault_file, 1",
+            concat!(".file 1 \"", file!(), "\""),
+            ".endif",
+            concat!(".loc 1 ", line!()),
+            $($args)*
+        )
+    };
+}
+
 #[unsafe(naked)]
 extern "C" fn undefined() -> ! {
-    naked_asm!("ud2")
+    trigger!("ud2")
 }
 
 #[unsafe(naked)]
 extern "C" fn trap() -> ! {
-    naked_asm!("int3", "ud2")
+    trigger!("int3", "ud2")
 }
 
 /// # Safety
 /// The load must fault.
 #[unsafe(naked)]
 unsafe extern "C" fn load(_address: u64) -> ! {
-    naked_asm!("mov al, [rdi]", "ud2")
+    trigger!("mov al, [rdi]", "ud2")
 }
 
 /// # Safety
 /// The store must fault.
 #[unsafe(naked)]
 unsafe extern "C" fn store(_address: u64) -> ! {
-    naked_asm!("mov byte ptr [rdi], 0xa5", "ud2")
+    trigger!("mov byte ptr [rdi], 0xa5", "ud2")
 }
 
 /// # Safety
 /// The instruction fetch at the target must fault.
 #[unsafe(naked)]
 unsafe extern "C" fn jump(_address: u64) -> ! {
-    naked_asm!("jmp rdi", "ud2")
+    trigger!("jmp rdi", "ud2")
 }
 
 /// # Safety
 /// The selector must be invalid, so that the load faults.
 #[unsafe(naked)]
 unsafe extern "C" fn load_segment(_selector: u64) -> ! {
-    naked_asm!("mov ds, di", "ud2")
+    trigger!("mov ds, di", "ud2")
 }
 
 /// # Safety
@@ -313,7 +328,7 @@ unsafe extern "C" fn load_segment(_selector: u64) -> ! {
 /// be canonical and unmapped, and the entry stack must be available.
 #[unsafe(naked)]
 unsafe extern "C" fn fetch_without_stack(_address: u64) -> ! {
-    naked_asm!(
+    trigger!(
         "push {data}",
         "push 0", // Unusable user RSP.
         "push 2", // Only the fixed RFLAGS bit. Interrupts stay masked.
@@ -329,5 +344,5 @@ unsafe extern "C" fn fetch_without_stack(_address: u64) -> ! {
 /// `_lowest` must be the lowest address of a stack with a guard page below.
 #[unsafe(naked)]
 unsafe extern "C" fn overflow_stack(_lowest: u64) -> ! {
-    naked_asm!("mov rsp, rdi", "push rax", "ud2")
+    trigger!("mov rsp, rdi", "push rax", "ud2")
 }

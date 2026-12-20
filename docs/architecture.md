@@ -241,7 +241,14 @@ A panic or CPU exception can also occur during bootstrap. The [fatal path](../ke
 
 A panic reports its location without formatting its message. Double faults and non-maskable interrupts use dedicated stacks so the handler can run even if the interrupted stack is unusable.
 
-Run `cargo xtask run test-image panic` or `cargo xtask run test-image write-to-code` to see a fatal report for the current build.
+Each report includes the image’s build ID and the boot phase. To find the source line for a saved instruction address (`rip`), keep the serial log and the unstripped image from the same boot.
+
+```sh
+cargo xtask run test-image write-to-code
+cargo xtask locate target/kest/guests/run/serial.log target/kest/test-image.elf
+```
+
+For a regular boot use `target/kest/kernel.elf`. The [runner](../tools/xtask/src/guest/locate.rs) reads both files without rebuilding. It requires one fatal report, a matching build ID and an address in the image’s code. It prints the file and line from GNU `addr2line` or fails if the line is unknown. A breakpoint saves the address after the trap. Panics, double faults and machine checks have no saved instruction to look up.
 
 ## Records
 

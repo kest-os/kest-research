@@ -8,12 +8,12 @@ The kernel boots on one [reference machine](docs/architecture.md#the-reference-m
 
 ## Quick start
 
-Use x86-64 Linux with Git and [rustup](https://rustup.rs). The runner needs `cc` to assemble and link the examples, QEMU with the [VirtIO monitor commands](https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html#virtio) (7.2 or newer), UEFI firmware, `curl` and `tar` with xz support.
+Use x86-64 Linux with Git and [rustup](https://rustup.rs). The runner needs `cc` to assemble and link the examples, GNU `addr2line` to [locate faults](docs/architecture.md#fatal-reports), QEMU with the [VirtIO monitor commands](https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html#virtio) (7.2 or newer), UEFI firmware, `curl` and `tar` with xz support.
 
 | Distribution | Packages |
 | --- | --- |
-| Debian, Ubuntu | `gcc qemu-system-x86 ovmf curl tar xz-utils` |
-| Fedora, Arch | `gcc qemu-system-x86 edk2-ovmf curl tar xz` |
+| Debian, Ubuntu | `gcc binutils qemu-system-x86 ovmf curl tar xz-utils` |
+| Fedora, Arch | `gcc binutils qemu-system-x86 edk2-ovmf curl tar xz` |
 
 ```sh
 git clone https://github.com/kest-os/kest
