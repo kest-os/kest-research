@@ -47,6 +47,8 @@ Run `cargo xtask test guest program-service` to see one [user-mode client read f
 
 Run `cargo xtask test guest program-storage` to read [the same inputs from a read-only VirtIO disk](docs/architecture.md#reading-a-sector). The runner checks the sector, the unchanged client's answer and the frames returned after reset. It also tries an absent disk, a short disk and a stopped provider.
 
+Run `cargo xtask test guest program-search` to [search a small project](docs/architecture.md#project-search) in user mode. The runner checks the selected paths, diagnostics and exit status, including a denied read followed by a match.
+
 Run `cargo xtask test guest program-service-recovery` to see [a service fault partway through a read](docs/architecture.md#recovering-a-read). The waiting client gets an error, an unrelated client finishes and the replacement counts 29 newlines despite a delayed fragment and a duplicate reply.
 
 Run `cargo xtask test guest program-service-workloads` to check [limits across client restarts](docs/architecture.md#workload-limits). The service still holds a read for a stopped client. Its replacement gets `busy` while another workload finishes. After the service gives up the old read, the replacement can ask again.
@@ -61,7 +63,7 @@ Run `cargo xtask test guest program-survives` to see a program finish a calculat
 
 Run `cargo xtask test guest program-output` to see the same code run with and without an [output grant](docs/architecture.md#program-output). The runner checks each write and verifies that repeated requests leave the deadline in force.
 
-`cargo xtask test` runs static checks, host tests and QEMU scenarios. It also rebuilds both images and both examples in a second directory and compares them byte for byte.
+`cargo xtask test` runs static checks, host tests and QEMU scenarios. It also rebuilds both images, both examples and the native search program in a second directory and compares them byte for byte.
 
 ## How Kest works
 

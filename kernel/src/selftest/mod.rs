@@ -31,6 +31,9 @@ pub(crate) fn run(frames: &mut Frames<'_>, bundle_bytes: usize) {
     let mut buffer = [0; select::MAX_NAME];
     match select::requested(&mut buffer) {
         Some(select::Test::Fault(name)) => run_fault(name, frames),
+        Some(select::Test::Check(b"program-search")) => {
+            report_check("program-search", checks::search::run(frames, bundle_bytes));
+        }
         Some(select::Test::Check(b"program-service")) => {
             report_check(
                 "program-service",

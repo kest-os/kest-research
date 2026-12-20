@@ -623,6 +623,10 @@ pub fn switching(mut trace: &str, roots: [u64; 2]) -> Result<EntryFrame> {
 /// The kernel is always inspected. A scenario may name additional memory
 /// that must still be intact at halt.
 pub enum Inspection {
+    Search {
+        root: u64,
+        frame: Option<EntryFrame>,
+    },
     Storage {
         roots: [u64; 2],
         reply: Option<&'static [u8; 64]>,
@@ -981,6 +985,7 @@ impl Layout {
             (
                 _,
                 Inspection::Program { frame, .. }
+                | Inspection::Search { frame, .. }
                 | Inspection::Residents { frame, .. }
                 | Inspection::Workloads { frame, .. }
                 | Inspection::Service { frame, .. }
@@ -992,7 +997,10 @@ impl Layout {
             entry_frame(&read(kernel.load + (entry.end - IMAGE) - SIZE)?, frame)?;
         }
         let (counts, usable) = self.counts(kernel.load + (self.data - IMAGE), &mut read)?;
-        if matches!(inspection, Inspection::Storage { .. }) {
+        if matches!(
+            inspection,
+            Inspection::Storage { .. } | Inspection::Search { .. }
+        ) {
             self.released(&kernel, &usable, &mut read)?;
         }
         kernel.inspect(inspection, bundle, &usable, read)?;
@@ -1067,6 +1075,54 @@ impl Layout {
         };
         if detail != expected {
             return Err(mismatch().into());
+        }
+        Ok(())
+    }
+}
+
+impl Layout {
+    /// Reconstruct every active bitmap word from the loader's extents.
+    /// Only the kernel tables and bundle may remain charged at halt.
+    /// Find the complete sequence once in writable data, independently
+    /// of Rust field order, symbols and any pointer supplied by the guest.
+    fn released(
+        &self,
+        kernel: &KernelMappings,
+        usable: &[bool],
+        mut read: impl FnMut(u64) -> Result<Page>,
+    ) -> Result<()> {
+        let mut words = Vec::<u64>::new();
+        let mut offset = 0;
+        for (frame, &managed) in usable.iter().enumerate() {
+            if !managed {
+                offset = 0;
+                continue;
+            }
+            if offset == 0 {
+                words.push(0);
+            }
+            if !kernel.claimed.contains(&(frame as u64 * SIZE)) {
+                *words.last_mut().unwrap() |= 1 << offset;
+            }
+            offset = (offset + 1) % 64;
+        }
+        let expected = words
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect::<Vec<_>>();
+        let mut writable = Vec::new();
+        for page in (self.data..self.tail).step_by(PAGE) {
+            writable.extend(read(kernel.load + (page - IMAGE))?);
+        }
+        if expected.is_empty()
+            || writable
+                .windows(expected.len())
+                .step_by(8)
+                .filter(|w| *w == expected)
+                .count()
+                != 1
+        {
+            return Err("pool bitmap does not show full reclamation".into());
         }
         Ok(())
     }
@@ -1175,6 +1231,7 @@ impl KernelMappings {
                     return Err("reused frame contains nonzero bytes at halt".into());
                 }
             }
+            Inspection::Search { root, .. } => program(root, bundle, &[])?,
             Inspection::Program { root, stack, .. } => program(root, bundle, stack)?,
             Inspection::Residents { roots, pair, .. } => match pair {
                 Pair::Output(case) => {
@@ -1207,6 +1264,7 @@ impl KernelMappings {
 pub mod output;
 
 pub mod prompt;
+pub mod search;
 pub mod service;
 pub mod storage;
 #[cfg(test)]

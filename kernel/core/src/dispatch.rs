@@ -22,8 +22,19 @@ pub enum Wait {
     Cancelled,
 }
 
+/// The image binds opaque keys to immutable values before the launch.
+/// An explicitly withheld value distinguishes denial from absence.
+pub struct Input {
+    pub key: u64,
+    pub value: Option<[u64; 8]>,
+}
+
+const INPUT: u64 = 11;
+pub const ABSENT: u64 = DENIED - 4;
+
 pub enum Role<'a> {
     Ordinary,
+    Inputs(&'a [Input]),
     Prompt(&'a mut Session),
     Client(&'a mut Port, &'a mut Client),
     Provider(&'a mut Port, &'a mut Client),
@@ -53,9 +64,63 @@ impl Role<'_> {
             }
             Self::Member(port, owner) => port.read(*owner, handle, remaining),
             Self::Server(port) => port.provide(handle, id, words, remaining),
-            Self::Ordinary | Self::CancelOnEntry => Err(DENIED),
+            Self::Ordinary | Self::Inputs(_) | Self::CancelOnEntry => Err(DENIED),
         }
     }
+
+    /// Fixed inputs have immediate replies. Other roles use their
+    /// ordinary request path, which cannot grant access to this table.
+    pub fn input(&self, handle: u64, key: u64) -> Option<Result<[u64; 8], u64>> {
+        let Self::Inputs(inputs) = self else {
+            return None;
+        };
+        if handle != INPUT {
+            return Some(Err(DENIED));
+        }
+        let mut found = inputs.iter().filter(|entry| entry.key == key);
+        Some(match (found.next(), found.next()) {
+            (None, _) => Err(ABSENT),
+            (Some(entry), None) => entry.value.ok_or(DENIED),
+            _ => Err(DENIED),
+        })
+    }
+}
+
+#[test]
+fn a_read_requires_the_exact_handle_and_an_unambiguous_granted_key() {
+    let bytes = [1, 2, 3, 4, 5, 6, 7, 8];
+    let inputs = [
+        Input {
+            key: 7,
+            value: Some(bytes),
+        },
+        Input {
+            key: 8,
+            value: None,
+        },
+        Input {
+            key: 9,
+            value: Some(bytes),
+        },
+        Input {
+            key: 9,
+            value: None,
+        },
+    ];
+    let role = Role::Inputs(&inputs);
+    for handle in [0, 1, 4, 10, 12, (1 << 32) | 11] {
+        assert_eq!(role.input(handle, 7), Some(Err(DENIED)));
+    }
+    assert_eq!(role.input(11, 7), Some(Ok(bytes)));
+    assert_eq!(role.input(11, 7 | (1 << 32)), Some(Err(ABSENT)));
+    assert_eq!(role.input(11, 8), Some(Err(DENIED)));
+    assert_eq!(role.input(11, 9), Some(Err(DENIED)));
+    assert_eq!(role.input(11, 7), Some(Ok(bytes)));
+    assert_eq!(Role::Ordinary.input(11, 7), None);
+    assert_eq!(
+        Role::Ordinary.request(11, 7, bytes, || panic!()),
+        Err(DENIED)
+    );
 }
 
 #[cfg(test)]

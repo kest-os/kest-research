@@ -1,6 +1,7 @@
 //! Checks: tests that inspect the running kernel and return a verdict.
 
 mod prompt;
+pub(super) mod search;
 pub(super) mod service;
 mod storage;
 pub(super) mod workload;
@@ -346,6 +347,16 @@ fn survive(frames: &mut Frames<'_>, peer: &[u8], turns: u8, stop: Outcome) -> Ve
     )
 }
 
+fn report_output(root: u64, bytes: &[u8]) {
+    // A program must never be able to inject a serial record.
+    let mut line = serial::record();
+    line.bytes(b"kest: output root=");
+    line.hex(&root.to_be_bytes());
+    line.bytes(b" hex=");
+    line.hex(bytes);
+    line.finish();
+}
+
 fn output_ends_on_fault(frames: &mut Frames<'_>) -> Verdict {
     // Append with a zero stack pointer, then fault on UD2. A later
     // launch tries the same handle and exits with the request status.
@@ -439,13 +450,7 @@ fn alternate(frames: &mut Frames<'_>, pair: [(Prepared, u8, Outcome, Output); 2]
                 }
                 ControlFlow::Break((outcome, reclaimed, output)) => {
                     if let Some(accepted) = output {
-                        // A program must never be able to inject a serial record.
-                        let mut line = serial::record();
-                        line.bytes(b"kest: output root=");
-                        line.hex(&root.to_be_bytes());
-                        line.bytes(b" hex=");
-                        line.hex(accepted.bytes());
-                        line.finish();
+                        report_output(*root, accepted.bytes());
                     }
                     assert_eq!(frames.free(), before + user::CLAIM_COUNT as u32);
                     crate::report_outcome(outcome, reclaimed, frames.free());

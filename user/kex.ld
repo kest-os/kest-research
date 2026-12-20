@@ -5,7 +5,11 @@ SECTIONS {
         LONG(SIZEOF(.text))
     }
     /* Only the code is mapped. Include Rust's per-function sections in its length. */
-    .text 0x1000 : AT(SIZEOF(.header)) { *(.text .text.*) }
+    .text 0x1000 : AT(SIZEOF(.header)) {
+        *(.text .text.*)
+        *(.rodata .rodata.*)
+        arguments = .;
+    }
     ASSERT(_start == ADDR(.text), "entry must follow the KEX1 header")
     ASSERT(SIZEOF(.text) > 0 && SIZEOF(.header) + SIZEOF(.text) <= 4096,
            "program must fit in one page")
