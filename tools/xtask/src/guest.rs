@@ -58,6 +58,20 @@ enum Expect {
     Fault(String),
 }
 
+/// A plain data bundle, with the same inspection for manual runs and tests.
+pub fn boot(name: &str, bundle: Vec<u8>) -> Scenario {
+    Scenario {
+        name: name.into(),
+        image: Image::Kernel,
+        bundle: Some(bundle),
+        program: false,
+        rsp: observe::USER_STACK,
+        stack: &[],
+        memory_mib: MEMORY_MIB,
+        expect: Expect::Boot,
+    }
+}
+
 /// A selected program in the test image runs after the built-in loop.
 pub fn recovery(example: &[u8]) -> Scenario {
     Scenario {
@@ -128,20 +142,8 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
     full.resize(4096, 0x90);
     full[4..8].copy_from_slice(&4088u32.to_le_bytes());
     vec![
-        scenario(
-            "boot",
-            Image::Kernel,
-            Some(bundle.to_vec()),
-            MEMORY_MIB,
-            Expect::Boot,
-        ),
-        scenario(
-            "program-as-data",
-            Image::Kernel,
-            Some(example.to_vec()),
-            MEMORY_MIB,
-            Expect::Boot,
-        ),
+        boot("boot", bundle.to_vec()),
+        boot("program-as-data", example.to_vec()),
         program(
             "program-example",
             example,
@@ -435,20 +437,8 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
             b"KEX1\x01\0\0\0\x90\x90",
             Expect::Reject(&["program-length"]),
         ),
-        scenario(
-            "bundle-one-byte",
-            Image::Kernel,
-            Some(vec![0xa5]),
-            MEMORY_MIB,
-            Expect::Boot,
-        ),
-        scenario(
-            "bundle-fills-a-page",
-            Image::Kernel,
-            Some(pattern(4096)),
-            MEMORY_MIB,
-            Expect::Boot,
-        ),
+        boot("bundle-one-byte", vec![0xa5]),
+        boot("bundle-fills-a-page", pattern(4096)),
         scenario(
             "bundle-too-large",
             Image::Kernel,
@@ -743,9 +733,13 @@ impl Scenario {
         let bundle = self.bundle.as_deref().unwrap_or_default();
         let frames = u64::from(self.memory_mib) * 256;
         let booted = || booted(&records, bundle);
+        let before_launch = || -> Result<_, String> {
+            let (memory, rest) = booted()?;
+            let (_, available) = memory_counts(memory, frames, &observation)?;
+            Ok((rest, available))
+        };
         let programs = |launches: &[(usize, Stop)]| {
-            let (memory, mut rest) = booted()?;
-            let available = memory_counts(memory, frames, &observation)?;
+            let (mut rest, available) = before_launch()?;
             for &(bytes, stop) in launches {
                 rest = launch(rest, self.memory_mib, available, bytes, stop)?;
             }
@@ -758,33 +752,33 @@ impl Scenario {
         let (memory, verified) = match &self.expect {
             Expect::Prompt(_) | Expect::Storage(_) => unreachable!(),
             Expect::Search(case) => {
-                let (memory, rest) = booted()?;
-                return case.judge(rest, memory_counts(memory, frames, &observation)?);
+                let (rest, available) = before_launch()?;
+                return case.judge(rest, available);
             }
             Expect::Workloads => {
-                let (memory, rest) = booted()?;
-                let available = memory_counts(memory, frames, &observation)?;
+                let (rest, available) = before_launch()?;
                 return workload::judge(rest, available);
             }
             Expect::ServiceRecovery => {
-                let (memory, rest) = booted()?;
-                let available = memory_counts(memory, frames, &observation)?;
+                let (rest, available) = before_launch()?;
                 return service::recovery(rest, available);
             }
             Expect::Service(count) => {
-                let (memory, rest) = booted()?;
-                let available = memory_counts(memory, frames, &observation)?;
+                let (rest, available) = before_launch()?;
                 return service::judge(rest, available, *count);
             }
             Expect::Resident(pair) => {
-                let (memory, rest) = booted()?;
-                let available = memory_counts(memory, frames, &observation)?;
+                let (rest, available) = before_launch()?;
                 return resident(rest, &self.name, self.memory_mib, available, *pair);
             }
             Expect::Boot => {
                 let (memory, rest) = booted()?;
                 exactly(rest, &["halt"])?;
-                (memory, Verified::default())
+                let (counts, free) = memory_counts(memory, frames, &observation)?;
+                return Ok(Verified {
+                    summaries: boot_memory(counts, free),
+                    ..Verified::default()
+                });
             }
             Expect::Program(bytes, stop) => return programs(&[(*bytes, *stop)]),
             Expect::Recovery => return programs(&[(8, Stop::Deadline), (7, Stop::Exit(42))]),
@@ -1114,12 +1108,25 @@ fn booted<'a>(records: &'a [&'a str], bundle: &[u8]) -> Result<(&'a str, &'a [&'
     Ok((memory, rest))
 }
 
-/// Check the boot counts against the loader's map and return free frames.
+fn boot_memory(counts: Counts, free: u64) -> Vec<String> {
+    let mut rows = vec![format!("{:<14}{:>9}{:>11}", "Boot memory", "Frames", "KiB")];
+    for (label, frames) in [
+        ("Free", free),
+        ("In use", counts.managed - free),
+        ("Reserved", counts.reserved),
+    ] {
+        let kib = frames * (observe::PAGE as u64 / 1024);
+        rows.push(format!("  {label:<12}{frames:>9}{kib:>11}"));
+    }
+    rows
+}
+
+/// Return the inventory and free count only if they agree with the loader's map.
 fn memory_counts(
     memory: &str,
     frames: u64,
     observation: &crate::Result<Counts>,
-) -> Result<u64, String> {
+) -> Result<(Counts, u64), String> {
     let (reported, available) = parse_memory(memory, frames)?;
     let expected = observation.as_ref().map_err(|error| error.to_string())?;
     if *expected != reported {
@@ -1132,7 +1139,7 @@ fn memory_counts(
             "loader map yields managed={managed} reserved={reserved} extents={extents}, found `{memory}`"
         ));
     }
-    Ok(available)
+    Ok((reported, available))
 }
 
 fn parse_memory(memory: &str, frames: u64) -> Result<(Counts, u64), String> {

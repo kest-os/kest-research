@@ -26,7 +26,9 @@ cargo xtask run recovery
 cargo xtask test
 ```
 
-A successful `cargo xtask run` prints the bundle checksum and memory counts, then `kest: halt`. The first boot downloads [Limine](tools/xtask/src/limine.rs). The runner verifies its checksum on every use. If it cannot find UEFI firmware, set `KEST_OVMF_CODE` and `KEST_OVMF_VARS` to the firmware image and its variable template.
+`cargo xtask run` prints the original records through `kest: halt`. Once the runner [checks the counts](docs/architecture.md#records), it shows free, in-use and reserved memory in frames and KiB.
+
+The first boot downloads [Limine](tools/xtask/src/limine.rs). The runner verifies its checksum on every use. If it cannot find UEFI firmware, set `KEST_OVMF_CODE` and `KEST_OVMF_VARS` to the firmware image and its variable template.
 
 `cargo xtask build` shows each image's memory use and prints checksums to standard output. The total rounds each segment up to a 4 KiB page boundary and includes zero-filled data and stack guards.
 

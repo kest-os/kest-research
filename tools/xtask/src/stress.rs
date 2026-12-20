@@ -34,16 +34,17 @@ pub fn run() -> Result<()> {
 
     let root = env::current_dir()?;
     for (command, summary) in [
+        ("run", "Boot memory      Frames        KiB"),
         (
-            "example",
+            "run example",
             "Example returned 42. Kest reclaimed 6 private frames (24 KiB). 0 held,",
         ),
         (
-            "rust",
+            "run rust",
             "Example returned 55. Kest reclaimed 6 private frames (24 KiB). 0 held,",
         ),
         (
-            "recovery",
+            "run recovery",
             concat!(
                 "1. Loop    | Stopped at the timer deadline. 6 private frames reclaimed, 0 held.\n",
                 "2. Example | Returned 42. 6 private frames reclaimed, 0 held."
@@ -52,13 +53,14 @@ pub fn run() -> Result<()> {
     ] {
         let run = cargo()
             .current_dir(&root)
-            .args(["xtask", "run", command])
+            .arg("xtask")
+            .args(command.split_whitespace())
             .output()?;
         let stdout = String::from_utf8_lossy(&run.stdout);
         if !run.status.success() || !stdout.contains(summary) {
             print!("{stdout}{}", String::from_utf8_lossy(&run.stderr));
             return Err(
-                format!("cargo xtask run {command} did not report the expected summary").into(),
+                format!("cargo xtask {command} did not report the expected summary").into(),
             );
         }
     }
@@ -81,6 +83,7 @@ fn inspection_failures(copy: &Path) -> Result<()> {
             "program-resident-b-first",
         ),
         (&["test", "guest", "program-switch"], "program-switch"),
+        (&["run"], "run"),
         (&["run", "example"], "run"),
         (&["run", "rust"], "run"),
         (&["run", "recovery"], "program-recovery"),
@@ -92,7 +95,11 @@ fn inspection_failures(copy: &Path) -> Result<()> {
         let bytes = fs::read(logs.join("serial.log"))?;
         let serial = String::from_utf8_lossy(&bytes);
         let records = serial.lines().filter(|line| line.starts_with("kest: "));
-        let reason = "lost register dump. Private frame count unknown";
+        let reason = if args == ["run"] {
+            "lost register dump"
+        } else {
+            "lost register dump. Private frame count unknown"
+        };
         let reported = if args[0] == "test" {
             guest_failed(&stdout, name, reason)
                 && guest_failed(&stdout, name, &format!("logs: {}", logs.display()))
@@ -100,6 +107,7 @@ fn inspection_failures(copy: &Path) -> Result<()> {
         } else {
             stderr.contains(&format!("{reason}. Logs: {}", logs.display()))
                 && !stdout.contains("0 held")
+                && !stdout.contains("Boot memory")
         };
         let echoed = stdout.lines().filter_map(|line| {
             let line = line.strip_prefix("        | ").unwrap_or(line);
@@ -179,12 +187,12 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
     };
 
     println!("\nDeliberate regressions");
-    // Lose the final machine state after a complete program run. Even a
-    // plausible exit and reclamation record cannot establish success.
+    // A plausible memory or reclamation record cannot establish success
+    // if the runner loses the final machine state.
     let (path, source) = change(
         "tools/xtask/src/qemu.rs",
         "inspect(monitor, dump, &records)",
-        r#"if guest.program || matches!(guest.test, Some(Test::Check(_))) { return Err("lost register dump".into()); }
+        r#"if guest.name == "run" || guest.program || matches!(guest.test, Some(Test::Check(_))) { return Err("lost register dump".into()); }
            inspect(monitor, dump, &records)"#,
     )?;
     inspection_failures(copy)?;
