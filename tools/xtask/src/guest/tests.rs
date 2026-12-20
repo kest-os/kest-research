@@ -69,7 +69,46 @@ fn checksum_matches_the_standard_check_value() {
 #[test]
 fn a_complete_boot_passes() {
     let boot = judge(Expect::Boot, &after_boot(&["halt"])).unwrap();
-    assert!(boot.summaries.is_empty());
+    assert_eq!(
+        boot.summaries,
+        [
+            "Boot memory      Frames        KiB",
+            "  Free            53008     212032",
+            "  In use              8         32",
+            "  Reserved        10931      43724",
+        ]
+    );
+}
+
+#[test]
+fn boot_memory_counts_only_tracked_frames() {
+    for (managed, reserved) in [(9_u64, 1_u64), (10, 53), (65535, 1), (9, 65527)] {
+        let memory = format!("memory managed={managed} allocated=8 reserved={reserved} extents=1");
+        let records = [BOOT[0], BOOT[1], &memory, "halt"];
+        let counts = Counts {
+            managed,
+            reserved,
+            extents: 1,
+        };
+        let verified = scenario(Expect::Boot)
+            .judge(&outcome(&records, End::Halted), BUILD, Ok(counts))
+            .unwrap();
+        let rows: Vec<_> = verified
+            .summaries
+            .iter()
+            .map(|row| row.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        let free = managed - 8;
+        assert_eq!(
+            rows,
+            [
+                "Boot memory Frames KiB".to_string(),
+                format!("Free {free} {}", free * 4),
+                "In use 8 32".to_string(),
+                format!("Reserved {reserved} {}", reserved * 4),
+            ]
+        );
+    }
 }
 
 #[test]

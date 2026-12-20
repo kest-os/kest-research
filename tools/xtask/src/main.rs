@@ -19,7 +19,7 @@ use build::{Example, Image};
 use std::env;
 use std::error::Error;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -30,7 +30,7 @@ Usage: cargo xtask <command>
 
   check                   Check formatting, lints, documentation and repository rules
   build                   Build both images and both example programs in target/kest/
-  run                     Boot the kernel in QEMU and print what it reports
+  run                     Boot the kernel in QEMU and show how it uses memory
   run example             Run the assembly example in QEMU and show its result
   run rust                Run the Rust example in QEMU and show its result
   run prompt              Run two commands in a user-mode prompt (f faults, r returns 42)
@@ -70,7 +70,7 @@ fn run() -> Result<()> {
         ["locate", log, image] => {
             println!("{}", guest::locate::run(Path::new(log), Path::new(image))?)
         }
-        ["run"] => boot(Run::Kernel)?,
+        ["run"] => kernel()?,
         ["run", "example"] => boot(Run::Example(Example::Assembly))?,
         ["run", "rust"] => boot(Run::Example(Example::Rust))?,
         ["run", "prompt"] => prompt()?,
@@ -177,14 +177,11 @@ fn prompt() -> Result<()> {
     Ok(())
 }
 
-/// Use the same QEMU evidence and verdict as the recovery scenario in CI.
-fn recovery() -> Result<()> {
+/// Show records as they arrive and summaries only after the same checks as CI.
+fn run_scenario(scenario: guest::Scenario) -> Result<(guest::Verified, PathBuf)> {
     let root = env::current_dir()?;
-    let example = fs::read(build::example(&root, Example::Assembly, &[])?)?;
-    let kernel = build::image(&root, Image::TestImage, &[])?;
-    let scenario = guest::recovery(&example);
+    let kernel = build::image(&root, scenario.image, &[])?;
     let logs = root.join(build::OUTPUT).join("guests").join(&scenario.name);
-    println!("Booting the test image in QEMU with a user loop and the example.\n");
     let verified = scenario
         .run(
             &limine::loader()?,
@@ -195,6 +192,21 @@ fn recovery() -> Result<()> {
         )
         .map_err(|failure| format!("{}. Logs: {}", failure.reason, logs.display()))?;
 
+    Ok((verified, logs))
+}
+
+fn kernel() -> Result<()> {
+    let (boot, logs) = run_scenario(guest::boot("run", fs::read("boot/bundle.txt")?))?;
+    println!("\n{}\n", boot.summaries.join("\n"));
+    println!("The kernel halted. Logs: {}", logs.display());
+    Ok(())
+}
+
+fn recovery() -> Result<()> {
+    let root = env::current_dir()?;
+    let example = fs::read(build::example(&root, Example::Assembly, &[])?)?;
+    println!("Booting the test image in QEMU with a user loop and the example.\n");
+    let (verified, logs) = run_scenario(guest::recovery(&example))?;
     let [stopped, returned] = verified.summaries.as_slice() else {
         return Err("expected both recovery summaries".into());
     };
@@ -208,7 +220,6 @@ fn recovery() -> Result<()> {
 }
 
 enum Run<'a> {
-    Kernel,
     Example(Example),
     TestImage(Option<&'a str>),
 }
@@ -217,7 +228,6 @@ enum Run<'a> {
 fn boot(mode: Run<'_>) -> Result<()> {
     let root = env::current_dir()?;
     let (image, bundle, program, fault) = match mode {
-        Run::Kernel => (Image::Kernel, fs::read("boot/bundle.txt")?, false, None),
         Run::Example(kind) => (
             Image::Kernel,
             fs::read(build::example(&root, kind, &[])?)?,
