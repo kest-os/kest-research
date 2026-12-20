@@ -292,6 +292,7 @@ pub enum Inspection {
 struct KernelMappings {
     load: u64,
     shared: u64,
+    claimed: [u64; 8],
     owned: BTreeSet<u64>,
 }
 
@@ -464,6 +465,7 @@ impl Layout {
         table(&read(window)?, [])?;
         let [frame] = table(&read(copy)?, [(0, CONSTANT)])?;
         owned.insert(frame);
+        let claimed = [root, shared, dirs[0], dirs[1], dirs[2], copy, image, frame];
         if owned.len() != 9 {
             return Err("page tables and bundle must occupy distinct frames".into());
         }
@@ -507,6 +509,7 @@ impl Layout {
         Ok(KernelMappings {
             load,
             shared,
+            claimed,
             owned,
         })
     }
@@ -696,6 +699,11 @@ impl KernelMappings {
         usable: &[bool],
         mut read: impl FnMut(u64) -> Result<Page>,
     ) -> Result<()> {
+        for address in self.claimed {
+            if usable.get((address / SIZE) as usize) != Some(&true) {
+                return Err(format!("boot frame at {address:#x} is not in usable RAM").into());
+            }
+        }
         // Check each address before asking QEMU for its bytes. Recording
         // each visit also rules out aliases between private frames.
         let mut private = |address: u64| -> Result<Page> {

@@ -442,6 +442,29 @@ fn a_single_wrong_entry_or_dirty_byte_fails_the_observation() {
 }
 
 #[test]
+fn every_boot_claimed_frame_must_come_from_usable_ram() {
+    let mut usable = [false; 64];
+    usable[1..=8].fill(true);
+    let check = |usable: &[bool]| {
+        let mut read = |address| Ok(memory(address / SIZE, &[42]));
+        let kernel = LAYOUT.memory(SIZE, &[42], &mut read)?;
+        kernel.inspect(Inspection::Kernel, &[42], usable, read)
+    };
+    // Only the seven tables and the bundle copy need to be in usable RAM;
+    // the image frames (including the window table at frame 20) stay reserved.
+    check(&usable).unwrap();
+    for claimed in 1..=8 {
+        let mut restricted = usable;
+        restricted[claimed] = false;
+        let error = check(&restricted).unwrap_err().to_string();
+        assert!(
+            error.contains("not in usable RAM"),
+            "frame {claimed}: {error}"
+        );
+    }
+}
+
+#[test]
 fn counts_come_from_the_loader_entries_and_the_linked_image() {
     // Put the pointer array across a page boundary. Only the first two
     // usable entries touch. The gap and loader memory both split runs.
