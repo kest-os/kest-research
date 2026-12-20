@@ -100,6 +100,18 @@ pub(crate) unsafe fn run_program(
             }
             Some(client.ticks())
         }
+        Role::Member(port, owner) => {
+            if port.client(*owner).admitted() {
+                context.complete_read(port.take(*owner).expect("client still waiting"));
+            }
+            Some(port.client(*owner).ticks())
+        }
+        Role::Server(port) => {
+            if let Some(id) = port.resume() {
+                context.reply(id);
+            }
+            Some(port.ticks())
+        }
         _ => None,
     };
     if let Some(ticks) = budget {
@@ -129,6 +141,9 @@ pub(crate) unsafe fn run_program(
             let (handle, id) = context.arguments();
             match role.request(handle, id, context.words(), timer::remaining) {
                 Ok(wait) => {
+                    if wait == Wait::Busy {
+                        context.reply(kest_kernel_core::service::BUSY);
+                    }
                     assert_eq!(timer::retire(), 0);
                     return Err(wait);
                 }

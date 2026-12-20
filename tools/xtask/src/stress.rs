@@ -373,6 +373,15 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         &["guest", "program-service-recovery"],
         "expected exit value 29, QEMU saw 25",
     )?;
+    // Returning busy while dropping the outstanding use still lets
+    // both clients finish. The service can no longer retire that use.
+    challenge(
+        "kernel/core/src/service/shared.rs",
+        "if port.charged() && client.may_read(handle) {",
+        "if port.charged() && client.may_read(handle) { port.phase = Phase::Idle;",
+        &["guest", "program-service-workloads"],
+        "wrong service request or reply at 0x1053",
+    )?;
     // A wrong reply can leave both children and every record unchanged.
     challenge(
         "kernel/src/selftest/checks/prompt.rs",

@@ -623,6 +623,10 @@ pub fn switching(mut trace: &str, roots: [u64; 2]) -> Result<EntryFrame> {
 /// The kernel is always inspected. A scenario may name additional memory
 /// that must still be intact at halt.
 pub enum Inspection {
+    Workloads {
+        roots: [u64; 4],
+        frame: Option<EntryFrame>,
+    },
     ServiceRecovery {
         roots: [[u64; 2]; 3],
         frame: Option<EntryFrame>,
@@ -970,6 +974,7 @@ impl Layout {
                 _,
                 Inspection::Program { frame, .. }
                 | Inspection::Residents { frame, .. }
+                | Inspection::Workloads { frame, .. }
                 | Inspection::Service { frame, .. }
                 | Inspection::ServiceRecovery { frame, .. },
             ) => Some(frame.ok_or("missing expected frame on the entry stack")?),
@@ -1121,6 +1126,15 @@ impl KernelMappings {
                 program(provider, &service::provider(bundle), &[])?;
                 program(peer, service::PEER, &[])?;
             }
+            Inspection::Workloads {
+                roots: [_, provider, next, peer],
+                ..
+            } => {
+                // Only the original child can have been overwritten.
+                program(provider, &workload::server(bundle), &[])?;
+                program(next, &workload::retry(), &bundle[..64])?;
+                program(peer, service::CLIENT, &bundle[64..])?;
+            }
             Inspection::ServiceRecovery { roots, .. } => {
                 // Earlier private frames can be reused after release.
                 let [client, provider] = roots[2];
@@ -1169,3 +1183,4 @@ pub mod prompt;
 pub mod service;
 #[cfg(test)]
 mod tests;
+pub mod workload;

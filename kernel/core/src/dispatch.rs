@@ -1,6 +1,7 @@
 //! Grants supplied by trusted launch code for a single dispatch.
 
 use crate::prompt::{Child, Session};
+use crate::service::shared::{Shared, Workload};
 use crate::service::{Client, Port};
 
 /// One full interval of the reference machine timer.
@@ -12,6 +13,8 @@ pub enum Wait {
     Paused,
     Input,
     Read,
+    Busy,
+    Receive,
     Launch(Child),
     Exhausted,
     Cancelled,
@@ -22,6 +25,8 @@ pub enum Role<'a> {
     Prompt(&'a mut Session),
     Client(&'a mut Port, &'a mut Client),
     Provider(&'a mut Port, &'a mut Client),
+    Member(&'a mut Shared, Workload),
+    Server(&'a mut Shared),
     /// The supervisor has withdrawn the dependent's next resume.
     CancelOnEntry,
 }
@@ -40,6 +45,8 @@ impl Role<'_> {
             Self::Prompt(session) => session.request(handle, id, remaining),
             Self::Client(port, client) => port.read(client, handle, remaining),
             Self::Provider(port, client) => Err(port.provide(client, handle, id, words)),
+            Self::Member(port, owner) => port.read(*owner, handle, remaining),
+            Self::Server(port) => port.provide(handle, id, words, remaining),
             Self::Ordinary | Self::CancelOnEntry => Err(DENIED),
         }
     }

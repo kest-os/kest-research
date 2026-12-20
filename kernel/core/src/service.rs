@@ -1,6 +1,8 @@
 //! One copied read at a time. The port keeps the request generation
 //! across service launches. A generation alone grants no access.
 
+pub mod shared;
+
 use crate::dispatch::{DENIED, TURN, Wait};
 
 pub const BUSY: u64 = DENIED - 1;
@@ -39,6 +41,15 @@ impl Default for Client {
 }
 
 impl Client {
+    fn may_read(&self, handle: u64) -> bool {
+        handle == READ && !self.admitted() && self.ticks > 0
+    }
+
+    fn pause(&mut self, remaining: u32) -> bool {
+        self.ticks = remaining.min(self.ticks - 1);
+        self.ticks != 0
+    }
+
     pub fn ticks(&self) -> u32 {
         self.ticks
     }
@@ -90,20 +101,29 @@ impl Port {
         handle: u64,
         remaining: impl FnOnce() -> u32,
     ) -> Result<Wait, u64> {
-        if handle != READ || client.admitted() || client.ticks == 0 {
+        self.read_after(client, handle, self.generation, remaining)
+    }
+
+    fn read_after(
+        &mut self,
+        client: &mut Client,
+        handle: u64,
+        last: u64,
+        remaining: impl FnOnce() -> u32,
+    ) -> Result<Wait, u64> {
+        if !client.may_read(handle) {
             return Err(DENIED);
         }
         if self.phase == Phase::Closed {
             return Err(LOST);
         }
-        if self.charged() || self.generation >= DENIED - 1 {
+        if self.charged() || last >= DENIED - 1 {
             return Err(BUSY);
         }
-        client.ticks = remaining().min(client.ticks - 1);
-        if client.ticks == 0 {
+        if !client.pause(remaining()) {
             return Ok(Wait::Exhausted);
         }
-        self.generation += 1;
+        self.generation = last + 1;
         client.generation = self.generation;
         self.phase = Phase::Queued;
         Ok(Wait::Read)
