@@ -30,6 +30,7 @@ Usage: cargo xtask <command>
   check                   Check formatting, lints, documentation and repository rules
   build                   Build both images and the example program in target/kest/
   run                     Boot the kernel in QEMU and print what it reports
+  run example             Boot the kernel with the example program and show its result
   run test-image [FAULT]  Boot the test image: run its checks, or trigger one fault
   test                    Run the complete suite
   test --against DIR      Also require all tests from a base checkout
@@ -59,9 +60,10 @@ fn run() -> Result<()> {
         ["check"] => check::all()?,
         ["stress"] => stress::run()?,
         ["build"] => build::all()?,
-        ["run"] => boot(Image::Kernel, None)?,
-        ["run", "test-image"] => boot(Image::TestImage, None)?,
-        ["run", "test-image", fault] => boot(Image::TestImage, Some(fault))?,
+        ["run"] => boot(Run::Kernel)?,
+        ["run", "example"] => boot(Run::Example)?,
+        ["run", "test-image"] => boot(Run::TestImage(None))?,
+        ["run", "test-image", fault] => boot(Run::TestImage(Some(fault)))?,
         ["test"] => test::run(None, None, None)?,
         ["test", "--against", path] => test::run(None, None, Some(Path::new(path)))?,
         ["test", stage] if test::STAGES.contains(&stage) => test::run(Some(stage), None, None)?,
@@ -75,16 +77,32 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+enum Run<'a> {
+    Kernel,
+    Example,
+    TestImage(Option<&'a str>),
+}
+
 /// Boot one image and show the kernel's records as they arrive.
-fn boot(image: Image, fault: Option<&str>) -> Result<()> {
-    let kernel = build::image(&env::current_dir()?, image, &[])?;
-    let bundle = fs::read("boot/bundle.txt")?;
+fn boot(mode: Run<'_>) -> Result<()> {
+    let root = env::current_dir()?;
+    let (image, bundle, program, fault) = match mode {
+        Run::Kernel => (Image::Kernel, fs::read("boot/bundle.txt")?, false, None),
+        Run::Example => (
+            Image::Kernel,
+            fs::read(build::example(&root, &[])?)?,
+            true,
+            None,
+        ),
+        Run::TestImage(fault) => (Image::TestImage, fs::read("boot/bundle.txt")?, false, fault),
+    };
+    let kernel = build::image(&root, image, &[])?;
     let guest = qemu::Guest {
         name: "run",
         loader: &limine::loader()?,
         kernel: &kernel,
         bundle: Some(&bundle),
-        program: false,
+        program,
         memory_mib: qemu::MEMORY_MIB,
         fault,
     };
@@ -96,6 +114,17 @@ fn boot(image: Image, fault: Option<&str>) -> Result<()> {
     let logs = outcome.directory.display();
     match outcome.end {
         qemu::End::Halted => {
+            if program {
+                let run = guest::confirm_example(&outcome.records, &bundle, qemu::MEMORY_MIB)
+                    .map_err(|reason| format!("{reason}. Logs: {logs}"))?;
+                let kib = run.reclaimed * (observe::PAGE as u64 / 1024);
+                println!(
+                    "\nExample returned {} and Kest reclaimed {} frames ({kib} KiB); {} frames free.",
+                    run.exit, run.reclaimed, run.available
+                );
+                println!("The kernel halted. Logs: {logs}");
+                return Ok(());
+            }
             if let Some(name) = fault {
                 guest::confirm_fault(&outcome.records, &bundle, name, &build::build_id(&kernel)?)
                     .map_err(|reason| format!("{reason}. Logs: {logs}"))?;

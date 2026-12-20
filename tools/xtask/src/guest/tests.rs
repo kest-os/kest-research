@@ -466,6 +466,72 @@ fn a_failed_check_explains_the_missing_frame() {
 }
 
 #[test]
+fn a_manual_example_run_must_exit_cleanly_and_reclaim_all_frames() {
+    let example = b"KEX1\x07\0\0\0\xb8\x2a\0\0\0\xcd\x80";
+    let bundle = format!(
+        "bundle bytes={} crc32={:08x}",
+        example.len(),
+        crc32(example)
+    );
+    let cost = "program bytes=7 required=6 available=53008 claimed=6";
+    let run = |rest: &[&str]| {
+        let records: Vec<String> = [BOOT[0], bundle.as_str(), BOOT[2]]
+            .into_iter()
+            .chain(rest.iter().copied())
+            .map(str::to_owned)
+            .collect();
+        confirm_example(&records, example, 256)
+    };
+    for value in [0, 42, u32::MAX] {
+        let exit = format!("exit value={value}");
+        assert_eq!(
+            run(&[cost, PREPARED, &exit, RECLAIMED, "halt"]).unwrap(),
+            ExampleRun {
+                exit: value,
+                reclaimed: 6,
+                available: 53008,
+            }
+        );
+    }
+    for wrong in [
+        "exit",
+        "exit value=042",
+        "exit value=+42",
+        "exit value=4294967296",
+        "exit value=42 extra",
+        "program fault vector=6",
+    ] {
+        assert!(
+            run(&[cost, PREPARED, wrong, RECLAIMED, "halt"]).is_err(),
+            "accepted `{wrong}`"
+        );
+    }
+    for wrong in [
+        "reclaimed frames=5 available=53007",
+        "reclaimed frames=5 available=53008",
+        "reclaimed frames=6 available=53007",
+    ] {
+        assert!(
+            run(&[cost, PREPARED, EXIT, wrong, "halt"]).is_err(),
+            "accepted `{wrong}`"
+        );
+    }
+    assert!(run(&[cost, PREPARED, EXIT, "halt"]).is_err());
+    assert!(run(&[cost, PREPARED, EXIT, RECLAIMED]).is_err());
+    assert!(
+        run(&[
+            cost,
+            "prepared root=0000000000000000",
+            EXIT,
+            RECLAIMED,
+            "halt"
+        ])
+        .is_err()
+    );
+    assert!(confirm_example(&[], b"KEX1\0\0\0\0", 256).is_err());
+}
+
+#[test]
 fn a_manual_fault_run_must_trigger_the_requested_fault() {
     let run = |name, rest: &[&str]| {
         let output = outcome(&after_boot(rest), End::Halted);

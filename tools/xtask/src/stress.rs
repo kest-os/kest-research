@@ -12,6 +12,17 @@ pub fn run() -> Result<()> {
     test::run(None, None, None)?;
 
     let root = env::current_dir()?;
+    let run_example = cargo()
+        .current_dir(&root)
+        .args(["xtask", "run", "example"])
+        .output()?;
+    let stdout = String::from_utf8_lossy(&run_example.stdout);
+    if !run_example.status.success()
+        || !stdout.contains("Example returned 42 and Kest reclaimed 6 frames (24 KiB);")
+    {
+        print!("{stdout}{}", String::from_utf8_lossy(&run_example.stderr));
+        return Err("cargo xtask run example did not report the expected summary".into());
+    }
     let copy = root
         .join("target/kest")
         .join(format!("stress-{}", std::process::id()));

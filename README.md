@@ -20,6 +20,7 @@ git clone https://github.com/kest-os/kest
 cd kest
 rustup toolchain install
 cargo xtask run
+cargo xtask run example
 cargo xtask test
 ```
 
@@ -27,7 +28,7 @@ A successful `cargo xtask run` prints the bundle checksum and memory counts, the
 
 `cargo xtask build` shows each image's memory use and prints checksums to standard output. The total rounds each segment up to a 4 KiB page boundary and includes zero-filled data and stack guards.
 
-The build also writes the [example program](user/return-42.s) to `target/kest/return-42.kex`. Its [linker script](user/kex.ld) adds the [program header](docs/architecture.md#programs). Run `cargo xtask test guest program` to check that Kest runs the example, reports `kest: exit value=42` and rejects malformed files. A normal boot loads the data bundle.
+The build also writes the [example program](user/return-42.s) to `target/kest/return-42.kex`. Its [linker script](user/kex.ld) adds the [program header](docs/architecture.md#programs). Run `cargo xtask run example` to boot the example, see its result (`42`) and see how much memory Kest reclaimed before halting. Run `cargo xtask test guest program` to check all program scenarios, including faults and malformed files. A normal `cargo xtask run` loads the data bundle.
 
 `cargo xtask test` runs static checks, host tests and QEMU scenarios. It also rebuilds both images and the example in a second directory and compares them byte for byte.
 
