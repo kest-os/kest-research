@@ -86,6 +86,29 @@ pub enum End {
     Exited,
     /// No final record arrived before the deadline.
     TimedOut,
+    /// The runner lost access to the machine state or serial stream.
+    Failed(String),
+}
+
+fn boot_end(end: Result<End>, serial: std::io::Result<()>) -> End {
+    match (end, serial) {
+        (Err(error), _) => End::Failed(error.to_string()),
+        (_, Err(error)) => End::Failed(error.to_string()),
+        (Ok(end), Ok(())) => end,
+    }
+}
+
+#[test]
+fn a_serial_error_fails_the_boot_without_hiding_an_inspection_error() {
+    let serial = || Err(std::io::Error::other("serial failed"));
+    assert_eq!(
+        boot_end(Ok(End::Halted), serial()),
+        End::Failed("serial failed".into())
+    );
+    assert_eq!(
+        boot_end(Err("inspection failed".into()), serial()),
+        End::Failed("inspection failed".into())
+    );
 }
 
 pub struct Outcome {
@@ -271,7 +294,8 @@ fn socket(kind: &str) -> PathBuf {
 }
 
 /// Boot `guest` and follow it until its final record, its exit or the
-/// deadline. `echo` receives every record as it arrives.
+/// deadline. `echo` receives every record as it arrives. Once QEMU starts,
+/// failures belong to the outcome so the caller keeps the records and logs.
 pub fn boot(
     guest: &Guest<'_>,
     mut echo: impl FnMut(&str),
@@ -307,9 +331,9 @@ pub fn boot(
     let _ = machine.child.kill();
     let _ = machine.child.wait();
     let _ = fs::remove_file(&control);
-    if let Some(reader) = machine.reader.take() {
-        reader.join().expect("the serial reader does not panic")?;
-    }
+    let serial = machine.reader.take().map_or(Ok(()), |reader| {
+        reader.join().expect("the serial reader does not panic")
+    });
     // Anything the kernel wrote after its final record is kept as evidence.
     for record in machine.records.try_iter() {
         echo(&record);
@@ -317,7 +341,7 @@ pub fn boot(
     }
     Ok(Outcome {
         records,
-        end: end?,
+        end: boot_end(end, serial),
         directory: machine.directory.clone(),
     })
 }
