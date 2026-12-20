@@ -71,15 +71,21 @@ fn read(port: u16) -> u8 {
     value
 }
 
-pub(super) fn arm() {
+const ONE_SHOT: u8 = 0x30;
+
+pub(crate) fn arm() {
+    assert!(arm_for(kest_kernel_core::prompt::TURN));
+}
+
+pub(super) fn arm_for(ticks: u32) -> bool {
+    assert!((1..=kest_kernel_core::prompt::TURN).contains(&ticks));
     // Mode 0 drives IRQ0 low on reload, then raises it once. A zero
     // low/high count selects all 65536 ticks (about 55 ms).
-    const ONE_SHOT: u8 = 0x30;
-    const LATCH_STATUS: u8 = 0xe2;
     write(PIC_MASK, MASK_ALL);
     write(PIT_COMMAND, ONE_SHOT);
-    write(PIT_CHANNEL, 0);
-    write(PIT_CHANNEL, 0);
+    let [low, high] = (ticks as u16).to_le_bytes();
+    write(PIT_CHANNEL, low);
+    write(PIT_CHANNEL, high);
 
     // A masked edge can stay pending. Replace the old count first,
     // then clear the edge latch by initialising the primary PIC. Keep
@@ -96,12 +102,30 @@ pub(super) fn arm() {
 
     // The new count must be running with output low. Expiry before
     // initialisation finished could have lost the only rising edge.
-    write(PIT_COMMAND, LATCH_STATUS);
-    assert!(read(PIT_CHANNEL) == ONE_SHOT);
+    let left = remaining();
+    assert!(left <= ticks);
+    left != 0
+}
+
+/// Latch status and count together. OUT stays high after expiration
+/// even if the 16-bit counter has wrapped while delivery was masked.
+pub(crate) fn remaining() -> u32 {
+    const LATCH_BOTH: u8 = 0xc2;
+    write(PIT_COMMAND, LATCH_BOTH);
+    let status = read(PIT_CHANNEL);
+    let count = u16::from_le_bytes([read(PIT_CHANNEL), read(PIT_CHANNEL)]);
+    assert_eq!(status & 0x7f, ONE_SHOT);
+    if status & 0x80 != 0 {
+        0
+    } else if count == 0 {
+        kest_kernel_core::prompt::TURN
+    } else {
+        u32::from(count)
+    }
 }
 
 /// Block further delivery and return the IRQs the CPU actually accepted.
-pub(super) fn retire() -> u8 {
+pub(crate) fn retire() -> u8 {
     write(PIC_MASK, MASK_ALL);
     assert!(read(PIC_MASK) == MASK_ALL);
     write(PIC_COMMAND, READ_SERVICE);

@@ -156,6 +156,10 @@ fn report_outcome(outcome: Outcome, reclaimed: u32, available: u32) {
         }
     }
     line.finish();
+    report_release(reclaimed, available);
+}
+
+fn report_release(reclaimed: u32, available: u32) {
     let mut line = serial::record();
     line.bytes(b"kest: reclaimed frames=");
     line.decimal(reclaimed.into());

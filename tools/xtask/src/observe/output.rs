@@ -71,7 +71,7 @@ impl Case {
 
 // An append may change only RIP and RAX. A timer resume must also
 // restore those two registers. Check flags separately for QEMU's RF.
-fn preserved(before: &str, after: &str) -> Result<()> {
+pub(super) fn preserved(before: &str, after: &str) -> Result<()> {
     let before = before.replace(" =", "=");
     let after = after.replace(" =", "=");
     for key in [
@@ -79,7 +79,7 @@ fn preserved(before: &str, after: &str) -> Result<()> {
         "RSI", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15",
     ] {
         if register(&before, key)? != register(&after, key)? {
-            return Err(format!("output program resumed with a different {key}").into());
+            return Err(format!("program resumed with a different {key}").into());
         }
     }
     Ok(())

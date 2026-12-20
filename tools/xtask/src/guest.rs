@@ -9,6 +9,8 @@
 //! Two values are computed here, independently of the kernel: the checksum
 //! of the bundle, and the build ID that every fatal report must carry.
 
+pub mod prompt;
+
 use crate::build::Image;
 use crate::observe::{self, Counts, Inspection, Pair, Peer, Stop};
 use crate::qemu::{self, End, Guest, MEMORY_MIB, Outcome};
@@ -28,6 +30,7 @@ pub struct Scenario {
 }
 
 enum Expect {
+    Prompt([u8; 2]),
     /// A complete boot.
     Boot,
     /// Code length and how the program must end.
@@ -146,6 +149,20 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
             )
         },
         recovery(example),
+        scenario(
+            "program-prompt",
+            Image::TestImage,
+            Some(bundle.to_vec()),
+            MEMORY_MIB,
+            Expect::Prompt(*b"fr"),
+        ),
+        scenario(
+            "program-prompt-unknown",
+            Image::TestImage,
+            Some(bundle.to_vec()),
+            MEMORY_MIB,
+            Expect::Prompt(*b"?r"),
+        ),
         scenario(
             "program-output-limit",
             Image::TestImage,
@@ -438,6 +455,23 @@ impl Scenario {
         layout: &crate::observe::Layout,
         echo: impl FnMut(&str),
     ) -> Result<Verified, Failure> {
+        if let Expect::Prompt(commands) = self.expect {
+            let mut input = commands.into_iter();
+            return prompt::run(
+                &self.name,
+                loader,
+                kernel,
+                layout,
+                self.bundle.as_deref().unwrap(),
+                |line| {
+                    Ok(if line.starts_with("prompt input ticks=") {
+                        input.next()
+                    } else {
+                        None
+                    })
+                },
+            );
+        }
         let fault = match &self.expect {
             Expect::Fault(name) => Some(name.as_str()),
             _ => None,
@@ -589,6 +623,7 @@ impl Scenario {
             })
         };
         let (memory, verified) = match &self.expect {
+            Expect::Prompt(_) => unreachable!(),
             Expect::Resident(pair) => {
                 let (memory, rest) = booted()?;
                 let available = memory_counts(memory, frames, &observation)?;

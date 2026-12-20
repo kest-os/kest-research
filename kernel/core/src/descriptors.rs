@@ -19,10 +19,11 @@ pub const TASK_STATE_BYTES: usize = 104;
 pub const VECTORS: usize = 32;
 /// The primary interrupt controller routes the interval timer to this gate.
 pub const TIMER_VECTOR: u32 = 0x20;
-/// Software interrupts available to programs. Only append returns.
+/// Software interrupts available to programs. Only exit is final.
 pub const EXIT_VECTOR: u32 = 0x80;
 pub const APPEND_VECTOR: u32 = 0x81;
-pub const IDT_ENTRIES: usize = APPEND_VECTOR as usize + 1;
+pub const SESSION_VECTOR: u32 = 0x82;
+pub const IDT_ENTRIES: usize = SESSION_VECTOR as usize + 1;
 
 pub const NMI: u32 = 2;
 pub const DOUBLE_FAULT: u32 = 8;
@@ -113,7 +114,7 @@ pub fn interrupt_gate(vector: u32, handler: u64) -> [u64; 2] {
         NMI => NMI_STACK,
         _ => 0,
     };
-    let privilege = if matches!(vector, EXIT_VECTOR | APPEND_VECTOR) {
+    let privilege = if matches!(vector, EXIT_VECTOR | APPEND_VECTOR | SESSION_VECTOR) {
         RING_THREE
     } else {
         0
@@ -212,24 +213,30 @@ mod tests {
     }
 
     #[test]
+    fn the_session_gate_also_requires_the_kernel_entry_stack() {
+        assert_eq!(IDT_ENTRIES, 131);
+        assert_eq!(interrupt_gate(0x82, 0x1234), [0xee00_0008_1234, 0]);
+    }
+
+    #[test]
     fn only_exit_and_append_accept_user_requests() {
-        assert_eq!(IDT_ENTRIES, 130);
+        assert_eq!(IDT_ENTRIES, 131);
         assert_eq!(APPEND_VECTOR, 0x81);
         for vector in 0..256 {
             let [low, _] = interrupt_gate(vector, 0);
-            let user = matches!(vector, 0x80 | 0x81);
+            let user = matches!(vector, 0x80..=0x82);
             assert_eq!(low >> 45 & 3, if user { 3 } else { 0 }, "vector {vector}");
         }
     }
 
     #[test]
     fn only_the_exit_gate_accepts_a_user_interrupt() {
-        // Exit and append must both use the kernel code selector
+        // All three requests must use the kernel code selector
         // and RSP0. Every other vector stays privileged.
         assert_eq!(EXIT_VECTOR, 0x80);
         for vector in 0..256 {
             let [low, high] = interrupt_gate(vector, 0xffff_ffff_8000_1234);
-            if matches!(vector, 0x80 | 0x81) {
+            if matches!(vector, 0x80..=0x82) {
                 // Kernel code, RSP0, present ring-3 interrupt gate.
                 assert_eq!([low, high], [0x8000_ee00_0008_1234, 0xffff_ffff]);
             } else {

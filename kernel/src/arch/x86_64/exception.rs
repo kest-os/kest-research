@@ -69,14 +69,17 @@ const _: () = {
     assert!(
         descriptors::TIMER_VECTOR < EXIT_VECTOR
             && EXIT_VECTOR < APPEND_VECTOR
-            && (APPEND_VECTOR as usize) < IDT_ENTRIES
+            && APPEND_VECTOR < descriptors::SESSION_VECTOR
+            && (descriptors::SESSION_VECTOR as usize) < IDT_ENTRIES
     );
 };
 
 /// Separate from exit (tag 0), fault (1) and timer (2).
 pub(super) const APPEND_RETURN: u64 = (3 << 32) | APPEND_VECTOR as u64;
 
-/// The timer and append gates save the registers beside the CPU's own
+pub(super) const SESSION_RETURN: u64 = (4 << 32) | descriptors::SESSION_VECTOR as u64;
+
+/// The resumable gates save the registers beside the CPU's own
 /// interrupt frame. No field comes from a user-supplied address.
 #[repr(C)]
 pub(crate) struct Context {
@@ -90,12 +93,22 @@ pub(crate) struct Context {
 }
 
 impl Context {
+    // Register order follows the pops before IRETQ in user.s.
+    const RDI: usize = 9;
+    const RSI: usize = 10;
+    const RAX: usize = 14;
+
+    pub(super) fn arguments(&self) -> (u64, u64) {
+        (self.registers[Self::RDI], self.registers[Self::RSI])
+    }
+
+    pub(crate) fn reply(&mut self, value: u64) {
+        self.registers[Self::RAX] = value;
+    }
+
     pub(super) fn append(&mut self, output: &mut Output) {
-        // Register order follows the pops before IRETQ in user.s.
-        const RDI: usize = 9;
-        const RSI: usize = 10;
-        const RAX: usize = 14;
-        self.registers[RAX] = match output.append(self.registers[RDI], self.registers[RSI] as u8) {
+        let (handle, byte) = self.arguments();
+        self.registers[Self::RAX] = match output.append(handle, byte as u8) {
             Ok(()) => 0,
             Err(AppendError::Denied) => 1,
             Err(AppendError::Full) => 2,
@@ -128,7 +141,7 @@ unsafe extern "C" {
     // tables and stacks they install must outlive every exception.
     fn kest_load_tables(descriptors: *const TablePointer, interrupts: *const TablePointer);
 
-    /// Return [`APPEND_RETURN`] or a value decoded by [`kest_kernel_core::program::Outcome::decode`].
+    /// Return a request tag or a value decoded by [`kest_kernel_core::program::Outcome::decode`].
     ///
     /// # Safety
     /// Call on the boot CPU after the switch with interrupts masked. Keep
@@ -136,12 +149,13 @@ unsafe extern "C" {
     /// through return. Both roots must share the kernel mappings. Only
     /// the timer may be unmasked at the primary interrupt controller.
     /// The context must be exclusively writable in both roots and either
-    /// initial or saved by this program's timer or append gate.
+    /// initial or saved by one of this program's resumable gates.
     pub(super) fn kest_run_program(root: u64, context: &mut Context) -> u64;
 
     // Only the corresponding interrupt gate may enter each stub.
     fn kest_user_exit();
     fn kest_append();
+    fn kest_session();
     fn kest_timer();
 }
 
@@ -189,6 +203,7 @@ pub(crate) unsafe fn install() {
             (descriptors::TIMER_VECTOR, kest_timer as *const ()),
             (EXIT_VECTOR, kest_user_exit as *const ()),
             (APPEND_VECTOR, kest_append as *const ()),
+            (descriptors::SESSION_VECTOR, kest_session as *const ()),
         ] {
             gates
                 .add(vector as usize)
@@ -207,6 +222,7 @@ global_asm!(
     user_data = const USER_DATA,
     user_code = const USER_CODE,
     user_cr0 = const machine::USER_CR0,
+    session_return = const SESSION_RETURN,
     append_return = const APPEND_RETURN,
     timer_return = const kest_kernel_core::program::TIMER_RETURN,
     context_words = const size_of::<Context>() / 8,

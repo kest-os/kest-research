@@ -32,6 +32,7 @@ Usage: cargo xtask <command>
   run                     Boot the kernel in QEMU and print what it reports
   run example             Run the assembly example in QEMU and show its result
   run rust                Run the Rust example in QEMU and show its result
+  run prompt              Run two commands in a user-mode prompt (f faults, r returns 42)
   run recovery            Stop a user loop, reclaim its frames and run the example in one boot
   run test-image [FAULT]  Boot the test image: run its checks, or trigger one fault
   test                    Run the complete suite
@@ -65,6 +66,7 @@ fn run() -> Result<()> {
         ["run"] => boot(Run::Kernel)?,
         ["run", "example"] => boot(Run::Example(Example::Assembly))?,
         ["run", "rust"] => boot(Run::Example(Example::Rust))?,
+        ["run", "prompt"] => prompt()?,
         ["run", "recovery"] => recovery()?,
         ["run", "test-image"] => boot(Run::TestImage(None))?,
         ["run", "test-image", fault] => boot(Run::TestImage(Some(fault)))?,
@@ -78,6 +80,93 @@ fn run() -> Result<()> {
         }
         _ => return Err(format!("unsupported arguments {arguments:?}\n\n{HELP}").into()),
     }
+    Ok(())
+}
+
+fn prompt() -> Result<()> {
+    use std::io::{self, Read, Write};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let root = env::current_dir()?;
+    let kernel = build::image(&root, Image::TestImage, &[])?;
+    let layout = observe::Layout::read(&fs::read(&kernel)?)?;
+    let logs = root.join(build::OUTPUT).join("guests/program-prompt");
+    // Keep terminal input off the serial reader. An idle terminal
+    // must not prevent the runner from observing the guest timeout.
+    let (send, recv) = mpsc::sync_channel(0);
+    std::thread::spawn(move || {
+        let mut input = io::stdin().lock().bytes();
+        for _ in 0..2 {
+            let Some(Ok(byte)) = input.find(|c| !matches!(c, Ok(b'\r' | b'\n'))) else {
+                break;
+            };
+            if send.send(byte).is_err() {
+                break;
+            }
+        }
+    });
+    println!("Two commands. Type f to fault or r to return 42, then press Enter.");
+    let mut child = false;
+    let mut pending = false;
+    let mut available = None;
+    let verified = guest::prompt::run(
+        "program-prompt",
+        &limine::loader()?,
+        &kernel,
+        &layout,
+        &fs::read("boot/bundle.txt")?,
+        |record| {
+            if record.starts_with("prompt root=") {
+                available = record
+                    .split_once(" available=")
+                    .and_then(|(_, n)| n.parse().ok());
+            }
+            if pending && (record.starts_with("prompt input ticks=") || record == "exit value=0") {
+                println!("Unknown command. No child launched.");
+                pending = false;
+            }
+            if record.starts_with("prompt input ticks=") {
+                print!("kest> ");
+                io::stdout().flush()?;
+                let byte = recv.recv_timeout(Duration::from_secs(31)).ok();
+                pending = byte.is_some();
+                return Ok(byte);
+            }
+            if record.starts_with("child id=") {
+                pending = false;
+                child = true;
+            }
+            if let Some(reason) = record.strip_prefix("child refused reason=") {
+                pending = false;
+                println!("Launch refused ({reason}).");
+            }
+            if child {
+                if let Some(vector) = record.strip_prefix("program fault vector=") {
+                    println!("Child faulted on vector {vector}.");
+                }
+                if let Some(value) = record.strip_prefix("exit value=") {
+                    println!("Child returned {value}.");
+                }
+                if record == "stopped reason=deadline" {
+                    println!("Child reached its deadline.");
+                }
+                if record.starts_with("reclaimed frames=") {
+                    let held = available
+                        .and_then(|before| guest::prompt::remaining(before, record))
+                        .ok_or("inconsistent child frame counts")?;
+                    println!("{held} child frames remain charged.");
+                    child = false;
+                }
+            }
+            if record.starts_with("session stopped ") {
+                println!("{record}");
+            }
+            Ok(None)
+        },
+    )
+    .map_err(|failure| format!("{}. Logs: {}", failure.reason, logs.display()))?;
+    println!("{}", verified.summaries[0]);
     Ok(())
 }
 
