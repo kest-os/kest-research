@@ -377,6 +377,7 @@ pub fn residents(trace: &str, roots: [u64; 2], reverse: bool) -> Result<EntryFra
 
 #[derive(Clone, Copy)]
 pub enum Pair {
+    Output(output::Case),
     Exits { reverse: bool },
     Switch,
     Survival(Peer),
@@ -1096,6 +1097,11 @@ impl KernelMappings {
             }
             Inspection::Program { root, stack, .. } => program(root, bundle, stack)?,
             Inspection::Residents { roots, pair, .. } => match pair {
+                Pair::Output(case) => {
+                    for root in roots {
+                        program(root, case.file(), &[])?;
+                    }
+                }
                 Pair::Survival(peer) => {
                     program(roots[0], SURVIVOR, &[ADDEND])?;
                     program(roots[1], peer.file(), &[])?;
@@ -1117,6 +1123,8 @@ impl KernelMappings {
         Ok(())
     }
 }
+
+pub mod output;
 
 #[cfg(test)]
 mod tests;

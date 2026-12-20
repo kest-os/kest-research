@@ -327,6 +327,26 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
             "phase=ready exception vector=6 rip=ffffffff",
         )?;
     }
+    // The invalid handle comes first. Faking its reply leaves the
+    // buffer, final exit and all records unchanged.
+    let gate = "kernel/src/arch/x86_64/exception.rs";
+    let denied = "Err(AppendError::Denied) => 1,";
+    challenge(
+        gate,
+        denied,
+        "Err(AppendError::Denied) => u64::from(self.registers[RDI] == 1),",
+        &["guest", "program-output-limit"],
+        "wrong output reply at 0x100f",
+    )?;
+    // Renewing only denied requests lets the peer reach its fifth
+    // append instead of taking the timer in its fourth delay.
+    challenge(
+        gate,
+        denied,
+        "Err(AppendError::Denied) => { super::timer::arm(); 1 },",
+        &["guest", "program-output-deadline"],
+        "missing hardware timer interrupt",
+    )?;
     // Advance the Fibonacci sequence by one term without changing the entry code.
     challenge(
         "user/fibonacci.rs",
@@ -382,8 +402,7 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
     // After the first exit, lose the outstanding charges in the bitmap
     // while preserving the free count. Trap just before the second entry
     // so a late failure during release cannot pass for a pre-entry check.
-    let enter =
-        "let outcome = unsafe { arch::run_program(self.prepared.root(), &mut self.context) };";
+    let enter = "arch::run_program(self.prepared.root(), &mut self.context, &mut self.output)";
     let (path, source) = change(
         "kernel/src/memory/program.rs",
         enter,

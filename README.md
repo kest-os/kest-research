@@ -49,6 +49,8 @@ Run `cargo xtask test guest program-switch` to see [two counters take turns on o
 
 Run `cargo xtask test guest program-survives` to see a program finish a calculation after its peer crashes or runs out of time. The runner checks that it resumes with its partial sum and returns 42,500,000 on its last turn.
 
+Run `cargo xtask test guest program-output` to see the same code run with and without an [output grant](docs/architecture.md#program-output). The runner checks each write and verifies that repeated requests leave the deadline in force.
+
 `cargo xtask test` runs static checks, host tests and QEMU scenarios. It also rebuilds both images and both examples in a second directory and compares them byte for byte.
 
 ## How Kest works

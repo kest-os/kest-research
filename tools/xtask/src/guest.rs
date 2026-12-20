@@ -147,6 +147,20 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
         },
         recovery(example),
         scenario(
+            "program-output-limit",
+            Image::TestImage,
+            Some(bundle.to_vec()),
+            MEMORY_MIB,
+            Expect::Resident(Pair::Output(observe::output::Case::Limit)),
+        ),
+        scenario(
+            "program-output-deadline",
+            Image::TestImage,
+            Some(bundle.to_vec()),
+            MEMORY_MIB,
+            Expect::Resident(Pair::Output(observe::output::Case::Deadline)),
+        ),
+        scenario(
             "program-resident-a-first",
             Image::TestImage,
             Some(bundle.to_vec()),
@@ -467,6 +481,7 @@ impl Scenario {
                         let trace = std::fs::read_to_string(guest.trace())?;
                         *frame = Some(match *pair {
                             Pair::Exits { reverse } => observe::residents(&trace, *roots, reverse)?,
+                            Pair::Output(case) => case.verify(&trace, *roots)?,
                             Pair::Switch => observe::switching(&trace, *roots)?,
                             Pair::Survival(peer) => observe::survival(&trace, *roots, peer)?,
                         });
@@ -648,6 +663,50 @@ fn resident(
     let second_release = format!("reclaimed frames={REQUIRED} available={available}");
     let passed = format!("test check {name} ok");
     let summary = match pair {
+        Pair::Output(case) => {
+            let output = |bytes: &[u8]| {
+                let hex = bytes
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
+                format!("output root={a:016x} hex={hex}")
+            };
+            match case {
+                observe::output::Case::Limit => {
+                    exactly(
+                        records,
+                        &[
+                            &resident,
+                            &output(observe::output::MESSAGE),
+                            "exit value=2",
+                            &first_release,
+                            "exit value=1",
+                            &second_release,
+                            &passed,
+                            "halt",
+                        ],
+                    )?;
+                    "A wrote 64 bytes beginning with “Hello, Kest!” and hit the limit on byte 65. B ran the same code without a grant and wrote nothing. 0 held.".into()
+                }
+                observe::output::Case::Deadline => {
+                    exactly(
+                        records,
+                        &[
+                            &resident,
+                            &format!("paused root={a:016x} remaining=1 available={free}"),
+                            "stopped reason=deadline",
+                            &first_release,
+                            &output(b"ABCDE"),
+                            "exit value=0",
+                            &second_release,
+                            &passed,
+                            "halt",
+                        ],
+                    )?;
+                    "A paused after ABCD. B reached its deadline despite denied writes. A resumed and appended E. 0 held.".into()
+                }
+            }
+        }
         Pair::Exits { reverse } => {
             let [a_value, b_value] = observe::RESIDENT_VALUES;
             let mut order = [('A', a_value), ('B', b_value)];

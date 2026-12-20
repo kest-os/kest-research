@@ -11,6 +11,7 @@ pub(crate) use exception::{Context, install as install_exceptions};
 use core::arch::x86_64::__cpuid;
 use core::arch::{asm, naked_asm};
 use kest_kernel_core::machine::{self, Cpu};
+use kest_kernel_core::output::Output;
 use kest_kernel_core::program::Outcome;
 
 /// Model-specific register (MSR) holding long-mode and no-execute bits.
@@ -82,13 +83,21 @@ pub(crate) unsafe extern "C" fn switch(
 /// return. Both roots must share the kernel mappings.
 /// Use only this program's initial or last interrupted context, in
 /// supervisor memory shared by both roots.
-pub(crate) unsafe fn run_program(root: u64, context: &mut Context) -> Outcome {
+/// Supply only this launch's output grant.
+pub(crate) unsafe fn run_program(root: u64, context: &mut Context, output: &mut Output) -> Outcome {
     timer::arm();
-    // SAFETY: The caller holds the verified address space. Only user
-    // execution enables interrupts, and all return gates mask them.
-    // The exclusive context borrow lasts through the return gate.
-    let raw = unsafe { exception::kest_run_program(root, context) };
-    Outcome::decode(raw, timer::retire()).expect("invalid program result")
+    loop {
+        // SAFETY: The caller holds the verified address space and context.
+        // Each append saves this same program's state and changes only
+        // RAX before re-entry. Only user execution enables interrupts.
+        let raw = unsafe { exception::kest_run_program(root, context) };
+        if raw != exception::APPEND_RETURN {
+            return Outcome::decode(raw, timer::retire()).expect("invalid program result");
+        }
+        // Leave even a pending IRQ intact. IRETQ restores IF so the CPU
+        // can deliver it before the program makes another request.
+        context.append(output);
+    }
 }
 
 /// Panic unless the CPU runs on `root` and the boot stack, in the same
