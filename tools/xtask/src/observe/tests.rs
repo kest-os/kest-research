@@ -18,12 +18,20 @@ fn one_user_interrupt_must_supply_the_result_under_the_prepared_root() {
         "     3: v=20 e=0000 i=0 cpl=0 pc=0000000000000042\nCR3=00001000\n",
         "RAX=0 RSP=4000 RIP=1000 CPL=3 CR3=9000\n",
         "     4: v=80 e=0000 i=1 cpl=3 IP=0033:0000000000001005 pc=0000000000001005\n",
-        "RAX=000000000000002a RBX=0000000000000000\n",
+        "RAX=000000000000002a RBX=0000000000000000 RSP=0000000000004000\n",
         "RIP=0000000000001005 RFL=00000002 CPL=3\n",
         "CR0=8001001b CR3=0000000000009000 CR4=00000020\n",
     );
-    let check = |log: &str| user_stop(log, 0x9000, bundle, Stop::Exit(42));
-    check(trace).unwrap();
+    let check = |log: &str| user_stop(log, 0x9000, bundle, Stop::Exit(42), USER_STACK);
+    assert_eq!(
+        check(trace).unwrap(),
+        EntryFrame {
+            error: None,
+            rip: 0x1007,
+            rflags: 2,
+            rsp: USER_STACK,
+        }
+    );
     // Only EAX crosses the boundary.
     check(&trace.replace("RAX=00000000", "RAX=deadbeef")).unwrap();
     assert!(check("").is_err());
@@ -32,6 +40,8 @@ fn one_user_interrupt_must_supply_the_result_under_the_prepared_root() {
         ("RAX=0 RSP=4000 RIP=1000 CPL=3 CR3=9000", ""),
         ("RAX=0 ", "RAX=2a "),
         ("RSP=4000", "RSP=0"),
+        ("RSP=0000000000004000", "RSP=0000000000000000"),
+        ("RSP=0000000000004000", ""),
         ("RIP=1000", "RIP=1005"),
         ("CPL=3 CR3=", "CPL=0 CR3="),
         ("CR3=9000", "CR3=1000"),
@@ -39,6 +49,7 @@ fn one_user_interrupt_must_supply_the_result_under_the_prepared_root() {
         ("i=1", "i=0"),
         ("cpl=3", "cpl=0"),
         ("02 CPL=3", "02 CPL=0"),
+        ("RFL=00000002", ""),
         ("1005", "1004"),
         ("1005", "0000"),
         ("1005", "ffff"),
@@ -53,8 +64,9 @@ fn one_user_interrupt_must_supply_the_result_under_the_prepared_root() {
     ] {
         assert!(check(&trace.replace(from, to)).is_err(), "accepted {to}");
     }
-    assert!(user_stop(trace, 0x9000, bundle, Stop::Exit(0)).is_err());
-    assert!(user_stop(trace, 0x9000, &bundle[..14], Stop::Exit(42)).is_err());
+    assert!(user_stop(trace, 0x9000, bundle, Stop::Exit(0), USER_STACK).is_err());
+    assert!(user_stop(trace, 0x9000, bundle, Stop::Exit(42), 0).is_err());
+    assert!(user_stop(trace, 0x9000, &bundle[..14], Stop::Exit(42), USER_STACK).is_err());
 }
 
 #[test]
@@ -63,7 +75,7 @@ fn one_user_exception_must_match_the_faulting_instruction_and_root() {
         "  0: v=06 e=0000 i=0 cpl=0 pc=4000\nRAX=1 RIP=4000 CPL=0 CR3=1000\n",
         "RAX=0 RSP=4000 RIP=1000 CPL=3 CR3=9000\n",
         "  1: v=06 e=0000 i=0 cpl=3 pc=1001\n",
-        "RAX=0 RIP=1001 CPL=3 CR3=00009000\n",
+        "RAX=0 RSP=0 RIP=1001 RFL=00000402 CPL=3 CR3=00009000\n",
     );
     let check = |log: &str| {
         user_stop(
@@ -74,19 +86,52 @@ fn one_user_exception_must_match_the_faulting_instruction_and_root() {
                 vector: 6,
                 rip: 0x1001,
             },
+            0,
         )
     };
-    check(trace).unwrap();
+    assert_eq!(
+        check(trace).unwrap(),
+        EntryFrame {
+            error: None,
+            rip: 0x1001,
+            rflags: 0x402,
+            rsp: 0,
+        }
+    );
+    // Stack-segment and general-protection faults push a hardware error code.
+    let stack_fault = trace
+        .replace("v=06 e=0000 i=0 cpl=3", "v=0c e=0000 i=0 cpl=3")
+        .replace("RSP=0 ", "RSP=0000800000000000 ");
+    assert_eq!(
+        user_stop(
+            &stack_fault,
+            0x9000,
+            b"KEX1\x01\0\0\0\x50",
+            Stop::Fault {
+                vector: 12,
+                rip: 0x1001,
+            },
+            0x0000_8000_0000_0000,
+        )
+        .unwrap(),
+        EntryFrame {
+            error: Some(0),
+            rip: 0x1001,
+            rflags: 0x402,
+            rsp: 0x0000_8000_0000_0000,
+        }
+    );
     assert!(check(&trace.repeat(2)).is_err());
     for (from, to) in [
         ("v=06", "v=0d"),
         ("e=0000", "e=0001"),
         ("i=0", "i=1"),
         ("cpl=3", "cpl=0"),
+        ("RSP=0 ", "RSP=4000 "),
         ("1001", "1000"),
         ("pc=1001", "pc=1002"),
         ("RIP=1001", "RIP=1000"),
-        ("RIP=1001 CPL=3", "RIP=1001 CPL=0"),
+        ("RFL=00000402 CPL=3", "RFL=00000402 CPL=0"),
         ("CR3=00009000", "CR3=1000"),
         ("CR3=00009000", "2: v=20 i=0 cpl=0\nCR3=9000"),
         ("CR3=9000", "CR3=2000"),
@@ -101,21 +146,38 @@ fn a_user_page_fault_must_match_the_address_and_kind_of_access() {
     let trace = concat!(
         "RAX=0 RSP=4000 RIP=1000 CPL=3 CR3=9000\n",
         "  1: v=0e e=0006 i=0 cpl=3 pc=1005 CR2=00002ff8\n",
-        "RAX=0 RIP=1005 CPL=3 CR2=2ff8 CR3=9000\n",
+        "RAX=0 RSP=3000 RIP=1005 RFL=00000002 CPL=3 CR2=2ff8 CR3=9000\n",
     );
     let stop = Stop::PageFault {
         rip: 0x1005,
         error: 6,
         address: 0x2ff8,
     };
-    let check = |log: &str| user_stop(log, 0x9000, b"KEX1\x07\0\0\0\xbc\0\x30\0\0\x6a\x2a", stop);
-    check(trace).unwrap();
+    let check = |log: &str| {
+        user_stop(
+            log,
+            0x9000,
+            b"KEX1\x07\0\0\0\xbc\0\x30\0\0\x6a\x2a",
+            stop,
+            0x3000,
+        )
+    };
+    assert_eq!(
+        check(trace).unwrap(),
+        EntryFrame {
+            error: Some(6),
+            rip: 0x1005,
+            rflags: 2,
+            rsp: 0x3000,
+        }
+    );
     for (from, to) in [
         ("v=0e", "v=0d"),
         ("e=0006", "e=0000"),
         ("e=0006", "e=0002"),
         ("e=0006", "e=0004"),
         ("e=0006", "e=0007"),
+        ("RSP=3000", "RSP=4000"),
         ("1005", "1007"),
         ("CR2=00002ff8", "CR2=3000"),
         ("CR2=2ff8", "CR2=0"),
@@ -209,6 +271,12 @@ fn user_entry_requires_a_user_fetch_and_the_saved_user_stack_pointer() {
     ] {
         assert!(LAYOUT.fault("user-entry", &bad, address).is_err());
     }
+    let expected = EntryFrame {
+        error: Some(20),
+        rip: address,
+        rflags: 2,
+        rsp: 0,
+    };
     let mut page = [0; PAGE];
     for (i, word) in [20, address, 0x33, 0x10002, 0, 0x2b]
         .into_iter()
@@ -216,14 +284,34 @@ fn user_entry_requires_a_user_fetch_and_the_saved_user_stack_pointer() {
     {
         page.as_chunks_mut::<8>().0[506 + i] = word.to_le_bytes();
     }
-    user_entry_frame(&page).unwrap();
+    entry_frame(&page, expected).unwrap();
     // The resume bit does not affect the privilege or the stack switch.
     page.as_chunks_mut::<8>().0[509] = 2_u64.to_le_bytes();
-    user_entry_frame(&page).unwrap();
+    entry_frame(&page, expected).unwrap();
     for slot in 506..512 {
         let mut bad = page;
         bad[slot * 8] ^= 1;
-        assert!(user_entry_frame(&bad).is_err(), "slot {slot}");
+        assert!(entry_frame(&bad, expected).is_err(), "slot {slot}");
+    }
+    // Without a hardware error code, the slot below RIP is ignored.
+    let no_error = EntryFrame {
+        error: None,
+        rip: 0x1006,
+        rflags: 0x402,
+        rsp: 0,
+    };
+    let mut five = [0; PAGE];
+    for (i, word) in [2_u64, 0x1006, 0x33, 0x10402, 0, 0x2b]
+        .into_iter()
+        .enumerate()
+    {
+        five.as_chunks_mut::<8>().0[506 + i] = word.to_le_bytes();
+    }
+    entry_frame(&five, no_error).unwrap();
+    for slot in 507..512 {
+        let mut bad = five;
+        bad[slot * 8] ^= 1;
+        assert!(entry_frame(&bad, no_error).is_err(), "slot {slot}");
     }
 }
 
@@ -422,7 +510,11 @@ fn inspect_stack(root: u64, stack: &'static [u8], change: impl Fn(u64, &mut Page
     let mut usable = [true; 64];
     usable[15] = false;
     let mut seen = BTreeSet::new();
-    let inspection = Inspection::Program { root, stack };
+    let inspection = Inspection::Program {
+        root,
+        stack,
+        frame: None,
+    };
     kernel.inspect(inspection, PROGRAM, &usable, |address| {
         assert!(
             seen.insert(address),

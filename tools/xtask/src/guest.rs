@@ -19,6 +19,8 @@ pub struct Scenario {
     pub image: Image,
     bundle: Option<Vec<u8>>,
     program: bool,
+    /// Expected user stack pointer when the program stops.
+    rsp: u64,
     /// Expected bytes at the bottom of the program stack. The rest must be zero.
     stack: &'static [u8],
     memory_mib: u32,
@@ -52,6 +54,7 @@ pub fn scenarios(bundle: &[u8], example: &[u8]) -> Vec<Scenario> {
         image,
         bundle,
         program: false,
+        rsp: observe::USER_STACK,
         stack: &[],
         memory_mib,
         expect,
@@ -114,11 +117,14 @@ pub fn scenarios(bundle: &[u8], example: &[u8]) -> Vec<Scenario> {
         ),
         // mov esp, 0 / std / mov eax, 42 / int 0x80. Neither the user
         // stack nor the direction flag may affect the kernel's return.
-        run(
-            "program-exit-without-stack",
-            b"\xbc\0\0\0\0\xfd\xb8\x2a\0\0\0\xcd\x80",
-            Stop::Exit(42),
-        ),
+        Scenario {
+            rsp: 0,
+            ..run(
+                "program-exit-without-stack",
+                b"\xbc\0\0\0\0\xfd\xb8\x2a\0\0\0\xcd\x80",
+                Stop::Exit(42),
+            )
+        },
         // mov rax, 0x100000006 / int 0x80. Only EAX may affect the result.
         run(
             "program-exit-high-bits",
@@ -128,6 +134,7 @@ pub fn scenarios(bundle: &[u8], example: &[u8]) -> Vec<Scenario> {
         // mov esp, ... / push 42 / pop rax / int 0x80. Move the push
         // from the lowest stack word to the word immediately below it.
         Scenario {
+            rsp: STACK_BASE + 8,
             stack: &[42],
             ..run(
                 "program-access-stack",
@@ -135,15 +142,18 @@ pub fn scenarios(bundle: &[u8], example: &[u8]) -> Vec<Scenario> {
                 Stop::Exit(42),
             )
         },
-        run(
-            "program-access-guard",
-            b"\xbc\x00\x30\0\0\x6a\x2a\x58\xcd\x80",
-            Stop::PageFault {
-                rip: 0x1005,
-                error: USER | WRITE,
-                address: STACK_BASE - 8,
-            },
-        ),
+        Scenario {
+            rsp: STACK_BASE,
+            ..run(
+                "program-access-guard",
+                b"\xbc\x00\x30\0\0\x6a\x2a\x58\xcd\x80",
+                Stop::PageFault {
+                    rip: 0x1005,
+                    error: USER | WRITE,
+                    address: STACK_BASE - 8,
+                },
+            )
+        },
         // Read the first byte of the kernel image. UD2 catches a permitted read.
         run(
             "program-access-kernel",
@@ -167,6 +177,7 @@ pub fn scenarios(bundle: &[u8], example: &[u8]) -> Vec<Scenario> {
         // Push UD2 to the bottom of the stack and jump there. The fetch
         // must fault before the CPU can execute it.
         Scenario {
+            rsp: STACK_BASE,
             stack: &[0x0f, 0x0b],
             ..run(
                 "program-access-execute-stack",
@@ -203,6 +214,33 @@ pub fn scenarios(bundle: &[u8], example: &[u8]) -> Vec<Scenario> {
                 rip: 0x1000,
             },
         ),
+        // mov esp, 0 / std / ud2. Recover all frames when a program faults
+        // with no usable stack and the direction flag set.
+        Scenario {
+            rsp: 0,
+            ..run(
+                "program-fault-without-stack",
+                b"\xbc\0\0\0\0\xfd\x0f\x0b",
+                Stop::Fault {
+                    vector: 6,
+                    rip: 0x1006,
+                },
+            )
+        },
+        // mov esp, 0 / std / push rax. A stack push with a zero stack pointer
+        // wraps to 0xfffffffffffffff8 (unmapped) and faults with an error code.
+        Scenario {
+            rsp: 0,
+            ..run(
+                "program-fault-push-without-stack",
+                b"\xbc\0\0\0\0\xfd\x50",
+                Stop::PageFault {
+                    rip: 0x1006,
+                    error: USER | WRITE,
+                    address: u64::MAX - 7,
+                },
+            )
+        },
         program(
             "program-short",
             b"KEX1",
@@ -284,6 +322,7 @@ pub fn faults(names: &[String], bundle: &[u8]) -> Vec<Scenario> {
             image: Image::TestImage,
             bundle: Some(bundle.to_vec()),
             program: false,
+            rsp: observe::USER_STACK,
             stack: &[],
             memory_mib: MEMORY_MIB,
             expect: Expect::Fault(name.clone()),
@@ -322,13 +361,14 @@ impl Scenario {
             |_| (),
             |monitor, dump, records| {
                 if !matches!(self.expect, Expect::Reject(_)) {
-                    observation = self.inspection(records).and_then(|inspection| {
+                    observation = self.inspection(records).and_then(|mut inspection| {
                         let bundle = guest.bundle.ok_or("no expected bundle")?;
-                        if let (Expect::Program(_, stop), Inspection::Program { root, .. }) =
-                            (&self.expect, &inspection)
+                        if let (Expect::Program(_, stop), Inspection::Program { root, frame, .. }) =
+                            (&self.expect, &mut inspection)
                         {
                             let trace = std::fs::read_to_string(guest.trace())?;
-                            observe::user_stop(&trace, *root, bundle, *stop)?;
+                            *frame =
+                                Some(observe::user_stop(&trace, *root, bundle, *stop, self.rsp)?);
                         }
                         layout.verify(
                             dump,
@@ -364,6 +404,7 @@ impl Scenario {
                 .map(|root| Inspection::Program {
                     root,
                     stack: self.stack,
+                    frame: None,
                 })
                 .ok_or_else(|| "missing prepared root".into()),
             Expect::Checks => records

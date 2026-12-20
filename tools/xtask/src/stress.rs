@@ -174,6 +174,13 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         &["guest", "program-access-kernel"],
         "expected a page fault at 0xffffffff80000000",
     )?;
+    challenge(
+        SCENARIOS,
+        r"\xbc\0\0\0\0\xfd\x0f\x0b",
+        r"\x90\x90\x90\x90\x90\xfd\x0f\x0b",
+        &["guest", "program-fault-without-stack"],
+        "expected user RSP=0x0, QEMU saw 0x4000",
+    )?;
     // The original example's records and memory are identical if the
     // kernel simply returns 42 without running a single user instruction.
     const USER: &str = "kernel/src/arch/x86_64/user.s";
@@ -215,37 +222,43 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         "expected exit value 42, QEMU saw 41",
     )?;
     fs::write(path, source)?;
-    // Count the six private frames without returning any of their bits.
+    // Count the six private frames without returning any of their bits,
+    // on both a normal exit and a fault with an unusable stack.
     const POOL: &str = "kernel/core/src/frames.rs";
     let release = "for frame in frames.into_iter().rev() {";
-    challenge(
-        POOL,
-        release,
-        &format!("if N == 6 {{ self.free += 6; return; }} {release}"),
-        &["guest", "program-example"],
-        "phase=ready panic at kernel/core/src/program.rs:",
-    )?;
+    let recovery = ["program-example", "program-fault-without-stack"];
+    for scenario in recovery {
+        challenge(
+            POOL,
+            release,
+            &format!("if N == 6 {{ self.free += 6; return; }} {release}"),
+            &["guest", scenario],
+            "phase=ready panic at kernel/core/src/program.rs:",
+        )?;
+    }
     // Trap at the first attempt to return the reservation. A bad root
     // or a live window must stop the kernel *before* it gets this far.
     let (path, source) = change(POOL, release, &format!("assert!(N != 6); {release}"))?;
     let restore = "mov cr3, rdx";
-    challenge(
-        USER,
-        restore,
-        "nop",
-        &["guest", "program-example"],
-        "phase=ready panic at kernel/src/arch/x86_64/mod.rs:",
-    )?;
-    // Leave a read-only link to the private root in the last window slot.
-    challenge(
-        USER,
-        restore,
-        &format!(
-            "{restore}\n    or rcx, 0x21\n    bts rcx, 63\n    mov [rip + KEST_WINDOW_TABLE + 4088], rcx"
-        ),
-        &["guest", "program-example"],
-        "phase=ready panic at kernel/src/memory/window.rs:",
-    )?;
+    for scenario in recovery {
+        challenge(
+            USER,
+            restore,
+            "nop",
+            &["guest", scenario],
+            "phase=ready panic at kernel/src/arch/x86_64/mod.rs:",
+        )?;
+        // Leave a read-only link to the private root in the last window slot.
+        challenge(
+            USER,
+            restore,
+            &format!(
+                "{restore}\n    or rcx, 0x21\n    bts rcx, 63\n    mov [rip + KEST_WINDOW_TABLE + 4088], rcx"
+            ),
+            &["guest", scenario],
+            "phase=ready panic at kernel/src/memory/window.rs:",
+        )?;
+    }
     fs::write(path, source)?;
     // Dirt before the check must surface the kernel's reason. Dirt after
     // it must still be caught independently in physical memory at halt.
