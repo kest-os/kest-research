@@ -6,6 +6,27 @@ use std::env;
 use std::fs;
 use std::path::Path;
 
+// The checks boot runs alongside every selected scenario and can fail
+// for the same reason. Only accept evidence from the requested boot.
+fn guest_failed(output: &str, scenario: &str, reason: &str) -> bool {
+    let mut lines = output.lines();
+    lines.any(|line| line.strip_prefix("  FAIL  ") == Some(scenario))
+        && lines
+            .take_while(|line| line.starts_with("        "))
+            .any(|line| line.contains(reason))
+}
+
+#[test]
+fn a_failure_in_checks_cannot_stand_in_for_a_failed_program_boot() {
+    let output = concat!(
+        "  FAIL  program-forced-stop\n        | kest: fatal release\n",
+        "  FAIL  checks\n        | kest: fatal root\n",
+    );
+    assert!(!guest_failed(output, "program-forced-stop", "fatal root"));
+    assert!(guest_failed(output, "program-forced-stop", "fatal release"));
+    assert!(!guest_failed(output, "program-example", "fatal root"));
+}
+
 pub fn run() -> Result<()> {
     let seed = env::var("KEST_SEED").map_or(Ok(1), |s| s.parse::<u64>())?;
     println!("Replay with KEST_SEED={seed} cargo xtask stress");
@@ -81,8 +102,11 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
             .output()?;
         let output = String::from_utf8_lossy(&result.stdout);
         let errors = String::from_utf8_lossy(&result.stderr);
-        if result.status.code() != Some(1) || !(output.contains(reason) || errors.contains(reason))
-        {
+        let caught = match args {
+            ["guest", scenario] => guest_failed(&output, scenario, reason),
+            _ => output.contains(reason) || errors.contains(reason),
+        };
+        if result.status.code() != Some(1) || !caught {
             print!("{output}{errors}");
             return Err(format!("mutation in {file} did not fail with `{reason}`").into());
         }
@@ -131,7 +155,7 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         "kernel/src/fatal.rs",
         "address.to_be_bytes()",
         "address.to_le_bytes()",
-        &["guest", "write-to-code"],
+        &["guest", "fault-write-to-code"],
         "unexpected write-to-code report",
     )?;
     // Spoil one frame after the last write. The kernel must reject each
@@ -249,11 +273,15 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         "expected exit value 42, QEMU saw 41",
     )?;
     fs::write(path, source)?;
-    // Count the six private frames without returning any of their bits,
-    // on both a normal exit and a fault with an unusable stack.
+    // Count the six private frames without returning any of their bits
+    // on each path back from user mode.
     const POOL: &str = "kernel/core/src/frames.rs";
     let release = "for frame in frames.into_iter().rev() {";
-    let recovery = ["program-example", "program-fault-without-stack"];
+    let recovery = [
+        "program-example",
+        "program-fault-without-stack",
+        "program-forced-stop",
+    ];
     for scenario in recovery {
         challenge(
             POOL,
@@ -331,6 +359,15 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         &["guest", "checks"],
         "phase=ready exception vector=6 rip=ffffffff",
     )?;
+    // Leave the saved stack slot nonzero only on a timer return. Launching
+    // the next program must now trip the nested-launch guard.
+    challenge(
+        USER,
+        "xor edx, edx\n    xchg [rip + .Lkernel_stack], rdx",
+        "xor edx, edx\n    bt rax, 33\n    setc dl\n    xchg [rip + .Lkernel_stack], rdx",
+        &["guest", "checks"],
+        "phase=ready exception vector=6 rip=ffffffff",
+    )?;
     challenge(
         CHECKS,
         r#"(b"\xbc\0\0\0\0\xfd\x0f\x0b", 6),"#,
@@ -383,14 +420,14 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         FAULTS,
         "\"push 0\",",
         "\"push 16\",",
-        &["guest", "user-entry"],
+        &["guest", "fault-user-entry"],
         "unexpected frame on the entry stack",
     )?;
     challenge(
         FAULTS,
         "Fault::Write(image::rodata_start)",
         "Fault::Write(image::start)",
-        &["guest", "write-to-constants"],
+        &["guest", "fault-write-to-constants"],
         "unexpected write-to-constants report",
     )?;
     challenge(
