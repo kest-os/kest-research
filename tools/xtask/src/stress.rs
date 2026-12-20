@@ -356,6 +356,14 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         &["guest", "checks"],
         "phase=ready panic at kernel/src/arch/x86_64/timer.rs:",
     )?;
+    // Reversing each word preserves the newline count and all records.
+    challenge(
+        gate,
+        "*register = word;",
+        "*register = word.swap_bytes();",
+        &["guest", "program-service-17"],
+        "service data differs from input",
+    )?;
     // A wrong reply can leave both children and every record unchanged.
     challenge(
         "kernel/src/selftest/checks/prompt.rs",

@@ -74,11 +74,11 @@ fn read(port: u16) -> u8 {
 const ONE_SHOT: u8 = 0x30;
 
 pub(crate) fn arm() {
-    assert!(arm_for(kest_kernel_core::prompt::TURN));
+    assert!(arm_for(kest_kernel_core::dispatch::TURN));
 }
 
 pub(super) fn arm_for(ticks: u32) -> bool {
-    assert!((1..=kest_kernel_core::prompt::TURN).contains(&ticks));
+    assert!((1..=kest_kernel_core::dispatch::TURN).contains(&ticks));
     // Mode 0 drives IRQ0 low on reload, then raises it once. A zero
     // low/high count selects all 65536 ticks (about 55 ms).
     write(PIC_MASK, MASK_ALL);
@@ -118,7 +118,7 @@ pub(crate) fn remaining() -> u32 {
     if status & 0x80 != 0 {
         0
     } else if count == 0 {
-        kest_kernel_core::prompt::TURN
+        kest_kernel_core::dispatch::TURN
     } else {
         u32::from(count)
     }

@@ -106,6 +106,26 @@ impl Context {
         self.registers[Self::RAX] = value;
     }
 
+    // user.s saves R15 first and R8 last in this part of the context.
+    pub(super) fn words(&self) -> [u64; 8] {
+        core::array::from_fn(|i| self.registers[7 - i])
+    }
+
+    pub(super) fn complete_read(&mut self, reply: kest_kernel_core::service::Reply) {
+        use kest_kernel_core::service::{CANCELLED, LOST, Reply};
+        let status = match reply {
+            Reply::Data(words) => {
+                for (register, word) in self.registers[..8].iter_mut().rev().zip(words) {
+                    *register = word;
+                }
+                core::mem::size_of_val(&words) as u64
+            }
+            Reply::Cancelled => CANCELLED,
+            Reply::Lost => LOST,
+        };
+        self.reply(status);
+    }
+
     pub(super) fn append(&mut self, output: &mut Output) {
         let (handle, byte) = self.arguments();
         self.registers[Self::RAX] = match output.append(handle, byte as u8) {

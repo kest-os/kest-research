@@ -5,12 +5,12 @@ use crate::arch;
 use core::iter::repeat_n;
 use core::num::NonZeroU8;
 use core::ops::ControlFlow;
+use kest_kernel_core::dispatch::{Role, Wait};
 use kest_kernel_core::frames::Frame;
 use kest_kernel_core::output::{Accepted, Output};
 use kest_kernel_core::paging::ENTRIES;
 use kest_kernel_core::paging::user::{CODE_SLOT, Plan, STACK_SLOT, Table};
 use kest_kernel_core::program::{Outcome, Reservation};
-use kest_kernel_core::prompt::{Role, Wait};
 use kest_kernel_core::reject::Reject;
 
 /// Only a completed readback makes the private root available.
@@ -84,7 +84,7 @@ impl Runnable {
         frames.assert_program_charged(&self.prepared.0);
         // SAFETY: The boot CPU owns the verified frames with interrupts
         // masked. The context and grants stay with this launch across
-        // waits. Only the result register can change before resumption.
+        // waits. A copied reply changes only the designated result registers.
         let result = unsafe {
             arch::run_program(
                 self.prepared.root(),

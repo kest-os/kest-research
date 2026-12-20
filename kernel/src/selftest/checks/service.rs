@@ -1,0 +1,185 @@
+//! One client, an unrelated peer and a service in three private roots.
+
+use super::{Frames, Verdict, prepare, serial};
+use core::num::NonZeroU8;
+use core::ops::ControlFlow;
+use kest_kernel_core::dispatch::{Role, Wait};
+use kest_kernel_core::output::Output;
+use kest_kernel_core::service::{Client, Port};
+
+// Read on handle 4. Return any error unchanged. Push R15 through R8
+// to put the reply at 0x3000, then compare each byte with LF and add
+// SETE's result to EAX. No input or expected count in this program.
+const CLIENT: &[u8] = b"\xbf\x04\0\0\0\xcd\x82\x48\x83\xf8\x40\x75\x2b\x89\xc1\
+    \xbc\x40\x30\0\0\x41\x57\x41\x56\x41\x55\x41\x54\x41\x53\x41\x52\x41\x51\x41\x50\
+    \x48\x89\xe6\x31\xc0\x31\xd2\x80\x3e\x0a\x0f\x94\xc2\x01\xd0\x48\xff\xc6\xe2\xf3\xcd\x80";
+
+// Receive on handle 5, copy the generation to RSI, load R8..R15
+// from the bytes following INT 0x80 and reply on handle 6.
+const PROVIDER: &[u8] = b"\xbf\x05\0\0\0\xcd\x82\x48\x89\xc6\x48\x8d\x1d\x28\0\0\0\
+    \x4c\x8b\x03\x4c\x8b\x4b\x08\x4c\x8b\x53\x10\x4c\x8b\x5b\x18\x4c\x8b\x63\x20\
+    \x4c\x8b\x6b\x28\x4c\x8b\x73\x30\x4c\x8b\x7b\x38\xbf\x06\0\0\0\xcd\x82\xcd\x80";
+
+// Guess both the handle and the generation. Exit with the denial.
+const PEER: &[u8] = b"\xbf\x06\0\0\0\xbe\x01\0\0\0\xcd\x82\xcd\x80";
+
+pub(in crate::selftest) fn run(frames: &mut Frames<'_>, bundle_bytes: usize) -> Verdict {
+    const SIZE: usize = 64;
+    if bundle_bytes != SIZE {
+        return Err("expected 64 input bytes");
+    }
+    let mut code = [0; PROVIDER.len() + SIZE];
+    code[..PROVIDER.len()].copy_from_slice(PROVIDER);
+    for (i, byte) in code[PROVIDER.len()..].iter_mut().enumerate() {
+        *byte = crate::memory::bundle_byte(i);
+    }
+
+    let before = frames.free();
+    let client = prepare(frames, CLIENT)?;
+    let provider = match prepare(frames, &code) {
+        Ok(value) => value,
+        Err(reason) => {
+            client
+                .start(NonZeroU8::MIN, Output::default())
+                .release(frames);
+            assert_eq!(frames.free(), before);
+            return Err(reason);
+        }
+    };
+    let peer = match prepare(frames, PEER) {
+        Ok(value) => value,
+        Err(reason) => {
+            for owner in [client, provider] {
+                owner
+                    .start(NonZeroU8::MIN, Output::default())
+                    .release(frames);
+            }
+            assert_eq!(frames.free(), before);
+            return Err(reason);
+        }
+    };
+    let mut line = serial::record();
+    line.bytes(b"kest: service client=");
+    line.hex(&client.root().to_be_bytes());
+    line.bytes(b" provider=");
+    line.hex(&provider.root().to_be_bytes());
+    line.bytes(b" peer=");
+    line.hex(&peer.root().to_be_bytes());
+    line.bytes(b" available=");
+    line.decimal(frames.free().into());
+    line.finish();
+
+    let mut port = Port::default();
+    let mut grant = Client::default();
+    let client = client.start(NonZeroU8::MIN, Output::default());
+    let ControlFlow::Continue((Wait::Read, paused)) = client.dispatch(
+        frames,
+        Role::Client(&mut port, &mut grant),
+        None,
+        |_, _, _| {},
+    ) else {
+        panic!("client did not wait");
+    };
+    let mut line = serial::record();
+    line.bytes(b"kest: waiting ticks=");
+    line.decimal(grant.ticks().into());
+    line.finish();
+
+    let (outcome, count) = peer.run(frames);
+    crate::report_outcome(outcome, count, frames.free());
+    assert!(port.charged());
+    let provider = provider.start(NonZeroU8::MIN, Output::default());
+    let ControlFlow::Break((Ok(outcome), count, None)) = provider.dispatch(
+        frames,
+        Role::Provider(&mut port, &mut grant),
+        None,
+        |_, _, _| {},
+    ) else {
+        panic!("provider still runnable");
+    };
+    port.retire(&mut grant);
+    crate::report_outcome(outcome, count, frames.free());
+    let ControlFlow::Break((Ok(outcome), count, None)) = paused.dispatch(
+        frames,
+        Role::Client(&mut port, &mut grant),
+        None,
+        |_, _, _| {},
+    ) else {
+        panic!("client still runnable");
+    };
+    crate::report_outcome(outcome, count, frames.free());
+    assert_eq!(frames.free(), before);
+    Ok(None)
+}
+
+pub(super) fn limits(frames: &mut Frames<'_>) -> Verdict {
+    use kest_kernel_core::program::Outcome;
+    use kest_kernel_core::service::{BUSY, CANCELLED, LOST};
+
+    let before = frames.free();
+    for expected in [CANCELLED, LOST] {
+        let mut port = Port::default();
+        let mut grant = Client::default();
+        let client = prepare(frames, CLIENT)?.start(NonZeroU8::MIN, Output::default());
+        let ControlFlow::Continue((Wait::Read, paused)) = client.dispatch(
+            frames,
+            Role::Client(&mut port, &mut grant),
+            None,
+            |_, _, _| {},
+        ) else {
+            return Err("client missed wait");
+        };
+        // A competing read must return busy without displacing the
+        // waiter. In the other run the service receives, then faults.
+        let code = if expected == CANCELLED {
+            CLIENT
+        } else {
+            b"\xbf\x05\0\0\0\xcd\x82\x0f\x0b"
+        };
+        let other = match prepare(frames, code) {
+            Ok(program) => program.start(NonZeroU8::MIN, Output::default()),
+            Err(reason) => {
+                port.stop(&mut grant);
+                paused.release(frames);
+                return Err(reason);
+            }
+        };
+        if expected == CANCELLED {
+            let mut second = Client::default();
+            let ControlFlow::Break((Ok(Outcome::Exit(value)), 6, None)) = other.dispatch(
+                frames,
+                Role::Client(&mut port, &mut second),
+                None,
+                |_, _, _| {},
+            ) else {
+                return Err("competing client blocked");
+            };
+            assert_eq!(value, BUSY as u32);
+            port.cancel(&mut grant);
+        } else {
+            let ControlFlow::Break((Ok(Outcome::Fault(6)), 6, None)) = other.dispatch(
+                frames,
+                Role::Provider(&mut port, &mut grant),
+                None,
+                |_, _, _| {},
+            ) else {
+                return Err("missing provider fault");
+            };
+            port.retire(&mut grant);
+        }
+        assert!(!port.charged());
+        assert_eq!(frames.free(), before - 6);
+        let ControlFlow::Break((Ok(Outcome::Exit(value)), 6, None)) = paused.dispatch(
+            frames,
+            Role::Client(&mut port, &mut grant),
+            None,
+            |_, _, _| {},
+        ) else {
+            return Err("client did not finish");
+        };
+        if value != expected as u32 || frames.free() != before {
+            return Err("wrong service failure or charge");
+        }
+    }
+    Ok(None)
+}

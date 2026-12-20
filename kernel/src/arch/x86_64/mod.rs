@@ -10,10 +10,10 @@ pub(crate) use exception::{Context, install as install_exceptions};
 
 use core::arch::x86_64::__cpuid;
 use core::arch::{asm, naked_asm};
+use kest_kernel_core::dispatch::{Role, Wait};
 use kest_kernel_core::machine::{self, Cpu};
 use kest_kernel_core::output::Output;
 use kest_kernel_core::program::Outcome;
-use kest_kernel_core::prompt::{DENIED, Role, Wait};
 
 /// Model-specific register (MSR) holding long-mode and no-execute bits.
 const EFER: u32 = 0xc000_0080;
@@ -92,8 +92,18 @@ pub(crate) unsafe fn run_program(
     output: &mut Output,
     mut role: Role<'_>,
 ) -> Result<Outcome, Wait> {
-    if let Role::Prompt(session) = &role {
-        if !timer::arm_for(session.ticks()) {
+    let budget = match &mut role {
+        Role::Prompt(session) => Some(session.ticks()),
+        Role::Client(_, client) => {
+            if client.admitted() {
+                context.complete_read(client.take().expect("client still waiting"));
+            }
+            Some(client.ticks())
+        }
+        _ => None,
+    };
+    if let Some(ticks) = budget {
+        if !timer::arm_for(ticks) {
             assert_eq!(timer::retire(), 0);
             return Err(Wait::Exhausted);
         }
@@ -115,17 +125,15 @@ pub(crate) unsafe fn run_program(
         // Immediate replies, including denials, keep any pending IRQ.
         if raw == exception::APPEND_RETURN {
             context.append(output);
-        } else if let Role::Prompt(session) = &mut role {
+        } else {
             let (handle, id) = context.arguments();
-            match session.request(handle, id, timer::remaining) {
+            match role.request(handle, id, context.words(), timer::remaining) {
                 Ok(wait) => {
                     assert_eq!(timer::retire(), 0);
                     return Err(wait);
                 }
                 Err(reply) => context.reply(reply),
             }
-        } else {
-            context.reply(DENIED);
         }
     }
 }

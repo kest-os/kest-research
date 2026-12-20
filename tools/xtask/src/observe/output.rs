@@ -72,12 +72,30 @@ impl Case {
 // An append may change only RIP and RAX. A timer resume must also
 // restore those two registers. Check flags separately for QEMU's RF.
 pub(super) fn preserved(before: &str, after: &str) -> Result<()> {
+    preserved_control(before, after)?;
+    unchanged(
+        before,
+        after,
+        &["R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15"],
+    )
+}
+
+// A service read also returns data in R8 through R15.
+pub(super) fn preserved_control(before: &str, after: &str) -> Result<()> {
+    unchanged(
+        before,
+        after,
+        &[
+            "CPL", "CR3", "CS", "SS", "DS", "ES", "FS", "GS", "RSP", "RBP", "RBX", "RCX", "RDX",
+            "RDI", "RSI",
+        ],
+    )
+}
+
+fn unchanged(before: &str, after: &str, keys: &[&str]) -> Result<()> {
     let before = before.replace(" =", "=");
     let after = after.replace(" =", "=");
-    for key in [
-        "CPL", "CR3", "CS", "SS", "DS", "ES", "FS", "GS", "RSP", "RBP", "RBX", "RCX", "RDX", "RDI",
-        "RSI", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15",
-    ] {
+    for key in keys {
         if register(&before, key)? != register(&after, key)? {
             return Err(format!("program resumed with a different {key}").into());
         }

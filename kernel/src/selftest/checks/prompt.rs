@@ -1,12 +1,13 @@
 //! A fixed catalogue and a single foreground child. The prompt alone
 //! interprets command bytes. No user address crosses the request gate.
 
-use super::{Frames, Outcome, Prepared, Verdict, kex1, reserve_inline, run_inline};
+use super::{Frames, Outcome, Verdict, prepare, run_inline};
 use crate::arch::{serial, timer};
 use core::num::NonZeroU8;
 use core::ops::ControlFlow;
+use kest_kernel_core::dispatch::{Role, TURN, Wait};
 use kest_kernel_core::output::Output;
-use kest_kernel_core::prompt::{self, Child, Role, Session, Wait};
+use kest_kernel_core::prompt::{self, Child, Session};
 
 // ECX = 2. Read on handle 2. Compare AL with 'f' and 'r' to select
 // ID 1 or 2 in ESI. Skip launch on any other byte. Launch on handle 3,
@@ -16,13 +17,6 @@ const PROMPT: &[u8] = b"\xb9\x02\0\0\0\xbf\x02\0\0\0\xcd\x82\xbe\x01\0\0\0\
 const FAULT: &[u8] = b"\x0f\x0b";
 // Try the prompt's input handle before returning 42.
 const RETURN: &[u8] = b"\xbf\x02\0\0\0\xcd\x82\xb8\x2a\0\0\0\xcd\x80";
-
-fn prepare(frames: &mut Frames<'_>, code: &[u8]) -> Result<Prepared, &'static str> {
-    let reservation = reserve_inline(frames, code)?;
-    Ok(frames
-        .prepare_with(reservation, kex1(code))
-        .unwrap_or_else(|reason| crate::reject::report(reason)))
-}
 
 // Idle on the only CPU with delivery masked. No other program is
 // runnable in this check. Each interval uses a fresh PIT countdown.
@@ -95,7 +89,7 @@ pub(super) fn run(frames: &mut Frames<'_>) -> Verdict {
                 line.finish();
                 // Round 30 seconds up to complete 65,536-tick intervals.
                 const TICKS_PER_SECOND: usize = 1_193_182;
-                const TIMEOUT: usize = (30 * TICKS_PER_SECOND).div_ceil(prompt::TURN as usize);
+                const TIMEOUT: usize = (30 * TICKS_PER_SECOND).div_ceil(TURN as usize);
                 let byte = match input(TIMEOUT) {
                     Ok(Some(byte)) => byte,
                     end => {
@@ -192,7 +186,7 @@ pub(super) fn limits(frames: &mut Frames<'_>) -> Verdict {
         let mut session = Session::default();
         // Start the second command with half a turn. A fresh full
         // countdown would exceed the remainder even on a slow host.
-        assert_eq!(session.request(2, 0, || prompt::TURN / 2), Ok(Wait::Input));
+        assert_eq!(session.request(2, 0, || TURN / 2), Ok(Wait::Input));
         let program = prepare(frames, code)?.start(NonZeroU8::MIN, Output::default());
         let ControlFlow::Continue((Wait::Input, paused)) =
             program.dispatch(frames, Role::Prompt(&mut session), None, |_, _, _| {})

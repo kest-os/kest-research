@@ -1,6 +1,7 @@
 //! Checks: tests that inspect the running kernel and return a verdict.
 
 mod prompt;
+pub(super) mod service;
 
 use crate::arch::serial;
 use crate::memory::{Frames, Prepared};
@@ -69,6 +70,7 @@ pub(super) const CHECKS: &[(&str, Run)] = &[
     ("timer-gate-is-privileged", timer_gate_is_privileged),
     ("output-ends-on-fault", output_ends_on_fault),
     ("prompt-limits", prompt::limits),
+    ("service-limits", service::limits),
     ("memory-allowance-at-launch", memory_allowance_at_launch),
     ("frames-are-zeroed-on-reuse", frames_are_zeroed_on_reuse),
 ];
@@ -209,6 +211,13 @@ fn reused_program_frame_starts_zeroed(frames: &mut Frames<'_>) -> Verdict {
     }
 }
 
+fn prepare(frames: &mut Frames<'_>, code: &[u8]) -> Result<Prepared, &'static str> {
+    let reservation = reserve_inline(frames, code)?;
+    Ok(frames
+        .prepare_with(reservation, kex1(code))
+        .unwrap_or_else(|reason| crate::reject::report(reason)))
+}
+
 fn reserve_inline(frames: &mut Frames<'_>, code: &[u8]) -> Result<Reservation, &'static str> {
     let Ok(program) = Program::parse(8 + code.len(), kex1(code)) else {
         return Err("invalid test program");
@@ -239,12 +248,6 @@ fn prepare_pair(
     let cost = user::CLAIM_COUNT as u32;
     // A failed readback leaves isolation uncertain. Only an admission
     // refusal allows the other program to continue.
-    let prepare = |frames: &mut Frames<'_>, code: &[u8]| {
-        let reservation = reserve_inline(frames, code)?;
-        Ok(frames
-            .prepare_with(reservation, kex1(code))
-            .unwrap_or_else(|reason| crate::reject::report(reason)))
-    };
     let a = prepare(frames, first)?;
     let b = match prepare(frames, second) {
         Ok(b) => b,
