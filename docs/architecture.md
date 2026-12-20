@@ -51,7 +51,7 @@ After the switch, the [image](../kernel/src/memory/program.rs) copies the code f
 
 The [launch code](../kernel/src/arch/x86_64/user.s) saves the kernel call on the boot stack and loads the private root. It clears the general registers and enters user mode with `iretq`, supplying the entry point and stack pointer above. Interrupts stay masked. The program has no I/O permission or floating-point state of its own. [CR0.TS and CR0.MP](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=72) trap attempts to use x87 or MMX state.
 
-The program's only request is `int 0x80` with an unsigned 32-bit result in `EAX`. Kest discards the upper half of `RAX` and reports the result in an `exit` record.
+The program's only request is `int 0x80` with an unsigned 32-bit result in `EAX`. Kest discards the upper half of `RAX` and reports the result in an `exit` record. Run `cargo xtask run example` to build and boot the [example program](../user/return-42.s) and print its result alongside the frames Kest reclaimed.
 
 A [synchronous exception](../kernel/core/src/descriptors.rs) such as division by zero ends the program with a `program fault` record naming the CPU vector. The [handler](../kernel/src/arch/x86_64/exception.s) requires a suspended launch and the user code selector saved by the CPU. A kernel exception during launch or return stays fatal. So do non-maskable interrupts, double faults and machine checks, even when they interrupt a program.
 

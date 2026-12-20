@@ -571,6 +571,22 @@ fn memory_counts(
     frames: u64,
     observation: crate::Result<Counts>,
 ) -> Result<u64, String> {
+    let (reported, available) = parse_memory(memory, frames)?;
+    let expected = observation.map_err(|error| error.to_string())?;
+    if expected != reported {
+        let Counts {
+            managed,
+            reserved,
+            extents,
+        } = expected;
+        return Err(format!(
+            "loader map yields managed={managed} reserved={reserved} extents={extents}, found `{memory}`"
+        ));
+    }
+    Ok(available)
+}
+
+fn parse_memory(memory: &str, frames: u64) -> Result<(Counts, u64), String> {
     let words: Vec<&str> = memory.split(' ').collect();
     let counts = match words.split_first() {
         Some((&"memory", fields)) => {
@@ -596,23 +612,14 @@ fn memory_counts(
             "implausible counts for a machine of {frames} frames: `{memory}`"
         ));
     }
-    let expected = observation.map_err(|error| error.to_string())?;
-    let reported = Counts {
-        managed,
-        reserved,
-        extents,
-    };
-    if expected != reported {
-        let Counts {
+    Ok((
+        Counts {
             managed,
             reserved,
             extents,
-        } = expected;
-        return Err(format!(
-            "loader map yields managed={managed} reserved={reserved} extents={extents}, found `{memory}`"
-        ));
-    }
-    Ok(managed - allocated)
+        },
+        managed - allocated,
+    ))
 }
 
 /// The reason of a well-formed `reject` record.
@@ -721,6 +728,58 @@ fn is_fatal_detail(detail: &str) -> bool {
             word.strip_prefix(key)
                 .is_some_and(|value| is_hex(value, digits))
         })
+    })
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct ExampleRun {
+    pub exit: u32,
+    pub reclaimed: u64,
+    pub available: u64,
+}
+
+/// Confirm that a manual example boot exited cleanly and reclaimed all of its
+/// frames, returning the result and recovery counts for display.
+pub fn confirm_example(
+    records: &[String],
+    bundle: &[u8],
+    memory_mib: u32,
+) -> Result<ExampleRun, String> {
+    const REQUIRED: u64 = 4 + 1 + 1;
+    let code_bytes = bundle
+        .len()
+        .checked_sub(8)
+        .filter(|&length| length > 0)
+        .ok_or("missing example payload")?;
+    let records: Vec<_> = records.iter().map(String::as_str).collect();
+    let (memory, rest) = booted(&records, bundle)?;
+    let (_, available) = parse_memory(memory, u64::from(memory_mib) * 256)?;
+    let [reported, prepared, result, reclaimed, "halt"] = rest else {
+        return Err(format!(
+            "expected a program, a prepared root, result, reclamation and halt, found {rest:?}"
+        ));
+    };
+    if prepared_root(prepared, memory_mib).is_none() {
+        return Err(format!("invalid prepared root `{prepared}`"));
+    }
+    if available < REQUIRED {
+        return Err(format!("only {available} frames free for the program"));
+    }
+    let program = format!(
+        "program bytes={code_bytes} required={REQUIRED} available={available} claimed={REQUIRED}"
+    );
+    exactly(&[reported], &[&program])?;
+    let exit = result
+        .strip_prefix("exit value=")
+        .and_then(decimal)
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| format!("expected an exit record, found `{result}`"))?;
+    let recovery = format!("reclaimed frames={REQUIRED} available={available}");
+    exactly(&[reclaimed], &[&recovery])?;
+    Ok(ExampleRun {
+        exit,
+        reclaimed: REQUIRED,
+        available,
     })
 }
 
