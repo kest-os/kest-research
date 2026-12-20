@@ -1,6 +1,7 @@
 //! Locate a saved instruction in the image that reported it.
 use super::{is_fatal_detail, is_hex};
 use crate::{Result, build, observe};
+use std::ops::Range;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::process::Command;
@@ -19,29 +20,88 @@ pub fn run(log: &Path, image: &Path) -> Result<String> {
     if !constants.starts_with(note) {
         return Err("build ID outside its linked location".into());
     }
-    if !(observe::IMAGE..observe::IMAGE + code.len() as u64).contains(&rip) {
+    let code = observe::IMAGE..observe::IMAGE + code.len() as u64;
+    if !code.contains(&rip) {
         return Err(format!("saved address {rip:016x} is outside the image's code").into());
     }
 
-    // A concurrent build can replace the published image. Give addr2line
+    // A concurrent build can replace the published image. Give both tools
     // exactly the bytes whose ID we checked.
     let scratch = env::temp_dir().join(format!("kest-locate-{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&scratch)?;
     let copy = scratch.join("image.elf");
-    let result = fs::write(&copy, bytes).and_then(|()| {
-        Command::new("addr2line")
-            .env("DEBUGINFOD_URLS", "")
-            .arg("-e")
-            .arg(&copy)
-            .arg(format!("0x{rip:016x}"))
-            .output()
-    });
+    let result = fs::write(&copy, bytes)
+        .map_err(Into::into)
+        .and_then(|()| resolve(&copy, code, rip));
     fs::remove_dir_all(scratch)?;
-    let output = result.map_err(|error| format!("cannot run addr2line: {error}"))?;
+    result
+}
+
+fn output(command: &mut Command) -> Result<String> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let output = command
+        .env("DEBUGINFOD_URLS", "")
+        .output()
+        .map_err(|error| format!("cannot run {program}: {error}"))?;
     if !output.status.success() {
-        return Err(format!("addr2line ended with {}", output.status).into());
+        return Err(format!("{program} ended with {}", output.status).into());
     }
-    Ok(source(std::str::from_utf8(&output.stdout)?)?.to_owned())
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+fn resolve(image: &Path, code: Range<u64>, rip: u64) -> Result<String> {
+    let lookup = |addresses: &[String]| -> Result<String> {
+        let rows = output(
+            Command::new("addr2line")
+                .arg("-e")
+                .arg(image)
+                .arg("-a")
+                .args(addresses),
+        )?;
+        Ok(reply(&rows, addresses)?.to_owned())
+    };
+    let saved = format!("{rip:#x}");
+    let mut line = lookup(std::slice::from_ref(&saved))?;
+    if line.ends_with(":?") {
+        // Older addr2line can miss naked assembly until it has read the
+        // line table for a Rust range in the same compilation unit.
+        let ranges = output(Command::new("readelf").args(["-wN", "-wr"]).arg(image))?;
+        let mut addresses = range_starts(&ranges, code);
+        if !addresses.is_empty() {
+            addresses.push(saved);
+            line = lookup(&addresses)?;
+        }
+    }
+    Ok(source(&line)?.to_owned())
+}
+
+fn range_starts(ranges: &str, code: Range<u64>) -> Vec<String> {
+    ranges
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_ascii_whitespace();
+            let start = u64::from_str_radix(words.next()?, 16).ok()?;
+            let len = u64::from_str_radix(words.next()?, 16).ok()?;
+            (code.contains(&start) && len > 0 && len <= code.end - start)
+                .then(|| format!("{start:#x}"))
+        })
+        .collect()
+}
+
+/// Only the last pair describes the requested instruction.
+fn reply<'a>(output: &'a str, addresses: &[String]) -> Result<&'a str> {
+    let mut lines = output.lines();
+    let mut last = None;
+    for address in addresses {
+        if lines.next() != Some(address) {
+            return Err("unexpected address from addr2line".into());
+        }
+        last = lines.next();
+    }
+    if lines.next().is_some() {
+        return Err("extra output from addr2line".into());
+    }
+    last.ok_or_else(|| "missing output from addr2line".into())
 }
 
 fn report(log: &[u8]) -> Result<(&str, u64)> {
@@ -105,6 +165,42 @@ mod tests {
     const ID: &str = "0123456789abcdef";
     const FATAL: &str =
         "kest: fatal build=0123456789abcdef phase=ready exception vector=6 rip=ffffffff80000100";
+
+    #[test]
+    fn only_nonempty_debug_ranges_inside_code_are_queried() {
+        let ranges = "  Address          Length
+            0000000000000000 0000000000000012
+            ffffffff80000000 0000000000000002
+            ffffffff80000002 0000000000000000
+            ffffffff80000003 0000000000000005
+            ffffffff80000007 0000000000000002
+            ffffffff80000008 0000000000000001
+            ffffffff80000004 ffffffffffffffff
+            ffffffff80000005 not-a-length
+            0000000000000000 0000000000000000";
+        assert_eq!(
+            range_starts(ranges, observe::IMAGE..observe::IMAGE + 8),
+            ["0xffffffff80000000", "0xffffffff80000003"]
+        );
+    }
+
+    #[test]
+    fn only_the_saved_address_can_supply_a_source_line() {
+        let addresses = ["0x1010".into(), "0x1000".into()];
+        let rows = "0x1010\nother.rs:12\n0x1000\nfaults.rs:17\n";
+        assert_eq!(reply(rows, &addresses).unwrap(), "faults.rs:17");
+        for wrong in [
+            "0x1010\nother.rs:12\n",
+            "0x1010\nother.rs:12\n0x1001\nfaults.rs:17\n",
+            "0x1000\nfaults.rs:17\n0x1010\nother.rs:12\n",
+            "0x1010\nother.rs:12\n0x1000\n",
+            "0x1010\nother.rs:12\n0x1000\nfaults.rs:17\nextra.rs:32\n",
+        ] {
+            assert!(reply(wrong, &addresses).is_err(), "accepted {wrong}");
+        }
+        let unknown = "0x1010\nother.rs:12\n0x1000\nfile-cgu.5:?\n";
+        assert!(source(reply(unknown, &addresses).unwrap()).is_err());
+    }
 
     #[test]
     fn only_the_fatal_record_supplies_the_build_and_instruction() {
