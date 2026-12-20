@@ -42,6 +42,7 @@ enum Expect {
     Search(search::Case),
     /// A complete boot.
     Boot,
+    SerialNumbers,
     /// Code length and how the program must end.
     Program(usize, Stop),
     /// A timer stop followed by the built example in the same boot.
@@ -471,6 +472,13 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
             Expect::Reject(&["map-beyond-ram", "kernel-range", "module-range"]),
         ),
         scenario(
+            "serial-numbers",
+            Image::TestImage,
+            Some(bundle.to_vec()),
+            MEMORY_MIB,
+            Expect::SerialNumbers,
+        ),
+        scenario(
             "checks",
             Image::TestImage,
             Some(bundle.to_vec()),
@@ -548,9 +556,10 @@ impl Scenario {
             test: match self.expect {
                 Expect::Service(_) => Some(qemu::Test::Check("program-service")),
                 Expect::Search(_) => Some(qemu::Test::Check("program-search")),
-                Expect::Workloads | Expect::ServiceRecovery | Expect::Resident(_) => {
-                    Some(qemu::Test::Check(&self.name))
-                }
+                Expect::SerialNumbers
+                | Expect::Workloads
+                | Expect::ServiceRecovery
+                | Expect::Resident(_) => Some(qemu::Test::Check(&self.name)),
                 _ => fault.map(qemu::Test::Fault),
             },
         };
@@ -790,6 +799,17 @@ impl Scenario {
                     ));
                 }
                 return Ok(Verified::default());
+            }
+            Expect::SerialNumbers => {
+                let (memory, rest) = booted()?;
+                // Build each boundary as text, independently of the image's arithmetic.
+                let mut line = String::from("numbers 0");
+                for width in 1..=19 {
+                    line.push_str(&format!(" {} 1{}", "9".repeat(width), "0".repeat(width)));
+                }
+                line.push_str(" 18446744073709551615 hex=000123456789abcdef");
+                exactly(rest, &[&line, "test check serial-numbers ok", "halt"])?;
+                (memory, Verified::default())
             }
             Expect::Checks => {
                 let (memory, rest) = booted()?;

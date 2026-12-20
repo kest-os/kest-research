@@ -73,6 +73,33 @@ fn a_complete_boot_passes() {
 }
 
 #[test]
+fn serial_numbers_require_every_digit_in_order() {
+    let mut sample = String::from("numbers 0");
+    for power in 1..=19 {
+        let n = 10_u64.pow(power);
+        sample.push_str(&format!(" {} {n}", n - 1));
+    }
+    sample.push_str(&format!(" {} hex=000123456789abcdef", u64::MAX));
+    let check = |line: &str| {
+        judge(
+            Expect::SerialNumbers,
+            &after_boot(&[line, "test check serial-numbers ok", "halt"]),
+        )
+    };
+    check(&sample).unwrap();
+    for (from, to) in [
+        (" 0 ", "  "),
+        (" 9 10 ", " 9 010 "),
+        (" 99 100 ", " 100 99 "),
+        ("18446744073709551615", "8446744073709551615"),
+        ("hex=0001", "hex=01"),
+        ("abcdef", "ABCDEF"),
+    ] {
+        assert!(check(&sample.replacen(from, to, 1)).is_err());
+    }
+}
+
+#[test]
 fn only_the_peer_releases_frames_before_the_survivor_returns() {
     for (peer, stop) in [
         (Peer::Fault, "program fault vector=6"),

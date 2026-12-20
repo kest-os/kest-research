@@ -23,9 +23,10 @@ use kest_kernel_core::program::{FRAME_LIMIT, Outcome, Program, Refusal, Reservat
 pub(super) type Verdict = Result<Option<u64>, &'static str>;
 pub(super) type Run = fn(&mut Frames<'_>) -> Verdict;
 
-/// The runner reads both sets of private frames at halt. A later allocation
-/// could overwrite either set once the programs have returned.
+/// These checks need their own records or leave frames for inspection at
+/// halt. A later allocation could overwrite a returned program's frames.
 pub(super) const ISOLATED: &[(&str, Run)] = &[
+    ("serial-numbers", serial_numbers),
     ("program-resident-a-first", |frames| resident(frames, false)),
     ("program-resident-b-first", |frames| resident(frames, true)),
     ("program-switch", switch_programs),
@@ -84,6 +85,26 @@ pub(super) const CHECKS: &[(&str, Run)] = &[
 
 const EXHAUSTED: &str = "the pool ran out of frames";
 const FRAME_COUNT: usize = (RAM_BYTES / PAGE_SIZE) as usize;
+
+fn serial_numbers(_: &mut Frames<'_>) -> Verdict {
+    let mut line = serial::record();
+    line.bytes(b"kest: numbers ");
+    line.decimal(0);
+    let mut power = 1_u64;
+    while let Some(next) = power.checked_mul(10) {
+        line.bytes(b" ");
+        line.decimal(next - 1);
+        line.bytes(b" ");
+        line.decimal(next);
+        power = next;
+    }
+    line.bytes(b" ");
+    line.decimal(u64::MAX);
+    line.bytes(b" hex=");
+    line.hex(&[0, 1, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]);
+    line.finish();
+    Ok(None)
+}
 
 fn frames_are_distinct_and_accounted(frames: &mut Frames<'_>) -> Verdict {
     const COUNT: usize = 64;
