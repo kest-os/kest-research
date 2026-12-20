@@ -782,38 +782,63 @@ fn recovery_needs_the_timer_and_a_fresh_user_entry_before_exit() {
 #[test]
 fn each_turn_resumes_the_state_from_its_own_timer() {
     let dump = |root: u64, ip, sp, flags, stride, count, fs, gs| {
+        let [
+            rbx,
+            rcx,
+            rdx,
+            rsi,
+            rdi,
+            rbp,
+            r8,
+            r9,
+            r10,
+            r11,
+            r13,
+            r14,
+            r15,
+        ] = std::array::from_fn(|i| match stride {
+            0 => 0,
+            17 => 0xffff_ffff_ffff_ffa1 + i as u64,
+            29 => 0xffff_ffff_ffff_ffb1 + i as u64,
+            _ => unreachable!(),
+        });
         format!(
-            "\nRAX={stride:x} RBX=0 RCX=0 RDX=0 RSI=0 RDI=0 RBP=0 RSP={sp:x}\n\
-         R8 =0 R9 =0 R10=0 R11=0 R12={count:x} R13=0 R14=0 R15=0\n\
-         RIP={ip:x} RFL={flags:x} CPL=3 CR3={root:x}\n\
-         CS =0033 SS =002b DS =002b ES =002b FS ={fs:04x} GS ={gs:04x}\n"
+            "\nRAX={stride:x} RBX={rbx:x} RCX={rcx:x} RDX={rdx:x}\n\
+             RSI={rsi:x} RDI={rdi:x} RBP={rbp:x} RSP={sp:x}\n\
+             R8 ={r8:x} R9 ={r9:x} R10={r10:x} R11={r11:x}\n\
+             R12={count:x} R13={r13:x} R14={r14:x} R15={r15:x}\n\
+             RIP={ip:x} RFL={flags:x} CPL=3 CR3={root:x}\n\
+             CS =0033 SS =002b DS =002b ES =002b FS ={fs:04x} GS ={gs:04x}\n"
         )
     };
-    let a = |n| dump(0x9000, 0x100d, 0x3000, 0x602, 17, 17 * n, 0, 43);
-    let b = |n| dump(0xf000, 0x100b, 0x3008, 0x203, 29, 29 * n, 43, 0);
+    let a = |n| dump(0x9000, 0x103b, 0x3000, 0x602, 17, 17 * n, 0, 43);
+    let b = |n| dump(0xf000, 0x1039, 0x3008, 0x203, 29, 29 * n, 43, 0);
     let fresh = |root| dump(root, 0x1000, 0x4000, 0x202, 0, 0, 43, 43);
     let turn = |entry: &str, ip, end: &str| {
         format!("{entry}Servicing hardware INT=0x20\n  1: v=20 e=0000 i=0 cpl=3 pc={ip:x}{end}")
     };
-    let first = turn(&fresh(0x9000), 0x100d, &a(3));
-    let second = turn(&fresh(0xf000), 0x100b, &b(5));
-    let third = turn(&a(3).replace("RFL=602", "RFL=10602"), 0x100d, &a(4));
-    let fourth = turn(&b(5), 0x100b, &b(9));
+    let first = turn(&fresh(0x9000), 0x103b, &a(3));
+    let second = turn(&fresh(0xf000), 0x1039, &b(5));
+    let third = turn(&a(3).replace("RFL=602", "RFL=10602"), 0x103b, &a(4));
+    let fourth = turn(&b(5), 0x1039, &b(9));
     let check = |log: &str| switching(log, [0x9000, 0xf000]);
     let log = format!("{first}{second}{third}{fourth}");
-    assert_eq!(check(&log).unwrap().rip, 0x100b);
+    assert_eq!(check(&log).unwrap().rip, 0x1039);
     for broken in [
-        turn(&fresh(0x9000), 0x100d, &a(4)),
-        turn(&format!("{}{}", a(3), fresh(0x9000)), 0x100d, &a(4)),
-        turn(&a(2), 0x100d, &a(4)),
-        format!("{third} 2: v=20 e=0000 i=0 cpl=3 pc=100d\n"),
-        turn(&b(5), 0x100d, &a(4)),
-        turn(&a(3), 0x100d, &a(3)),
+        turn(&fresh(0x9000), 0x103b, &a(4)),
+        turn(&format!("{}{}", a(3), fresh(0x9000)), 0x103b, &a(4)),
+        turn(&a(2), 0x103b, &a(4)),
+        format!("{third} 2: v=20 e=0000 i=0 cpl=3 pc=103b\n"),
+        turn(&b(5), 0x103b, &a(4)),
+        turn(&a(3), 0x103b, &a(3)),
         third.replace("RFL=10602", "RFL=10202"),
         third.replace("RSP=3000", "RSP=3008"),
         third.replace("FS =0000", "FS =002b"),
-        third.replace("R9 =0", "R9 =1"),
-        third.replace("pc=100d", "pc=1000"),
+        third.replacen("R9 =ffffffffffffffa8", "R9 =0", 1),
+        third.replacen("RBX=ffffffffffffffa1", "RBX=ffffffa1", 1),
+        third.replacen("R13=ffffffffffffffab", "R13=ffffffffffffffac", 1),
+        third.replacen("R15=ffffffffffffffad", "R15=ffffffffffffffbd", 1),
+        third.replace("pc=103b", "pc=1000"),
         third.replace("i=0", "i=1"),
         third.replace("Servicing hardware INT=0x20", ""),
         format!("{third}{third}"),

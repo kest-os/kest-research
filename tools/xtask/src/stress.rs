@@ -447,7 +447,7 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         &["guest", "program-resident-b-first"],
         "unexpected CPU state at program entry",
     )?;
-    // Both mutations still print the expected pauses and stops. Require
+    // These mutations still print the expected pauses and stops. Require
     // the first instruction after resuming to carry the interrupted state.
     challenge(
         "kernel/src/memory/program.rs",
@@ -462,6 +462,22 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         "pop r12\n    xor r12d, r12d\n    pop r11",
         &["guest", "program-switch"],
         "unexpected R12 for counter",
+    )?;
+    // Swapping two saved registers or clearing one must fail even when
+    // neither register participates in the counting loop.
+    challenge(
+        USER,
+        "pop r14\n    pop r13\n    pop r12\n    pop r11",
+        "pop r13\n    pop r14\n    pop r12\n    pop r11",
+        &["guest", "program-switch"],
+        "unexpected R13 for counter",
+    )?;
+    challenge(
+        USER,
+        "pop rbx\n    pop rax",
+        "pop rbx\n    xor ebx, ebx\n    pop rax",
+        &["guest", "program-switch"],
+        "unexpected RBX for counter",
     )?;
     // The loop in the test image must supply its own timer evidence.
     challenge(

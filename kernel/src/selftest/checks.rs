@@ -281,11 +281,22 @@ fn resident(frames: &mut Frames<'_>, reverse: bool) -> Verdict {
 }
 
 fn switch_programs(frames: &mut Frames<'_>) -> Verdict {
+    // PUSH imm8 / POP seeds RBX, RCX, RDX, RSI, RDI, RBP, R8..R11 and
+    // R13..R15 with sign-extended 0xa1..0xad for A and 0xb1..0xbd for B.
+    // Reuse one stack slot so only the final stride remains in memory.
     // Both push a stride at 0x3000. A clears FS, reads without popping
     // and sets DF. B clears GS, pops and sets CF. LEA preserves flags
     // while adding the stride in RAX to R12 on every trip around the loop.
-    const A: &[u8] = b"\x8e\xe0\xbc\x08\x30\0\0\x6a\x11\x8b\x04\x24\xfd\x4d\x8d\x24\x04\xeb\xfa";
-    const B: &[u8] = b"\x8e\xe8\xbc\x08\x30\0\0\x6a\x1d\x58\xf9\x4d\x8d\x24\x04\xeb\xfa";
+    const A: &[u8] = b"\x8e\xe0\xbc\x08\x30\0\0\
+        \x6a\xa1\x5b\x6a\xa2\x59\x6a\xa3\x5a\x6a\xa4\x5e\x6a\xa5\x5f\x6a\xa6\x5d\
+        \x6a\xa7\x41\x58\x6a\xa8\x41\x59\x6a\xa9\x41\x5a\x6a\xaa\x41\x5b\
+        \x6a\xab\x41\x5d\x6a\xac\x41\x5e\x6a\xad\x41\x5f\
+        \x6a\x11\x8b\x04\x24\xfd\x4d\x8d\x24\x04\xeb\xfa";
+    const B: &[u8] = b"\x8e\xe8\xbc\x08\x30\0\0\
+        \x6a\xb1\x5b\x6a\xb2\x59\x6a\xb3\x5a\x6a\xb4\x5e\x6a\xb5\x5f\x6a\xb6\x5d\
+        \x6a\xb7\x41\x58\x6a\xb8\x41\x59\x6a\xb9\x41\x5a\x6a\xba\x41\x5b\
+        \x6a\xbb\x41\x5d\x6a\xbc\x41\x5e\x6a\xbd\x41\x5f\
+        \x6a\x1d\x58\xf9\x4d\x8d\x24\x04\xeb\xfa";
     let pair = prepare_pair(frames, A, B, Outcome::Deadline)?;
     let mut programs = pair.map(|p| (p.root(), Some(p.start(NonZeroU8::new(2).unwrap()))));
     let mut passed = true;

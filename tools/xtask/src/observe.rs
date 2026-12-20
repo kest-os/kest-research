@@ -369,12 +369,19 @@ pub enum Pair {
 // Both loops add the value from the bottom of the private stack to R12.
 // FS or GS is null and only the first program leaves the value pushed.
 const COUNTERS: [&[u8]; 2] = [
-    b"KEX1\x13\0\0\0\x8e\xe0\xbc\x08\x30\0\0\x6a\x11\x8b\x04\x24\xfd\x4d\x8d\x24\x04\xeb\xfa",
-    b"KEX1\x11\0\0\0\x8e\xe8\xbc\x08\x30\0\0\x6a\x1d\x58\xf9\x4d\x8d\x24\x04\xeb\xfa",
+    b"KEX1\x41\0\0\0\x8e\xe0\xbc\x08\x30\0\0\
+      \x6a\xa1\x5b\x6a\xa2\x59\x6a\xa3\x5a\x6a\xa4\x5e\x6a\xa5\x5f\x6a\xa6\x5d\
+      \x6a\xa7\x41\x58\x6a\xa8\x41\x59\x6a\xa9\x41\x5a\x6a\xaa\x41\x5b\
+      \x6a\xab\x41\x5d\x6a\xac\x41\x5e\x6a\xad\x41\x5f\
+      \x6a\x11\x8b\x04\x24\xfd\x4d\x8d\x24\x04\xeb\xfa",
+    b"KEX1\x3f\0\0\0\x8e\xe8\xbc\x08\x30\0\0\
+      \x6a\xb1\x5b\x6a\xb2\x59\x6a\xb3\x5a\x6a\xb4\x5e\x6a\xb5\x5f\x6a\xb6\x5d\
+      \x6a\xb7\x41\x58\x6a\xb8\x41\x59\x6a\xb9\x41\x5a\x6a\xba\x41\x5b\
+      \x6a\xbb\x41\x5d\x6a\xbc\x41\x5e\x6a\xbd\x41\x5f\
+      \x6a\x1d\x58\xf9\x4d\x8d\x24\x04\xeb\xfa",
 ];
 
-// Both counters leave every other general register zero. QEMU pads
-// two-character register names with a space before the equals sign.
+// QEMU pads two-character register names with a space before the equals sign.
 fn counter_state(dump: &str, root: u64, index: usize, frame: EntryFrame, count: u64) -> Result<()> {
     let dump = dump.replace(" =", "=");
     let running = count != 0;
@@ -398,11 +405,18 @@ fn counter_state(dump: &str, root: u64, index: usize, frame: EntryFrame, count: 
             return Err(format!("unexpected {key} for counter under root {root:#x}").into());
         }
     }
-    for key in [
+    // PUSH sign-extends each byte to a full word. Fresh entries must
+    // still see zeroes before the program assigns its own register tags.
+    let first = [0xa1_u8, 0xb1][index];
+    for (key, tag) in [
         "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "R8", "R9", "R10", "R11", "R13", "R14", "R15",
-    ] {
-        if register(&dump, key)? != 0 {
-            return Err(format!("unexpected nonzero {key} in counting program").into());
+    ]
+    .into_iter()
+    .zip(first..)
+    {
+        let expected = if running { tag as i8 as u64 } else { 0 };
+        if register(&dump, key)? != expected {
+            return Err(format!("unexpected {key} for counter under root {root:#x}").into());
         }
     }
     let flags = register(&dump, "RFL")?;
