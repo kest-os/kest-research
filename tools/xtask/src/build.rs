@@ -202,19 +202,25 @@ pub fn search(
 /// The build ID the linker stored in an image: the eight bytes after the
 /// header of its one GNU build-ID note.
 pub fn build_id(image: &Path) -> Result<String> {
+    Ok(build_note(&fs::read(image)?)?.0)
+}
+
+pub fn build_note(bytes: &[u8]) -> Result<(String, &[u8])> {
     // A note header: a four-byte name, an eight-byte ID, the build-ID type
     // and the name itself.
     const HEADER: [u8; 16] = [4, 0, 0, 0, 8, 0, 0, 0, 3, 0, 0, 0, b'G', b'N', b'U', 0];
-    let bytes = fs::read(image)?;
     let mut notes = bytes
         .windows(HEADER.len() + 8)
         .filter(|window| window.starts_with(&HEADER));
     match (notes.next(), notes.next()) {
-        (Some(note), None) => Ok(note[HEADER.len()..]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()),
-        _ => Err(format!("{} must hold exactly one build ID", image.display()).into()),
+        (Some(note), None) => Ok((
+            note[HEADER.len()..]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            note,
+        )),
+        _ => Err("the image must hold exactly one build ID".into()),
     }
 }
 

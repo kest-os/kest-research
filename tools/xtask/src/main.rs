@@ -36,6 +36,7 @@ Usage: cargo xtask <command>
   run prompt              Run two commands in a user-mode prompt (f faults, r returns 42)
   run recovery            Stop a user loop, reclaim its frames and run the example in one boot
   run test-image [FAULT]  Boot the test image: run its checks, or trigger one fault
+  locate LOG IMAGE        Find the source line for a saved fatal report in its matching image
   test                    Run the complete suite
   test --against DIR      Also require all tests from a base checkout
   test check              ... only the static checks
@@ -66,6 +67,9 @@ fn run() -> Result<()> {
         ["stress"] => stress::run()?,
         ["search", archive] => search::run(Path::new(archive))?,
         ["build"] => build::all()?,
+        ["locate", log, image] => {
+            println!("{}", guest::locate::run(Path::new(log), Path::new(image))?)
+        }
         ["run"] => boot(Run::Kernel)?,
         ["run", "example"] => boot(Run::Example(Example::Assembly))?,
         ["run", "rust"] => boot(Run::Example(Example::Rust))?,

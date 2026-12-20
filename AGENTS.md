@@ -56,7 +56,7 @@ Scheduled and manual CI runs add `cargo xtask stress` and an independent build o
 
 - Both images use the [kernel profile](Cargo.toml). The [compiler](rust-toolchain.toml) and [loader](tools/xtask/src/limine.rs) are pinned. Change versions and digests together and cite their source. The [runner](tools/xtask/src/qemu.rs) defines the reference machine. QEMU and firmware come from the host.
 - `cargo xtask run` prints records and saves `serial.log` and `qemu.log` in `target/kest/guests/run/`. Test runs use a directory per scenario under `target/kest/guests/`.
-- Reproduce a fault with `cargo xtask run test-image <fault>`. Match the reported build ID with `readelf -n target/kest/test-image.elf`. If the report includes `rip`, look it up with `addr2line -f -C -e target/kest/test-image.elf <rip>`. For a regular boot, use `target/kest/kernel.elf` instead.
+- Reproduce a fault with `cargo xtask run test-image <fault>`. Keep the image with its serial log. [Locate the saved instruction](docs/architecture.md#fatal-reports) with `cargo xtask locate LOG IMAGE`.
 - Run `cargo xtask debug` and follow the printed GDB command in another terminal. Set `break kest_kernel::run` and enter `continue` to stop after the switch.
 
 ## Glossary

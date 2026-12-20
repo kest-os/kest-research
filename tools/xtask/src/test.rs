@@ -242,6 +242,24 @@ fn guests(filter: Option<&str>) -> Result<Names> {
     if !first.iter().chain(&faults).any(matches) {
         return Err(format!("no scenario matches `{}`", filter.unwrap_or_default()).into());
     }
+    if faults.iter().any(|s| s.name == "fault-invalid-opcode") {
+        let log = root.join("target/kest/guests/fault-invalid-opcode/serial.log");
+        let source = "kernel/src/selftest/faults.rs";
+        let line = fs::read_to_string(source)?
+            .lines()
+            .position(|line| line.trim() == r#"trigger!("ud2")"#)
+            .ok_or("missing invalid opcode trigger")?
+            + 1;
+        let location = guest::locate::run(&log, &test_image)?;
+        if location != format!("{source}:{line}") {
+            return Err(format!("wrong invalid opcode location: {location}").into());
+        }
+        match guest::locate::run(&log, &kernel) {
+            Err(error) if error.to_string().starts_with("build ID mismatch") => {}
+            Err(error) => return Err(error),
+            Ok(_) => return Err("located a fault in the wrong image".into()),
+        }
+    }
     Ok(first
         .iter()
         .chain(&faults)
