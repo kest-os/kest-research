@@ -382,6 +382,24 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         &["guest", "program-service-workloads"],
         "wrong service request or reply at 0x1053",
     )?;
+    // A denial must leave all eight data registers untouched even
+    // when the exit code and diagnostic still match the Linux tool.
+    challenge(
+        "kernel/src/arch/x86_64/mod.rs",
+        "Err(status) => context.reply(status),",
+        "Err(status) => { context.complete_read(kest_kernel_core::service::Reply::Data([1;8])); context.reply(status) },",
+        &["guest", "program-search-native-denied"],
+        "program resumed with a different R8",
+    )?;
+    // Reporting the right paths still fails if a later match erases
+    // the error status from an earlier operand.
+    challenge(
+        "user/search/native.c",
+        "if (status != 2)",
+        "if (status <= 2)",
+        &["guest", "program-search-native-continue"],
+        "expected exit value 2, QEMU saw 0",
+    )?;
     // The client never sees the rest of the sector. Only independent
     // inspection can distinguish this disk from the right one.
     challenge(

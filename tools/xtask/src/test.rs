@@ -217,8 +217,10 @@ fn guests(filter: Option<&str>) -> Result<Names> {
 
     let example = fs::read(build::example(&root, Example::Assembly, &[])?)?;
     let rust = fs::read(build::example(&root, Example::Rust, &[])?)?;
+    let search = fs::read(build::search(&root, None, &[])?)?;
     let first: Vec<Scenario> = guest::scenarios(&bundle, &example, &rust)
         .into_iter()
+        .chain(guest::search::CASES.map(|c| c.scenario("native", &search)))
         .filter(wanted)
         .collect();
     let mut tally = run_all(&first, boot);
@@ -320,6 +322,11 @@ fn reproducible() -> Result<()> {
             compare(kind.file_name(), &original, &rebuilt)?;
             println!("{}", Layout::read(&original)?.footprint(kind.file_name()));
         }
+        compare(
+            "search.kex",
+            &fs::read(build::search(&root, None, &[])?)?,
+            &fs::read(build::search(&copy, None, &environment)?)?,
+        )?;
         for kind in Example::ALL {
             let original = fs::read(build::example(&root, kind, &[])?)?;
             let rebuilt = fs::read(build::example(&copy, kind, &environment)?)?;

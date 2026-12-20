@@ -123,6 +123,24 @@ Stopping the provider after submission returns its six frames. The request and d
 
 The [runner](../tools/xtask/src/observe/storage.rs) reads QEMU's queue state and the entire frame before submission and after completion. At halt it checks the reset device, walks both programs' tables, compares the register transfers and stack with the input and reconstructs the expected pool bitmap from the loader's map. Only the eight boot frames may remain charged.
 
+### Project search
+
+The [native program](../user/search/native.c) lists each operand that contains a case-sensitive literal, in argument order. The [snapshot](../user/search/tree) includes repeated matches in one file, similar text that must not match and a last line without a newline. A search exits with 0 for a match or 1 if none matched. A missing or denied operand produces a diagnostic and exit 2 even if a later file matches.
+
+The runner appends a pattern and up to three names to the read-only KEX1 payload. Each occupies eight bytes including a terminating zero and padding. Only the [search check](../kernel/src/selftest/checks/search.rs) grants three immutable values and the output buffer for one timed turn. It uses the existing program parser, private tables, stack and six-frame allowance. Each input fits in 64 bytes with zero padding.
+
+On `int 0x82`, handle 11 in `RDI` selects the [input grant](../kernel/core/src/dispatch.rs). The [user code](../user/search/start.s) packs a name into the little-endian key in `RSI`. Core compares the entire key and interprets no path or pointer. A unique grant returns 64 in `RAX` and a copy in `R8` through `R15`. An absent key returns −5. A withheld value, ambiguous key or invalid handle returns −1. Errors leave the data registers unchanged. Every call keeps the original deadline.
+
+The program tags ASCII diagnostics with bit seven in its [output](#program-output). The [runner](../tools/xtask/src/observe/search.rs) checks each request and reply against the [operands and file bytes](../tools/xtask/src/guest/search.rs), including the order of reads and appends. At exit it checks the cleared stack, output, result and pool bitmap. The test image supplies only this named set of inputs. It has no filesystem or directory traversal.
+
+### Search comparison
+
+The optional [comparison](../tools/xtask/src/search.rs) checks the [release checksum](https://dl.suckless.org/sbase/sha256sums.txt) before unpacking sbase in a temporary directory. It builds Linux grep and includes the same unmodified `grep.c` in a [freestanding program](../user/search/port.c). The runner keeps the upstream notices in `target/kest/search-port-notices/`. The regular suite runs the native version without any upstream source.
+
+The Linux command is `LC_ALL=C grep -Fl PATTERN PATH...`. It reads real files, including one present with mode `000`. When the runner starts as root it drops privileges for grep. The [same seven cases](../tools/xtask/src/guest/search.rs) run on both Kest implementations. All three must agree with the independent expectations for stdout, stderr and exit status. The runner waits for each Linux process and checks reclamation in Kest. Linux timings include process launch and collection. QEMU timings also include firmware, boot and inspection, so they cannot establish relative search speed.
+
+The port keeps upstream argument parsing, line selection, path iteration and error handling. It supplies one pattern, one input stream at a time, bounded string operations, diagnostics and output. The [linker](../user/search/port.ld) reserves at most 1 KiB at the bottom of the zeroed stack for static storage. Calls needed only by unsupported modes trap. The port accepts the fixed text workload. It has no general heap, regular expressions, standard input or arbitrary file access.
+
 ### Recovering a read
 
 A service can send one whole reply or two ordered pieces. The port keeps an accepted prefix private. It still charges the request to the caller and leaves the service timer running. Only the matching suffix can complete that read. A stale, repeated or out-of-order piece returns a denial without changing the data or waking the client. Cancellation or service loss discards the prefix. Kest can restart the port only after verified service stop, preserving its generation counter.

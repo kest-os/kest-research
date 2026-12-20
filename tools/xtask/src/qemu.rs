@@ -284,6 +284,7 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
             Some(Test::Check(
                 "program-switch"
                 | "program-prompt"
+                | "program-search"
                 | "program-service"
                 | "program-service-recovery"
                 | "program-service-workloads",

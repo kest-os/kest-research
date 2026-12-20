@@ -155,6 +155,50 @@ pub fn example(root: &Path, kind: Example, environment: &[(&str, &str)]) -> Resu
     Ok(path)
 }
 
+/// Keep all C state in the two existing user pages. The optional
+/// source port also reserves the bottom of its stack for zeroed data.
+pub fn search(
+    root: &Path,
+    upstream: Option<&Path>,
+    environment: &[(&str, &str)],
+) -> Result<PathBuf> {
+    let (output, _lock) = lock_output(root)?;
+    let mut cc = Command::new("cc");
+    cc.current_dir(root)
+        .envs(environment.iter().copied())
+        .args([
+            "-std=gnu11",
+            "-Os",
+            "-Wall",
+            "-Werror",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-fno-pie",
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-fno-unwind-tables",
+            "-mno-red-zone",
+            "-mgeneral-regs-only",
+            "-fdata-sections",
+            "-fno-common",
+            "-nostdlib",
+            "-static",
+            "-Wl,--oformat=binary,--build-id=none,--orphan-handling=error",
+            "user/search/start.s",
+        ]);
+    let name = if let Some(source) = upstream {
+        cc.args(["-Wl,-T,user/search/port.ld", "user/search/port.c", "-I"])
+            .arg(source);
+        "search-port.kex"
+    } else {
+        cc.args(["-Wl,-T,user/kex.ld", "user/search/native.c"]);
+        "search.kex"
+    };
+    let path = output.join(name);
+    execute(cc.arg("-o").arg(&path))?;
+    Ok(path)
+}
+
 /// The build ID the linker stored in an image: the eight bytes after the
 /// header of its one GNU build-ID note.
 pub fn build_id(image: &Path) -> Result<String> {

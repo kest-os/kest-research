@@ -10,6 +10,7 @@
 //! of the bundle, and the build ID that every fatal report must carry.
 
 pub mod prompt;
+pub mod search;
 mod service;
 mod storage;
 mod workload;
@@ -38,6 +39,7 @@ enum Expect {
     ServiceRecovery,
     Workloads,
     Storage(storage::Case),
+    Search(search::Case),
     /// A complete boot.
     Boot,
     /// Code length and how the program must end.
@@ -545,6 +547,7 @@ impl Scenario {
             memory_mib: self.memory_mib,
             test: match self.expect {
                 Expect::Service(_) => Some(qemu::Test::Check("program-service")),
+                Expect::Search(_) => Some(qemu::Test::Check("program-search")),
                 Expect::Workloads | Expect::ServiceRecovery | Expect::Resident(_) => {
                     Some(qemu::Test::Check(&self.name))
                 }
@@ -573,6 +576,19 @@ impl Scenario {
                             }
                             _ => unreachable!(),
                         });
+                    }
+                    if let (Expect::Search(case), Inspection::Search { root, frame }) =
+                        (&self.expect, &mut inspection)
+                    {
+                        let trace = std::fs::read_to_string(guest.trace())?;
+                        let expected = case.expected();
+                        *frame = Some(observe::search::verify(
+                            &trace,
+                            *root,
+                            bundle,
+                            &expected.calls,
+                            expected.status,
+                        )?);
                     }
                     if let Inspection::Workloads { roots, frame } = &mut inspection {
                         let trace = std::fs::read_to_string(guest.trace())?;
@@ -634,6 +650,13 @@ impl Scenario {
                     frame: None,
                 })
                 .ok_or_else(|| "missing prepared root".into()),
+            Expect::Search(_) => {
+                let root = records
+                    .iter()
+                    .find_map(|line| search::root(line))
+                    .ok_or("missing search root")?;
+                Ok(Inspection::Search { root, frame: None })
+            }
             Expect::Workloads => {
                 let lines = records.iter().map(String::as_str).collect::<Vec<_>>();
                 Ok(Inspection::Workloads {
@@ -693,6 +716,7 @@ impl Scenario {
             | Expect::Recovery
             | Expect::Resident(_)
             | Expect::Service(_)
+            | Expect::Search(_)
             | Expect::Workloads
             | Expect::ServiceRecovery => verdict.map_err(unverified),
             _ => verdict,
@@ -723,6 +747,10 @@ impl Scenario {
         };
         let (memory, verified) = match &self.expect {
             Expect::Prompt(_) | Expect::Storage(_) => unreachable!(),
+            Expect::Search(case) => {
+                let (memory, rest) = booted()?;
+                return case.judge(rest, memory_counts(memory, frames, &observation)?);
+            }
             Expect::Workloads => {
                 let (memory, rest) = booted()?;
                 let available = memory_counts(memory, frames, &observation)?;
@@ -793,6 +821,14 @@ pub struct Failure {
 const REQUIRED: u64 = 4 + 1 + 1;
 const CHECK_LIMIT: u64 = 5;
 
+fn output_record(root: u64, bytes: &[u8]) -> String {
+    let hex = bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("output root={root:016x} hex={hex}")
+}
+
 fn resident(
     records: &[&str],
     name: &str,
@@ -813,13 +849,7 @@ fn resident(
     let passed = format!("test check {name} ok");
     let summary = match pair {
         Pair::Output(case) => {
-            let output = |bytes: &[u8]| {
-                let hex = bytes
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>();
-                format!("output root={a:016x} hex={hex}")
-            };
+            let output = |bytes: &[u8]| output_record(a, bytes);
             match case {
                 observe::output::Case::Limit => {
                     exactly(

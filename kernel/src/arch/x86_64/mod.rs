@@ -145,6 +145,15 @@ pub(crate) unsafe fn run_program(
             context.append(output);
         } else {
             let (handle, id) = context.arguments();
+            if let Some(result) = role.input(handle, id) {
+                match result {
+                    Ok(words) => {
+                        context.complete_read(kest_kernel_core::service::Reply::Data(words))
+                    }
+                    Err(status) => context.reply(status),
+                }
+                continue;
+            }
             match role.request(handle, id, context.words(), timer::remaining) {
                 Ok(wait) => {
                     if wait == Wait::Busy {

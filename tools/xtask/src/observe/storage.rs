@@ -1,6 +1,6 @@
 //! Inspect the device, its only frame and both sides of the user read.
 use super::{
-    EntryFrame, Layout, Page, Result, SIZE, Stop, USER_STACK, fresh_entry, next_turn, output,
+    EntryFrame, Page, Result, Stop, USER_STACK, fresh_entry, next_turn, output,
     service::{CLIENT, arguments, payload, request},
     stop_frame, user_events,
 };
@@ -125,54 +125,6 @@ pub fn device((device, queue): (String, String), base: Option<u64>, used: bool) 
     Ok(())
 }
 
-impl Layout {
-    /// Reconstruct every active bitmap word from the loader's extents.
-    /// Only the kernel tables and bundle may remain charged at halt.
-    /// Find the complete sequence once in writable data, independently
-    /// of Rust field order, symbols and any pointer supplied by the guest.
-    pub(super) fn released(
-        &self,
-        kernel: &super::KernelMappings,
-        usable: &[bool],
-        mut read: impl FnMut(u64) -> Result<Page>,
-    ) -> Result<()> {
-        let mut words = Vec::<u64>::new();
-        let mut offset = 0;
-        for (frame, &managed) in usable.iter().enumerate() {
-            if !managed {
-                offset = 0;
-                continue;
-            }
-            if offset == 0 {
-                words.push(0);
-            }
-            if !kernel.claimed.contains(&(frame as u64 * SIZE)) {
-                *words.last_mut().unwrap() |= 1 << offset;
-            }
-            offset = (offset + 1) % 64;
-        }
-        let expected = words
-            .into_iter()
-            .flat_map(u64::to_le_bytes)
-            .collect::<Vec<_>>();
-        let mut writable = Vec::new();
-        for page in (self.data..self.tail).step_by(super::PAGE) {
-            writable.extend(read(kernel.load + (page - super::IMAGE))?);
-        }
-        if expected.is_empty()
-            || writable
-                .windows(expected.len())
-                .step_by(8)
-                .filter(|w| *w == expected)
-                .count()
-                != 1
-        {
-            return Err("pool bitmap does not show full reclamation".into());
-        }
-        Ok(())
-    }
-}
-
 #[test]
 fn a_reset_requires_an_idle_device_and_an_empty_queue() {
     let dev = r#"{"return":{"name":"virtio-blk","device-id":2,"num-vqs":1,"isr":0,"broken":false,"started":false,"status":{"statuses":[]}}}"#;
@@ -204,6 +156,7 @@ fn a_reset_requires_an_idle_device_and_an_empty_queue() {
 
 #[test]
 fn device_release_must_restore_the_right_bits_across_extent_boundaries() {
+    use super::{Layout, SIZE};
     let layout = Layout {
         constants: 0,
         data: super::IMAGE + SIZE,
