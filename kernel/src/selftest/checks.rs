@@ -29,6 +29,7 @@ pub(super) const CHECKS: &[(&str, Run)] = &[
         "repeated-launches-do-not-leak-frames",
         repeated_launches_do_not_leak_frames,
     ),
+    ("timer-gate-is-privileged", timer_gate_is_privileged),
     ("frames-are-zeroed-on-reuse", frames_are_zeroed_on_reuse),
 ];
 
@@ -178,6 +179,14 @@ fn run_inline(frames: &mut Frames<'_>, code: &[u8]) -> Result<Outcome, &'static 
         return Err("program frames were not reclaimed");
     }
     Ok(outcome)
+}
+
+fn timer_gate_is_privileged(frames: &mut Frames<'_>) -> Verdict {
+    // A software request for the timer vector must fault at INT.
+    if run_inline(frames, b"\xcd\x20")? != Outcome::Fault(13) {
+        return Err("the program could invoke the timer gate");
+    }
+    Ok(None)
 }
 
 fn second_program_runs_after_fault(frames: &mut Frames<'_>) -> Verdict {

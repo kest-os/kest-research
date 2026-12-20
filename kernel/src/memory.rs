@@ -170,7 +170,11 @@ impl Memory {
     /// table.
     pub(crate) unsafe fn activate(&mut self, root: u64) -> Frames<'_> {
         assert!(self.root() == root && self.pool.allocated() as usize == CLAIM_COUNT);
-        window::assert_empty();
+        // SAFETY: The new root maps only the image and bundle in RAM.
+        // The boot CPU has not yet handed the window to the pool.
+        if let Err(reason) = unsafe { window::route_timer() } {
+            crate::reject::report(reason);
+        }
         // The bundle must read back through its new mapping exactly as it
         // was copied, followed by zeroes to the end of the page.
         let mut crc = Crc32::new();

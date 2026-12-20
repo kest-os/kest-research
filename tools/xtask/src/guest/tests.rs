@@ -641,3 +641,30 @@ fn only_the_reuse_check_can_name_a_frame() {
         assert!(check_result(&invalid).is_none());
     }
 }
+
+#[test]
+fn a_deadline_requires_a_distinct_result_reclamation_and_a_clean_halt() {
+    let cost = "program bytes=8 required=6 available=53008 claimed=6";
+    let check = |result, end| {
+        judge_ended(
+            Expect::Program(8, Stop::Deadline),
+            &after_boot(&[cost, PREPARED, result, RECLAIMED, "halt"]),
+            end,
+        )
+    };
+    let stopped = "stopped reason=deadline";
+    check(stopped, End::Halted).unwrap();
+    for wrong in [EXIT, "program fault vector=32", "stopped", FATAL] {
+        assert!(check(wrong, End::Halted).is_err());
+    }
+    for end in [End::TimedOut, End::Exited, End::Running] {
+        assert!(check(stopped, end).is_err());
+    }
+    assert!(
+        judge(
+            Expect::Program(8, Stop::Deadline),
+            &after_boot(&[cost, PREPARED, stopped, "halt"])
+        )
+        .is_err()
+    );
+}

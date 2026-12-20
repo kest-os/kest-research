@@ -131,6 +131,7 @@ fn run_program(frames: &mut memory::Frames<'_>, program: Program) {
             line.bytes(b"kest: exit value=");
             line.decimal(value.into());
         }
+        Outcome::Deadline => line.bytes(b"kest: stopped reason=deadline"),
         Outcome::Fault(vector) => {
             line.bytes(b"kest: program fault vector=");
             line.decimal(vector.into());

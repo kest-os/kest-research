@@ -202,6 +202,22 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         &["guest", "program-example"],
         "expected one QEMU interrupt 0x80",
     )?;
+    // A timer return without IRQ0 in service must never count as a stop.
+    challenge(
+        USER,
+        "kest_run_program:\n",
+        "kest_run_program:\n    mov rax, {timer_return}\n    ret\n",
+        &["guest", "program-forced-stop"],
+        "phase=ready panic at kernel/src/arch/x86_64/mod.rs:",
+    )?;
+    // Replacing STD with NOP leaves the records and loop address unchanged.
+    challenge(
+        SCENARIOS,
+        r"\xfd\xeb\xfe",
+        r"\x90\xeb\xfe",
+        &["guest", "program-forced-stop"],
+        "expected the timer at the user loop with IF and DF set",
+    )?;
     // The same invalid opcode is fatal inside the kernel. Before IRETQ
     // the launch is already suspended. After a program fault the kernel
     // must still be able to report a failure of its own.

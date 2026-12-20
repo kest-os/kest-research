@@ -104,6 +104,15 @@ pub fn scenarios(bundle: &[u8], example: &[u8]) -> Vec<Scenario> {
             &full,
             Expect::Program(4088, Stop::Exit(42)),
         ),
+        // mov esp, 0 / std / jmp $. No exit, fault or usable user stack.
+        Scenario {
+            rsp: 0,
+            ..run(
+                "program-forced-stop",
+                b"\xbc\0\0\0\0\xfd\xeb\xfe",
+                Stop::Deadline,
+            )
+        },
         // Change only the immediate in mov eax, imm32.
         run(
             "program-return-zero",
@@ -447,6 +456,7 @@ impl Scenario {
                 };
                 let expected = match stop {
                     Stop::Exit(value) => format!("exit value={value}"),
+                    Stop::Deadline => "stopped reason=deadline".to_owned(),
                     _ => format!("program fault vector={}", stop.vector()),
                 };
                 exactly(&[result], &[&expected])?;

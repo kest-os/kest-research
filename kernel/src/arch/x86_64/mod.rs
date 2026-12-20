@@ -4,12 +4,14 @@
 mod exception;
 pub(crate) mod image;
 pub(crate) mod serial;
+pub(crate) mod timer;
 
-pub(crate) use exception::{install as install_exceptions, kest_run_program as run_program};
+pub(crate) use exception::install as install_exceptions;
 
 use core::arch::x86_64::__cpuid;
 use core::arch::{asm, naked_asm};
 use kest_kernel_core::machine::{self, Cpu};
+use kest_kernel_core::program::Outcome;
 
 /// Model-specific register (MSR) holding long-mode and no-execute bits.
 const EFER: u32 = 0xc000_0080;
@@ -70,6 +72,20 @@ pub(crate) unsafe extern "C" fn switch(
         size = const image::BOOT_STACK_BYTES,
         run = sym crate::run,
     )
+}
+
+/// Run one launch with a private deadline and retire it before reuse.
+///
+/// # Safety
+/// Call on the boot CPU after timer routing with interrupts masked.
+/// Hold the verified private root and its backing exclusively until
+/// return. Both roots must share the kernel mappings.
+pub(crate) unsafe fn run_program(root: u64) -> Outcome {
+    timer::arm();
+    // SAFETY: The caller holds the verified address space. Only user
+    // execution enables interrupts, and all return gates mask them.
+    let raw = unsafe { exception::kest_run_program(root) };
+    Outcome::decode(raw, timer::retire()).expect("invalid program result")
 }
 
 /// Panic unless the CPU runs on `root` and the boot stack, in the same

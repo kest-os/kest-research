@@ -1,4 +1,4 @@
-//! CPU exceptions and program exit on the boot CPU.
+//! CPU exceptions, timer delivery and program exit on the boot CPU.
 //!
 //! Program faults return to the suspended kernel call. Other exceptions
 //! are fatal. Entry from user mode, double faults and non-maskable
@@ -64,7 +64,8 @@ static mut INTERRUPT_TABLE: InterruptTable = InterruptTable([[0; 2]; IDT_ENTRIES
 const _: () = {
     // BT indexes one 32-bit register by exception vector.
     assert!(VECTORS == u32::BITS as usize);
-    assert!(VECTORS <= EXIT_VECTOR as usize && (EXIT_VECTOR as usize) < IDT_ENTRIES);
+    assert!(VECTORS <= descriptors::TIMER_VECTOR as usize);
+    assert!(descriptors::TIMER_VECTOR < EXIT_VECTOR && (EXIT_VECTOR as usize) < IDT_ENTRIES);
 };
 
 // SAFETY: The assembly emits one immutable 64-bit address per vector, in
@@ -82,11 +83,13 @@ unsafe extern "C" {
     /// # Safety
     /// Call on the boot CPU after the switch with interrupts masked. Keep
     /// the verified private root and all its backing exclusively held
-    /// through return. Both roots must share the kernel mappings.
-    pub(crate) fn kest_run_program(root: u64) -> u64;
+    /// through return. Both roots must share the kernel mappings. Only
+    /// the timer may be unmasked at the primary interrupt controller.
+    pub(super) fn kest_run_program(root: u64) -> u64;
 
-    // Only the exit gate may enter this stub.
+    // Only the corresponding interrupt gate may enter each stub.
     fn kest_user_exit();
+    fn kest_timer();
 }
 
 /// The operand of the instructions that load a table: its last valid byte
@@ -115,7 +118,7 @@ pub(crate) unsafe fn install() {
 
     // SAFETY: Exclusive first initialization with no references to
     // hardware-owned memory. Each stack grows down from the end of its
-    // range. The exception vectors and exit gate fit by construction.
+    // range. The exception, timer and exit gates fit by construction.
     // Unused gates stay zero (absent) when the tables are published.
     unsafe {
         (&raw mut TASK_STATE_SEGMENT.0.rsp0).write_unaligned(image::entry_stack().end);
@@ -129,12 +132,14 @@ pub(crate) unsafe fn install() {
                 .add(vector)
                 .write(descriptors::interrupt_gate(vector as u32, handler));
         }
-        gates
-            .add(EXIT_VECTOR as usize)
-            .write(descriptors::interrupt_gate(
-                EXIT_VECTOR,
-                kest_user_exit as *const () as u64,
-            ));
+        for (vector, handler) in [
+            (descriptors::TIMER_VECTOR, kest_timer as *const ()),
+            (EXIT_VECTOR, kest_user_exit as *const ()),
+        ] {
+            gates
+                .add(vector as usize)
+                .write(descriptors::interrupt_gate(vector, handler as u64));
+        }
         kest_load_tables(&descriptors, &interrupts);
     }
 }
@@ -148,6 +153,7 @@ global_asm!(
     user_data = const USER_DATA,
     user_code = const USER_CODE,
     user_cr0 = const machine::USER_CR0,
+    timer_return = const kest_kernel_core::program::TIMER_RETURN,
     entry = const user::ENTRY,
     stack = const user::STACK_TOP,
     program_faults = const descriptors::PROGRAM_FAULTS,

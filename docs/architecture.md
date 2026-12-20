@@ -49,17 +49,27 @@ After the switch, the [image](../kernel/src/memory/program.rs) copies the code f
 
 ### Running a program
 
-The [launch code](../kernel/src/arch/x86_64/user.s) saves the kernel call on the boot stack and loads the private root. It clears the general registers and enters user mode with `iretq`, supplying the entry point and stack pointer above. Interrupts stay masked. The program has no I/O permission or floating-point state of its own. [CR0.TS and CR0.MP](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=72) trap attempts to use x87 or MMX state.
+The [launch code](../kernel/src/arch/x86_64/user.s) saves the kernel call on the boot stack and loads the private root. It clears the general registers and enters user mode with `iretq`, supplying the entry point and stack pointer above. Only user execution enables maskable interrupts. The program has no I/O permission or floating-point state of its own. [CR0.TS and CR0.MP](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=72) trap attempts to use x87 or MMX state.
 
 The program's only request is `int 0x80` with an unsigned 32-bit result in `EAX`. Kest discards the upper half of `RAX` and reports the result in an `exit` record. Run `cargo xtask run example` to build and boot the [example program](../user/return-42.s) and print its result alongside the frames Kest reclaimed.
 
 A [synchronous exception](../kernel/core/src/descriptors.rs) such as division by zero ends the program with a `program fault` record naming the CPU vector. The [handler](../kernel/src/arch/x86_64/exception.s) requires a suspended launch and the user code selector saved by the CPU. A kernel exception during launch or return stays fatal. So do non-maskable interrupts, double faults and machine checks, even when they interrupt a program.
 
-On either exit or fault the CPU switches to the [entry stack](#entry-from-user-mode). Kest discards the user flags, checks the active root and returns through the saved kernel call. The program cannot change that call.
+### Forced stops
+
+Kest sets a deadline before each launch. [The timer](../kernel/src/arch/x86_64/timer.rs) counts 65,536 ticks of the reference machine's interval timer on channel 0, about 55 ms of emulated time. The primary interrupt controller admits only that channel (IRQ0) and delivers it at vector `0x20`. A program cannot invoke this gate or reprogram the timer.
+
+An exit or user fault that reaches Kest first keeps its result. Kest reports `stopped reason=deadline` only when the CPU interrupted the running program and the controller confirms IRQ0 was in service. A disagreement is fatal. Delivery stays masked after the program ends. Before admitting another interrupt, Kest replaces the old count and clears any pending edge from the previous launch.
+
+Run `cargo xtask test guest program-forced-stop` to exercise a program that clears its stack pointer, sets the direction flag and loops forever. The runner checks QEMU's hardware interrupt at the loop instruction under the private root, the saved state on entry and the return to the kernel root in the same boot. A host timeout fails the scenario.
+
+### Reclaiming memory
+
+On exit, fault or timer delivery the CPU switches to the [entry stack](#entry-from-user-mode). Kest discards the user flags, checks the active root and consumes the saved kernel call exactly once. There is no path back to the program.
 
 Restoring the kernel root removes the private mappings from the only CPU and flushes their cached translations. Kest checks its root, boot stack, CPU controls and the entire [window](#the-window) before releasing any private frame. If these checks fail, all six stay charged and Kest halts with a fatal report. After release, [core](../kernel/core/src/program.rs) checks the increase in the free count and looks up each former frame by number. The `reclaimed` record gives the number of frames returned and the new free count, which must match the count before launch. `cargo xtask test guest program-fault` exercises fault recovery with and without a hardware error code, including when the program sets its stack pointer to zero and the direction flag before faulting. The [test image](../kernel/src/selftest/checks.rs) also verifies in one boot that a later program reusing a stack frame dirtied by an earlier program sees only zeroes in user mode, that the example returns 42 after a different program faults with an unusable stack, and that repeating exits and faults restores the starting frame count after every launch.
 
-Only run trusted examples. A program that loops can keep the machine busy indefinitely.
+Only run trusted examples. The deadline does not extend [the trust model](design.md#what-is-trusted).
 
 ### Entry from user mode
 
@@ -83,13 +93,15 @@ The tail of the image holds the memory state, the window's page table and the fo
 
 ### The window
 
-Before the switch, the kernel clears frames through the loader's direct map. Afterwards, the [window](../kernel/src/memory/window.rs) maps one exclusively owned frame at a time. The mapping is writable for clearing or filling a frame and read-only for comparison. It always denies execution and user access. The CPU flushes the cached translation after installing and removing each mapping, even when a comparison fails. The window's page table is part of the image so using it never requires another allocation.
+Before the switch, the kernel clears frames through the loader's direct map. Immediately after the switch, Kest uses the [window](../kernel/src/memory/window.rs) to route the primary interrupt controller through the local APIC's LINT0 input. This one device mapping requires the boot CPU's enabled xAPIC at `0xfee00000` outside RAM and an uncacheable page attribute. Kest reads back the route and removes the mapping before the pool uses the window.
+
+The pool then maps one exclusively owned frame at a time. The mapping is writable for clearing or filling a frame and read-only for comparison. It always denies execution and user access. The CPU flushes the cached translation after installing and removing each mapping, even when a comparison fails. The window's page table is part of the image so using it never requires another allocation.
 
 ## When things go wrong
 
 ### Rejections
 
-An unsupported handoff or a failed kernel address-space check produces a `reject` record and halts the CPU before the switch. If the program's private frames fail readback after the switch, the kernel releases them and halts with `reject program-space`. [Core](../kernel/core/src/reject.rs) names the reasons.
+An unsupported handoff or a failed kernel address-space check produces a `reject` record and halts the CPU before the switch. After the switch, an unsupported local APIC mapping or a failed routing check produces `reject machine`. If the program's private frames fail readback, the kernel releases them and halts with `reject program-space`. [Core](../kernel/core/src/reject.rs) names the reasons.
 
 ### Fatal reports
 
