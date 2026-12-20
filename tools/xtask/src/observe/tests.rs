@@ -850,3 +850,62 @@ fn each_turn_resumes_the_state_from_its_own_timer() {
         );
     }
 }
+
+#[test]
+fn the_survivor_must_resume_its_partial_sum_after_the_peer_stops() {
+    let pause = concat!(
+        "\nRAX=0 RCX=0 RSP=4000 RIP=1000 RFL=202 CPL=3 CR3=9000\n",
+        "Servicing hardware INT=0x20\n  1: v=20 e=0 i=0 cpl=3 pc=100c\n",
+        "RAX=1bd39d4 RCX=bf50c RSP=3000 RIP=100c RFL=206 CPL=3 CR3=9000\n",
+    );
+    let peer = "\nRAX=0 RCX=0 RSP=4000 RIP=1000 RFL=202 CPL=3 CR3=f000\n";
+    let fault = "  2: v=06 e=0 i=0 cpl=3 pc=1006\n";
+    let timer = "Servicing hardware INT=0x20\n  2: v=20 e=0 i=0 cpl=3 pc=1006\n";
+    let stopped = "RAX=0 RCX=0 RSP=0 RIP=1006 RFL=602 CPL=3 CR3=f000\n";
+    let finish = concat!(
+        "\nRAX=1bd39d4 RCX=bf50c RSP=3000 RIP=100c RFL=10206 CPL=3 CR3=9000\n",
+        "  3: v=80 e=0 i=1 cpl=3 pc=1011\n",
+        "RAX=2887fa0 RCX=0 RSP=3000 RIP=1011 RFL=216 CPL=3 CR3=9000\n",
+    );
+    for (event, expected, other) in [
+        (fault, Peer::Fault, Peer::Loop),
+        (timer, Peer::Loop, Peer::Fault),
+    ] {
+        let check = |trace: &str| survival(trace, [0x9000, 0xf000], expected);
+        let start = format!("{pause}{peer}{event}{stopped}");
+        let log = format!("{start}{finish}");
+        assert_eq!(
+            check(&log).unwrap(),
+            EntryFrame {
+                rip: 0x1013,
+                rsp: 0x3000,
+                rflags: 0x216,
+                error: None,
+            }
+        );
+        assert!(survival(&log, [0x9000, 0xf000], other).is_err());
+        // Between ADD and LOOP the sum includes one more addend than
+        // the number of completed decrements would suggest.
+        let at_loop = log.replace("100c", "100f").replace("bf50c", "bf50d");
+        check(&at_loop).unwrap();
+        for bad in [
+            log.replace("1bd39d4", "1bd39d5"),
+            log.replace("bf50c", "2625a0"),
+            log.replace("2887fa0", "2a"),
+            log.replace("206 CPL=3", "606 CPL=3"),
+            log.replace("RFL=602", "RFL=202"),
+            log.replace("f000", "9000"),
+            log.replace("pc=1006", "pc=1005"),
+            log.replace("Servicing hardware INT=0x20", ""),
+            format!("{start}{peer}{timer}{stopped}{finish}"),
+            format!("{start}{}", finish.replace("RIP=100c", "RIP=1000")),
+            format!("{start}{}", finish.replace("1bd39d4", "0")),
+            format!("{start}{}", finish.replace("bf50c", "bf50d")),
+            format!("{start}{}", finish.replace("10206", "10202")),
+            format!("{start}{}", finish.replace("3000", "3008")),
+            format!("{start}{}", finish.replace("9000", "f000")),
+        ] {
+            assert!(check(&bad).is_err(), "{bad}");
+        }
+    }
+}

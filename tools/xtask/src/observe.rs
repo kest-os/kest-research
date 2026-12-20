@@ -204,16 +204,21 @@ fn user_event(trace: &str, root: u64, vector: u32) -> Result<(&str, &str)> {
     // Each 64-bit register dump starts with RAX. Ignore firmware activity
     // before entry and never borrow fields from the next interrupt.
     let entry = &before[before.rfind("\nRAX=").unwrap_or(0)..];
+    fresh_entry(entry, root, vector == TIMER_VECTOR)?;
+    delivery(before, event, root, vector)
+}
+
+fn fresh_entry(entry: &str, root: u64, check_flags: bool) -> Result<()> {
     if register(entry, "RIP")? != USER_ENTRY
         || register(entry, "CPL")? != 3
         || register(entry, "CR3")? != root
         || register(entry, "RSP")? != USER_STACK
         || register(entry, "RAX")? != 0
-        || (vector == TIMER_VECTOR && register(entry, "RFL")? != USER_FLAGS)
+        || (check_flags && register(entry, "RFL")? != USER_FLAGS)
     {
         return Err("unexpected CPU state at program entry".into());
     }
-    delivery(before, event, root, vector)
+    Ok(())
 }
 
 fn delivery<'a>(
@@ -250,6 +255,16 @@ pub fn user_stop(
     expected_rsp: u64,
 ) -> Result<EntryFrame> {
     let (header, dump) = user_event(trace, root, stop.vector())?;
+    stop_frame(header, dump, bundle, stop, expected_rsp)
+}
+
+fn stop_frame(
+    header: &str,
+    dump: &str,
+    bundle: &[u8],
+    stop: Stop,
+    expected_rsp: u64,
+) -> Result<EntryFrame> {
     let rip = register(dump, "RIP")?;
     let rsp = register(dump, "RSP")?;
     if rsp != expected_rsp {
@@ -364,6 +379,132 @@ pub fn residents(trace: &str, roots: [u64; 2], reverse: bool) -> Result<EntryFra
 pub enum Pair {
     Exits { reverse: bool },
     Switch,
+    Survival(Peer),
+}
+
+#[derive(Clone, Copy)]
+pub enum Peer {
+    Fault,
+    Loop,
+}
+
+struct Turn<'a> {
+    entry: String,
+    header: &'a str,
+    dump: &'a str,
+}
+
+/// Logging covers the whole user code page. Split at the first dump
+/// after delivery, keeping each turn's own entry.
+fn next_turn<'a>(trace: &mut &'a str, root: u64, vector: u32) -> Result<Turn<'a>> {
+    let start = user_events(trace).next().ok_or("missing user turn")?;
+    let (run, event) = trace.split_at(start);
+    // The interrupt has its own dump. The next RAX line starts the
+    // next turn. Ignore any intermediate blocks inside this loop.
+    let (_, body) = event.split_once('\n').ok_or("missing interrupt dump")?;
+    let end = body.find("\nRAX=").unwrap_or(body.len());
+    let (event, rest) = event.split_at(event.len() - body.len() + end);
+    *trace = rest;
+    let (header, dump) = delivery(run, event, root, vector)?;
+    let mut entries = run
+        .split("\nRAX=")
+        .skip(1)
+        .skip_while(|d| !d.contains(" CPL=3 "));
+    let entry = entries
+        .next()
+        .ok_or("missing first instruction of a turn")?;
+    for block in entries {
+        if register(block, "RIP")? == USER_ENTRY || register(block, "CR3")? != root {
+            return Err("unexpected program entry inside a turn".into());
+        }
+    }
+
+    Ok(Turn {
+        entry: format!("RAX={entry}"),
+        header,
+        dump,
+    })
+}
+
+const ADDITIONS: u32 = 2_500_000;
+const ADDEND: u8 = 17;
+pub const SUM: u32 = ADDITIONS * ADDEND as u32;
+const SURVIVOR: &[u8] =
+    b"KEX1\x13\0\0\0\xbc\x08\x30\0\0\x6a\x11\xb9\xa0\x25\x26\0\x03\x04\x24\xe2\xfb\xcd\x80";
+
+impl Peer {
+    fn file(self) -> &'static [u8] {
+        match self {
+            Self::Fault => b"KEX1\x08\0\0\0\xbc\0\0\0\0\xfd\x0f\x0b",
+            Self::Loop => LOOP,
+        }
+    }
+}
+
+/// A timer must interrupt the sum, then B must stop, then the same
+/// calculation must finish. No other user interrupt is expected.
+pub fn survival(mut trace: &str, [a, b]: [u64; 2], peer: Peer) -> Result<EntryFrame> {
+    if user_events(trace).count() != 3 {
+        return Err("expected a pause, a peer stop and a survivor exit".into());
+    }
+    let pause = next_turn(&mut trace, a, TIMER_VECTOR)?;
+    fresh_entry(&pause.entry, a, true)?;
+    let rip = register(pause.dump, "RIP")?;
+    let left = register(pause.dump, "RCX")?;
+    // LOOP decrements RCX after ADD. At LOOP, the current addend
+    // already contributes to RAX but is still included in RCX.
+    let at_loop = match rip.checked_sub(USER_ENTRY) {
+        Some(12) => false,
+        Some(15) => true,
+        _ => return Err("timer missed the survivor's addition loop".into()),
+    };
+    // The sum stays positive and fits in 32 bits. Only parity and
+    // auxiliary carry can vary after ADD.
+    const VARIABLE_FLAGS: u64 = (1 << 2) | (1 << 4);
+    if register(pause.header, "pc")? != rip
+        || register(pause.header, "i")? != 0
+        || register(pause.header, "e")? != 0
+        || register(pause.dump, "RFL")? & !VARIABLE_FLAGS != USER_FLAGS
+        || register(pause.dump, "RSP")? != 0x3000
+        || !(1..=u64::from(ADDITIONS)).contains(&left)
+    {
+        return Err("invalid survivor timer state".into());
+    }
+    let completed = u64::from(ADDITIONS) - left + u64::from(at_loop);
+    if !(1..u64::from(ADDITIONS)).contains(&completed)
+        || register(pause.dump, "RAX")? != completed * u64::from(ADDEND)
+    {
+        return Err("expected a partial sum at the first timer".into());
+    }
+
+    let stop = match peer {
+        Peer::Fault => Stop::Fault {
+            vector: 6,
+            rip: USER_ENTRY + 6,
+        },
+        Peer::Loop => Stop::Deadline,
+    };
+    let failed = next_turn(&mut trace, b, stop.vector())?;
+    fresh_entry(&failed.entry, b, true)?;
+    let frame = stop_frame(failed.header, failed.dump, peer.file(), stop, 0)?;
+    if frame.rflags != USER_FLAGS | DIRECTION_FLAG {
+        return Err("expected the peer to stop with IF and DF set".into());
+    }
+
+    let exit = Stop::Exit(SUM);
+    let finish = next_turn(&mut trace, a, exit.vector())?;
+    for key in ["CPL", "CR3", "RIP", "RSP", "RAX", "RCX"] {
+        if register(&finish.entry, key)? != register(pause.dump, key)? {
+            return Err(format!("survivor resumed with a different {key}").into());
+        }
+    }
+    if register(&finish.entry, "RFL")? & !RESUME != register(pause.dump, "RFL")?
+        || register(finish.dump, "RCX")? != 0
+        || !trace.is_empty()
+    {
+        return Err("unexpected execution while finishing the sum".into());
+    }
+    stop_frame(finish.header, finish.dump, SURVIVOR, exit, 0x3000)
 }
 
 // Both loops add the value from the bottom of the private stack to R12.
@@ -441,29 +582,13 @@ pub fn switching(mut trace: &str, roots: [u64; 2]) -> Result<EntryFrame> {
     let mut saved = [(initial, 0); 2];
     for index in [0, 1, 0, 1] {
         let root = roots[index];
-        let start = user_events(trace).next().ok_or("missing timer turn")?;
-        let (run, event) = trace.split_at(start);
-        // The interrupt has its own dump. The next RAX line starts the
-        // next turn. Ignore any intermediate blocks inside this loop.
-        let (_, body) = event.split_once('\n').ok_or("missing timer dump")?;
-        let end = body.find("\nRAX=").unwrap_or(body.len());
-        let (event, rest) = event.split_at(event.len() - body.len() + end);
-        trace = rest;
-        let (header, dump) = delivery(run, event, root, TIMER_VECTOR)?;
-        let mut entries = run
-            .split("\nRAX=")
-            .skip(1)
-            .skip_while(|d| !d.contains(" CPL=3 "));
-        let entry = entries
-            .next()
-            .ok_or("missing first instruction of a turn")?;
+        let Turn {
+            entry,
+            header,
+            dump,
+        } = next_turn(&mut trace, root, TIMER_VECTOR)?;
         let (previous, count) = saved[index];
-        counter_state(&format!("RAX={entry}"), root, index, previous, count)?;
-        for block in entries {
-            if register(block, "RIP")? == USER_ENTRY || register(block, "CR3")? != root {
-                return Err("unexpected program entry inside a turn".into());
-            }
-        }
+        counter_state(&entry, root, index, previous, count)?;
 
         let rip = register(dump, "RIP")?;
         // Both end in a four-byte LEA and a two-byte backward jump.
@@ -970,15 +1095,24 @@ impl KernelMappings {
                 }
             }
             Inspection::Program { root, stack, .. } => program(root, bundle, stack)?,
-            Inspection::Residents { roots, pair, .. } => {
-                for ((root, value), counter) in roots.into_iter().zip(RESIDENT_VALUES).zip(COUNTERS)
-                {
-                    match pair {
-                        Pair::Exits { .. } => program(root, &resident_program(value), &[value])?,
-                        Pair::Switch => program(root, counter, &[value])?,
+            Inspection::Residents { roots, pair, .. } => match pair {
+                Pair::Survival(peer) => {
+                    program(roots[0], SURVIVOR, &[ADDEND])?;
+                    program(roots[1], peer.file(), &[])?;
+                }
+                Pair::Exits { .. } => {
+                    for (root, value) in roots.into_iter().zip(RESIDENT_VALUES) {
+                        program(root, &resident_program(value), &[value])?;
                     }
                 }
-            }
+                Pair::Switch => {
+                    for ((root, value), code) in
+                        roots.into_iter().zip(RESIDENT_VALUES).zip(COUNTERS)
+                    {
+                        program(root, code, &[value])?;
+                    }
+                }
+            },
         }
         Ok(())
     }

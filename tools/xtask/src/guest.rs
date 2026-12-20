@@ -10,7 +10,7 @@
 //! of the bundle, and the build ID that every fatal report must carry.
 
 use crate::build::Image;
-use crate::observe::{self, Counts, Inspection, Pair, Stop};
+use crate::observe::{self, Counts, Inspection, Pair, Peer, Stop};
 use crate::qemu::{self, End, Guest, MEMORY_MIB, Outcome};
 use std::path::Path;
 
@@ -166,6 +166,20 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
             Some(bundle.to_vec()),
             MEMORY_MIB,
             Expect::Resident(Pair::Switch),
+        ),
+        scenario(
+            "program-survives-fault",
+            Image::TestImage,
+            Some(bundle.to_vec()),
+            MEMORY_MIB,
+            Expect::Resident(Pair::Survival(Peer::Fault)),
+        ),
+        scenario(
+            "program-survives-forced-stop",
+            Image::TestImage,
+            Some(bundle.to_vec()),
+            MEMORY_MIB,
+            Expect::Resident(Pair::Survival(Peer::Loop)),
         ),
         // Change only the immediate in mov eax, imm32.
         run(
@@ -454,6 +468,7 @@ impl Scenario {
                         *frame = Some(match *pair {
                             Pair::Exits { reverse } => observe::residents(&trace, *roots, reverse)?,
                             Pair::Switch => observe::switching(&trace, *roots)?,
+                            Pair::Survival(peer) => observe::survival(&trace, *roots, peer)?,
                         });
                     }
                     layout.verify(
@@ -655,6 +670,30 @@ fn resident(
             format!(
                 "Both resident with {} private frames. {first} returned {x}, {second} holds {REQUIRED}. {second} returned {y}, 0 held.",
                 2 * REQUIRED
+            )
+        }
+        Pair::Survival(peer) => {
+            let (stop, reason) = match peer {
+                Peer::Fault => ("program fault vector=6", "faulted"),
+                Peer::Loop => ("stopped reason=deadline", "ran out of time"),
+            };
+            exactly(
+                records,
+                &[
+                    &resident,
+                    &format!("paused root={a:016x} remaining=1 available={free}"),
+                    stop,
+                    &first_release,
+                    &format!("exit value={}", observe::SUM),
+                    &second_release,
+                    &passed,
+                    "halt",
+                ],
+            )?;
+            format!(
+                "A paused mid-sum with {} private frames held across both programs. B {reason} and Kest reclaimed its {REQUIRED} frames. A resumed and returned {}. 0 held.",
+                2 * REQUIRED,
+                observe::SUM
             )
         }
         Pair::Switch => {

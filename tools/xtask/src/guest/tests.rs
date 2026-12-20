@@ -73,6 +73,54 @@ fn a_complete_boot_passes() {
 }
 
 #[test]
+fn only_the_peer_releases_frames_before_the_survivor_returns() {
+    for (peer, stop) in [
+        (Peer::Fault, "program fault vector=6"),
+        (Peer::Loop, "stopped reason=deadline"),
+    ] {
+        let records = [
+            "resident a=00000000000ab000 b=00000000000cd000 available=52996",
+            "paused root=00000000000ab000 remaining=1 available=52996",
+            stop,
+            "reclaimed frames=6 available=53002",
+            "exit value=42500000",
+            RECLAIMED,
+            "test check test ok",
+            "halt",
+        ];
+        let check = |run: &[&str]| judge(Expect::Resident(Pair::Survival(peer)), &after_boot(run));
+        check(&records).unwrap();
+        for (index, wrong) in [
+            (
+                1,
+                "paused root=00000000000cd000 remaining=1 available=52996",
+            ),
+            (
+                1,
+                "paused root=00000000000ab000 remaining=2 available=52996",
+            ),
+            (
+                1,
+                "paused root=00000000000ab000 remaining=1 available=53002",
+            ),
+            (2, "program fault vector=14"),
+            (3, RECLAIMED),
+            (4, "stopped reason=deadline"),
+            (4, "exit value=42"),
+            (5, records[3]),
+        ] {
+            let mut run = records;
+            run[index] = wrong;
+            assert!(
+                check(&run)
+                    .unwrap_err()
+                    .contains("Private frame count unknown")
+            );
+        }
+    }
+}
+
+#[test]
 fn both_pauses_keep_the_twelve_frames_until_the_last_turns() {
     let records = [
         "resident a=00000000000ab000 b=00000000000cd000 available=52996",
