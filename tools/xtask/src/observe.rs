@@ -1136,16 +1136,18 @@ impl Layout {
             entry_frame(&read(kernel.load + (entry.end - IMAGE) - SIZE)?, frame)?;
         }
         let (counts, usable) = self.counts(kernel.load + (self.data - IMAGE), &mut read)?;
-        if matches!(
+        let check_pool = matches!(
             inspection,
             Inspection::Storage { .. }
                 | Inspection::Search { .. }
                 | Inspection::Supplied { .. }
-                | Inspection::Session { waiting: false, .. }
-        ) {
-            self.released(&kernel, &usable, &mut read)?;
+                | Inspection::Session { .. }
+        );
+        let load = kernel.load;
+        let charged = kernel.inspect(inspection, bundle, &usable, &mut read)?;
+        if check_pool {
+            self.check_pool(load, &charged, &usable, read)?;
         }
-        kernel.inspect(inspection, bundle, &usable, read)?;
         Ok(counts)
     }
 
@@ -1224,12 +1226,14 @@ impl Layout {
 
 impl Layout {
     /// Reconstruct every active bitmap word from the loader's extents.
-    /// Only the kernel tables and bundle may remain charged at halt.
+    /// At an input wait the prompt is still charged. At halt only the
+    /// kernel tables and bundle may remain.
     /// Find the complete sequence once in writable data, independently
     /// of Rust field order, symbols and any pointer supplied by the guest.
-    fn released(
+    fn check_pool(
         &self,
-        kernel: &KernelMappings,
+        load: u64,
+        charged: &[u64],
         usable: &[bool],
         mut read: impl FnMut(u64) -> Result<Page>,
     ) -> Result<()> {
@@ -1243,7 +1247,7 @@ impl Layout {
             if offset == 0 {
                 words.push(0);
             }
-            if !kernel.claimed.contains(&(frame as u64 * SIZE)) {
+            if !charged.contains(&(frame as u64 * SIZE)) {
                 *words.last_mut().unwrap() |= 1 << offset;
             }
             offset = (offset + 1) % 64;
@@ -1254,7 +1258,7 @@ impl Layout {
             .collect::<Vec<_>>();
         let mut writable = Vec::new();
         for page in (self.data..self.tail).step_by(PAGE) {
-            writable.extend(read(kernel.load + (page - IMAGE))?);
+            writable.extend(read(load + (page - IMAGE))?);
         }
         if expected.is_empty()
             || writable
@@ -1264,20 +1268,23 @@ impl Layout {
                 .count()
                 != 1
         {
-            return Err("pool bitmap does not show full reclamation".into());
+            return Err("pool bitmap disagrees with live frames".into());
         }
         Ok(())
     }
 }
 
 impl KernelMappings {
+    /// Return the frames that must still be charged. A stopped child's
+    /// mappings may remain readable in QEMU after the pool releases them.
     fn inspect(
         mut self,
         inspection: Inspection,
         bundle: &[u8],
         usable: &[bool],
         mut read: impl FnMut(u64) -> Result<Page>,
-    ) -> Result<()> {
+    ) -> Result<Vec<u64>> {
+        let mut charged = self.claimed.to_vec();
         for address in self.claimed {
             if usable.get((address / SIZE) as usize) != Some(&true) {
                 return Err(format!("boot frame at {address:#x} is not in usable RAM").into());
@@ -1296,7 +1303,7 @@ impl KernelMappings {
             read(address)
         };
         // A single ownership set covers every walk, including both resident roots.
-        let mut program_stack = |root: u64, file: &[u8]| -> Result<Page> {
+        let mut program_stack = |root: u64, file: &[u8]| -> Result<(Page, [u64; 6])> {
             let link = (0, LINK | USER);
             let [pdpt, kernel] = table(&private(root)?, [link, (511, LINK)])?;
             if kernel != self.shared {
@@ -1314,13 +1321,14 @@ impl KernelMappings {
             if !padded(&private(code)?, payload) {
                 return Err("program code or padding differs from the bundle".into());
             }
-            private(stack)
+            Ok((private(stack)?, [root, pdpt, pd, pt, code, stack]))
         };
-        let mut program = |root: u64, file: &[u8], expected: &[u8]| -> Result<()> {
-            if !padded(&program_stack(root, file)?, expected) {
+        let mut program = |root: u64, file: &[u8], expected: &[u8]| -> Result<[u64; 6]> {
+            let (stack, frames) = program_stack(root, file)?;
+            if !padded(&stack, expected) {
                 return Err("unexpected contents of the program stack".into());
             }
-            Ok(())
+            Ok(frames)
         };
         match inspection {
             Inspection::Supplied { root, .. } => {
@@ -1344,9 +1352,16 @@ impl KernelMappings {
                 }
             }
             Inspection::Session {
-                root, code, last, ..
+                root,
+                code,
+                last,
+                waiting,
+                ..
             } => {
-                program(root, &code, &[])?;
+                let prompt = program(root, &code, &[])?;
+                if waiting {
+                    charged.extend(prompt);
+                }
                 if let Some((root, file)) = last {
                     program_stack(root, &file)?;
                 }
@@ -1388,8 +1403,12 @@ impl KernelMappings {
                     return Err("reused frame contains nonzero bytes at halt".into());
                 }
             }
-            Inspection::Search { root, .. } => program(root, bundle, &[])?,
-            Inspection::Program { root, stack, .. } => program(root, bundle, stack)?,
+            Inspection::Search { root, .. } => {
+                program(root, bundle, &[])?;
+            }
+            Inspection::Program { root, stack, .. } => {
+                program(root, bundle, stack)?;
+            }
             Inspection::Residents { roots, pair, .. } => match pair {
                 Pair::Output(case) => {
                     for root in roots {
@@ -1414,7 +1433,7 @@ impl KernelMappings {
                 }
             },
         }
-        Ok(())
+        Ok(charged)
     }
 }
 

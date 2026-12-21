@@ -258,6 +258,23 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
             &[Stop::Exit(0), Stop::Exit(55), Stop::Exit(0)],
         ),
         session(
+            "program-session-recovery",
+            &[
+                b"KEX1\x02\0\0\0\x0f\x0b",
+                b"KEX1\x02\0\0\0\xeb\xfe",
+                example,
+            ],
+            b"123",
+            &[
+                Stop::Fault {
+                    vector: 6,
+                    rip: observe::USER_ENTRY,
+                },
+                Stop::Deadline,
+                Stop::Exit(42),
+            ],
+        ),
+        session(
             "program-session-unknown",
             &[example, rust],
             b"31",
