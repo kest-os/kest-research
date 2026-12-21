@@ -6,7 +6,7 @@ Kest boots on one emulated CPU with maskable interrupts disabled. It takes owner
 
 The **regular image** runs [a single program](testing.md#run-a-program) without grants or [a prompt](testing.md#try-the-prompt) with two or three supplied commands. Only the prompt can read serial input and launch a child. The operator can grant each choice a read-only [input snapshot](#command-input), [buffered output](#program-output) or both. The runner displays the child's output separately from its exit value, fault or deadline.
 
-The **test image** adds [machine checks and fault tests](../kernel/src/selftest). Only its [scenarios](testing.md#inspect-a-scenario) run services, read a disk sector or search a fixed set of files.
+The **test image** adds [machine checks and fault tests](../kernel/src/selftest). Only its [scenarios](testing.md#inspect-a-scenario) run services, read a disk sector or grant access to files by a fixed set of keys. A [regular prompt search](testing.md#search-at-the-prompt) reads one snapshot through the ordinary command input grant.
 
 ## The reference machine
 

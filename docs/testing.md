@@ -177,6 +177,23 @@ The first NUL-terminated field holds a nonempty single-line literal. Each follow
 
 Run [`python3 -B user/search/test_pack.py`](../user/search/test_pack.py) to check the format, selection and size limit. The first example places the match in `lines.rs` across two 64-byte reads.
 
+## Search at the prompt
+
+Build [search](../user/search.rs) once. Give it the [first snapshot above](#prepare-a-search-input) and a second one with a different literal. Choose `1` and then `2`.
+
+```sh
+search=$(user/build.sh search)
+python3 user/search/pack.py user 'count::Bytes(' words.rs fibonacci.rs lines.rs > target/kest/miss
+cargo xtask run prompt "$search" --input target/kest/query --output \
+    "$search" --input target/kest/miss --output
+```
+
+The first launch returns 0 and prints `Child output "words.rs\nlines.rs\n"`. Each matching operand appears once, in order. Matching is case-sensitive, so the second launch returns 1 and prints `Child output ""`.
+
+A missing operand produces a diagnostic and search continues with the next name. A leading NUL (shown as `\x00`) distinguishes each diagnostic line from a path in the single [output buffer](architecture.md#program-output). A missing operand, invalid snapshot framing or failed read or write gives exit 2. Bytes already accepted remain visible.
+
+Run [`user/test-search.sh`](../user/test-search.sh) for the same checks as CI. The command shares the [input gate](../user/input.rs) with the counters and the [append gate](../user/output.rs) with summary.
+
 ## Compare search programs
 
 To compare the native program with [sbase grep](https://dl.suckless.org/sbase/) on Linux and its [source port](architecture.md#search-comparison) in the test image, install `make` and use these commands. The optional comparison needs a writable temporary directory that permits running programs.

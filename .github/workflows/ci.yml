@@ -68,6 +68,9 @@ jobs:
       - name: Check formatting and compare both counters with wc after a fault
         run: user/test-counters.sh
 
+      - name: Search source snapshots at the regular prompt
+        run: user/test-search.sh
+
       - name: Record digests for both images and both examples
         id: digests
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
