@@ -531,6 +531,28 @@ pub struct Monitor {
     stream: BufReader<UnixStream>,
 }
 
+#[test]
+fn a_lost_monitor_names_the_unanswered_virtio_query() {
+    for (reply, command) in [
+        ("", "x-query-virtio-status"),
+        ("{\"return\":{}}\n", "x-query-virtio-queue-status"),
+    ] {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(reply.as_bytes()).unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut monitor = Monitor {
+            stream: BufReader::new(stream),
+        };
+        let error = monitor.storage().unwrap_err().to_string();
+        drop(monitor);
+        let mut sent = String::new();
+        peer.read_to_string(&mut sent).unwrap();
+        let last = sent.lines().last().unwrap();
+        assert!(last.contains(&format!(r#""execute":"{command}""#)));
+        assert!(error.contains(command), "{error}");
+    }
+}
+
 impl Monitor {
     pub fn connect(path: &Path) -> std::io::Result<Self> {
         let stream = UnixStream::connect(path)?;
@@ -563,14 +585,15 @@ impl Monitor {
     }
 
     pub fn storage(&mut self) -> Result<(String, String)> {
-        let device = self.execute(concat!(
-            r#"{"execute":"x-query-virtio-status","#,
-            r#""arguments":{"path":"/machine/peripheral/storage/virtio-backend"}}"#,
-        ))?;
-        let queue = self.execute(concat!(
-            r#"{"execute":"x-query-virtio-queue-status","#,
-            r#""arguments":{"path":"/machine/peripheral/storage/virtio-backend","queue":0}}"#,
-        ))?;
+        let path = "/machine/peripheral/storage/virtio-backend";
+        let mut query = |command: &str, extra: &str| {
+            self.execute(&format!(
+                r#"{{"execute":"{command}","arguments":{{"path":"{path}"{extra}}}}}"#
+            ))
+            .map_err(|error| format!("QEMU {command} failed: {error}"))
+        };
+        let device = query("x-query-virtio-status", "")?;
+        let queue = query("x-query-virtio-queue-status", r#","queue":0"#)?;
         Ok((device, queue))
     }
 

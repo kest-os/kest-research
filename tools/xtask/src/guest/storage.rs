@@ -224,8 +224,12 @@ pub(super) fn run(
         || outcome.records.len() != inspected
         || stages != if case.sector().is_some() { 2 } else { 0 }
     {
+        let reason = match &outcome.end {
+            End::Failed(error) => error.clone(),
+            other => format!("incomplete storage evidence ({other:?})"),
+        };
         return Err(Failure {
-            reason: unverified(format!("incomplete storage evidence ({:?})", outcome.end)),
+            reason: unverified(reason),
             outcome: Some(outcome),
         });
     }
