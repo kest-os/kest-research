@@ -111,19 +111,20 @@ impl Context {
         core::array::from_fn(|i| self.registers[7 - i])
     }
 
+    pub(super) fn data(&mut self, count: u64, words: [u64; 8]) {
+        for (register, word) in self.registers[..8].iter_mut().rev().zip(words) {
+            *register = word;
+        }
+        self.reply(count);
+    }
+
     pub(super) fn complete_read(&mut self, reply: kest_kernel_core::service::Reply) {
         use kest_kernel_core::service::{CANCELLED, LOST, Reply};
-        let status = match reply {
-            Reply::Data(words) => {
-                for (register, word) in self.registers[..8].iter_mut().rev().zip(words) {
-                    *register = word;
-                }
-                core::mem::size_of_val(&words) as u64
-            }
-            Reply::Cancelled => CANCELLED,
-            Reply::Lost => LOST,
-        };
-        self.reply(status);
+        match reply {
+            Reply::Data(words) => self.data(core::mem::size_of_val(&words) as u64, words),
+            Reply::Cancelled => self.reply(CANCELLED),
+            Reply::Lost => self.reply(LOST),
+        }
     }
 
     pub(super) fn append(&mut self, output: &mut Output) {

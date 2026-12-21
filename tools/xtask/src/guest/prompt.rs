@@ -3,6 +3,41 @@ use super::{
     unverified,
 };
 
+pub use observe::prompt::Command;
+
+pub fn bundle(commands: &[Command]) -> crate::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for command in commands {
+        if let Some(input) = &command.input {
+            bytes.extend_from_slice(b"KIN1");
+            bytes.extend_from_slice(&u32::try_from(input.len())?.to_le_bytes());
+            bytes.extend_from_slice(input);
+        }
+        bytes.extend_from_slice(&command.file);
+    }
+    if bytes.len() > observe::PAGE {
+        return Err(
+            "the supplied programs, inputs and headers must fit together in 4096 bytes".into(),
+        );
+    }
+    Ok(bytes)
+}
+
+#[test]
+fn snapshot_headers_and_bytes_count_towards_the_page_limit() {
+    let mut commands = [None, Some(vec![])].map(|input| Command {
+        file: b"KEX1\x02\0\0\0\xcd\x80".to_vec(),
+        input,
+    });
+    let exact = b"KEX1\x02\0\0\0\xcd\x80KIN1\0\0\0\0KEX1\x02\0\0\0\xcd\x80";
+    assert_eq!(bundle(&commands).unwrap(), exact);
+    let remaining = observe::PAGE - exact.len();
+    commands[1].input = Some(vec![42; remaining]);
+    assert_eq!(bundle(&commands).unwrap().len(), observe::PAGE);
+    commands[1].input = Some(vec![42; remaining + 1]);
+    assert!(bundle(&commands).is_err());
+}
+
 /// Show a live balance only if both counts agree.
 pub fn remaining(before: u64, release: &str) -> Option<u64> {
     let (count, free) = release
@@ -15,7 +50,7 @@ pub fn remaining(before: u64, release: &str) -> Option<u64> {
 pub fn run(
     guest: &Guest<'_>,
     layout: &observe::Layout,
-    files: &[Vec<u8>],
+    files: &[Command],
     expected: Option<&[Stop]>,
     mut respond: impl FnMut(&str) -> crate::Result<Option<u8>>,
 ) -> Result<Verified, Failure> {
@@ -37,8 +72,14 @@ pub fn run(
         let (roots, results) = judge(rest, &commands, available, waiting, native)?;
         let trace = std::fs::read_to_string(guest.trace())?;
         let inspection = if native.is_some() {
-            let (inspection, stops) =
-                observe::prompt::session(&trace, &roots, &commands, files, waiting)?;
+            let (inspection, stops) = observe::prompt::session(
+                &trace,
+                &roots,
+                &commands,
+                files,
+                waiting,
+                expected.is_some(),
+            )?;
             if !stops.iter().copied().map(super::stop_record).eq(results) {
                 return Err("command records disagree with QEMU".into());
             }

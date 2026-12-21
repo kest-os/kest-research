@@ -36,7 +36,7 @@ pub struct Scenario {
 
 enum Expect {
     Prompt([u8; 2]),
-    Session(&'static [u8], Vec<Vec<u8>>, &'static [Stop]),
+    Session(&'static [u8], Vec<prompt::Command>, &'static [Stop]),
     Service(u32),
     ServiceRecovery,
     Workloads,
@@ -140,21 +140,34 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
         let file = [b"KEX1".as_slice(), &length, code].concat();
         program(name, &file, Expect::Program(code.len(), stop))
     };
-    let session = |name: &str, files: &[&[u8]], commands, stops| Scenario {
+    let session = |name: &str, files: Vec<prompt::Command>, commands, stops| Scenario {
         purpose: qemu::Purpose::Session,
         ..scenario(
             name,
             Image::Kernel,
-            Some(files.concat()),
+            Some(prompt::bundle(&files).unwrap()),
             MEMORY_MIB,
-            Expect::Session(
-                commands,
-                files.iter().map(|file| file.to_vec()).collect(),
-                stops,
-            ),
+            Expect::Session(commands, files, stops),
         )
     };
+    let plain = |name, files: &[&[u8]], commands, stops| {
+        let files = files
+            .iter()
+            .map(|file| prompt::Command {
+                file: file.to_vec(),
+                input: None,
+            })
+            .collect();
+        session(name, files, commands, stops)
+    };
     let pattern = |length: usize| (0..length).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
+    // Read at successive 64-byte offsets until a short reply. Leave
+    // the reply registers intact for QEMU at the next request or exit.
+    let readers = [pattern(129), vec![], vec![0xff; 64]].map(|input| prompt::Command {
+        file: b"KEX1\x11\0\0\0\xbf\x0b\0\0\0\xcd\x82\x83\xc6\x40\x83\xf8\x40\x74\xf6\xcd\x80"
+            .to_vec(),
+        input: Some(input),
+    });
     let storage = |name, case| {
         scenario(
             name,
@@ -239,25 +252,25 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
             MEMORY_MIB,
             Expect::Service(0),
         ),
-        session(
+        plain(
             "program-session",
             &[example, rust],
             b"12",
             &[Stop::Exit(42), Stop::Exit(55)],
         ),
-        session(
+        plain(
             "program-session-reverse",
             &[example, rust],
             b"21",
             &[Stop::Exit(55), Stop::Exit(42)],
         ),
-        session(
+        plain(
             "program-session-repeat",
             &[example, rust, b"KEX1\x02\0\0\0\xcd\x80"],
             b"323",
             &[Stop::Exit(0), Stop::Exit(55), Stop::Exit(0)],
         ),
-        session(
+        plain(
             "program-session-recovery",
             &[
                 b"KEX1\x02\0\0\0\x0f\x0b",
@@ -275,6 +288,22 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
             ],
         ),
         session(
+            "program-session-input",
+            readers.into(),
+            b"312",
+            &[Stop::Exit(0), Stop::Exit(1), Stop::Exit(0)],
+        ),
+        Scenario {
+            purpose: qemu::Purpose::Session,
+            ..scenario(
+                "program-session-input-truncated",
+                Image::Kernel,
+                Some([example, b"KIN1\x02\0\0\0x"].concat()),
+                MEMORY_MIB,
+                Expect::Reject(&["input-length"]),
+            )
+        },
+        plain(
             "program-session-unknown",
             &[example, rust],
             b"31",
@@ -1403,12 +1432,17 @@ pub const SUPPLIED: &str = "run-program";
 
 /// Read one byte beyond the limit so an oversized file cannot become
 /// a valid program by truncation.
-pub fn read_program(input: impl std::io::Read) -> crate::Result<Vec<u8>> {
+pub fn read_file(input: impl std::io::Read) -> crate::Result<Vec<u8>> {
     use std::io::Read;
     let mut file = Vec::new();
     input
         .take(observe::PAGE as u64 + 1)
         .read_to_end(&mut file)?;
+    Ok(file)
+}
+
+pub fn read_program(input: impl std::io::Read) -> crate::Result<Vec<u8>> {
+    let file = read_file(input)?;
     kest_kernel_core::program::Program::parse(file.len(), |i| file[i])
         .map_err(|reason| reason.name())?;
     Ok(file)

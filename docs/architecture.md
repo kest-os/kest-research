@@ -29,7 +29,7 @@ The switch moves execution onto the kernel's boot stack and loads its root table
 
 Setting [`module_string: program`](https://github.com/Limine-Bootloader/Limine/blob/v12.12.0/CONFIG.md) in the loader configuration selects a program. The other explicit selection is [`module_string: session`](#interactive-prompt). Kest rejects unknown nonempty module strings. [Core](../kernel/core/src/program.rs) checks the eight-byte header for `KEX1` followed by a little-endian 32-bit code length. The code must be nonempty, fill the rest of the file exactly and fit with its header in one page.
 
-Headers stay in the bundle. Only the selection and validated code ranges cross the switch as metadata.
+Headers stay in the bundle. The selection and validated code and input ranges cross the switch as metadata.
 
 Kest sets a six-frame allowance for each launch. The allowance reserves no memory. Before taking or clearing any frame, core compares the [number of private frames](#program-address-space) with the allowance. An exact fit can proceed. A larger request fails with `memory-limit` even if the pool is also short. If the request fits but the pool runs out, the pool returns every partial claim and Kest reports `pool-exhausted`.
 
@@ -79,13 +79,13 @@ The [runner](../tools/xtask/src/observe/output.rs) checks the arguments and the 
 
 ### Interactive prompt
 
-With `cargo xtask run prompt A B [C]`, the runner concatenates two or three complete KEX1 files in argument order and selects `module_string: session`. The files together must fit in one page. Before any frame claim, core checks every header and length and rejects any trailing bytes. The [regular image](../kernel/src/prompt.rs) supplies the prompt. Its user-mode code interprets `1`, `2` and, when present, `3` as positions in this list.
+With `cargo xtask run prompt A B [C]`, the runner packs two or three commands in argument order and selects `module_string: session`. Each command contains an optional [input](#command-input) followed by one complete KEX1 file. The bundle must fit in one page. Before any frame claim, core checks every header and length and rejects any trailing bytes. The [regular image](../kernel/src/prompt.rs) supplies the prompt. Its user-mode code interprets `1`, `2` and, when present, `3` as positions in this list.
 
 With no files the [test image](../kernel/src/selftest/checks/prompt.rs) supplies a prompt and two fixed programs. Its prompt interprets `f` as a request for the program that faults on an invalid instruction and `r` as a request for the program that returns 42.
 
 Both prompts read as many bytes as there are programs to choose from. A choice may repeat. An unknown byte consumes a command without launching anything. The runner skips line endings and sends one byte over COM1 only when Kest requests input.
 
-Only the prompt receives [input and launch grants](../kernel/core/src/prompt.rs). Each `int 0x82` checks the full handle in `RDI` against the running owner's grants. Handle 2 reads one byte into `RAX`. Handle 3 spends the current command's one launch attempt. It takes a one-based program ID in `RSI`. An unlisted ID consumes the attempt before any frames are claimed. The caller supplies no addresses, permissions or budgets. A child gets six private frames, one timed turn and no grants.
+Only the prompt receives [serial input and launch grants](../kernel/core/src/prompt.rs). Each `int 0x82` checks the full handle in `RDI` against the running owner's grants. Handle 2 reads one byte into `RAX`. Handle 3 spends the current command's one launch attempt. It takes a one-based program ID in `RSI`. An unlisted ID consumes the attempt before any frames are claimed. The caller supplies no addresses, permissions or budgets. A child gets six private frames, one timed turn and only the input explicitly bound to that choice.
 
 The prompt keeps its context and six frames while waiting. At each wait Kest latches the timer's status and count together, charges at least one tick and checks for expiry before admitting the wait. The prompt has [one turn](#forced-stops) in total. Each resume loads only the remaining ticks and checks the actual countdown before entry. An immediate denial or refusal leaves the timer running. While idle Kest polls the serial port with interrupt delivery masked. A read times out after 30 seconds of guest time rounded up to a whole timer interval.
 
@@ -98,6 +98,14 @@ Run `cargo xtask test guest program-session` to check supplied programs in both 
 Run `cargo xtask test guest program-session-recovery` to follow a fault, a timer deadline and a return of 42 in one boot. Before sending the next command the runner checks the pool bitmap against the loader's map. Only the kernel's eight frames and the six frames found by walking the waiting prompt's tables may remain charged. At halt only the kernel's eight frames may remain.
 
 Run `cargo xtask test guest program-prompt` to exercise a fault followed by a return and an unknown command followed by a return. The [runner](../tools/xtask/src/guest/prompt.rs) checks the [user instructions, arguments and replies](../tools/xtask/src/observe/prompt.rs) against QEMU's trace. It inspects the prompt and first child's mappings while waiting for the second command, before the next launch can reuse the frames. It checks memory again at halt and requires the original free count.
+
+#### Command input
+
+The [runner](../tools/xtask/src/guest/prompt.rs) copies the file named by `--input` before boot. It prefixes the selected program with `KIN1`, a little-endian 32-bit byte count and exactly that many bytes. [Core](../kernel/core/src/program.rs) accepts this prefix only in a session. The kernel owns the read-only bundle page. The prompt sees only positions. The child receives no mapping of the bundle and no access to the host path.
+
+To read, put handle 11 in `RDI`, a byte offset in `RSI` and execute `int 0x82`. [Core](../kernel/core/src/dispatch.rs) checks the handle and the selected range on every call. The reply gives the count in `RAX` and up to 64 bytes in `R8` through `R15`, low byte first, with unused bytes zeroed. An offset at or beyond the end returns zero, including for an empty input. A missing grant or wrong handle returns −1 and leaves the data registers unchanged. Reads leave the deadline running. The grant ends with the child.
+
+Run `cargo xtask test guest program-session-input` to check a partial final read, an exact block and an empty input. The [runner](../tools/xtask/src/observe/prompt.rs) compares every reply register in QEMU with the original bytes and checks rejection of a truncated input.
 
 ### Reading from a service
 

@@ -141,12 +141,18 @@ fn gate<'a>(
     Err("missing prompt event".into())
 }
 
+pub struct Command {
+    pub file: Vec<u8>,
+    pub input: Option<Vec<u8>>,
+}
+
 pub fn session(
     mut trace: &str,
     roots: &[u64],
     commands: &[u8],
-    files: &[Vec<u8>],
+    files: &[Command],
     waiting: bool,
+    scripted: bool,
 ) -> Result<(Inspection, Vec<Stop>)> {
     let root = roots[0];
     let mut left = files.len();
@@ -176,8 +182,12 @@ pub fn session(
         }
         left -= 1;
         let (child, resumed) = gate(&mut trace, root, if left == 0 { 36 } else { 10 }, left)?;
-        if let Some(file) = selected {
+        if let Some(command) = selected {
+            let file = &command.file;
             let address = roots[index + 1];
+            if scripted && let Some(input) = &command.input {
+                reads(child, address, input)?;
+            }
             let (stop, _) = super::supplied_stop(child, address, file)?;
             reply = match stop {
                 Stop::Exit(value) => 0x0600_0000_0000 | u64::from(value),
@@ -217,4 +227,38 @@ pub fn session(
         },
         stops,
     ))
+}
+
+/// The scripted reader leaves every reply intact until the next
+/// interrupt. Reconstruct it from the original input, including padding.
+fn reads(trace: &str, root: u64, input: &[u8]) -> Result<()> {
+    let mut events = user_events(trace);
+    let mut data = [0; 64];
+    let mut count = 0;
+    let mut offset = 0;
+    loop {
+        let (before, event) = trace.split_at(events.next().ok_or("missing reader event")?);
+        let done = offset > input.len();
+        let (header, dump) =
+            super::delivery(before, event, root, if done { 0x80 } else { REQUEST })?;
+        let ip = USER_ENTRY + if done { 15 } else { 5 };
+        if register(header, "i")? != 1
+            || register(header, "e")? != 0
+            || register(header, "pc")? != ip
+            || register(dump, "RIP")? != ip
+            || register(dump, "RDI")? != 11
+            || register(dump, "RSI")? != offset as u64
+            || register(dump, "RAX")? != count as u64
+        {
+            return Err("wrong command read or byte count".into());
+        }
+        super::service::payload(dump, &data)?;
+        if done {
+            return Ok(());
+        }
+        count = 64.min(input.len() - offset);
+        data.fill(0);
+        data[..count].copy_from_slice(&input[offset..offset + count]);
+        offset += 64;
+    }
 }

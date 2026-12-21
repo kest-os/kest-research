@@ -34,6 +34,8 @@ pub enum Reject {
     ProgramSize,
     /// The declared length does not account for all the bytes after the header.
     ProgramLength,
+    /// A command input extends beyond the bundle.
+    InputLength,
     /// The loader did not place the image where it was linked.
     Executable,
     /// The memory map is missing or unreadable.
@@ -75,6 +77,7 @@ impl Reject {
             Self::ProgramFormat => "program-format",
             Self::ProgramSize => "program-size",
             Self::ProgramLength => "program-length",
+            Self::InputLength => "input-length",
             Self::Executable => "executable",
             Self::Map | Self::Inventory(Error::EmptyMap) => "map",
             Self::MapCapacity(_) | Self::Inventory(Error::EntryCapacity { .. }) => "map-capacity",
@@ -142,7 +145,7 @@ mod tests {
     use super::Reject;
     use crate::inventory::Error;
 
-    const ALL: [Reject; 40] = [
+    const ALL: [Reject; 41] = [
         Reject::Revision,
         Reject::Machine,
         Reject::PhysicalWidth,
@@ -157,6 +160,7 @@ mod tests {
         Reject::ProgramFormat,
         Reject::ProgramSize,
         Reject::ProgramLength,
+        Reject::InputLength,
         Reject::Executable,
         Reject::Map,
         Reject::MapCapacity(300),
