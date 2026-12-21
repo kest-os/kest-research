@@ -10,6 +10,7 @@
 //! of the bundle, and the build ID that every fatal report must carry.
 
 pub mod locate;
+pub mod native;
 pub mod project;
 pub mod prompt;
 pub mod search;
@@ -36,6 +37,7 @@ pub struct Scenario {
 }
 
 enum Expect {
+    Native(Option<observe::native::Fixture>),
     Project(project::Case),
     Prompt([u8; 2]),
     Session(&'static [u8], Vec<prompt::Command>, &'static [Stop]),
@@ -479,6 +481,7 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
         ),
         boot("checks", Image::TestImage, bundle.to_vec()),
     ]);
+    cases.extend(native::scenarios());
     cases
 }
 
@@ -546,6 +549,9 @@ impl Scenario {
                 _ => fault.map(qemu::Test::Fault),
             },
         };
+        if let Expect::Native(expected) = self.expect {
+            return native::run(&guest, layout, expected, echo);
+        }
         if let Expect::Project(case) = &self.expect {
             return project::run(&guest, layout, case, echo);
         }
@@ -766,7 +772,11 @@ impl Scenario {
             })
         };
         let (memory, verified) = match &self.expect {
-            Expect::Project(_) | Expect::Prompt(_) | Expect::Session(..) | Expect::Storage(_) => {
+            Expect::Native(_)
+            | Expect::Project(_)
+            | Expect::Prompt(_)
+            | Expect::Session(..)
+            | Expect::Storage(_) => {
                 unreachable!()
             }
             Expect::Search(case) => {

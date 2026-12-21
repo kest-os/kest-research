@@ -19,6 +19,7 @@ Run `cargo xtask` to list individual stages. See the [engineering guide](../AGEN
 | `cargo xtask run` | Regular | Boot with the data bundle, print records through `kest: halt` and show the [memory counts](architecture.md#records). |
 | `cargo xtask run example` | Regular | Rebuild and run the [assembly example](../user/return-42.s). It returns 42. |
 | `cargo xtask run rust` | Regular | Rebuild and run the [Rust example](../user/fibonacci.rs). Fibonacci(10) returns 55. |
+| `cargo xtask run native FILE` | Regular | Run one trusted [KEX2 program](architecture.md#native-working-memory) without grants. |
 | `cargo xtask run program FILE` | Regular | Run one trusted [KEX1 program](architecture.md#programs) without grants. |
 | `cargo xtask run prompt A B [C]` | Regular | [Choose supplied commands](#try-the-prompt) by number. |
 | `cargo xtask run prompt` | Test | Type `f` to see a fault, then `r` to return 42. |
@@ -28,6 +29,15 @@ Run `cargo xtask` to list individual stages. See the [engineering guide](../AGEN
 Try changing `N` in the Rust example to `11` and running `cargo xtask run rust` again. The result should be `89`. Restore `N` to `10` before running the suite. The `program-rust` scenario checks for `55` in both QEMU's CPU trace and the kernel's exit record.
 
 To try `run program` after `cargo xtask build`, run `cargo xtask run program target/kest/fibonacci.kex`. Success means the runner verified how the program stopped and that it returned all six private frames. A fault or deadline can pass this check.
+
+To try `run native`, use the full-size fixture built by the runner.
+
+```sh
+cargo xtask test guest native-full
+cargo xtask run native target/kest/guests/native-full/esp/kest/bundle.bin
+```
+
+The program jumps into its second code page, adds a constant to initialised data, writes the sum through the second leaf table and returns 42. The [runner](../tools/xtask/src/observe/native.rs) compares all private bytes for fixtures. For a supplied file it checks immutable contents, mappings, the observed stop and the final pool bitmap. It also checks the bottom quarter of the boot stack for changes.
 
 ## Try the prompt
 
@@ -114,6 +124,7 @@ Use `cargo xtask test guest FILTER` to run every scenario whose name contains `F
 | `entry` | Test | Both [entry stack](architecture.md#entry-from-user-mode) guards fault. The first user instruction fetch faults with a zero stack pointer. |
 | `serial-numbers` | Test | The [serial writer](architecture.md#records) prints zero, both sides of every decimal width change, the largest unsigned 64-bit value and zero-padded hexadecimal bytes. |
 | `program` | Both | [Stops, faults and refusals](architecture.md#programs), including malformed files and a launch refused before it claims any frames. |
+| `native-` | Both | Check the full [KEX2 layout](architecture.md#native-working-memory), malformed and oversized inputs, protection faults and timeout. In `native-cancel` the test image cancels a counter at the first tick. A fresh launch must increment the zeroed word to one again and finish after a pause. |
 | `program-access` | Regular | A push to the [bottom of the stack](architecture.md#program-address-space) succeeds and the program returns 42. A push eight bytes lower, a kernel read, a code write and a stack instruction fetch each fault. |
 | `program-fault` | Regular | Kest reclaims all six frames after [faults](architecture.md#running-a-program) with and without a hardware error code, even with an unusable stack. |
 | `program-forced-stop` | Regular | The [timer](architecture.md#forced-stops) stops an infinite loop. A host timeout fails the scenario. |

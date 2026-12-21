@@ -131,7 +131,12 @@ pub(super) fn build(
     entries: &[MapEntry],
     entry: EntryState,
 ) -> Result<(AddressSpace, Bundle), Reject> {
-    let layout = Layout::new(
+    let validate = if handoff.module.purpose == kest_kernel_core::limine::Purpose::Native {
+        Layout::for_native
+    } else {
+        Layout::new
+    };
+    let layout = validate(
         handoff.physical_bits,
         handoff.live,
         image::rodata_start(),

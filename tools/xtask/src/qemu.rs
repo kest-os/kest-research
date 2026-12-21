@@ -218,6 +218,7 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
     };
     match guest.purpose {
         Purpose::Data => (),
+        Purpose::Native => config.push("    module_string: native"),
         Purpose::Program => config.push("    module_string: program"),
         Purpose::Project => config.push("    module_string: project"),
         Purpose::Session => config.push("    module_string: session"),
@@ -295,16 +296,20 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
             .arg(guest::project::filter(guest.bundle.unwrap()))
             .arg("-D")
             .arg(guest.trace());
-    } else if guest.name == guest::SUPPLIED || guest.purpose == Purpose::Session {
+    } else if guest.name == guest::SUPPLIED
+        || guest.name == guest::native::SUPPLIED
+        || guest.purpose == Purpose::Session
+    {
         // A supplied loop can revisit its entry millions of times. Each
         // interrupt already includes the registers at the point of delivery.
         qemu.args(["-d", "int", "-D"]).arg(guest.trace());
-    } else if guest.purpose == Purpose::Program
+    } else if matches!(guest.purpose, Purpose::Program | Purpose::Native)
         || matches!(guest.test, Some(Test::Check(_) | Test::Storage { .. }))
     {
         // A resumed turn can start anywhere on the code page. Interrupt
         // events include their own register dump regardless of the filter.
         let length = match guest.test {
+            _ if guest.purpose == Purpose::Native => 2 * crate::observe::PAGE,
             Some(Test::Check(
                 "program-survives-fault"
                 | "program-survives-forced-stop"

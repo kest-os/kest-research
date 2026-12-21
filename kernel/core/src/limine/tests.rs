@@ -415,3 +415,18 @@ fn only_sessions_may_supply_up_to_four_pages() {
     l.write(FILE, &[0, IMAGE - PAGE_SIZE, 4097]);
     assert_eq!(l.rejection(), Reject::Address);
 }
+
+#[test]
+fn only_the_exact_native_tag_allows_a_half_mebibyte() {
+    let mut l = loader();
+    l.string(STRING, b"native\0");
+    l.write(FILE, &[0, MODULE, 524288]);
+    assert_eq!(l.handoff().0.unwrap().module.length, 524288);
+    l.write(FILE, &[0, MODULE, 524289]);
+    assert_eq!(l.rejection(), Reject::ModuleSize);
+    l.write(FILE, &[0, MODULE, 1]);
+    for tag in [b"nativ\0".as_slice(), b"natives\0"] {
+        l.string(STRING, tag);
+        assert_eq!(l.rejection(), Reject::ModuleString);
+    }
+}

@@ -35,6 +35,7 @@ Usage: cargo xtask <command>
   run                     Boot the kernel in QEMU and show how it uses memory
   run example             Run the assembly example in QEMU and show its result
   run rust                Run the Rust example in QEMU and show its result
+  run native FILE         Run a trusted KEX2 file with private working memory
   run program FILE        Run a trusted KEX1 file and verify its stop and frame release
   run project FILE OBJECT [--output] [--virtio]
                           Read a frozen object of up to 32 KiB through an isolated provider
@@ -101,6 +102,10 @@ fn run() -> Result<()> {
         ["run"] => kernel(Image::Kernel)?,
         ["run", "example"] => boot(Run::Example(Example::Assembly))?,
         ["run", "rust"] => boot(Run::Example(Example::Rust))?,
+        ["run", "native", file] => {
+            let (verified, logs) = run_scenario(guest::native::supplied(fs::File::open(file)?)?)?;
+            println!("{} Logs: {}", verified.summaries[0], logs.display());
+        }
         ["run", "program", file] => boot(Run::Program(Path::new(file)))?,
         ["run", "project", file, object, ref flags @ ..]
             if matches!(

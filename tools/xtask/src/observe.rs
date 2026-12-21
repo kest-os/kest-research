@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fmt::Write;
 use std::ops::Range;
 
+pub mod native;
+
 pub const PAGE: usize = 4096;
 const SIZE: u64 = PAGE as u64;
 const RAM: u64 = (MEMORY_MIB as u64) << 20;
@@ -273,11 +275,15 @@ pub fn user_stop(
 }
 
 fn interrupt_return(file: &[u8], rip: u64, vector: u8) -> Result<u64> {
+    code_return(file.get(8..).ok_or("missing code")?, rip, vector)
+}
+
+fn code_return(code: &[u8], rip: u64, vector: u8) -> Result<u64> {
     // QEMU reports the first prefix. The CPU saves the address
     // after the entire INT instruction, at most 15 bytes long.
     let code = rip
         .checked_sub(USER_ENTRY)
-        .and_then(|offset| file.get(8..)?.get(offset as usize..))
+        .and_then(|offset| code.get(offset as usize..))
         .ok_or("interrupt outside program")?;
     let prefixes = code
         .iter()
@@ -297,6 +303,15 @@ fn interrupt_return(file: &[u8], rip: u64, vector: u8) -> Result<u64> {
 /// For a supplied file there is no known answer, final stack pointer
 /// or loop address. Derive the stop from QEMU before reading the result.
 pub fn supplied_stop(trace: &str, root: u64, file: &[u8]) -> Result<(Stop, EntryFrame)> {
+    supplied_turns(trace, root, file.get(8..).ok_or("missing code")?, 1)
+}
+
+fn supplied_turns(
+    trace: &str,
+    root: u64,
+    code: &[u8],
+    mut turns: u8,
+) -> Result<(Stop, EntryFrame)> {
     let mut events = user_events(trace).peekable();
     while let Some(start) = events.next() {
         let (before, event) = trace.split_at(start);
@@ -308,47 +323,56 @@ pub fn supplied_stop(trace: &str, root: u64, file: &[u8]) -> Result<(Stop, Entry
         if software == 1 && vector != 0x80 {
             continue;
         }
+        let (header, dump) = delivery(before, event, root, vector)?;
+        let result = program_event(header, dump, vector, code)?;
+        if result.0 == Stop::Deadline && turns > 1 {
+            turns -= 1;
+            continue;
+        }
         if events.peek().is_some() {
             return Err("user execution after stop".into());
         }
-        let (header, dump) = delivery(before, event, root, vector)?;
-        let rip = register(dump, "RIP")?;
-        if software != u64::from(vector == 0x80) || register(header, "pc")? != rip {
-            return Err("unexpected user interrupt".into());
-        }
-        let error = u32::try_from(register(header, "e")?)?;
-        if error != 0 && !has_error_code(vector) {
-            return Err("unexpected interrupt error code".into());
-        }
-        let mut frame = EntryFrame {
-            error: has_error_code(vector).then_some(error.into()),
-            rip,
-            rflags: register(dump, "RFL")?,
-            rsp: register(dump, "RSP")?,
-        };
-        let stop = match vector {
-            0x80 => {
-                frame.rip = interrupt_return(file, rip, 0x80)?;
-                Stop::Exit(register(dump, "RAX")? as u32)
-            }
-            TIMER_VECTOR => Stop::Deadline,
-            14 => {
-                let address = register(header, "CR2")?;
-                if address != register(dump, "CR2")? {
-                    return Err("page fault address differs from CR2".into());
-                }
-                Stop::PageFault {
-                    rip,
-                    error,
-                    address,
-                }
-            }
-            0 | 1 | 3..=7 | 11..=13 | 16 | 17 | 19 => Stop::Fault { vector, rip },
-            _ => return Err(format!("unexpected user vector {vector}").into()),
-        };
-        return Ok((stop, frame));
+        return Ok(result);
     }
     Err("missing user stop".into())
+}
+
+fn program_event(header: &str, dump: &str, vector: u32, code: &[u8]) -> Result<(Stop, EntryFrame)> {
+    let rip = register(dump, "RIP")?;
+    if register(header, "i")? != u64::from(vector == 0x80) || register(header, "pc")? != rip {
+        return Err("unexpected user interrupt".into());
+    }
+    let error = u32::try_from(register(header, "e")?)?;
+    if error != 0 && !has_error_code(vector) {
+        return Err("unexpected interrupt error code".into());
+    }
+    let mut frame = EntryFrame {
+        error: has_error_code(vector).then_some(error.into()),
+        rip,
+        rflags: register(dump, "RFL")?,
+        rsp: register(dump, "RSP")?,
+    };
+    let stop = match vector {
+        0x80 => {
+            frame.rip = code_return(code, rip, 0x80)?;
+            Stop::Exit(register(dump, "RAX")? as u32)
+        }
+        TIMER_VECTOR => Stop::Deadline,
+        14 => {
+            let address = register(header, "CR2")?;
+            if address != register(dump, "CR2")? {
+                return Err("page fault address differs from CR2".into());
+            }
+            Stop::PageFault {
+                rip,
+                error,
+                address,
+            }
+        }
+        0 | 1 | 3..=7 | 11..=13 | 16 | 17 | 19 => Stop::Fault { vector, rip },
+        _ => return Err(format!("unexpected user vector {vector}").into()),
+    };
+    Ok((stop, frame))
 }
 
 fn stop_frame(
@@ -765,6 +789,11 @@ pub enum Inspection {
         provider: &'static [u8],
         frame: Option<EntryFrame>,
     },
+    Native {
+        root: u64,
+        frame: EntryFrame,
+        expected: Option<native::Fixture>,
+    },
     Supplied {
         root: u64,
         frame: EntryFrame,
@@ -998,7 +1027,7 @@ impl Layout {
         let [window, copy, image] = leaves;
         table(&read(window)?, [])?;
         let pages = bundle.len().div_ceil(PAGE);
-        if !(1..=4).contains(&pages) {
+        if !(1..=128).contains(&pages) {
             return Err("unexpected bundle size".into());
         }
         let slots: Vec<_> = (0..pages as u64).map(|i| (i, CONSTANT)).collect();
@@ -1140,8 +1169,20 @@ impl Layout {
         if let Some(name) = fault {
             self.fault(name, report, register(dump, "CR2")?)?;
         }
+        if bundle.len() > 4 * PAGE && !matches!(inspection, Inspection::Native { .. }) {
+            return Err("oversized ordinary bundle".into());
+        }
         let kernel = self.memory(register(dump, "CR3")?, bundle, &mut read)?;
         self.task_state(dump, kernel.load, &mut read)?;
+        if matches!(inspection, Inspection::Native { .. }) {
+            // The batch of frame tokens lives on the boot stack. Look
+            // for any spill into its bottom quarter, initially zero.
+            for page in 0..4 {
+                if read(kernel.load + (boot.start - IMAGE) + page * SIZE)? != [0; PAGE] {
+                    return Err("native launch consumed the boot stack margin".into());
+                }
+            }
+        }
         let saved = match (fault, &inspection) {
             (_, Inspection::Project { frame, .. } | Inspection::ProjectRecovery { frame, .. }) => {
                 *frame
@@ -1157,6 +1198,7 @@ impl Layout {
                 Inspection::Session { frame, .. }
                 | Inspection::Prompt { frame, .. }
                 | Inspection::Storage { frame, .. }
+                | Inspection::Native { frame, .. }
                 | Inspection::Supplied { frame, .. },
             ) => Some(*frame),
             (
@@ -1185,6 +1227,7 @@ impl Layout {
                 | Inspection::ProjectRefused
                 | Inspection::Storage { .. }
                 | Inspection::Search { .. }
+                | Inspection::Native { .. }
                 | Inspection::Supplied { .. }
                 | Inspection::Session { .. }
         );
@@ -1423,6 +1466,9 @@ impl KernelMappings {
                     charged.extend(source);
                     charged.extend(command);
                 }
+            }
+            Inspection::Native { root, expected, .. } => {
+                native::File::parse(bundle)?.inspect(root, self.shared, expected, private)?
             }
             Inspection::Supplied { root, .. } => {
                 // Its stack contents are private to the supplied program.

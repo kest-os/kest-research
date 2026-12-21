@@ -50,7 +50,7 @@ def compare(search, root):
     for literal, names, hits, size, reads in [
         ("fn ", (IMAGE, DIRECT), (IMAGE, DIRECT), 7900, 153),
         ("ptr", (IMAGE, DIRECT), (DIRECT,), 7900, 186),
-        ("ptr", (IMAGE, DIRECT, WINDOW), (DIRECT, WINDOW), 16483, 330),
+        ("ptr", (IMAGE, DIRECT, WINDOW), (DIRECT, WINDOW), 16505, 330),
     ]:
         data = subprocess.check_output(
             [sys.executable, "user/search/pack.py", "--project", ".", literal, *names]

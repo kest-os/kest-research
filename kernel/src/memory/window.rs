@@ -33,7 +33,7 @@ pub(super) unsafe fn route_timer() -> Result<(), Reject> {
 
 /// The pool and the verified kernel mappings in use after the switch.
 pub(crate) struct Frames<'a> {
-    pool: &'a mut Pool<'static>,
+    pub(super) pool: &'a mut Pool<'static>,
     pub(super) kernel: &'a Plan,
 }
 
@@ -77,7 +77,7 @@ impl<'a> Frames<'a> {
     }
 
     /// Only the pool calls this callback, after charging a free frame.
-    fn clear(kernel: &Plan) -> impl Fn(u64) {
+    pub(super) fn clear(kernel: &Plan) -> impl Fn(u64) {
         move |number| {
             let Ok(entry) = kernel.window_entry(number * PAGE_SIZE, WindowAccess::Write) else {
                 panic!("the pool offered a frame that must never be writable");

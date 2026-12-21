@@ -623,3 +623,12 @@ fn frames_are_zeroed_on_reuse(frames: &mut Frames<'_>) -> Verdict {
         *byte |= bit;
     }
 }
+
+/// Interrupt the first attempt with budget left. The next launch must
+/// observe clean writable pages even when the pool returns the same frames.
+pub(crate) fn cancel_native(
+    frames: &mut Frames<'_>,
+    file: kest_kernel_core::paging::native::Native,
+) {
+    frames.run_native(file, true);
+}

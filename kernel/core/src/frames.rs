@@ -123,7 +123,7 @@ impl<'a> Pool<'a> {
 
     /// Check a physical frame number independently of its former token.
     /// A count alone cannot identify which frames the pool returned.
-    pub(crate) fn is_free(&self, number: u64) -> bool {
+    pub fn is_free(&self, number: u64) -> bool {
         let index = self.extents.partition_point(|run| run.end <= number);
         let Some(run) = self.extents.get(index) else {
             return false;

@@ -9,6 +9,7 @@
 //! No exception or fatal path reads any of this state.
 
 mod direct;
+mod native;
 pub(crate) mod program;
 mod space;
 mod window;
@@ -55,6 +56,7 @@ static mut POOL_STORAGE: Storage = Storage::new();
 #[derive(Clone, Copy)]
 pub(crate) enum Launch {
     Data,
+    Native(kest_kernel_core::paging::native::Native),
     Program(Program),
     Session(Catalogue),
     Project(Project),
@@ -128,6 +130,11 @@ pub(crate) unsafe fn bootstrap(
     let read = |i| map.module_byte(module, i);
     let launch = match module.purpose {
         Purpose::Data => Launch::Data,
+        Purpose::Native => Launch::Native(kest_kernel_core::paging::native::Native::admit(
+            module.length,
+            inventory.frames,
+            read,
+        )?),
         Purpose::Program => Launch::Program(Program::parse(module.length, read)?),
         Purpose::Project => Launch::Project(Project::admit(module.length, inventory.frames, read)?),
         Purpose::Session => {

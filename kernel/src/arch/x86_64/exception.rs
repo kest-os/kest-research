@@ -136,6 +136,13 @@ impl Context {
         };
     }
 
+    pub(crate) fn native() -> Self {
+        Self {
+            rsp: kest_kernel_core::paging::native::STACK_TOP,
+            ..Self::INITIAL
+        }
+    }
+
     pub(crate) const INITIAL: Self = Self {
         segments: [USER_DATA; 4],
         registers: [0; 15],
