@@ -45,6 +45,21 @@ Run `cargo xtask test guest result-` to exercise [result handoff](architecture.m
 
 In `result-retry`, both attempts are selected before boot. With 675 bytes available, ten writes succeed and the final 36-byte write fails. The producer returns zero with 640 bytes accepted. Only the second attempt, with room for all 676 bytes, can publish. The inspector checks the ELF header and the extent of the section table. The runner also rejects a damaged instruction, an early successful exit and stale or interrupted evidence. In `result-maximum` the bundle, producer and result slot reach their limits together.
 
+## Compile a C function on Kest
+
+This optional run needs GCC, GNU binutils, the host C headers, tar and bzip2. Supply the [TinyCC source archive](https://deb.debian.org/debian/pool/main/t/tcc/tcc_0.9.27+git20200814.62c30a4a.orig.tar.bz2) from Debian. The [runner](../tools/xtask/src/guest/result/tinycc.rs) checks the SHA-256 from the [source manifest](https://deb.debian.org/debian/pool/main/t/tcc/tcc_0.9.27+git20200814.62c30a4a-1.dsc) before extracting the checked bytes in a private directory. The ordinary suite needs no archive.
+
+```sh
+cargo xtask tinycc /path/to/tcc_0.9.27+git20200814.62c30a4a.orig.tar.bz2
+```
+
+The [host build](../user/tinycc/build.sh) produces one compiler and one inspector. The regular image runs them through [result handoff](architecture.md#result-handoff). The valid boot passes the [50-byte source](../user/search/tree/src/a.c) unchanged. The syntax-error boot replaces the digit at byte 29 with a space. Each run reports elapsed host time from launch through QEMU verification, excluding the host build and subsequent reader tests.
+
+- The valid run must publish a 676-byte x86-64 ELF relocatable with seven sections and a global 23-byte function named `tick`. The runner checks the full digest measured with the same library on Linux using `-nostdinc -nostdlib`, `TCC_OUTPUT_OBJ` and `tcc_compile_string`.
+- The syntax error must produce `<string>:1: error: identifier expected` followed by LF, exit 1, accept no result bytes and skip the inspector.
+
+After publication a [host test](../user/tinycc/test-inspector.c) gives the same inspector every strict prefix, an extra byte and objects with altered metadata. It treats the object as data. The runner removes the scratch directory, keeps the original release and notices under `target/kest/tinycc-notices/` and saves boot evidence under `target/kest/guests/tinycc-valid/` and `target/kest/guests/tinycc-syntax/`.
+
 ## Try the prompt
 
 The regular [interactive prompt](architecture.md#interactive-prompt) accepts two or three trusted KEX1 files. Each adds one choice and one command to the session. You can repeat a choice. Each byte except a line ending counts as a command, including an unknown one.
