@@ -19,7 +19,7 @@ mod checks;
 mod faults;
 mod select;
 
-pub(crate) use checks::stop_loop;
+pub(crate) use checks::{cancel_native, stop_loop};
 
 use crate::arch::serial;
 use crate::memory::Frames;

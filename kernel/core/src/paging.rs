@@ -5,6 +5,7 @@
 //! It must also establish what no calculation can: that the frames exist,
 //! are exclusively owned and are reachable while they are written.
 
+pub mod native;
 pub mod transition;
 pub mod user;
 
@@ -131,7 +132,7 @@ pub const ROOT_SLOT: usize = 0;
 pub const BUNDLE_SLOT: usize = 7;
 pub const MAX_BUNDLE_PAGES: usize = 4;
 pub const MAX_BUNDLE_BYTES: usize = MAX_BUNDLE_PAGES * PAGE_SIZE as usize;
-pub const MAX_CLAIMS: usize = BUNDLE_SLOT + MAX_BUNDLE_PAGES;
+pub const MAX_CLAIMS: usize = BUNDLE_SLOT + native::BUNDLE_PAGES;
 
 /// Frames held through halt for the tables and the read-only bundle.
 pub(crate) fn boot_frames(bundle_bytes: u64) -> u64 {
@@ -227,6 +228,19 @@ impl Layout {
     /// `rodata` and `data` are the linked addresses at which the image
     /// turns from code into constants and from constants into writable data.
     pub fn new(physical_bits: u8, live: LiveSpans, rodata: u64, data: u64) -> Result<Self, Error> {
+        if live.module.length > MAX_BUNDLE_BYTES as u64 {
+            return Err(Error::Module);
+        }
+        Self::for_native(physical_bits, live, rodata, data)
+    }
+
+    /// Only a native selection may use the full copy region.
+    pub fn for_native(
+        physical_bits: u8,
+        live: LiveSpans,
+        rodata: u64,
+        data: u64,
+    ) -> Result<Self, Error> {
         if !(32..=52).contains(&physical_bits) {
             return Err(Error::PhysicalWidth(physical_bits));
         }
@@ -238,7 +252,7 @@ impl Layout {
         {
             return Err(Error::Image);
         }
-        if !(1..=MAX_BUNDLE_BYTES as u64).contains(&module.length)
+        if !(1..=native::BUNDLE_LIMIT as u64).contains(&module.length)
             || !fits_span(module.base, module.length, PAGE_SIZE, PAGE_SIZE..RAM_BYTES)
             || (module.base < kernel.base + kernel.length
                 && kernel.base < module.base + module.length)

@@ -33,11 +33,11 @@ The switch moves execution onto the kernel's boot stack and loads its root table
 
 ## Programs
 
-Setting [`module_string: program`](https://github.com/Limine-Bootloader/Limine/blob/v12.12.0/CONFIG.md) in the loader configuration selects a program. The other selections are [`module_string: session`](#interactive-prompt) and [`module_string: project`](#project-input). Kest rejects unknown nonempty module strings. [Core](../kernel/core/src/program.rs) checks the eight-byte header for `KEX1` followed by a little-endian 32-bit code length. The code must be nonempty, fill the rest of the file exactly and fit with its header in one page.
+Setting [`module_string: program`](https://github.com/Limine-Bootloader/Limine/blob/v12.12.0/CONFIG.md) in the loader configuration selects a KEX1 program. The other selections are [`module_string: native`](#native-working-memory), [`module_string: session`](#interactive-prompt) and [`module_string: project`](#project-input). Kest rejects unknown nonempty module strings. [Core](../kernel/core/src/program.rs) checks the eight-byte header for `KEX1` followed by a little-endian 32-bit code length. The code must be nonempty, fill the rest of the file exactly and fit with its header in one page.
 
 Headers stay in the bundle. The selection and validated code and input ranges cross the switch as metadata.
 
-Kest sets a six-frame allowance for each launch. The allowance reserves no memory. Before taking or clearing any frame, core compares the [number of private frames](#program-address-space) with the allowance. An exact fit can proceed. A larger request fails with `memory-limit` even if the pool is also short. If the request fits but the pool runs out, the pool returns every partial claim and Kest reports `pool-exhausted`.
+Kest sets a six-frame allowance for each KEX1 launch. The allowance reserves no memory. Before taking or clearing any frame, core compares the [number of private frames](#program-address-space) with the allowance. An exact fit can proceed. A larger request fails with `memory-limit` even if the pool is also short. If the request fits but the pool runs out, the pool returns every partial claim and Kest reports `pool-exhausted`.
 
 The `program` record gives the code length in bytes, frames required, limit, free count before the request and frames claimed. A refusal reports `claimed=0` and the reason. It ends the launch before preparation. The [launch check](testing.md#inspect-a-scenario) verifies that a refusal leaves the pool unchanged.
 
@@ -54,6 +54,26 @@ The `program` record gives the code length in bytes, frames required, limit, fre
 A launch requires six frames, four for private tables and one each for code and stack. The guard takes no frame. The kernel retains the charge for its shared tables and the bundle. The private frames must be distinct and outside the image, module and kernel's claims.
 
 After the switch, the [image](../kernel/src/memory/program.rs) copies the code from the read-only bundle, zeroes the rest of the code page and builds the private tables from the leaves up. Once all writes have finished, it checks every byte of code and padding, the zeroed stack and every table entry against the plan. Only then does it report the physical address of the private root in the `prepared` record.
+
+### Native working memory
+
+For programs that need private writable storage beyond the stack, `module_string: native` selects one KEX2 file without grants. Its [fixed layout](../kernel/core/src/paging/native.rs) gives each segment one permission and one location. The file supplies no addresses, page-table entries or relocations.
+
+The header contains `KEX2` followed by five little-endian unsigned 32-bit integers in order.
+
+| Field | Unit | Meaning |
+| --- | --- | --- |
+| Code | Bytes | Nonempty instructions starting at the entry point, `0x1000` |
+| Constants | Bytes | Read-only, non-executable data |
+| Initial data | Bytes | Initial contents of writable storage |
+| Writable storage | Bytes | Total writable, non-executable space including initial data |
+| Stack | Pages | Nonzero writable, non-executable stack below `0x3ff000` |
+
+Exactly the code, constants and initial data follow, packed without gaps. In memory each segment starts on the next page boundary. Only code is executable. Zero-fill extends the initial data through the end of writable storage. All page padding and the stack start at zero. Page zero, both stack guards and every unused page stay unmapped.
+
+Before any claims, core checks the full file against 512 KiB and counts the code, constants and writable storage rounded up separately, plus the stack. These may use at most 768 pages. Five private tables cover the two adjacent 2 MiB regions. Including seven boot tables and up to 128 bundle frames, the peak is 908 pool frames. The loader's original module stays reserved separately. A shortage rejects the launch with `address-space`.
+
+[Preparation](../kernel/src/memory/native.rs) writes through the window and reads back every private byte and table entry before entry. A launch has eight [timed turns](#forced-stops). Each pause retains the context and the whole charge. The supervisor can cancel at a pause. After a permanent stop Kest verifies the kernel root and empty window before reclaiming the batch. The `native` record gives the root, private count and remaining free frames.
 
 ### Running a program
 
@@ -236,7 +256,7 @@ Each scenario gets its own boot so no later allocation overwrites the evidence. 
 
 ### Forced stops
 
-Kest sets a deadline before every turn. A selected program gets one turn. [The timer](../kernel/src/arch/x86_64/timer.rs) counts 65,536 ticks of the reference machine's interval timer on channel 0, about 55 ms of emulated time. The primary interrupt controller admits only that channel (IRQ0) and delivers it at vector `0x20`. A program cannot invoke this gate or reprogram the timer.
+Kest sets a deadline before every turn. A standalone KEX1 program gets one turn. [The timer](../kernel/src/arch/x86_64/timer.rs) counts 65,536 ticks of the reference machine's interval timer on channel 0, about 55 ms of emulated time. The primary interrupt controller admits only that channel (IRQ0) and delivers it at vector `0x20`. A program cannot invoke this gate or reprogram the timer.
 
 For noninteractive program runs, including the combined checks, the [runner](../tools/xtask/src/qemu.rs) advances QEMU's clock by 16 ns per instruction. A delay on the host while QEMU writes a trace cannot spend a program's turn. The [interactive prompt](#interactive-prompt) uses the host clock so its input timeout follows elapsed time.
 
@@ -252,7 +272,7 @@ The [test image](../kernel/src/selftest/checks.rs) also lets the timer expire af
 
 On exit, fault, request or timer delivery the CPU switches to the [entry stack](#entry-from-user-mode). Kest clears the active user flags, checks the private root and consumes the saved kernel call exactly once. A pause or a pending request preserves a way to resume. Exit, fault, cancellation and the last deadline end the program permanently.
 
-Restoring the kernel root removes the private mappings from the only CPU and flushes their cached translations. Kest checks its root, boot stack, CPU controls and the entire [window](#the-window) before returning a paused program or releasing any private frame. If these checks fail, all six stay charged and Kest halts with a fatal report. After release, [core](../kernel/core/src/program.rs) checks the increase in the free count and looks up each former frame by number. The `reclaimed` record gives the number of frames returned and the new free count. The initial free count must be restored once all programs have finished.
+Restoring the kernel root removes the private mappings from the only CPU and flushes their cached translations. Kest checks its root, boot stack, CPU controls and the entire [window](#the-window) before returning a paused program or releasing any private frame. If these checks fail, all private frames stay charged and Kest halts with a fatal report. After release, Kest checks the increase in the free count and looks up each former frame by number. The `reclaimed` record gives the number of frames returned and the new free count. The initial free count must be restored once all programs have finished.
 
 The [test image](../kernel/src/selftest/checks.rs) checks the free count after each launch, exercises repeated exits and faults and verifies that a program reusing a dirty stack frame sees only zeroes.
 
@@ -312,13 +332,13 @@ The [serial writer](../kernel/src/arch/x86_64/serial.rs) prints both lowercase h
 
 For boots that reach the new address space, the runner also [inspects registers, page tables and physical memory](../tools/xtask/src/observe.rs). It reads the loader's original memory map from reserved RAM and counts usable frames and runs of adjacent usable frames. It checks that the seven page-table frames and the bundle copy all came from usable regions in that map.
 
-The boot memory table covers the frames Kest tracks. Free frames equal `managed` minus `allocated`. The pool keeps seven table frames and one to four frames for the bundle copy charged through halt. Reserved frames include loader memory, frame zero when marked usable, the image span from the ELF and one frame for each page of the original module. The rows can add up to less than the machine’s RAM because Kest leaves some ranges untracked.
+The boot memory table covers the frames Kest tracks. Free frames equal `managed` minus `allocated`. The pool keeps seven table frames and one frame per page of the bundle copy charged through halt. Reserved frames include loader memory, frame zero when marked usable, the image span from the ELF and one frame for each page of the original module. The rows can add up to less than the machine’s RAM because Kest leaves some ranges untracked.
 
-For a prepared program the runner walks the reported root separately from the active root in CR3. It checks every slot against the [program layout](#program-address-space), including the link to the active kernel tables. All six private frames must be distinct, come from usable RAM and lie outside the kernel's holdings. The runner compares the code with the original bundle or the expected instructions for a built-in program and checks the padding for zeroes. In tests the stack must contain exactly the bytes the scenario leaves behind, with every other byte zero. The runner inspects only frames that have had no further use before halt.
+For a prepared program the runner walks the reported root separately from the active root in CR3. It checks every slot against the [KEX1](#program-address-space) or [KEX2](#native-working-memory) layout, including the link to the active kernel tables. All private frames must be distinct, come from usable RAM and lie outside the kernel's holdings. The runner compares the code with the original bundle or the expected instructions for a built-in program and checks the padding for zeroes. In tests the stack must contain exactly the bytes the scenario leaves behind, with every other byte zero. The runner inspects only frames that have had no further use before halt.
 
 The runner reads [QEMU's trace](testing.md#diagnose-a-failed-boot). In tests it checks user privilege, the stack pointer and the private root at the first instruction of each turn and at the interrupt or exception that ends it. The last such event must match the frame the CPU saved at the top of the entry stack. For an exit, the runner locates `int 0x80` in the original code and compares `EAX` and the kernel's record separately with the expected result. For a program fault, the CPU must report the expected vector at the expected instruction.
 
-For a [supplied program](testing.md#run-a-program) the answer and final user stack contents are unknown. A loop can return to its first instruction millions of times, so the runner traces only interrupts and exceptions. It checks the final event under the private root against the saved entry frame and the records, then verifies the pool bitmap against the loader's map. This establishes how the program stopped and which frames remain in use. It cannot establish whether the program computed the right answer.
+For a [supplied program](testing.md#run-a-program) the answer and final writable contents are unknown. A loop can return to its first instruction millions of times, so the runner traces only interrupts and exceptions. It checks the final event under the private root against the saved entry frame and the records, then verifies the pool bitmap against the loader's map. This establishes how the program stopped and which frames remain in use. It cannot establish whether the program computed the right answer.
 
 QEMU can log registers before a translated block starts. In traces covering the whole code page, the [runner](../tools/xtask/src/observe.rs) accepts a repeated entry only when QEMU reports stopping before that block and immediately retries it with identical registers. A return to the entry point after making progress fails the scenario.
 

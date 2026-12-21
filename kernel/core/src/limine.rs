@@ -142,6 +142,7 @@ pub enum Purpose {
     Program,
     Project,
     Session,
+    Native,
 }
 
 /// Stop at the first mismatch. A short string must never cause an extra read.
@@ -160,6 +161,7 @@ fn purpose(string: u64, base: u64, mut byte: impl FnMut(u64) -> u8) -> Result<Pu
             b'j' => (Purpose::Project, b"ect\0", 4),
             _ => return Err(Reject::ModuleString),
         },
+        b'n' => (Purpose::Native, b"ative\0", 1),
         b's' => (Purpose::Session, b"ession\0", 1),
         _ => return Err(Reject::ModuleString),
     };
@@ -234,7 +236,7 @@ pub fn handoff(
     if version != 0 {
         return Err(Reject::Modules);
     }
-    if !(1..=MAX_BUNDLE_BYTES as u64).contains(&size) {
+    if !(1..=crate::paging::native::BUNDLE_LIMIT as u64).contains(&size) {
         return Err(Reject::ModuleSize);
     }
     if !fits_span(address, size, PAGE_SIZE, base..IMAGE) {
@@ -243,7 +245,12 @@ pub fn handoff(
     // The file's fourth word is the path. Its fifth points to the string.
     let [string, ..] = words(file + 32, 1, base)?;
     let purpose = purpose(string, base, byte)?;
-    if purpose != Purpose::Session && size > PAGE_SIZE {
+    let limit = match purpose {
+        Purpose::Session => MAX_BUNDLE_BYTES as u64,
+        Purpose::Native => crate::paging::native::BUNDLE_LIMIT as u64,
+        _ => PAGE_SIZE,
+    };
+    if size > limit {
         return Err(Reject::ModuleSize);
     }
     let module = Module {

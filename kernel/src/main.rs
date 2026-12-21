@@ -88,6 +88,11 @@ unsafe extern "C" fn run(memory: &'static mut memory::Memory, root: u64) -> ! {
     line.finish();
 
     match summary.launch {
+        memory::Launch::Native(file) => {
+            #[cfg(feature = "selftest")]
+            selftest::cancel_native(&mut frames, file);
+            frames.run_native(file, false);
+        }
         memory::Launch::Program(program) => {
             #[cfg(feature = "selftest")]
             selftest::stop_loop(&mut frames);
