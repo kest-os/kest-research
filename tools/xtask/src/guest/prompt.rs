@@ -77,6 +77,13 @@ pub(super) fn scenarios(
             stops,
         )
     };
+    // Allow for KIN1 and its length so the last read takes 56 bytes
+    // from the second page and one from the third.
+    const INPUT_HEADER: usize = 8;
+    let short_tail = pattern(2 * observe::PAGE + 1 - INPUT_HEADER);
+    // Use distinct data for the full final block followed by EOF.
+    let mut exact = pattern(observe::PAGE);
+    exact.reverse();
     [
         plain(
             "program-session",
@@ -165,6 +172,12 @@ pub(super) fn scenarios(
             "program-session-input-large",
             3 * observe::PAGE + 1,
             &[Stop::Exit(1), Stop::Exit(u32::MAX)],
+        ),
+        session(
+            "program-session-input-boundaries",
+            vec![reader(Some(short_tail)), reader(Some(exact))],
+            b"12",
+            &[Stop::Exit(57), Stop::Exit(0)],
         ),
         relaunch(
             "program-session-input-exit",
