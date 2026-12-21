@@ -286,7 +286,6 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
         // every iteration of the supplied command's inner loop.
         qemu.args(["-d", "int,cpu", "-dfilter"])
             .arg(guest::project::filter(guest.bundle.unwrap()))
-            .args(["-trace", "enable=pit_ioport_*"])
             .arg("-D")
             .arg(guest.trace());
     } else if guest.name == guest::SUPPLIED || guest.purpose == Purpose::Session {
@@ -632,6 +631,13 @@ impl Monitor {
                 return Err(std::io::Error::other(line.trim_end().to_owned()));
             }
         }
+    }
+
+    /// Start after the firmware and the live memory inspection. Some
+    /// QEMU builds expose the PIT only through general port I/O events.
+    pub fn trace_io(&mut self) -> Result<()> {
+        self.execute(r#"{"execute":"trace-event-set-state","arguments":{"name":"memory_region_ops_*","enable":true}}"#)?;
+        Ok(())
     }
 
     pub fn storage(&mut self) -> Result<(String, String)> {

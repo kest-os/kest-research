@@ -4,6 +4,35 @@ use super::{
     EntryFrame, Result, Stop, delivery, output, register, service, supplied_stop, user_events,
 };
 
+use std::fmt::Write;
+use std::io::{BufRead, BufReader};
+
+/// Keep register dumps and PIT accesses in order. Discard unrelated
+/// I/O as we go so that polling the UART cannot fill the trace buffer.
+pub fn trace(path: &std::path::Path) -> Result<String> {
+    let mut input = BufReader::new(std::fs::File::open(path)?);
+    let mut log = String::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if input.read_line(&mut line)? == 0 {
+            return Ok(log);
+        }
+        let Some(event) = line.strip_prefix("memory_region_ops_") else {
+            log.push_str(&line);
+            continue;
+        };
+        let Some(pit) = event.trim_end().strip_suffix(" size 1 name 'pit'") else {
+            continue;
+        };
+        let (op, fields) = pit
+            .split_once(" cpu 0 mr ")
+            .ok_or("unexpected PIT access")?;
+        let (_, ports) = fields.split_once(" addr ").ok_or("missing PIT port")?;
+        writeln!(log, "{op} {ports}")?;
+    }
+}
+
 pub struct Read {
     pub offset: u64,
     pub reader: u64,
@@ -79,8 +108,8 @@ impl<'a> Gate<'a> {
     }
 }
 
-const ARM: &str = "pit_ioport_write [0x3] <- 0x30\n";
-const LATCH: &str = "pit_ioport_write [0x3] <- 0xc2\n";
+const ARM: &str = "write 0x43 value 0x30\n";
+const LATCH: &str = "write 0x43 value 0xc2\n";
 
 fn counter(text: &str, prefix: &str) -> Result<u64> {
     let mut lines = text.lines();
@@ -102,14 +131,14 @@ fn counter(text: &str, prefix: &str) -> Result<u64> {
 fn switch(interval: &str, prior: u64, resume: Option<u64>) -> Result<u64> {
     let (before, latch) = interval.split_once(LATCH).ok_or("missing PIT latch")?;
     let count = latch
-        .strip_prefix("pit_ioport_read [0x0] -> 0x30\n")
+        .strip_prefix("read 0x40 value 0x30\n")
         .ok_or("expired PIT")?;
-    let left = counter(count, "pit_ioport_read [0x0] -> 0x")?;
+    let left = counter(count, "read 0x40 value 0x")?;
     let saved = left.min(prior - 1);
     let (_, reload) = latch.rsplit_once(ARM).ok_or("missing PIT reload")?;
     if before.contains(ARM)
         || left > prior
-        || counter(reload, "pit_ioport_write [0x0] <- 0x")? != resume.unwrap_or(saved)
+        || counter(reload, "write 0x40 value 0x")? != resume.unwrap_or(saved)
     {
         return Err("incorrect PIT countdown across wait".into());
     }
@@ -129,10 +158,9 @@ pub fn verify(
     let (_, initial) = trace[..first]
         .rsplit_once(ARM)
         .ok_or("missing first turn")?;
-    if counter(initial, "pit_ioport_write [0x0] <- 0x")? != 65536 {
+    if counter(initial, "write 0x40 value 0x")? != 65536 {
         return Err("incorrect initial reader turn".into());
     }
-    let (stop, frame) = supplied_stop(trace, reader, file)?;
     let mut intervals = positions.windows(2).map(|pair| &trace[pair[0]..pair[1]]);
     let mut reads = Vec::new();
     let mut output = Vec::new();
@@ -219,6 +247,44 @@ pub fn verify(
     if closed != interrupt.is_some() {
         return Err("expected interrupted transfer".into());
     }
+    // An expired read never enters the queue. There is no later user
+    // interrupt in this case, so require the terminal latch and the
+    // original gate's saved frame instead of an IRQ0 delivery.
+    let last = &trace[*positions.last().unwrap()..];
+    let (stop, frame) = if last.starts_with(": v=82 ") {
+        let gate = Gate::parse(last, reader)?;
+        let rip = register(gate.call, "RIP")?;
+        let code = rip
+            .checked_sub(super::USER_ENTRY)
+            .and_then(|offset| file.get(8..)?.get(offset as usize..));
+        let (_, latch) = last.split_once(LATCH).ok_or("missing final PIT latch")?;
+        let (status, count) = latch.split_once('\n').ok_or("missing final PIT count")?;
+        let left = counter(count, "read 0x40 value 0x")?;
+        if !code.is_some_and(|bytes| bytes.starts_with(&[0xcd, 0x82]))
+            || register(gate.call, "RDI")? != 11
+            || register(gate.call, "RSI")? >= input.len() as u64
+            || closed
+            || reads.len() >= 1024
+            || last.contains(ARM)
+            || count.contains(LATCH)
+            || last.matches("\nRAX=").count() != 1
+            || !(status == "read 0x40 value 0xb0"
+                || (status == "read 0x40 value 0x30" && reader_ticks == 1 && left == 1))
+        {
+            return Err("unverified deadline in project read".into());
+        }
+        (
+            Stop::Deadline,
+            EntryFrame {
+                error: None,
+                rip: rip + 2,
+                rflags: register(gate.call, "RFL")?,
+                rsp: register(gate.call, "RSP")?,
+            },
+        )
+    } else {
+        supplied_stop(trace, reader, file)?
+    };
     Ok(Report {
         stop,
         frame,
@@ -229,13 +295,50 @@ pub fn verify(
 
 #[test]
 fn project_ticks_require_the_actual_latch_and_reload() {
-    let trace = "pit_ioport_write [0x3] <- 0xc2\npit_ioport_read [0x0] -> 0x30\n\
-        pit_ioport_read [0x0] -> 0x2a\npit_ioport_read [0x0] -> 0x0\n\
-        pit_ioport_write [0x3] <- 0x30\npit_ioport_write [0x0] <- 0x29\npit_ioport_write [0x0] <- 0x0\n";
+    let trace = "write 0x43 value 0xc2\nread 0x40 value 0x30\n\
+        read 0x40 value 0x2a\nread 0x40 value 0x0\n\
+        write 0x43 value 0x30\nwrite 0x40 value 0x29\nwrite 0x40 value 0x0\n";
     assert_eq!(switch(trace, 42, None).unwrap(), 41);
     assert_eq!(switch(trace, 43, Some(41)).unwrap(), 42);
     assert!(switch(trace, 43, None).is_err());
     assert!(switch(trace, 41, Some(41)).is_err());
     assert!(switch(trace, 42, Some(42)).is_err());
-    assert!(switch(&trace.replace("-> 0x30", "-> 0xb0"), 42, None).is_err());
+    assert!(
+        switch(
+            &trace.replace("read 0x40 value 0x30", "read 0x40 value 0xb0"),
+            42,
+            None
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_final_read_requires_evidence_of_exhaustion() {
+    let trace = "write 0x43 value 0x30\nwrite 0x40 value 0x0\nwrite 0x40 value 0x0\n\
+        1: v=82 e=0000 i=1 cpl=3 pc=1000\nRAX=0 RDI=b RSI=0 RIP=1000 RSP=4000 RFL=202 CR3=9000 CPL=3\n\
+        write 0x43 value 0xc2\nread 0x40 value 0xb0\n\
+        read 0x40 value 0xff\nread 0x40 value 0xff\n";
+    let check = |log: &str| {
+        verify(
+            log,
+            [0x9000, 0xf000],
+            b"KEX1\x02\0\0\0\xcd\x82",
+            &[1],
+            false,
+            None,
+        )
+    };
+    let report = check(trace).unwrap();
+    assert_eq!(report.stop, Stop::Deadline);
+    assert_eq!(report.frame.rip, 0x1002);
+    assert!(report.reads.is_empty());
+    for bad in [
+        trace.replace("0xb0", "0x30"),
+        trace.replace("RDI=b", "RDI=1"),
+        trace.replace("RSI=0", "RSI=1"),
+        format!("{trace}{ARM}"),
+    ] {
+        assert!(check(&bad).is_err());
+    }
 }

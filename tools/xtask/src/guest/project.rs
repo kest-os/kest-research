@@ -14,7 +14,7 @@ const PROVIDER: &[u8] = b"KEX1\x1a\0\0\0\xbf\x05\0\0\0\xcd\x82\x48\x89\xc6\
 pub struct Case {
     input: Vec<u8>,
     output: bool,
-    expected: Option<u32>,
+    expected: Option<observe::Stop>,
     interrupt: Option<u64>,
 }
 
@@ -23,7 +23,7 @@ pub fn scenario(
     file: &[u8],
     input: Vec<u8>,
     output: bool,
-    expected: Option<u32>,
+    expected: Option<observe::Stop>,
 ) -> Result<Scenario> {
     if input.len() > LIMIT {
         return Err("project input exceeds 32768 bytes".into());
@@ -79,7 +79,14 @@ pub(super) fn scenarios() -> Vec<Scenario> {
             &code,
         ]
         .concat();
-        let mut trial = scenario(name, &file, super::pattern(size), false, Some(expected)).unwrap();
+        let mut trial = scenario(
+            name,
+            &file,
+            super::pattern(size),
+            false,
+            Some(observe::Stop::Exit(expected)),
+        )
+        .unwrap();
         if name == "project-interrupt"
             && let Expect::Project(case) = &mut trial.expect
         {
@@ -87,6 +94,21 @@ pub(super) fn scenarios() -> Vec<Scenario> {
         }
         cases.push(trial);
     }
+    // Approach a full turn at 16 ns per instruction. Expiry may be
+    // observed at the gate or by IRQ0 on either side of it.
+    let mut spin = b"KEX1\x10\0\0\0\xbf\x0b\0\0\0\xb9".to_vec();
+    spin.extend(3_432_600u32.to_le_bytes());
+    spin.extend(b"\xe2\xfe\xcd\x82\xeb\xfe");
+    cases.push(
+        scenario(
+            "project-deadline",
+            &spin,
+            vec![1],
+            false,
+            Some(observe::Stop::Deadline),
+        )
+        .unwrap(),
+    );
     let mut excess = scenario("project-excess", PROVIDER, Vec::new(), false, None).unwrap();
     excess.bundle.as_mut().unwrap()[4..8].copy_from_slice(&32769u32.to_le_bytes());
     excess.expect = Expect::Reject(&["input-length"]);
@@ -170,7 +192,7 @@ fn inspect(
         }
         None
     } else {
-        let trace = std::fs::read_to_string(guest.trace())?;
+        let trace = observe::project::trace(&guest.trace())?;
         let result = observe::project::verify(
             &trace,
             roots,
@@ -180,9 +202,9 @@ fn inspect(
             case.interrupt,
         )?;
         if let Some(value) = case.expected
-            && result.stop != observe::Stop::Exit(value)
+            && result.stop != value
         {
-            return Err(format!("expected {value}, observed {:?}", result.stop).into());
+            return Err(format!("expected {value:?}, observed {:?}", result.stop).into());
         }
         let mut records = rest.iter().copied();
 
@@ -271,6 +293,7 @@ pub(super) fn run(
                 let mut monitor = qemu::Monitor::connect(control)?;
                 let dump = monitor.registers()?;
                 inspect(guest, layout, &mut monitor, &dump, records, case, true)?;
+                monitor.trace_io()?;
                 ready = true;
                 return Ok(Some((case.input.len() as u32).to_le_bytes().to_vec()));
             }
