@@ -62,15 +62,8 @@ jobs:
             *) exit 1 ;;
           esac
 
-      - name: Compare the line counter with wc -l after a fault
-        run: |
-          rustfmt --edition=2024 --check user/lines.rs
-          user/test-lines.sh
-
-      - name: Compare the word counter with wc -w after a fault
-        run: |
-          rustfmt --edition=2024 --check user/words.rs
-          user/test-words.sh
+      - name: Check formatting and compare both counters with wc after a fault
+        run: user/test-counters.sh
 
       - name: Record digests for both images and both examples
         id: digests
