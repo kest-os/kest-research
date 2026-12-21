@@ -36,6 +36,7 @@ Usage: cargo xtask <command>
   run rust                Run the Rust example in QEMU and show its result
   run program FILE        Run a trusted KEX1 file and verify its stop and frame release
   run prompt              Run two commands in a user-mode prompt (f faults, r returns 42)
+  run prompt A B [C]      Choose supplied KEX1 programs by number in one boot
   run recovery            Stop a user loop, reclaim its frames and run the example in one boot
   run test-image [FAULT]  Boot the test image: run its checks, or trigger one fault
   locate LOG IMAGE        Find the source line for a saved fatal report in its matching image
@@ -96,7 +97,7 @@ fn run() -> Result<()> {
         ["run", "example"] => boot(Run::Example(Example::Assembly))?,
         ["run", "rust"] => boot(Run::Example(Example::Rust))?,
         ["run", "program", file] => boot(Run::Program(Path::new(file)))?,
-        ["run", "prompt"] => prompt()?,
+        ["run", "prompt", ref files @ ..] if matches!(files.len(), 0 | 2 | 3) => prompt(files)?,
         ["run", "recovery"] => recovery()?,
         ["run", "test-image"] => kernel(Image::TestImage)?,
         ["run", "test-image", fault] => boot(Run::Fault(fault))?,
@@ -113,21 +114,39 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-fn prompt() -> Result<()> {
+fn prompt(paths: &[&str]) -> Result<()> {
     use std::io::{self, Read, Write};
     use std::sync::mpsc;
     use std::time::Duration;
 
+    let files = paths
+        .iter()
+        .map(|path| guest::read_program(fs::File::open(path)?))
+        .collect::<Result<Vec<_>>>()?;
+    let (name, image, bundle) = if files.is_empty() {
+        (
+            "program-prompt",
+            Image::TestImage,
+            fs::read("boot/bundle.txt")?,
+        )
+    } else {
+        let bundle = files.concat();
+        if bundle.len() > observe::PAGE {
+            return Err("the supplied files must fit together in 4096 bytes".into());
+        }
+        ("run-prompt", Image::Kernel, bundle)
+    };
     let root = env::current_dir()?;
-    let kernel = build::image(&root, Image::TestImage, &[])?;
+    let kernel = build::image(&root, image, &[])?;
     let layout = observe::Layout::read(&fs::read(&kernel)?)?;
-    let logs = root.join(build::OUTPUT).join("guests/program-prompt");
+    let logs = root.join(build::OUTPUT).join("guests").join(name);
+    let limit = files.len().max(2);
     // Keep terminal input off the serial reader. An idle terminal
     // must not prevent the runner from observing the guest timeout.
     let (send, recv) = mpsc::sync_channel(0);
     std::thread::spawn(move || {
         let mut input = io::stdin().lock().bytes();
-        for _ in 0..2 {
+        for _ in 0..limit {
             let Some(Ok(byte)) = input.find(|c| !matches!(c, Ok(b'\r' | b'\n'))) else {
                 break;
             };
@@ -136,17 +155,37 @@ fn prompt() -> Result<()> {
             }
         }
     });
-    println!("Two commands. Type f to fault or r to return 42, then press Enter.");
+    if paths.is_empty() {
+        println!("Two commands. Type f to fault or r to return 42, then press Enter.");
+    } else {
+        for (index, path) in paths.iter().enumerate() {
+            println!("  {}  {path}", index + 1);
+        }
+        println!("Choose {limit} commands by number, pressing Enter after each.");
+    }
     let mut child = false;
     let mut pending = false;
     let mut available = None;
     let verified = guest::prompt::run(
-        "program-prompt",
-        &limine::loader()?,
-        &kernel,
+        &qemu::Guest {
+            name,
+            loader: &limine::loader()?,
+            kernel: &kernel,
+            bundle: Some(&bundle),
+            purpose: if files.is_empty() {
+                qemu::Purpose::Data
+            } else {
+                qemu::Purpose::Session
+            },
+            clock: qemu::Clock::Host,
+            memory_mib: qemu::MEMORY_MIB,
+            test: files
+                .is_empty()
+                .then_some(qemu::Test::Check("program-prompt")),
+        },
         &layout,
-        &fs::read("boot/bundle.txt")?,
-        qemu::Clock::Host,
+        &files,
+        None,
         |record| {
             if record.starts_with("prompt root=") {
                 available = record
@@ -273,7 +312,11 @@ fn boot(mode: Run<'_>) -> Result<()> {
         loader: &limine::loader()?,
         kernel: &kernel,
         bundle: Some(&bundle),
-        program,
+        purpose: if program {
+            qemu::Purpose::Program
+        } else {
+            qemu::Purpose::Data
+        },
         clock: if program {
             qemu::Clock::Instructions
         } else {

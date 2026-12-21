@@ -1,6 +1,6 @@
 //! One fixed project, the same ordered operands and the same expectations
 //! for each implementation of the project search.
-use super::{Expect, Image, MEMORY_MIB, Scenario, observe};
+use super::{Expect, Image, MEMORY_MIB, Scenario, observe, qemu};
 
 pub const TREE: [(&str, &[u8]); 4] = [
     (
@@ -74,7 +74,7 @@ impl Case {
             name: format!("program-search-{kind}-{}", self.name),
             image: Image::TestImage,
             bundle: Some(bundle),
-            program: false,
+            purpose: qemu::Purpose::Data,
             rsp: observe::USER_STACK,
             stack: &[],
             memory_mib: MEMORY_MIB,

@@ -7,6 +7,7 @@ mod storage;
 pub(super) mod workload;
 
 use crate::arch::serial;
+use crate::memory::program::{kex1, prepare_inline as prepare, reserve_inline};
 use crate::memory::{Frames, Prepared};
 use core::arch::asm;
 use core::iter::repeat_n;
@@ -16,7 +17,7 @@ use kest_kernel_core::frames::Frame;
 use kest_kernel_core::inventory::{PAGE_SIZE, RAM_BYTES};
 use kest_kernel_core::output::Output;
 use kest_kernel_core::paging::{ENTRIES, user};
-use kest_kernel_core::program::{FRAME_LIMIT, Outcome, Program, Refusal, Reservation};
+use kest_kernel_core::program::{FRAME_LIMIT, Outcome, Program, Refusal};
 
 /// The reuse check runs last, so its cleared frame stays available for
 /// the runner to inspect in physical memory after the halt.
@@ -161,20 +162,6 @@ fn frames_are_distinct_and_accounted(frames: &mut Frames<'_>) -> Verdict {
     verdict
 }
 
-/// Give every inline program the same reader type so the image needs
-/// only one copy of the code that prepares and verifies its frames.
-fn kex1(code: &[u8]) -> impl Fn(usize) -> u8 + Copy + '_ {
-    move |offset| {
-        if offset < 4 {
-            b"KEX1"[offset]
-        } else if offset < 8 {
-            (code.len() as u32).to_le_bytes()[offset - 4]
-        } else {
-            code[offset - 8]
-        }
-    }
-}
-
 fn reused_program_frame_starts_zeroed(frames: &mut Frames<'_>) -> Verdict {
     const PATTERN: u64 = 0x5a5a_5a5a_5a5a_5a5a;
     // mov edi, 0x3000 / mov ecx, 512 / movabs rax, 0x5a5a... /
@@ -237,20 +224,6 @@ fn reused_program_frame_starts_zeroed(frames: &mut Frames<'_>) -> Verdict {
         }
         *byte |= bit;
     }
-}
-
-fn prepare(frames: &mut Frames<'_>, code: &[u8]) -> Result<Prepared, &'static str> {
-    let reservation = reserve_inline(frames, code)?;
-    Ok(frames
-        .prepare_with(reservation, kex1(code))
-        .unwrap_or_else(|reason| crate::reject::report(reason)))
-}
-
-fn reserve_inline(frames: &mut Frames<'_>, code: &[u8]) -> Result<Reservation, &'static str> {
-    let Ok(program) = Program::parse(8 + code.len(), kex1(code)) else {
-        return Err("invalid test program");
-    };
-    frames.reserve(program, FRAME_LIMIT).map_err(Refusal::name)
 }
 
 fn run_inline(frames: &mut Frames<'_>, code: &[u8]) -> Result<Outcome, &'static str> {

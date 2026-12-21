@@ -1,4 +1,4 @@
-//! One prompt owns two reads and at most one launch per command.
+//! One prompt owns one read per approved program and at most one launch per command.
 //! Only a blocking request may suspend its CPU budget.
 
 use crate::dispatch::{DENIED, TURN, Wait};
@@ -6,13 +6,8 @@ use crate::program::Outcome;
 
 pub const REFUSED: u64 = u64::MAX - 1;
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum Child {
-    Fault,
-    Return,
-}
-
 pub struct Session {
+    limit: u8,
     reads: u8,
     launch: bool,
     ticks: u32,
@@ -20,15 +15,21 @@ pub struct Session {
 
 impl Default for Session {
     fn default() -> Self {
+        Self::new(2)
+    }
+}
+
+impl Session {
+    pub fn new(limit: u8) -> Self {
+        assert!(matches!(limit, 2 | 3));
         Self {
+            limit,
             reads: 0,
             launch: false,
             ticks: TURN,
         }
     }
-}
 
-impl Session {
     pub fn ticks(&self) -> u32 {
         self.ticks
     }
@@ -45,18 +46,17 @@ impl Session {
             return Err(DENIED);
         }
         let wait = match handle {
-            2 if self.reads < 2 => {
+            2 if self.reads < self.limit => {
                 self.reads += 1;
                 self.launch = true;
                 Wait::Input
             }
             3 if self.launch => {
                 self.launch = false;
-                Wait::Launch(match id {
-                    1 => Child::Fault,
-                    2 => Child::Return,
-                    _ => return Err(REFUSED),
-                })
+                if !(1..=u64::from(self.limit)).contains(&id) {
+                    return Err(REFUSED);
+                }
+                Wait::Launch(id as u8)
             }
             _ => return Err(DENIED),
         };
@@ -89,13 +89,13 @@ mod tests {
     fn two_commands_cannot_mint_more_launches_or_time() {
         let mut session = Session::default();
         assert_eq!(session.request(3, 1, || panic!()), Err(DENIED));
-        for (id, child) in [(1, Child::Fault), (2, Child::Return)] {
+        for id in [1, 2] {
             let before = session.ticks();
             assert_eq!(session.request(2, 0, || before), Ok(Wait::Input));
             assert_eq!(session.ticks(), before - 1);
             assert_eq!(
                 session.request(3, id, || before - 8),
-                Ok(Wait::Launch(child))
+                Ok(Wait::Launch(id as u8))
             );
             assert_eq!(session.ticks(), before - 8);
             assert_eq!(session.request(3, id, || panic!()), Err(DENIED));
@@ -137,5 +137,21 @@ mod tests {
         assert_eq!(reply(Outcome::Exit(u32::MAX), 6), 0x0600_ffff_ffff);
         assert_eq!(reply(Outcome::Fault(6), 6), 0x0601_0000_0006);
         assert_eq!(reply(Outcome::Deadline, 6), 0x0602_0000_0000);
+    }
+
+    #[test]
+    fn a_third_slot_allows_one_more_read_and_repeated_choices() {
+        let mut session = Session::new(3);
+        for id in [3, 3, 1] {
+            assert_eq!(session.request(2, 0, || TURN), Ok(Wait::Input));
+            assert_eq!(session.request(3, id, || TURN), Ok(Wait::Launch(id as u8)));
+            assert_eq!(session.request(3, 1, || panic!()), Err(DENIED));
+        }
+        assert_eq!(session.request(2, 0, || panic!()), Err(DENIED));
+        assert_eq!(session.ticks(), TURN - 6);
+        let mut session = Session::new(3);
+        assert_eq!(session.request(2, 0, || TURN), Ok(Wait::Input));
+        assert_eq!(session.request(3, 4, || panic!()), Err(REFUSED));
+        assert_eq!(session.request(3, 1, || panic!()), Err(DENIED));
     }
 }

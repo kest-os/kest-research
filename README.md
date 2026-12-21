@@ -47,7 +47,16 @@ Try changing `N` in [the Rust example](user/fibonacci.rs) to `11` and running `c
 
 Run `cargo xtask test guest program` to see why each program stopped and how many private frames it still holds. Faults include the instruction address and CPU vector. The [memory limit check](docs/architecture.md#programs) shows a launch refused before it claimed any frames. The runner also checks malformed files. If it cannot verify a program’s result or reclamation, the scenario fails and reports the remaining count as unknown.
 
-Run `cargo xtask run prompt` to try [two commands in one boot](docs/architecture.md#interactive-prompt). Type `f` and press Enter. After Kest reports the fault and the child's remaining frame count, type `r` and press Enter. The second child returns 42. Each byte except a line ending counts as a command, including an unknown one. The prompt times out after 30 seconds without input.
+To run both examples in [one boot](docs/architecture.md#interactive-prompt), build them and choose their order at the prompt.
+
+```sh
+cargo xtask build
+cargo xtask run prompt target/kest/return-42.kex target/kest/fibonacci.kex
+```
+
+Type `2` and press Enter to get 55, then `1` to get 42. You can supply two or three trusted KEX1 files totalling at most 4096 bytes. Each file adds one command to the session. You can repeat a choice. Each byte except a line ending counts as a command, including an unknown one. The prompt times out after 30 seconds without input.
+
+With no files, `cargo xtask run prompt` runs the test image. Type `f` to see a fault, then `r` to return 42.
 
 Run `cargo xtask test guest program-service` to see one [user-mode client read from another program](docs/architecture.md#reading-from-a-service). Three boots use the same client and different 64-byte inputs. The client counts 17, 29 and 0 newline bytes. An unrelated program runs while the client waits.
 

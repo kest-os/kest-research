@@ -1,4 +1,4 @@
-//! A KEX1 program occupies one bundle. Its entry point is the first byte
+//! A KEX1 program starts with its own length. Its entry point is the first byte
 //! of code after the header. The code itself is opaque.
 
 use crate::descriptors::{PROGRAM_FAULTS, TIMER_VECTOR};
@@ -55,7 +55,39 @@ impl Outcome {
 
 /// Where to find the code in the validated bundle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Program(usize);
+pub struct Program {
+    start: usize,
+    end: usize,
+}
+
+/// A session bundle concatenates complete KEX1 files without padding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Catalogue {
+    Two([Program; 2]),
+    Three([Program; 3]),
+}
+
+impl Catalogue {
+    pub fn parse(length: usize, mut read: impl FnMut(usize) -> u8) -> Result<Self, Reject> {
+        let first = Program::at(0, length, &mut read)?;
+        let second = Program::at(first.end, length, &mut read)?;
+        if second.end == length {
+            return Ok(Self::Two([first, second]));
+        }
+        let third = Program::at(second.end, length, read)?;
+        if third.end != length {
+            return Err(Reject::ProgramLength);
+        }
+        Ok(Self::Three([first, second, third]))
+    }
+
+    pub fn programs(&self) -> &[Program] {
+        match self {
+            Self::Two(files) => files,
+            Self::Three(files) => files,
+        }
+    }
+}
 
 /// A launch can be refused even when the pool has ample free memory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -96,28 +128,38 @@ impl Reservation {
 impl Program {
     /// Check the entire file by reading just the header. The little-endian
     /// length must account for every subsequent byte, with no padding.
-    pub fn parse(length: usize, mut read: impl FnMut(usize) -> u8) -> Result<Self, Reject> {
-        if length < HEADER {
+    pub fn parse(length: usize, read: impl FnMut(usize) -> u8) -> Result<Self, Reject> {
+        let file = Self::at(0, length, read)?;
+        if file.end != length {
+            return Err(Reject::ProgramLength);
+        }
+        Ok(file)
+    }
+
+    fn at(offset: usize, length: usize, mut read: impl FnMut(usize) -> u8) -> Result<Self, Reject> {
+        if length - offset < HEADER {
             return Err(Reject::ProgramHeader);
         }
         if length > PAGE_SIZE as usize {
             return Err(Reject::ModuleSize);
         }
-        if core::array::from_fn(&mut read) != *b"KEX1" {
+        if core::array::from_fn(|i| read(offset + i)) != *b"KEX1" {
             return Err(Reject::ProgramFormat);
         }
-        let size = u32::from_le_bytes(core::array::from_fn(|i| read(4 + i))) as usize;
+        let size = u32::from_le_bytes(core::array::from_fn(|i| read(offset + 4 + i))) as usize;
         if !(1..=PAGE_SIZE as usize - HEADER).contains(&size) {
             return Err(Reject::ProgramSize);
         }
-        if length - HEADER != size {
+        let start = offset + HEADER;
+        let end = start + size;
+        if end > length {
             return Err(Reject::ProgramLength);
         }
-        Ok(Self(length))
+        Ok(Self { start, end })
     }
 
     pub fn code(self) -> Range<usize> {
-        HEADER..self.0
+        self.start..self.end
     }
 
     /// The full code page in memory order. Read only the payload from
@@ -291,6 +333,47 @@ mod tests {
             let mut header = *b"KEX1\0\0\0\0";
             header[4..].copy_from_slice(&declared.to_le_bytes());
             assert_eq!(Program::parse(8 + present, |i| header[i]), Err(reason));
+        }
+    }
+
+    #[test]
+    fn a_session_contains_exactly_two_or_three_complete_files() {
+        let bytes = b"KEX1\x01\0\0\0aKEX1\x03\0\0\0bcdKEX1\x02\0\0\0efKEX1\x01\0\0\0g";
+        for end in 0..=bytes.len() {
+            let result = Catalogue::parse(end, |i| bytes[..end][i]);
+            if end != 20 && end != 30 {
+                assert!(result.is_err(), "accepted {end} bytes");
+                continue;
+            }
+            let files = result.unwrap();
+            let expected = [8..9, 17..20, 28..30];
+            let count = if end == 20 { 2 } else { 3 };
+            assert!(
+                files
+                    .programs()
+                    .iter()
+                    .map(|p| p.code())
+                    .eq(expected[..count].iter().cloned())
+            );
+            for (file, range) in files.programs().iter().zip(expected) {
+                let mut code = file.words(|i| bytes[i]).flat_map(u64::to_le_bytes);
+                assert!(
+                    code.by_ref()
+                        .take(range.len())
+                        .eq(bytes[range].iter().copied())
+                );
+                assert!(code.all(|b| b == 0));
+            }
+        }
+        assert_eq!(
+            Catalogue::parse(4097, |_| panic!()),
+            Err(Reject::ModuleSize)
+        );
+        for i in [0, 9, 20] {
+            assert_eq!(
+                Catalogue::parse(30, |j| if i == j { 0 } else { bytes[j] }),
+                Err(Reject::ProgramFormat)
+            );
         }
     }
 }

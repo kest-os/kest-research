@@ -160,7 +160,7 @@ pub fn register(dump: &str, key: &str) -> Result<u64> {
 
 type Page = [u8; PAGE];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Stop {
     Exit(u32),
     Deadline,
@@ -773,6 +773,13 @@ pub enum Inspection {
         roots: [u64; 3],
         frame: Option<EntryFrame>,
     },
+    Session {
+        root: u64,
+        code: Vec<u8>,
+        last: Option<(u64, Vec<u8>)>,
+        frame: EntryFrame,
+        waiting: bool,
+    },
     Prompt {
         root: u64,
         last: Option<(u64, &'static [u8])>,
@@ -1109,7 +1116,8 @@ impl Layout {
             }),
             (
                 _,
-                Inspection::Prompt { frame, .. }
+                Inspection::Session { frame, .. }
+                | Inspection::Prompt { frame, .. }
                 | Inspection::Storage { frame, .. }
                 | Inspection::Supplied { frame, .. },
             ) => Some(*frame),
@@ -1130,7 +1138,10 @@ impl Layout {
         let (counts, usable) = self.counts(kernel.load + (self.data - IMAGE), &mut read)?;
         if matches!(
             inspection,
-            Inspection::Storage { .. } | Inspection::Search { .. } | Inspection::Supplied { .. }
+            Inspection::Storage { .. }
+                | Inspection::Search { .. }
+                | Inspection::Supplied { .. }
+                | Inspection::Session { waiting: false, .. }
         ) {
             self.released(&kernel, &usable, &mut read)?;
         }
@@ -1330,6 +1341,14 @@ impl KernelMappings {
                 program(provider, storage::PROVIDER, &[])?;
                 if let Some((address, bytes)) = queue {
                     storage::queue(&private(address)?, address, Some(bytes))?;
+                }
+            }
+            Inspection::Session {
+                root, code, last, ..
+            } => {
+                program(root, &code, &[])?;
+                if let Some((root, file)) = last {
+                    program_stack(root, &file)?;
                 }
             }
             Inspection::Prompt { root, last, .. } => {

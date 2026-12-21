@@ -26,8 +26,9 @@ use kest_kernel_core::frames::{Pool, Storage};
 use kest_kernel_core::inventory::{
     self, ByteSpan, Extent, MAX_EXTENTS, MAX_MAP_ENTRIES, MapEntry, PAGE_SIZE,
 };
+use kest_kernel_core::limine::Purpose;
 use kest_kernel_core::paging::{BUNDLE, CLAIM_COUNT, transition::EntryState};
-use kest_kernel_core::program::Program;
+use kest_kernel_core::program::{Catalogue, Program};
 use kest_kernel_core::reject::Reject;
 use space::AddressSpace;
 
@@ -51,12 +52,19 @@ static mut WORKSPACE: Workspace = Workspace {
 };
 static mut POOL_STORAGE: Storage = Storage::new();
 
+#[derive(Clone, Copy)]
+pub(crate) enum Launch {
+    Data,
+    Program(Program),
+    Session(Catalogue),
+}
+
 /// What the kernel reports about memory once boot is complete.
 #[derive(Clone, Copy)]
 pub(crate) struct Summary {
     pub bundle_bytes: usize,
     pub bundle_crc32: u32,
-    pub program: Option<Program>,
+    pub launch: Launch,
     /// Frames the pool manages, free or allocated.
     pub managed: u64,
     /// Frames of RAM the kernel tracks but never allocates.
@@ -116,12 +124,11 @@ pub(crate) unsafe fn bootstrap(
     // The inventory established that the module is in RAM. Validate it
     // before any claim and carry only offsets across the switch.
     let module = &handoff.module;
-    let program = if module.program {
-        Some(Program::parse(module.length, |i| {
-            map.module_byte(module, i)
-        })?)
-    } else {
-        None
+    let read = |i| map.module_byte(module, i);
+    let launch = match module.purpose {
+        Purpose::Data => Launch::Data,
+        Purpose::Program => Launch::Program(Program::parse(module.length, read)?),
+        Purpose::Session => Launch::Session(Catalogue::parse(module.length, read)?),
     };
 
     let storage = &raw mut POOL_STORAGE;
@@ -140,7 +147,7 @@ pub(crate) unsafe fn bootstrap(
         summary: Summary {
             bundle_bytes: bundle.bytes,
             bundle_crc32: bundle.crc32,
-            program,
+            launch,
             managed: inventory.frames,
             reserved: inventory.reserved,
             extents: inventory.extents.len(),

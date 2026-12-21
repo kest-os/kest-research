@@ -3,7 +3,7 @@
 
 mod pci;
 
-use super::{Frames, Verdict, prepare, prompt, serial, service::CLIENT};
+use super::{Frames, Verdict, prepare, serial, service::CLIENT};
 use core::hint::spin_loop;
 use core::num::NonZeroU8;
 use core::ops::ControlFlow;
@@ -28,7 +28,7 @@ fn checkpoint(phase: &[u8], queue: &Submitted, frames: &Frames<'_>) -> Result<()
     line.decimal(frames.free().into());
     line.finish();
     // Keep the queue stable while the runner reads it through QEMU.
-    if prompt::input(180) != Ok(Some(b'k')) {
+    if crate::prompt::input(180) != Ok(Some(b'k')) {
         return Err(Reject::BlockSetup);
     }
     Ok(())
