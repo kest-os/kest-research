@@ -1,5 +1,7 @@
 //! Freeze one host object, serve requested spans, and reconcile the serial
 //! transcript with the two user contexts and physical ownership in QEMU.
+mod recovery;
+
 use super::{
     Expect, Failure, Guest, Image, Inspection, MEMORY_MIB, Scenario, Verified, observe, qemu,
 };
@@ -80,7 +82,7 @@ pub fn scenario(
 }
 
 pub(super) fn scenarios() -> Vec<Scenario> {
-    let mut cases = Vec::new();
+    let mut cases = recovery::scenarios();
     for source in [Source::Serial, Source::Virtio] {
         for (name, size, expected) in [
             ("project-empty", 0, 0),
@@ -202,7 +204,14 @@ fn files(bundle: &[u8]) -> [&[u8]; 2] {
 
 pub(crate) fn filter(bundle: &[u8]) -> String {
     let mut addresses = std::collections::BTreeSet::new();
-    for file in files(bundle) {
+    let recovery;
+    let list = if bundle[8..].starts_with(b"KREC") {
+        recovery = recovery::programs();
+        recovery.each_ref().map(Vec::as_slice).to_vec()
+    } else {
+        files(bundle).to_vec()
+    };
+    for file in list {
         for (i, bytes) in file[8..].windows(2).enumerate() {
             if matches!(bytes, [0xcd, 0x81 | 0x82]) {
                 addresses.insert(format!("{:#x}+1", observe::USER_ENTRY + i as u64 + 2));
@@ -267,6 +276,9 @@ fn inspect(
     live: bool,
 ) -> Result<Verified> {
     let bundle = guest.bundle.unwrap();
+    if bundle[8..].starts_with(b"KREC") {
+        return recovery::inspect(guest, layout, monitor, dump, records, case, live);
+    }
     let lines = records.iter().map(String::as_str).collect::<Vec<_>>();
     let (memory, rest) = super::booted(&lines, bundle)?;
     let ram = u64::from(MEMORY_MIB) * 256;
@@ -421,7 +433,11 @@ pub(super) fn run(
     mut echo: impl FnMut(&str),
 ) -> std::result::Result<Verified, Failure> {
     let mut verified = None;
-    let mut next = 1;
+    let supervised = guest.bundle.unwrap()[8..].starts_with(b"KREC");
+    // The first delivered read is withdrawn before any transport submission.
+    let mut next = if supervised { 2 } else { 1 };
+    let mut pending = None;
+    let mut retired = false;
     let mut ready = false;
     let mut base = None;
     let outcome = qemu::boot_with_bytes(
@@ -436,17 +452,40 @@ pub(super) fn run(
                 ready = true;
                 return Ok(Some((case.input.len() as u32).to_le_bytes().to_vec()));
             }
+            if supervised
+                && (line.starts_with("project draining ") || line.starts_with("project retired "))
+            {
+                let mut monitor = qemu::Monitor::connect(control)?;
+                let dump = monitor.registers()?;
+                inspect(guest, layout, &mut monitor, &dump, records, case, true)?;
+                if line.starts_with("project draining ") {
+                    return Ok(Some(pending.take().ok_or("no outstanding transport")?));
+                }
+                if pending.is_some() || retired || next != 4 {
+                    return Err("unexpected retirement".into());
+                }
+                retired = true;
+                return Ok(Some((!3u64).to_le_bytes().to_vec()));
+            }
             if line.starts_with("read ") {
+                if supervised && next == 4 && !retired {
+                    return Err("fresh request before retirement".into());
+                }
                 if !ready || case.interrupt.is_some_and(|id| next > id) {
                     return Err("read on closed transport".into());
                 }
-                let bytes = response(line, next, case, |offset| {
+                let mut bytes = response(line, next, case, |offset| {
                     let address = base.ok_or("missing device frame")?;
                     let mut monitor = qemu::Monitor::connect(control)?;
                     observe::storage::device(monitor.storage()?, Some(address), true)?;
                     let page = monitor.page(guest.name, address)?;
                     observe::storage::project_queue(&page, address, &case.input, offset)
                 })?;
+                if supervised && next == 3 {
+                    // Hold the serial payload or disk acknowledgement until
+                    // QEMU confirms the provider's frames are already free.
+                    pending = Some(bytes.split_off(if base.is_some() { 0 } else { 9 }));
+                }
                 next += 1;
                 return Ok(Some(bytes));
             }

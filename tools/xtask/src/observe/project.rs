@@ -1,8 +1,10 @@
 //! Reconstruct the read stream from user interrupts. At each continuation
 //! QEMU dumps the registers before executing the first user instruction.
+mod recovery;
 use super::{
     EntryFrame, Result, Stop, delivery, output, register, service, supplied_stop, user_events,
 };
+pub use recovery::verify_recovery;
 
 use std::fmt::Write;
 use std::io::{BufRead, BufReader};
@@ -79,12 +81,12 @@ impl<'a> Gate<'a> {
         })
     }
 
-    fn provider(&self, handle: u64, id: u64) -> Result<()> {
+    fn arguments(&self, handle: u64, id: u64) -> Result<()> {
         if self.vector != 0x82
             || register(self.call, "RDI")? != handle
             || register(self.call, "RSI")? != id
         {
-            return Err("incorrect provider operation or generation".into());
+            return Err("incorrect project operation or argument".into());
         }
         Ok(())
     }
@@ -221,13 +223,13 @@ pub fn verify(
                 reply.returned(interval, 0, None)?;
             }
             let receive = Gate::parse(next()?, provider, source)?;
-            receive.provider(5, id - 1)?;
+            receive.arguments(5, id - 1)?;
             receive.returned(receive.interval, id, None)?;
             if receive.interval.contains(ARM) || receive.interval.contains(LATCH) {
                 return Err("receive refreshed the timer".into());
             }
             let fetch = Gate::parse(next()?, provider, source)?;
-            fetch.provider(10, id)?;
+            fetch.arguments(10, id)?;
             closed = interrupt == Some(id);
             let mut read = Read {
                 offset,
@@ -242,7 +244,7 @@ pub fn verify(
                 read.provider = switch(fetch.interval, provider_ticks, None)?;
                 fetch.returned(fetch.interval, n as u64, Some(&padded))?;
                 let reply = Gate::parse(next()?, provider, source)?;
-                reply.provider(6, id)?;
+                reply.arguments(6, id)?;
                 if register(reply.call, "RAX")? != n as u64 {
                     return Err("incorrect reply length".into());
                 }

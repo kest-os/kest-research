@@ -752,6 +752,12 @@ pub fn switching(mut trace: &str, roots: [u64; 2]) -> Result<EntryFrame> {
 /// that must still be intact at halt.
 pub enum Inspection {
     ProjectRefused,
+    ProjectRecovery {
+        programs: Vec<(u64, Vec<u8>, bool)>,
+        queue: Option<u64>,
+        fresh: bool,
+        frame: Option<EntryFrame>,
+    },
     Project {
         queue: Option<u64>,
         roots: [u64; 2],
@@ -1137,7 +1143,9 @@ impl Layout {
         let kernel = self.memory(register(dump, "CR3")?, bundle, &mut read)?;
         self.task_state(dump, kernel.load, &mut read)?;
         let saved = match (fault, &inspection) {
-            (_, Inspection::Project { frame, .. }) => *frame,
+            (_, Inspection::Project { frame, .. } | Inspection::ProjectRecovery { frame, .. }) => {
+                *frame
+            }
             (Some("user-entry"), _) => Some(EntryFrame {
                 error: Some(0x14),
                 rip: UNMAPPED,
@@ -1173,6 +1181,7 @@ impl Layout {
         let check_pool = matches!(
             inspection,
             Inspection::Project { .. }
+                | Inspection::ProjectRecovery { .. }
                 | Inspection::ProjectRefused
                 | Inspection::Storage { .. }
                 | Inspection::Search { .. }
@@ -1367,6 +1376,28 @@ impl KernelMappings {
             Ok(frames)
         };
         match inspection {
+            Inspection::ProjectRecovery {
+                programs,
+                queue,
+                fresh,
+                frame,
+            } => {
+                for (root, file, held) in programs {
+                    let frames = program(root, &file, &[])?;
+                    if held {
+                        charged.extend(frames);
+                    }
+                }
+                if let Some(base) = queue {
+                    let page = private(base)?;
+                    if fresh && page != [0; PAGE] {
+                        return Err("uncleared project queue".into());
+                    }
+                    if frame.is_none() {
+                        charged.push(base);
+                    }
+                }
+            }
             Inspection::Project {
                 queue,
                 roots: [a, b],

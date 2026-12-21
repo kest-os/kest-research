@@ -118,6 +118,7 @@ Use `cargo xtask test guest FILTER` to run every scenario whose name contains `F
 | `program-fault` | Regular | Kest reclaims all six frames after [faults](architecture.md#running-a-program) with and without a hardware error code, even with an unusable stack. |
 | `program-forced-stop` | Regular | The [timer](architecture.md#forced-stops) stops an infinite loop. A host timeout fails the scenario. |
 | `project-` | Regular | Check [project input](architecture.md#project-input) at zero, short and maximum lengths, a read across offset 512, denial, EOF, an excessive length, a deadline at the read gate, prefixed gates, a refused interrupt and an interrupted transfer. The `project-virtio-` scenarios also check missing and undersized disks. |
+| `project-recovery-` | Regular | Exercise [supervised project reads](architecture.md#supervised-project-reads) over serial and VirtIO with identical programs. Check the busy replacement, peer progress, retained charges, service loss and denials of late replies and releases. |
 | `program-session` | Regular | The [prompt](architecture.md#interactive-prompt) accepts either order and repeated choices. An unknown choice launches nothing. Kest rejects a truncated file. |
 | `program-session-recovery` | Regular | A fault, a timer deadline and a return of 42 in one boot. |
 | `program-session-input` | Regular | [Snapshot reads](architecture.md#command-input) cover empty input and a snapshot spanning four pages. Kest rejects a truncated snapshot and denies a later read without a grant. |
@@ -220,6 +221,8 @@ cargo xtask run project "$search" target/kest/project --output --virtio
 The first boot reads over serial. The second uses a dedicated read-only VirtIO disk. In both runs expect `direct.rs` and `window.rs` with their repository-relative paths in that order and exit 0. Omit `--output` to withhold the output grant. No keyboard input is needed. Search returns a read error as the low 32 bits of the gate status, even after a match. Treat any earlier output as incomplete. For example, exhausting the read budget returns 4294967290.
 
 `user/test-search.sh` also runs the [project comparison](../user/search/project.py). It compares the command bytes and read sequence across providers, checks the ordered paths against Linux, fills the maximum object and forces a failure after an earlier hit. Each run reports host bytes, device storage, pool usage, reserved module storage and the kernel footprint.
+
+Run `cargo xtask test guest project-recovery` to inspect both transports under interruption. The [runner](../tools/xtask/src/observe/project/recovery.rs) checks every user interrupt and the remaining ticks. The peer reads 64 bytes across a sector boundary, loses its next read and explicitly requests the final seven bytes. The replacement provider presents the correct data with old generations before the valid reply. Only the fresh reply may succeed.
 
 ## Compare prompt search with Linux
 

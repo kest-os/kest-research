@@ -122,13 +122,22 @@ impl Catalogue {
     }
 }
 
-/// One reader and one separate provider. Neither program carries a snapshot.
+/// A supervised launch stops the first reader at delivery and the
+/// provider during a later, preselected transfer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Recovery {
+    pub peer: Program,
+    pub interrupt: u64,
+}
+
+/// The project programs share one immutable object. None carries a snapshot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Project {
     pub reader: Program,
     pub provider: Program,
     pub bytes: usize,
     pub disk: Option<crate::virtio::Disk>,
+    pub recovery: Option<Recovery>,
 }
 
 impl Project {
@@ -155,16 +164,30 @@ impl Project {
             b"KPD1" => Some(crate::virtio::Disk::new(bytes)?),
             _ => return Err(Reject::ProgramFormat),
         };
-        let reader = Program::command(HEADER, length, &mut read)?;
-        if reader.input().is_some() {
+        let supervised = length >= 16 && core::array::from_fn(|i| read(8 + i)) == *b"KREC";
+        let reader = Program::command(if supervised { 16 } else { HEADER }, length, &mut read)?;
+        if reader.input().is_some() || (supervised && reader.output) {
             return Err(Reject::ProgramFormat);
         }
-        let provider = Program::at(reader.end, length, read)?;
-        if provider.end != length {
+        let provider = Program::at(reader.end, length, &mut read)?;
+        let recovery = if supervised {
+            let interrupt = u32::from_le_bytes(core::array::from_fn(|i| read(12 + i))) as u64;
+            if !(2..=2 * crate::service::project::ADMISSIONS).contains(&interrupt) {
+                return Err(Reject::ProgramFormat);
+            }
+            let peer = Program::at(provider.end, length, read)?;
+            Some(Recovery { peer, interrupt })
+        } else {
+            None
+        };
+        if recovery.map_or(provider.end, |r| r.peer.end) != length {
             return Err(Reject::ProgramLength);
         }
+        let programs = 2 + u64::from(supervised);
         if available
-            < boot_frames(length as u64) + 2 * user::CLAIM_COUNT as u64 + u64::from(disk.is_some())
+            < boot_frames(length as u64)
+                + programs * user::CLAIM_COUNT as u64
+                + u64::from(disk.is_some())
         {
             return Err(Reject::AddressSpace);
         }
@@ -173,6 +196,7 @@ impl Project {
             provider,
             bytes,
             disk,
+            recovery,
         })
     }
 }
@@ -680,6 +704,25 @@ mod tests {
             b"KIN1\x01\0\0\0x",
         ] {
             assert!(Catalogue::parse(bad.len(), |i| bad[i]).is_err());
+        }
+    }
+}
+
+#[test]
+fn recovery_binds_a_peer_and_reserves_all_three_roots() {
+    for (magic, peak) in [(*b"KPR1", 26), (*b"KPD1", 27)] {
+        let mut file =
+            *b"KPR1\x01\0\0\0KREC\x03\0\0\0KEX1\x01\0\0\0aKEX1\x01\0\0\0pKEX1\x01\0\0\0b";
+        file[..4].copy_from_slice(&magic);
+        let admit = |f: &[u8], frames| Project::admit(f.len(), frames, |i| f[i]);
+        assert!(admit(&file, peak).is_ok());
+        assert_eq!(admit(&file, peak - 1), Err(Reject::AddressSpace));
+        for n in 8..file.len() {
+            assert!(admit(&file[..n], peak).is_err());
+        }
+        for invalid in [0u32, 1, 2049, u32::MAX] {
+            file[12..16].copy_from_slice(&invalid.to_le_bytes());
+            assert!(admit(&file, peak).is_err());
         }
     }
 }
