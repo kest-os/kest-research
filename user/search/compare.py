@@ -1,4 +1,4 @@
-"""Compare the regular prompt's search command with Linux grep."""
+"""Check regular prompt results against Linux grep and wc."""
 
 import os
 import shutil
@@ -14,8 +14,9 @@ MISSING = "missing.rs"
 
 # Keep the intended hits explicit so that changes to the sources cannot
 # silently turn a match into a miss on both systems.
+COUNTER_QUERY = (COUNT, RUST, ("words.rs", "lines.rs"))
 CASES = [
-    (COUNT, RUST, ("words.rs", "lines.rs")),
+    COUNTER_QUERY,
     ("count::Bytes(", RUST, ()),
     (COUNT, RUST[::-1], ("lines.rs", "words.rs")),
     (COUNT, ("words.rs", MISSING, "lines.rs"), ("words.rs", "lines.rs")),
@@ -73,30 +74,58 @@ def prepare(root, snapshot, literal, names, hits):
     return grep
 
 
-def compare(search, root, cases):
+def prompt(choices):
     command = ["cargo", "xtask", "run", "prompt"]
     expected = []
-    for i, case in enumerate(cases):
-        snapshot = root / f"query-{i}"
-        grep = prepare(root, snapshot, *case)
-        command.extend([search, "--input", snapshot, "--output"])
-        # The sole missing operand sits between two hits. Preserve the
-        # diagnostic's position as well as both streams' exact bytes.
-        output = grep.stdout
-        if grep.stderr:
-            first, rest = output.split(b"\n", 1)
-            output = first + b"\n\0" + grep.stderr + rest
+    for program, snapshot, stop, output in choices:
+        command.extend([program, "--input", snapshot, "--output"])
         escaped = output.replace(b"\0", b"\\x00").replace(b"\n", b"\\n")
-        expected.append(f"kest> Child returned {grep.returncode}.")
+        expected.append(f"kest> Child {stop}.")
+        expected.append("0 child frames remain charged.")
         expected.append(f'Child output "{escaped.decode()}"')
 
-    run = subprocess.check_output(command, input="12\n", text=True)
+    keys, count = {2: ("12", "two"), 3: ("123", "three")}[len(choices)]
+    expected.append(f"Verified {count} commands in one boot. All private frames reclaimed.")
+    run = subprocess.check_output(command, input=keys + "\n", text=True)
     print(run, end="")
     actual = [
-        line for line in run.splitlines() if line.startswith(("kest> ", "Child output "))
+        line for line in run.splitlines()
+        if line.startswith(("kest> ", "Child output ", "Verified "))
+        or line.endswith("child frames remain charged.")
     ]
     if actual != expected:
-        sys.exit(f"Linux expected {expected!r}\nKest reported {actual!r}")
+        sys.exit(f"Expected {expected!r}\nKest reported {actual!r}")
+
+
+def query(search, root, index, case):
+    snapshot = root / f"query-{index}"
+    grep = prepare(root, snapshot, *case)
+    # The sole missing operand sits between two hits. Preserve the
+    # diagnostic's position as well as both streams' exact bytes.
+    output = grep.stdout
+    if grep.stderr:
+        first, rest = output.split(b"\n", 1)
+        output = first + b"\n\0" + grep.stderr + rest
+    return search, snapshot, f"returned {grep.returncode}", output
+
+
+def after_fault(search, root):
+    fault = subprocess.check_output(["user/build.sh", "echo_fault"], text=True).strip()
+    summary = subprocess.check_output(["user/build.sh", "summary"], text=True).strip()
+    marker = root / "marker"
+    marker.write_bytes(b"!")
+    source = root / "main.rs"
+    shutil.copyfile("kernel/src/main.rs", source)
+    lines, words = subprocess.check_output(
+        ["wc", "-lw"],
+        input=source.read_bytes(),
+        env={**os.environ, "LC_ALL": "C", "POSIXLY_CORRECT": "1"},
+    ).split()
+    prompt([
+        (fault, marker, "faulted on vector 6", b"!"),
+        query(search, root, 0, COUNTER_QUERY),
+        (summary, source, "returned 0", b"lines=" + lines + b" words=" + words),
+    ])
 
 
 def main(search):
@@ -106,7 +135,8 @@ def main(search):
             (root / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(Path("user") / name, root / name)
         for i in range(0, len(CASES), 2):
-            compare(search, root, CASES[i : i + 2])
+            prompt([query(search, root, j, CASES[j]) for j in (i, i + 1)])
+        after_fault(search, root)
 
 
 if __name__ == "__main__":
