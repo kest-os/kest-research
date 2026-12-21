@@ -141,6 +141,12 @@ fn gate<'a>(
     Err("missing prompt event".into())
 }
 
+// Read on handle 11, advancing by 64 on each request. Leave RAX and
+// R8–R15 intact until the next interrupt. A final count of 62 takes
+// the invalid opcode, 63 spins until the deadline, all others exit.
+pub const READER: &[u8] = b"KEX1\x1f\0\0\0\xbf\x0b\0\0\0\xcd\x82\x83\xc6\x40\x83\xf8\x40\x74\xf6\
+    \x83\xf8\x3e\x74\x07\x83\xf8\x3f\x74\x04\xcd\x80\x0f\x0b\xeb\xfe";
+
 pub struct Command {
     pub file: Vec<u8>,
     pub input: Option<Vec<u8>>,
@@ -155,6 +161,9 @@ pub fn session(
     scripted: bool,
 ) -> Result<(Inspection, Vec<Stop>)> {
     let root = roots[0];
+    // A scripted input session runs the same reader even when the
+    // selected command has no grant. Check those replies too.
+    let check_reads = scripted && files.iter().any(|file| file.input.is_some());
     let mut left = files.len();
     let mut code = b"KEX1\x26\0\0\0\xb9\x02\0\0\0\xbf\x02\0\0\0\xcd\x82\x89\xc2\x2c\x31\x3c\x02\
         \x73\x0c\x0f\xb6\xf0\xff\xc6\xff\xc7\xcd\x82\x48\x89\xc3\xe2\xe3\x31\xc0\xcd\x80"
@@ -185,8 +194,8 @@ pub fn session(
         if let Some(command) = selected {
             let file = &command.file;
             let address = roots[index + 1];
-            if scripted && let Some(input) = &command.input {
-                reads(child, address, input)?;
+            if check_reads {
+                reads(child, address, command.input.as_deref())?;
             }
             let (stop, _) = super::supplied_stop(child, address, file)?;
             reply = match stop {
@@ -231,24 +240,32 @@ pub fn session(
 
 /// The scripted reader leaves every reply intact until the next
 /// interrupt. Reconstruct it from the original input, including padding.
-fn reads(trace: &str, root: u64, input: &[u8]) -> Result<()> {
+fn reads(trace: &str, root: u64, input: Option<&[u8]>) -> Result<()> {
+    let denied = input.is_none();
+    let input = input.unwrap_or_default();
     let mut events = user_events(trace);
     let mut data = [0; 64];
-    let mut count = 0;
+    let mut status = 0;
     let mut offset = 0;
     loop {
         let (before, event) = trace.split_at(events.next().ok_or("missing reader event")?);
         let done = offset > input.len();
-        let (header, dump) =
-            super::delivery(before, event, root, if done { 0x80 } else { REQUEST })?;
-        let ip = USER_ENTRY + if done { 15 } else { 5 };
-        if register(header, "i")? != 1
+        let (vector, instruction) = match (done, status) {
+            (false, _) => (REQUEST, 5),
+            (true, 62) => (6, 27),
+            (true, 63) => (super::TIMER_VECTOR, 29),
+            (true, _) => (0x80, 25),
+        };
+        let (header, dump) = super::delivery(before, event, root, vector)?;
+        let ip = USER_ENTRY + instruction;
+        if register(header, "i")? != u64::from(matches!(vector, REQUEST | 0x80))
             || register(header, "e")? != 0
             || register(header, "pc")? != ip
             || register(dump, "RIP")? != ip
+            || register(dump, "RSP")? != USER_STACK
             || register(dump, "RDI")? != 11
             || register(dump, "RSI")? != offset as u64
-            || register(dump, "RAX")? != count as u64
+            || register(dump, "RAX")? != status
         {
             return Err("wrong command read or byte count".into());
         }
@@ -256,7 +273,8 @@ fn reads(trace: &str, root: u64, input: &[u8]) -> Result<()> {
         if done {
             return Ok(());
         }
-        count = 64.min(input.len() - offset);
+        let count = 64.min(input.len() - offset);
+        status = if denied { u64::MAX } else { count as u64 };
         data.fill(0);
         data[..count].copy_from_slice(&input[offset..offset + count]);
         offset += 64;

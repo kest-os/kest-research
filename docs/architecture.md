@@ -107,6 +107,8 @@ To read, put handle 11 in `RDI`, a byte offset in `RSI` and execute `int 0x82`. 
 
 Run `cargo xtask test guest program-session-input` to check a partial final read, an exact block and an empty input. The [runner](../tools/xtask/src/observe/prompt.rs) compares every reply register in QEMU with the original bytes and checks rejection of a truncated input.
 
+Three more boots run the same reader twice. The first input makes it exit, fault or spin until its deadline. Before the next launch the runner checks the pool bitmap against the waiting prompt’s mappings. The second launch receives no grant. Its read must return −1 with all eight data registers still zero.
+
 ### Reading from a service
 
 Among the scenarios in `cargo xtask test guest program-service`, three boot the same [test image](../kernel/src/selftest/checks/service.rs) with different 64-byte [data bundles](../tools/xtask/src/guest/service.rs). Only the bundle changes. Kest checks its length and copies the 64 bytes after the service's instructions in its private read-only code page. The client gets the same instructions and a zeroed stack on every boot. It counts newline bytes, leaving the last incomplete line uncounted.
