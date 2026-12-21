@@ -524,6 +524,31 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         &["guest", "program-storage-17"],
         "unexpected device frame byte at offset 576",
     )?;
+    // Releasing the provider's frames must leave the transfer charged.
+    challenge(
+        "kernel/core/src/service/project.rs",
+        "slot.held() || self.transfer == Some(slot.request)",
+        "slot.held()",
+        &["guest", "project-recovery-serial"],
+        "incorrect project charge at retirement boundary",
+    )?;
+    // A stale release can return success without changing the final bytes.
+    challenge(
+        "kernel/core/src/service/project.rs",
+        "if self.closed || self.provider == 0 {",
+        "if self.replaced && handle == RELEASE && id == 3 { return Err(0); }
+         if self.closed || self.provider == 0 {",
+        &["guest", "project-recovery-virtio"],
+        "incorrect continuation or return value, expected 18446744073709551615",
+    )?;
+    // A repeated device acknowledgement cannot authorise a restart.
+    challenge(
+        "tools/xtask/src/guest/project.rs",
+        "Some((!3u64).to_le_bytes().to_vec())",
+        "Some(3u64.to_le_bytes().to_vec())",
+        &["guest", "project-recovery-virtio"],
+        "| kest: reject input-length",
+    )?;
     // The project object ends nine bytes into its last sector.
     challenge(
         "tools/xtask/src/qemu.rs",
