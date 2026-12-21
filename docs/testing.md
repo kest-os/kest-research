@@ -98,6 +98,12 @@ Run [`user/test-counters.sh`](../user/test-counters.sh) for the same formatting 
 
 All three tests cover a read boundary, an empty snapshot and a denied read. The individual counters also run after a fault in the same boot.
 
+### Check every tracked Rust file
+
+Run [`user/test-sources.sh`](../user/test-sources.sh) from the root of a Git checkout with Bash and GNU `wc`. This longer check builds each counter once. For every tracked `.rs` file it gives the counter and `wc` the same working tree bytes, with `LC_ALL=C` and `POSIXLY_CORRECT=1` on the host. Each eligible comparison boots the regular image, faults the first command on vector 6, then runs the counter and checks both releases.
+
+The script subtracts the two KEX1 files and the input header from the [session limit](architecture.md#interactive-prompt) for each counter. It reports a size exclusion only when the runner also refuses the input for size. A mismatch or an unexpected refusal fails the check.
+
 ## Inspect a scenario
 
 Use `cargo xtask test guest FILTER` to run every scenario whose name contains `FILTER`. For example, `cargo xtask test guest program-access` runs the stack and page permission scenarios. The runner always boots the test image for `checks` to discover the available faults.
