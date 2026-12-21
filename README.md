@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/kest-os/kest/actions/workflows/ci.yml/badge.svg)](https://github.com/kest-os/kest/actions/workflows/ci.yml)
 
-Kest is an experimental x86-64 operating system written from scratch in Rust. Its [microkernel design](docs/design.md) centres on explicit authority, resource ownership and recovery from failure.
+Kest is an experimental x86-64 operating system written from scratch in Rust. It aims to be a general-purpose alternative to Linux. Its [microkernel design](docs/design.md) keeps authority, resource ownership and recovery explicit so applications, services and drivers can evolve independently.
 
 Kest runs [trusted programs](docs/design.md#what-is-trusted) in user mode on one [reference machine](docs/architecture.md#the-reference-machine) in QEMU. When a program exits, faults or runs out of time, Kest reports what happened and reclaims its memory before the next launch.
 
