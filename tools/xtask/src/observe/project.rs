@@ -49,6 +49,7 @@ pub struct Report {
 
 struct Gate<'a> {
     vector: u32,
+    resume: u64,
     call: &'a str,
     // From the interrupt until the next user interrupt. A blocked
     // reader's continuation appears after the provider's last gate.
@@ -56,7 +57,7 @@ struct Gate<'a> {
 }
 
 impl<'a> Gate<'a> {
-    fn parse(interval: &'a str, root: u64) -> Result<Self> {
+    fn parse(interval: &'a str, root: u64, file: &[u8]) -> Result<Self> {
         let (header, body) = interval
             .split_once('\n')
             .ok_or("missing interrupt header")?;
@@ -72,6 +73,7 @@ impl<'a> Gate<'a> {
         }
         Ok(Self {
             vector,
+            resume: super::interrupt_return(file, register(call, "RIP")?, vector as u8)?,
             call,
             interval,
         })
@@ -92,9 +94,7 @@ impl<'a> Gate<'a> {
         let start = body.find("\nRAX=").ok_or("missing gate continuation")?;
         let dump = &body[start + 1..];
         let dump = dump.split_once("\nRAX=").map_or(dump, |(first, _)| first);
-        if register(dump, "RIP")? != register(self.call, "RIP")? + 2
-            || register(dump, "RAX")? != status
-        {
+        if register(dump, "RIP")? != self.resume || register(dump, "RAX")? != status {
             return Err(
                 format!("incorrect continuation or return value, expected {status}").into(),
             );
@@ -148,12 +148,28 @@ fn switch(interval: &str, prior: u64, resume: Option<u64>) -> Result<u64> {
 pub fn verify(
     trace: &str,
     [reader, provider]: [u64; 2],
-    file: &[u8],
+    [file, source]: [&[u8]; 2],
     input: &[u8],
     output_granted: bool,
     interrupt: Option<u64>,
 ) -> Result<Report> {
-    let positions = user_events(trace).collect::<Vec<_>>();
+    let mut positions = user_events(trace).collect::<Vec<_>>();
+    // QEMU logs an attempted INT even when the IDT refuses it. Only
+    // fold it into a terminal protection fault at the same instruction.
+    if let [.., attempt, fault] = positions[..] {
+        let header = trace[attempt..].lines().next().unwrap();
+        let vector = register(header, "v")?;
+        if register(header, "i")? == 1 && !matches!(vector, 0x80..=0x82) {
+            let (_, call) = delivery("", &trace[attempt..fault], reader, u32::try_from(vector)?)?;
+            let (_, stop) = delivery("", &trace[fault..], reader, 13)?;
+            if register(call, "RIP")? != register(stop, "RIP")?
+                || register(header, "pc")? != register(stop, "RIP")?
+            {
+                return Err("refused INT and fault at different addresses".into());
+            }
+            positions.remove(positions.len() - 2);
+        }
+    }
     let first = *positions.first().ok_or("missing project exit")?;
     let (_, initial) = trace[..first]
         .rsplit_once(ARM)
@@ -171,7 +187,7 @@ pub fn verify(
     let mut padded = [0; 64];
     while let Some(interval) = intervals.next() {
         let mut next = || intervals.next().ok_or("missing provider gate");
-        let gate = Gate::parse(interval, reader)?;
+        let gate = Gate::parse(interval, reader, file)?;
         let handle = register(gate.call, "RDI")?;
         let offset = register(gate.call, "RSI")?;
         let mut data = None;
@@ -204,13 +220,13 @@ pub fn verify(
             if let Some(reply) = pending.take() {
                 reply.returned(interval, 0, None)?;
             }
-            let receive = Gate::parse(next()?, provider)?;
+            let receive = Gate::parse(next()?, provider, source)?;
             receive.provider(5, id - 1)?;
             receive.returned(receive.interval, id, None)?;
             if receive.interval.contains(ARM) || receive.interval.contains(LATCH) {
                 return Err("receive refreshed the timer".into());
             }
-            let fetch = Gate::parse(next()?, provider)?;
+            let fetch = Gate::parse(next()?, provider, source)?;
             fetch.provider(10, id)?;
             closed = interrupt == Some(id);
             let mut read = Read {
@@ -225,7 +241,7 @@ pub fn verify(
             } else {
                 read.provider = switch(fetch.interval, provider_ticks, None)?;
                 fetch.returned(fetch.interval, n as u64, Some(&padded))?;
-                let reply = Gate::parse(next()?, provider)?;
+                let reply = Gate::parse(next()?, provider, source)?;
                 reply.provider(6, id)?;
                 if register(reply.call, "RAX")? != n as u64 {
                     return Err("incorrect reply length".into());
@@ -252,16 +268,11 @@ pub fn verify(
     // original gate's saved frame instead of an IRQ0 delivery.
     let last = &trace[*positions.last().unwrap()..];
     let (stop, frame) = if last.starts_with(": v=82 ") {
-        let gate = Gate::parse(last, reader)?;
-        let rip = register(gate.call, "RIP")?;
-        let code = rip
-            .checked_sub(super::USER_ENTRY)
-            .and_then(|offset| file.get(8..)?.get(offset as usize..));
+        let gate = Gate::parse(last, reader, file)?;
         let (_, latch) = last.split_once(LATCH).ok_or("missing final PIT latch")?;
         let (status, count) = latch.split_once('\n').ok_or("missing final PIT count")?;
         let left = counter(count, "read 0x40 value 0x")?;
-        if !code.is_some_and(|bytes| bytes.starts_with(&[0xcd, 0x82]))
-            || register(gate.call, "RDI")? != 11
+        if register(gate.call, "RDI")? != 11
             || register(gate.call, "RSI")? >= input.len() as u64
             || closed
             || reads.len() >= 1024
@@ -277,7 +288,7 @@ pub fn verify(
             Stop::Deadline,
             EntryFrame {
                 error: None,
-                rip: rip + 2,
+                rip: gate.resume,
                 rflags: register(gate.call, "RFL")?,
                 rsp: register(gate.call, "RSP")?,
             },
@@ -323,7 +334,7 @@ fn a_final_read_requires_evidence_of_exhaustion() {
         verify(
             log,
             [0x9000, 0xf000],
-            b"KEX1\x02\0\0\0\xcd\x82",
+            [b"KEX1\x03\0\0\0\x2e\xcd\x82", b""],
             &[1],
             false,
             None,
@@ -331,7 +342,7 @@ fn a_final_read_requires_evidence_of_exhaustion() {
     };
     let report = check(trace).unwrap();
     assert_eq!(report.stop, Stop::Deadline);
-    assert_eq!(report.frame.rip, 0x1002);
+    assert_eq!(report.frame.rip, 0x1003);
     assert!(report.reads.is_empty());
     for bad in [
         trace.replace("0xb0", "0x30"),

@@ -272,6 +272,28 @@ pub fn user_stop(
     stop_frame(header, dump, bundle, stop, expected_rsp)
 }
 
+fn interrupt_return(file: &[u8], rip: u64, vector: u8) -> Result<u64> {
+    // QEMU reports the first prefix. The CPU saves the address
+    // after the entire INT instruction, at most 15 bytes long.
+    let code = rip
+        .checked_sub(USER_ENTRY)
+        .and_then(|offset| file.get(8..)?.get(offset as usize..))
+        .ok_or("interrupt outside program")?;
+    let prefixes = code
+        .iter()
+        .take(13)
+        .take_while(|byte| {
+            matches!(byte,
+                0x26 | 0x2e | 0x36 | 0x3e | 0x40..=0x4f | 0x64..=0x67 | 0xf2 | 0xf3
+            )
+        })
+        .count();
+    if !code[prefixes..].starts_with(&[0xcd, vector]) {
+        return Err(format!("no INT {vector:#x} at {rip:#x} in the program").into());
+    }
+    Ok(rip + prefixes as u64 + 2)
+}
+
 /// For a supplied file there is no known answer, final stack pointer
 /// or loop address. Derive the stop from QEMU before reading the result.
 pub fn supplied_stop(trace: &str, root: u64, file: &[u8]) -> Result<(Stop, EntryFrame)> {
@@ -306,25 +328,7 @@ pub fn supplied_stop(trace: &str, root: u64, file: &[u8]) -> Result<(Stop, Entry
         };
         let stop = match vector {
             0x80 => {
-                // QEMU reports the first prefix. The CPU saves the address
-                // after the entire INT instruction, at most 15 bytes long.
-                let code = rip
-                    .checked_sub(USER_ENTRY)
-                    .and_then(|offset| file.get(8..)?.get(offset as usize..))
-                    .ok_or("exit outside program")?;
-                let prefixes = code
-                    .iter()
-                    .take(13)
-                    .take_while(|byte| {
-                        matches!(byte,
-                            0x26 | 0x2e | 0x36 | 0x3e | 0x40..=0x4f | 0x64..=0x67 | 0xf2 | 0xf3
-                        )
-                    })
-                    .count();
-                if !code[prefixes..].starts_with(&[0xcd, 0x80]) {
-                    return Err(format!("no exit instruction at {rip:#x} in the program").into());
-                }
-                frame.rip += prefixes as u64 + 2;
+                frame.rip = interrupt_return(file, rip, 0x80)?;
                 Stop::Exit(register(dump, "RAX")? as u32)
             }
             TIMER_VECTOR => Stop::Deadline,

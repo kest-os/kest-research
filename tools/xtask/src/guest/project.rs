@@ -94,6 +94,30 @@ pub(super) fn scenarios() -> Vec<Scenario> {
         }
         cases.push(trial);
     }
+    // A segment prefix changes the return address for both gates.
+    cases.push(
+        scenario(
+            "project-prefixed",
+            b"KEX1\x14\0\0\0\xbf\x0b\0\0\0\x2e\xcd\x82\xbf\x01\0\0\0\x2e\xcd\x81\x2e\x2e\xcd\x80",
+            vec![1],
+            true,
+            Some(observe::Stop::Exit(0)),
+        )
+        .unwrap(),
+    );
+    cases.push(
+        scenario(
+            "project-refused",
+            b"KEX1\x02\0\0\0\xcd\x83",
+            vec![1],
+            false,
+            Some(observe::Stop::Fault {
+                vector: 13,
+                rip: observe::USER_ENTRY,
+            }),
+        )
+        .unwrap(),
+    );
     // Approach a full turn at 16 ns per instruction. Expiry may be
     // observed at the gate or by IRQ0 on either side of it.
     let mut spin = b"KEX1\x10\0\0\0\xbf\x0b\0\0\0\xb9".to_vec();
@@ -196,7 +220,7 @@ fn inspect(
         let result = observe::project::verify(
             &trace,
             roots,
-            reader,
+            [reader, PROVIDER],
             &case.input,
             case.output,
             case.interrupt,

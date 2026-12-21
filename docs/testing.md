@@ -117,7 +117,7 @@ Use `cargo xtask test guest FILTER` to run every scenario whose name contains `F
 | `program-access` | Regular | A push to the [bottom of the stack](architecture.md#program-address-space) succeeds and the program returns 42. A push eight bytes lower, a kernel read, a code write and a stack instruction fetch each fault. |
 | `program-fault` | Regular | Kest reclaims all six frames after [faults](architecture.md#running-a-program) with and without a hardware error code, even with an unusable stack. |
 | `program-forced-stop` | Regular | The [timer](architecture.md#forced-stops) stops an infinite loop. A host timeout fails the scenario. |
-| `project-` | Regular | Check [project input](architecture.md#project-input) at zero, short and maximum lengths, a read across offset 512, denial, EOF, an excessive length, a deadline at the read gate and an interrupted transfer. |
+| `project-` | Regular | Check [project input](architecture.md#project-input) at zero, short and maximum lengths, a read across offset 512, denial, EOF, an excessive length, a deadline at the read gate, prefixed gates, a refused interrupt and an interrupted transfer. |
 | `program-session` | Regular | The [prompt](architecture.md#interactive-prompt) accepts either order and repeated choices. An unknown choice launches nothing. Kest rejects a truncated file. |
 | `program-session-recovery` | Regular | A fault, a timer deadline and a return of 42 in one boot. |
 | `program-session-input` | Regular | [Snapshot reads](architecture.md#command-input) cover empty input and a snapshot spanning four pages. Kest rejects a truncated snapshot and denies a later read without a grant. |
