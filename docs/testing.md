@@ -47,6 +47,16 @@ words=$(user/build.sh words)
 cargo xtask run prompt "$lines" --input user/fibonacci.rs "$words" --input user/fibonacci.rs
 ```
 
+To get both counts in one pass, build [summary](../user/summary.rs) once and run it on two files. Choose `1` and then `2`.
+
+```sh
+summary=$(user/build.sh summary)
+cargo xtask run prompt "$summary" --input user/fibonacci.rs --output \
+    "$summary" --input user/search/tree/t/a.c --output
+```
+
+Each successful launch returns zero and prints `lines=N words=M` as [command output](architecture.md#program-output). A denied read returns `u32::MAX` before the first write. A failed write returns the append error.
+
 ## Write a Rust command
 
 Write a command that counts ASCII digits in its own source. Create `user/digits.rs` alongside [`count.rs`](../user/count.rs), which supplies the entry point and input loop.
@@ -80,11 +90,13 @@ The runner verifies how each command stopped and reports `Verified three command
 
 ## Compare the counters with wc
 
-Run [`user/test-counters.sh`](../user/test-counters.sh) for the same formatting checks and comparisons that [CI](../.github/workflows/ci.yml) runs after the suite. To repeat one comparison, use [`user/test-lines.sh`](../user/test-lines.sh) for `wc -l` or [`user/test-words.sh`](../user/test-words.sh) for `LC_ALL=C wc -w`.
+Run [`user/test-counters.sh`](../user/test-counters.sh) for the same formatting checks and comparisons that [CI](../.github/workflows/ci.yml) runs after the suite. Each script builds its command once and reads the [Rust sample](../user/fibonacci.rs) and the [C sample](../user/search/tree/t/a.c) through separate grants. The C sample ends without a newline, so its final word counts and its final line does not.
 
-The [line counter](../user/lines.rs) and [word counter](../user/words.rs) share an [input loop](../user/count.rs). The word counter splits on space and bytes `0x09` through `0x0d`. The boundary test sets `POSIXLY_CORRECT=1` for `wc` so GNU versions agree on byte `0xa0`.
+- [`user/test-lines.sh`](../user/test-lines.sh) compares the [line counter](../user/lines.rs) with `wc -l`.
+- [`user/test-words.sh`](../user/test-words.sh) compares the [word counter](../user/words.rs) with `LC_ALL=C wc -w`. The [word boundary rule](../user/word.rs) splits on space and bytes `0x09` through `0x0d`. The boundary test sets `POSIXLY_CORRECT=1` so GNU versions agree on byte `0xa0`.
+- [`user/test-summary.sh`](../user/test-summary.sh) compares the exact output text with both counts from `wc` and checks denial of each grant separately.
 
-Each script builds its counter once. After a fault in the same boot, the counter reads the [Rust sample](../user/fibonacci.rs) and the [C sample](../user/search/tree/t/a.c) through separate grants. The C sample ends without a newline, so its final word counts and its final line does not. A second boot checks a read boundary, an empty input and a denied read.
+All three tests cover a read boundary, an empty snapshot and a denied read. The individual counters also run after a fault in the same boot.
 
 ## Inspect a scenario
 

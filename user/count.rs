@@ -1,4 +1,4 @@
-//! Shared KEX1 entry and input loop for the two counters.
+//! Shared KEX1 entry and input loop for the counters.
 
 fn read(offset: usize) -> (usize, [u64; 8]) {
     let count;
