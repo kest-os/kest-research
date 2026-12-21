@@ -48,6 +48,10 @@ pub fn run() -> Result<()> {
             "Example returned 55. Kest reclaimed 6 private frames (24 KiB). 0 held,",
         ),
         (
+            "run program target/kest/fibonacci.kex",
+            "Returned 55. 6 private frames reclaimed, 0 held.",
+        ),
+        (
             "run recovery",
             concat!(
                 "1. Loop    | Stopped at the timer deadline. 6 private frames reclaimed, 0 held.\n",
@@ -91,6 +95,10 @@ fn inspection_failures(copy: &Path) -> Result<()> {
         (&["run", "test-image"], "run"),
         (&["run", "example"], "run"),
         (&["run", "rust"], "run"),
+        (
+            &["run", "program", "target/kest/fibonacci.kex"],
+            crate::guest::SUPPLIED,
+        ),
         (&["run", "recovery"], "program-recovery"),
     ] {
         let result = cargo().current_dir(copy).arg("xtask").args(args).output()?;

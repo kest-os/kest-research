@@ -41,6 +41,8 @@ The build also writes two programs to `target/kest/`. Both use the same [linker 
 | `cargo xtask run example` | [Assembly](user/return-42.s) → `return-42.kex` | 42 |
 | `cargo xtask run rust` | [Rust](user/fibonacci.rs) → `fibonacci.kex` | Fibonacci(10) = 55 |
 
+Run a trusted [KEX1 program](docs/architecture.md#programs) you built yourself with `cargo xtask run program FILE`. For example, after `cargo xtask build`, run `cargo xtask run program target/kest/fibonacci.kex`. The regular image runs the supplied bytes with no grants. The runner reports the exit value, fault or deadline and checks that all six private frames were returned. A successful command means the runner verified the outcome, including a fault or deadline. Logs are in `target/kest/guests/run-program/`.
+
 Try changing `N` in [the Rust example](user/fibonacci.rs) to `11` and running `cargo xtask run rust` again. The result should be `89`. Restore `N` to `10` before running the suite. The `program-rust` scenario checks for `55` in both QEMU's CPU trace and the kernel's exit record.
 
 Run `cargo xtask test guest program` to see why each program stopped and how many private frames it still holds. Faults include the instruction address and CPU vector. The [memory limit check](docs/architecture.md#programs) shows a launch refused before it claimed any frames. The runner also checks malformed files. If it cannot verify a program’s result or reclamation, the scenario fails and reports the remaining count as unknown.

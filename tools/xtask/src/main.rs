@@ -34,6 +34,7 @@ Usage: cargo xtask <command>
   run                     Boot the kernel in QEMU and show how it uses memory
   run example             Run the assembly example in QEMU and show its result
   run rust                Run the Rust example in QEMU and show its result
+  run program FILE        Run a trusted KEX1 file and verify its stop and frame release
   run prompt              Run two commands in a user-mode prompt (f faults, r returns 42)
   run recovery            Stop a user loop, reclaim its frames and run the example in one boot
   run test-image [FAULT]  Boot the test image: run its checks, or trigger one fault
@@ -94,6 +95,7 @@ fn run() -> Result<()> {
         ["run"] => kernel(Image::Kernel)?,
         ["run", "example"] => boot(Run::Example(Example::Assembly))?,
         ["run", "rust"] => boot(Run::Example(Example::Rust))?,
+        ["run", "program", file] => boot(Run::Program(Path::new(file)))?,
         ["run", "prompt"] => prompt()?,
         ["run", "recovery"] => recovery()?,
         ["run", "test-image"] => kernel(Image::TestImage)?,
@@ -243,16 +245,23 @@ fn recovery() -> Result<()> {
 
 enum Run<'a> {
     Example(Example),
+    Program(&'a Path),
     Fault(&'a str),
 }
 
 /// Boot one image and show the kernel's records as they arrive.
 fn boot(mode: Run<'_>) -> Result<()> {
     let root = env::current_dir()?;
+    let supplied = matches!(mode, Run::Program(_));
     let (image, bundle, fault) = match mode {
         Run::Example(kind) => (
             Image::Kernel,
             fs::read(build::example(&root, kind, &[])?)?,
+            None,
+        ),
+        Run::Program(file) => (
+            Image::Kernel,
+            guest::read_program(fs::File::open(file)?)?,
             None,
         ),
         Run::Fault(name) => (Image::TestImage, fs::read("boot/bundle.txt")?, Some(name)),
@@ -260,7 +269,7 @@ fn boot(mode: Run<'_>) -> Result<()> {
     let program = fault.is_none();
     let kernel = build::image(&root, image, &[])?;
     let guest = qemu::Guest {
-        name: "run",
+        name: if supplied { guest::SUPPLIED } else { "run" },
         loader: &limine::loader()?,
         kernel: &kernel,
         bundle: Some(&bundle),
@@ -273,15 +282,30 @@ fn boot(mode: Run<'_>) -> Result<()> {
         memory_mib: qemu::MEMORY_MIB,
         test: fault.map(qemu::Test::Fault),
     };
+    let mut observed = None;
     let outcome = qemu::boot(
         &guest,
         |record| println!("kest: {record}"),
-        |_, _, _| Ok(()),
+        |monitor, dump, records| {
+            if supplied {
+                observed = Some(guest::inspect_supplied(&guest, monitor, dump, records)?);
+            }
+            Ok(())
+        },
     )?;
     let logs = outcome.directory.display();
     match outcome.end {
         qemu::End::Halted => {
-            if program {
+            if supplied {
+                let summary = observed
+                    .ok_or_else(|| "missing program observation".to_owned())
+                    .and_then(|(stop, counts)| {
+                        guest::confirm_supplied(&outcome.records, &bundle, stop, counts)
+                    })
+                    .map_err(guest::unverified)
+                    .map_err(|reason| format!("{reason}. Logs: {logs}"))?;
+                println!("\n{summary}");
+            } else if program {
                 let run = guest::confirm_example(&outcome.records, &bundle, qemu::MEMORY_MIB)
                     .map_err(guest::unverified)
                     .map_err(|reason| format!("{reason}. Logs: {logs}"))?;
