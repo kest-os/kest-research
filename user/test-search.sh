@@ -14,25 +14,18 @@ check() {
     diff -u "$out/expected" "$out/actual"
 }
 
-# A real match spans two reads. Changing only the case removes both hits.
-set -- words.rs fibonacci.rs lines.rs
-python3 user/search/pack.py user 'count::bytes(' "$@" > "$out/first"
-python3 user/search/pack.py user 'count::Bytes(' "$@" > "$out/second"
-check <<'RESULT'
-Child returned 0.
-Child output "words.rs\nlines.rs\n"
-Child returned 1.
-Child output ""
-RESULT
+python3 -B user/search/compare.py "$search"
 
-# A missing name must not suppress later matches. An empty file is present.
-python3 user/search/pack.py user 'count::bytes(' words.rs --missing missing.rs lines.rs > "$out/first"
+# A match cannot span two files. An empty file is present.
+printf 'a' > "$out/left"
+printf 'ab' > "$out/right"
+python3 user/search/pack.py "$out" aab left right > "$out/first"
 : > "$out/aab"
 printf 'aaab aab' > "$out/hit"
 python3 user/search/pack.py "$out" aab aab hit > "$out/second"
 check <<'RESULT'
-Child returned 2.
-Child output "words.rs\n\x00grep: missing.rs: No such file or directory\nlines.rs\n"
+Child returned 1.
+Child output ""
 Child returned 0.
 Child output "hit\n"
 RESULT
