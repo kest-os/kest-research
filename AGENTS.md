@@ -44,7 +44,7 @@ Keep documentation accurate and give each fact one home. Link to it or test that
 
 - Test decisions on the host against a simple independent model.
 - Keep machine tests in `selftest`. Only [main.rs](kernel/src/main.rs) declares and calls it. Use a [check](kernel/src/selftest/checks.rs) when the test returns. Pair each [fault](kernel/src/selftest/faults.rs) with an [independent expectation](tools/xtask/src/observe.rs).
-- Add boots with different bundles or machines to [guest.rs](tools/xtask/src/guest.rs). Update its record definitions alongside the kernel.
+- Add prompt scenarios to [prompt.rs](tools/xtask/src/guest/prompt.rs) and other boots with different bundles or machines to [guest.rs](tools/xtask/src/guest.rs). Update the runner's record definitions alongside the kernel.
 
 `cargo xtask test` runs the [static checks](tools/xtask/src/check.rs), host tests, QEMU scenarios and a reproducible build. Link checks cover relative Markdown links and headings. Use `cargo xtask test guest <text>` to filter scenarios.
 

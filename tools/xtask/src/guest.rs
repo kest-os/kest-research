@@ -99,6 +99,10 @@ pub fn recovery(example: &[u8]) -> Scenario {
     }
 }
 
+fn pattern(length: usize) -> Vec<u8> {
+    (0..length).map(|i| (i % 251) as u8).collect()
+}
+
 /// Every scenario that needs no knowledge of what the test image contains.
 pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
     // Page-fault error bits from the CPU, independent of the kernel.
@@ -140,39 +144,6 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
         let file = [b"KEX1".as_slice(), &length, code].concat();
         program(name, &file, Expect::Program(code.len(), stop))
     };
-    let session = |name: &str, files: Vec<prompt::Command>, commands, stops| Scenario {
-        purpose: qemu::Purpose::Session,
-        ..scenario(
-            name,
-            Image::Kernel,
-            Some(prompt::bundle(&files).unwrap()),
-            MEMORY_MIB,
-            Expect::Session(commands, files, stops),
-        )
-    };
-    let plain = |name, files: &[&[u8]], commands, stops| {
-        let files = files
-            .iter()
-            .map(|file| prompt::Command {
-                file: file.to_vec(),
-                input: None,
-            })
-            .collect();
-        session(name, files, commands, stops)
-    };
-    let pattern = |length: usize| (0..length).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
-    let reader = |input| prompt::Command {
-        file: observe::prompt::READER.to_vec(),
-        input,
-    };
-    let relaunch = |name, length, stops| {
-        session(
-            name,
-            vec![reader(Some(pattern(length))), reader(None)],
-            b"12",
-            stops,
-        )
-    };
     let storage = |name, case| {
         scenario(
             name,
@@ -186,7 +157,7 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
     let mut full = example.to_vec();
     full.resize(4096, 0x90);
     full[4..8].copy_from_slice(&4088u32.to_le_bytes());
-    vec![
+    let mut cases = vec![
         boot("boot", Image::Kernel, bundle.to_vec()),
         boot("program-as-data", Image::Kernel, example.to_vec()),
         program(
@@ -257,110 +228,9 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
             MEMORY_MIB,
             Expect::Service(0),
         ),
-        plain(
-            "program-session",
-            &[example, rust],
-            b"12",
-            &[Stop::Exit(42), Stop::Exit(55)],
-        ),
-        plain(
-            "program-session-reverse",
-            &[example, rust],
-            b"21",
-            &[Stop::Exit(55), Stop::Exit(42)],
-        ),
-        plain(
-            "program-session-repeat",
-            &[example, rust, b"KEX1\x02\0\0\0\xcd\x80"],
-            b"323",
-            &[Stop::Exit(0), Stop::Exit(55), Stop::Exit(0)],
-        ),
-        plain(
-            "program-session-recovery",
-            &[
-                b"KEX1\x02\0\0\0\x0f\x0b",
-                b"KEX1\x02\0\0\0\xeb\xfe",
-                example,
-            ],
-            b"123",
-            &[
-                Stop::Fault {
-                    vector: 6,
-                    rip: observe::USER_ENTRY,
-                },
-                Stop::Deadline,
-                Stop::Exit(42),
-            ],
-        ),
-        session(
-            "program-session-input",
-            [pattern(129), vec![], vec![0xff; 64]]
-                .map(|input| reader(Some(input)))
-                .into(),
-            b"312",
-            &[Stop::Exit(0), Stop::Exit(1), Stop::Exit(0)],
-        ),
-        relaunch(
-            "program-session-input-exit",
-            61,
-            &[Stop::Exit(61), Stop::Exit(u32::MAX)],
-        ),
-        relaunch(
-            "program-session-input-fault",
-            62,
-            &[
-                Stop::Fault {
-                    vector: 6,
-                    rip: observe::USER_ENTRY + 27,
-                },
-                Stop::Exit(u32::MAX),
-            ],
-        ),
-        relaunch(
-            "program-session-input-deadline",
-            63,
-            &[Stop::Deadline, Stop::Exit(u32::MAX)],
-        ),
-        Scenario {
-            purpose: qemu::Purpose::Session,
-            ..scenario(
-                "program-session-input-truncated",
-                Image::Kernel,
-                Some([example, b"KIN1\x02\0\0\0x"].concat()),
-                MEMORY_MIB,
-                Expect::Reject(&["input-length"]),
-            )
-        },
-        plain(
-            "program-session-unknown",
-            &[example, rust],
-            b"31",
-            &[Stop::Exit(42)],
-        ),
-        Scenario {
-            purpose: qemu::Purpose::Session,
-            ..scenario(
-                "program-session-truncated",
-                Image::Kernel,
-                Some([example, &rust[..rust.len() - 1]].concat()),
-                MEMORY_MIB,
-                Expect::Reject(&["program-length"]),
-            )
-        },
-        scenario(
-            "program-prompt",
-            Image::TestImage,
-            Some(bundle.to_vec()),
-            MEMORY_MIB,
-            Expect::Prompt(*b"fr"),
-        ),
-        scenario(
-            "program-prompt-unknown",
-            Image::TestImage,
-            Some(bundle.to_vec()),
-            MEMORY_MIB,
-            Expect::Prompt(*b"?r"),
-        ),
+    ];
+    cases.extend(prompt::scenarios(bundle, example, rust));
+    cases.extend([
         scenario(
             "program-output-limit",
             Image::TestImage,
@@ -605,7 +475,8 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
             Expect::SerialNumbers,
         ),
         boot("checks", Image::TestImage, bundle.to_vec()),
-    ]
+    ]);
+    cases
 }
 
 /// One scenario per fault that the test image reported it contains.
