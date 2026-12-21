@@ -204,8 +204,8 @@ impl Memory {
 
 pub(crate) fn bundle_byte(offset: usize) -> u8 {
     assert!(offset < PAGE_SIZE as usize);
-    // SAFETY: Only activation and program preparation read the bundle.
-    // Both run after the switch under the root that maps the entire
+    // SAFETY: Activation, program preparation and command reads all
+    // run after the switch under the kernel root, which maps the entire
     // initialized, kernel-owned page read-only at `BUNDLE`.
     unsafe { read_volatile(without_provenance(BUNDLE as usize + offset)) }
 }

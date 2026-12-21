@@ -37,6 +37,7 @@ Usage: cargo xtask <command>
   run program FILE        Run a trusted KEX1 file and verify its stop and frame release
   run prompt              Run two commands in a user-mode prompt (f faults, r returns 42)
   run prompt A B [C]      Choose supplied KEX1 programs by number in one boot
+                          Add --input FILE after a program to grant it a read-only snapshot
   run recovery            Stop a user loop, reclaim its frames and run the example in one boot
   run test-image [FAULT]  Boot the test image: run its checks, or trigger one fault
   locate LOG IMAGE        Find the source line for a saved fatal report in its matching image
@@ -97,7 +98,7 @@ fn run() -> Result<()> {
         ["run", "example"] => boot(Run::Example(Example::Assembly))?,
         ["run", "rust"] => boot(Run::Example(Example::Rust))?,
         ["run", "program", file] => boot(Run::Program(Path::new(file)))?,
-        ["run", "prompt", ref files @ ..] if matches!(files.len(), 0 | 2 | 3) => prompt(files)?,
+        ["run", "prompt", ref files @ ..] => prompt(files)?,
         ["run", "recovery"] => recovery()?,
         ["run", "test-image"] => kernel(Image::TestImage)?,
         ["run", "test-image", fault] => boot(Run::Fault(fault))?,
@@ -114,14 +115,61 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+fn choices<'a>(paths: &[&'a str]) -> Result<Vec<(&'a str, Option<&'a str>)>> {
+    let mut args = paths.iter().copied().peekable();
+    let mut choices = Vec::new();
+    while let Some(file) = args.next() {
+        if file == "--input" {
+            return Err("--input must follow a program".into());
+        }
+        let input = if args.next_if_eq(&"--input").is_some() {
+            Some(args.next().ok_or("missing file after --input")?)
+        } else {
+            None
+        };
+        choices.push((file, input));
+    }
+    if !matches!(choices.len(), 0 | 2 | 3) {
+        return Err("supply two or three prompt commands".into());
+    }
+    Ok(choices)
+}
+
+#[test]
+fn a_snapshot_must_follow_exactly_one_prompt_choice() {
+    assert_eq!(
+        choices(&["a", "--input", "x", "a", "b", "--input", "y"]).unwrap(),
+        [("a", Some("x")), ("a", None), ("b", Some("y"))]
+    );
+    assert_eq!(choices(&["a", "b"]).unwrap(), [("a", None), ("b", None)]);
+    assert!(choices(&[]).unwrap().is_empty());
+    for bad in [
+        &["a"][..],
+        &["a", "b", "c", "d"],
+        &["--input", "x", "a", "b"],
+        &["a", "b", "--input"],
+        &["a", "--input", "x", "--input", "y", "b"],
+        &["a", "--input", "x"],
+    ] {
+        assert!(choices(bad).is_err(), "{bad:?}");
+    }
+}
+
 fn prompt(paths: &[&str]) -> Result<()> {
     use std::io::{self, Read, Write};
     use std::sync::mpsc;
     use std::time::Duration;
 
+    let paths = choices(paths)?;
     let files = paths
         .iter()
-        .map(|path| guest::read_program(fs::File::open(path)?))
+        .map(|(path, input)| {
+            let file = guest::read_program(fs::File::open(path)?)?;
+            let input = input
+                .map(|name| guest::read_file(fs::File::open(name)?))
+                .transpose()?;
+            Ok(guest::prompt::Command { file, input })
+        })
         .collect::<Result<Vec<_>>>()?;
     let (name, image, bundle) = if files.is_empty() {
         (
@@ -130,11 +178,7 @@ fn prompt(paths: &[&str]) -> Result<()> {
             fs::read("boot/bundle.txt")?,
         )
     } else {
-        let bundle = files.concat();
-        if bundle.len() > observe::PAGE {
-            return Err("the supplied files must fit together in 4096 bytes".into());
-        }
-        ("run-prompt", Image::Kernel, bundle)
+        ("run-prompt", Image::Kernel, guest::prompt::bundle(&files)?)
     };
     let root = env::current_dir()?;
     let kernel = build::image(&root, image, &[])?;
@@ -158,8 +202,9 @@ fn prompt(paths: &[&str]) -> Result<()> {
     if paths.is_empty() {
         println!("Two commands. Type f to fault or r to return 42, then press Enter.");
     } else {
-        for (index, path) in paths.iter().enumerate() {
-            println!("  {}  {path}", index + 1);
+        for (index, (path, input)) in paths.iter().enumerate() {
+            let suffix = input.map_or_else(String::new, |name| format!(" --input {name}"));
+            println!("  {}  {path}{suffix}", index + 1);
         }
         println!("Choose {limit} commands by number, pressing Enter after each.");
     }

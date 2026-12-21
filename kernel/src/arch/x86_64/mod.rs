@@ -130,7 +130,7 @@ pub(crate) unsafe fn run_program(
     }
     loop {
         // SAFETY: The caller holds the verified address space and context.
-        // A request saves this program's state and changes only RAX
+        // Only the result and granted data registers can change
         // before re-entry. Only user execution enables interrupts.
         let raw = unsafe { exception::kest_run_program(root, context) };
         if !matches!(raw, exception::SESSION_RETURN | exception::APPEND_RETURN) {
@@ -147,9 +147,7 @@ pub(crate) unsafe fn run_program(
             let (handle, id) = context.arguments();
             if let Some(result) = role.input(handle, id) {
                 match result {
-                    Ok(words) => {
-                        context.complete_read(kest_kernel_core::service::Reply::Data(words))
-                    }
+                    Ok((count, words)) => context.data(count, words),
                     Err(status) => context.reply(status),
                 }
                 continue;

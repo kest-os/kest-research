@@ -127,7 +127,13 @@ impl Runnable {
         frames: &mut Frames<'_>,
         inspect: impl FnOnce(&mut Frames<'_>, &Reservation, Outcome),
     ) -> ControlFlow<(Outcome, u32, Option<Accepted>), Self> {
-        match self.dispatch(frames, Role::Ordinary, None, inspect) {
+        // Only a validated session entry can carry a snapshot. The
+        // binding follows this reservation, never the reusable root.
+        let role = match self.prepared.0.program.input() {
+            Some(range) => Role::Snapshot(range, bundle_byte),
+            None => Role::Ordinary,
+        };
+        match self.dispatch(frames, role, None, inspect) {
             ControlFlow::Break((Ok(outcome), count, output)) => {
                 ControlFlow::Break((outcome, count, output))
             }

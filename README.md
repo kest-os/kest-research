@@ -54,7 +54,9 @@ cargo xtask build
 cargo xtask run prompt target/kest/return-42.kex target/kest/fibonacci.kex
 ```
 
-Type `2` and press Enter to get 55, then `1` to get 42. You can supply two or three trusted KEX1 files totalling at most 4096 bytes. Each file adds one command to the session. You can repeat a choice. Each byte except a line ending counts as a command, including an unknown one. The prompt times out after 30 seconds without input.
+Type `2` and press Enter to get 55, then `1` to get 42. Supply two or three trusted KEX1 files. Each adds one command to the session. You can repeat a choice. Each byte except a line ending counts as a command, including an unknown one. The prompt times out after 30 seconds without input.
+
+Add `--input FILE` immediately after a program to grant that choice a [read-only snapshot](docs/architecture.md#command-input). For example, `cargo xtask run prompt A --input X A --input Y` runs the same program on X or Y by number. Programs, snapshots and headers together must fit in 4096 bytes.
 
 With no files, `cargo xtask run prompt` runs the test image. Type `f` to see a fault, then `r` to return 42.
 

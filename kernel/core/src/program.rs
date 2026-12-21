@@ -56,11 +56,13 @@ impl Outcome {
 /// Where to find the code in the validated bundle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Program {
+    /// A session snapshot ends just before the KEX1 header.
+    input_start: Option<usize>,
     start: usize,
     end: usize,
 }
 
-/// A session bundle concatenates complete KEX1 files without padding.
+/// Each session entry is a KEX1 file with an optional KIN1 prefix.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Catalogue {
     Two([Program; 2]),
@@ -69,12 +71,15 @@ pub enum Catalogue {
 
 impl Catalogue {
     pub fn parse(length: usize, mut read: impl FnMut(usize) -> u8) -> Result<Self, Reject> {
-        let first = Program::at(0, length, &mut read)?;
-        let second = Program::at(first.end, length, &mut read)?;
+        if length > PAGE_SIZE as usize {
+            return Err(Reject::ModuleSize);
+        }
+        let first = Program::command(0, length, &mut read)?;
+        let second = Program::command(first.end, length, &mut read)?;
         if second.end == length {
             return Ok(Self::Two([first, second]));
         }
-        let third = Program::at(second.end, length, read)?;
+        let third = Program::command(second.end, length, read)?;
         if third.end != length {
             return Err(Reject::ProgramLength);
         }
@@ -155,7 +160,33 @@ impl Program {
         if end > length {
             return Err(Reject::ProgramLength);
         }
-        Ok(Self { start, end })
+        Ok(Self {
+            input_start: None,
+            start,
+            end,
+        })
+    }
+
+    fn command(
+        offset: usize,
+        length: usize,
+        mut read: impl FnMut(usize) -> u8,
+    ) -> Result<Self, Reject> {
+        if length - offset < HEADER || core::array::from_fn(|i| read(offset + i)) != *b"KIN1" {
+            return Self::at(offset, length, read);
+        }
+        let start = offset + HEADER;
+        let size = u32::from_le_bytes(core::array::from_fn(|i| read(offset + 4 + i))) as usize;
+        if size > length - start {
+            return Err(Reject::InputLength);
+        }
+        let mut file = Self::at(start + size, length, read)?;
+        file.input_start = Some(start);
+        Ok(file)
+    }
+
+    pub fn input(self) -> Option<Range<usize>> {
+        self.input_start.map(|start| start..self.start - HEADER)
     }
 
     pub fn code(self) -> Range<usize> {
@@ -374,6 +405,42 @@ mod tests {
                 Catalogue::parse(30, |j| if i == j { 0 } else { bytes[j] }),
                 Err(Reject::ProgramFormat)
             );
+        }
+    }
+
+    #[test]
+    fn a_snapshot_belongs_only_to_the_following_command() {
+        let bytes = b"KIN1\x04\0\0\0KEX1KEX1\x01\0\0\0aKEX1\x01\0\0\0bKIN1\0\0\0\0KEX1\x01\0\0\0c";
+        for end in 0..=bytes.len() {
+            let parsed = Catalogue::parse(end, |i| bytes[..end][i]);
+            if end != 30 && end != bytes.len() {
+                assert!(parsed.is_err(), "accepted {end} bytes");
+                continue;
+            }
+            let files = parsed.unwrap();
+            let expected = [
+                (Some(8..12), 20..21),
+                (None, 29..30),
+                (Some(38..38), 46..47),
+            ];
+            assert!(
+                files
+                    .programs()
+                    .iter()
+                    .map(|p| (p.input(), p.code()))
+                    .eq(expected[..if end == 30 { 2 } else { 3 }].iter().cloned())
+            );
+        }
+        assert_eq!(
+            Program::parse(bytes.len(), |i| bytes[i]),
+            Err(Reject::ProgramFormat)
+        );
+        for bad in [
+            b"KIN1\xff\xff\xff\xff".as_slice(),
+            b"KIN1\0\0\0\0KIN1\0\0\0\0",
+            b"KIN1\x01\0\0\0x",
+        ] {
+            assert!(Catalogue::parse(bad.len(), |i| bad[i]).is_err());
         }
     }
 }
