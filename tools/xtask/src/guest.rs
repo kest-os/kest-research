@@ -740,14 +740,11 @@ impl Scenario {
             let (_, available) = memory_counts(memory, frames, &observation)?;
             Ok((rest, available))
         };
-        let programs = |launches: &[(usize, Stop)]| {
-            let (mut rest, available) = before_launch()?;
-            for &(bytes, stop) in launches {
-                rest = launch(rest, self.memory_mib, available, bytes, stop)?;
-            }
-            exactly(rest, &["halt"])?;
+        let programs = |expected: &[(usize, Stop)]| {
+            let (rest, available) = before_launch()?;
+            launches(rest, self.memory_mib, available, expected)?;
             Ok(Verified {
-                summaries: launches.iter().map(|&(_, stop)| summary(stop)).collect(),
+                summaries: expected.iter().map(|&(_, stop)| summary(stop)).collect(),
                 ..Verified::default()
             })
         };
@@ -1002,32 +999,33 @@ fn summary(stop: Stop) -> String {
     format!("{reason}. {REQUIRED} private frames reclaimed, 0 held.")
 }
 
-/// Each launch must restore the free count from boot before another starts.
-fn launch<'a>(
-    records: &'a [&'a str],
+/// Each launch restores the initial free count. Only the last is followed by halt.
+fn launches(
+    mut records: &[&str],
     memory_mib: u32,
     available: u64,
-    bytes: usize,
-    stop: Stop,
-) -> Result<&'a [&'a str], String> {
-    let [reported, prepared, result, reclaimed, rest @ ..] = records else {
-        return Err(format!("expected a complete launch, found {records:?}"));
-    };
-    if prepared_root(prepared, memory_mib).is_none() {
-        return Err(format!("invalid prepared root `{prepared}`"));
+    expected: &[(usize, Stop)],
+) -> Result<(), String> {
+    for &(bytes, stop) in expected {
+        let [reported, prepared, result, reclaimed, rest @ ..] = records else {
+            return Err(format!("expected a complete launch, found {records:?}"));
+        };
+        if prepared_root(prepared, memory_mib).is_none() {
+            return Err(format!("invalid prepared root `{prepared}`"));
+        }
+        if available < REQUIRED {
+            return Err(format!("only {available} frames free for the program"));
+        }
+        let program = format!(
+            "program bytes={bytes} required={REQUIRED} limit=6 available={available} claimed={REQUIRED}"
+        );
+        exactly(&[reported], &[&program])?;
+        exactly(&[result], &[&stop_record(stop)])?;
+        let recovery = format!("reclaimed frames={REQUIRED} available={available}");
+        exactly(&[reclaimed], &[&recovery])?;
+        records = rest;
     }
-    if available < REQUIRED {
-        return Err(format!("only {available} frames free for the program"));
-    }
-    let program = format!(
-        "program bytes={bytes} required={REQUIRED} limit=6 available={available} claimed={REQUIRED}"
-    );
-    exactly(&[reported], &[&program])?;
-    let expected = stop_record(stop);
-    exactly(&[result], &[&expected])?;
-    let recovery = format!("reclaimed frames={REQUIRED} available={available}");
-    exactly(&[reclaimed], &[&recovery])?;
-    Ok(rest)
+    exactly(records, &["halt"])
 }
 
 fn stop_record(stop: Stop) -> String {
@@ -1381,8 +1379,7 @@ pub fn confirm_supplied(
     let records: Vec<_> = records.iter().map(String::as_str).collect();
     let (memory, rest) = booted(&records, file)?;
     let (_, free) = memory_counts(memory, u64::from(MEMORY_MIB) * 256, &Ok(counts))?;
-    let rest = launch(rest, MEMORY_MIB, free, file.len() - 8, stop)?;
-    exactly(rest, &["halt"])?;
+    launches(rest, MEMORY_MIB, free, &[(file.len() - 8, stop)])?;
     Ok(summary(stop))
 }
 
@@ -1400,7 +1397,7 @@ pub fn confirm_example(
     bundle: &[u8],
     memory_mib: u32,
 ) -> Result<ExampleRun, String> {
-    let code_bytes = bundle
+    let bytes = bundle
         .len()
         .checked_sub(8)
         .filter(|&length| length > 0)
@@ -1414,8 +1411,7 @@ pub fn confirm_example(
         .and_then(decimal)
         .and_then(|value| u32::try_from(value).ok())
         .ok_or_else(|| format!("expected an exit record, found `{result}`"))?;
-    let rest = launch(rest, memory_mib, available, code_bytes, Stop::Exit(exit))?;
-    exactly(rest, &["halt"])?;
+    launches(rest, memory_mib, available, &[(bytes, Stop::Exit(exit))])?;
     Ok(ExampleRun {
         exit,
         reclaimed: REQUIRED,
