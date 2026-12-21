@@ -53,12 +53,16 @@ impl Prepared {
         frames: &mut Frames<'_>,
         inspect: impl FnOnce(&mut Frames<'_>, &Reservation, Outcome),
     ) -> (Outcome, u32) {
+        let root = self.root();
+        let grant = self.0.program.output();
         let (outcome, reclaimed, output) = self
-            .start(NonZeroU8::MIN, Output::default())
+            .start(NonZeroU8::MIN, grant)
             .turn(frames, inspect)
             .break_value()
             .expect("a single turn must end the program");
-        assert!(output.is_none());
+        if let Some(accepted) = output {
+            crate::report_output(root, accepted.bytes());
+        }
         (outcome, reclaimed)
     }
 }

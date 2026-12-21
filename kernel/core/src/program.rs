@@ -4,6 +4,7 @@
 use crate::descriptors::{PROGRAM_FAULTS, TIMER_VECTOR};
 use crate::frames::{Frame, Pool};
 use crate::inventory::PAGE_SIZE;
+use crate::output::Output;
 use crate::paging::user;
 use crate::reject::Reject;
 use core::num::NonZeroU8;
@@ -58,11 +59,12 @@ impl Outcome {
 pub struct Program {
     /// A session snapshot ends just before the KEX1 header.
     input_start: Option<usize>,
+    output: bool,
     start: usize,
     end: usize,
 }
 
-/// Each session entry is a KEX1 file with an optional KIN1 prefix.
+/// Each session entry is a KEX1 file with optional KOUT and KIN1 prefixes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Catalogue {
     Two([Program; 2]),
@@ -162,27 +164,43 @@ impl Program {
         }
         Ok(Self {
             input_start: None,
+            output: false,
             start,
             end,
         })
     }
 
     fn command(
-        offset: usize,
+        mut offset: usize,
         length: usize,
         mut read: impl FnMut(usize) -> u8,
     ) -> Result<Self, Reject> {
-        if length - offset < HEADER || core::array::from_fn(|i| read(offset + i)) != *b"KIN1" {
-            return Self::at(offset, length, read);
+        let output = length - offset >= 4 && core::array::from_fn(|i| read(offset + i)) == *b"KOUT";
+        if output {
+            offset += 4;
         }
-        let start = offset + HEADER;
-        let size = u32::from_le_bytes(core::array::from_fn(|i| read(offset + 4 + i))) as usize;
-        if size > length - start {
-            return Err(Reject::InputLength);
+        let mut input_start = None;
+        if length - offset >= HEADER && core::array::from_fn(|i| read(offset + i)) == *b"KIN1" {
+            let start = offset + HEADER;
+            let size = u32::from_le_bytes(core::array::from_fn(|i| read(offset + 4 + i))) as usize;
+            if size > length - start {
+                return Err(Reject::InputLength);
+            }
+            input_start = Some(start);
+            offset = start + size;
         }
-        let mut file = Self::at(start + size, length, read)?;
-        file.input_start = Some(start);
+        let mut file = Self::at(offset, length, read)?;
+        file.input_start = input_start;
+        file.output = output;
         Ok(file)
+    }
+
+    pub fn output(self) -> Output {
+        if self.output {
+            Output::granted()
+        } else {
+            Output::default()
+        }
     }
 
     pub fn input(self) -> Option<Range<usize>> {
@@ -405,6 +423,31 @@ mod tests {
                 Catalogue::parse(30, |j| if i == j { 0 } else { bytes[j] }),
                 Err(Reject::ProgramFormat)
             );
+        }
+    }
+
+    #[test]
+    fn only_a_session_prefix_can_grant_output() {
+        let bytes = b"KOUTKIN1\x01\0\0\0xKEX1\x01\0\0\0aKEX1\x04\0\0\0KOUT";
+        let files = Catalogue::parse(bytes.len(), |i| bytes[i]).unwrap();
+        let [first, second] = files.programs() else {
+            panic!()
+        };
+        assert_eq!(first.output().finish().unwrap().bytes(), b"");
+        assert!(second.output().finish().is_none());
+        assert_eq!(first.input(), Some(12..13));
+        assert_eq!(first.code(), 21..22);
+        assert_eq!(&bytes[second.code()], b"KOUT");
+        assert_eq!(Program::parse(22, |i| bytes[i]), Err(Reject::ProgramFormat));
+        for prefix in [b"KOUT".as_slice(), b"KIN1\0\0\0\0"] {
+            let bad = [prefix, bytes].concat();
+            assert_eq!(
+                Catalogue::parse(bad.len(), |i| bad[i]),
+                Err(Reject::ProgramFormat)
+            );
+        }
+        for end in 0..22 {
+            assert!(Catalogue::parse(end, |i| bytes[..end][i]).is_err());
         }
     }
 

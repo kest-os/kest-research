@@ -548,13 +548,20 @@ impl Scenario {
         };
         if let Some((commands, files, stops)) = prompt {
             let mut input = commands.iter().copied();
-            return prompt::run(&guest, layout, files, stops, |line| {
-                Ok(if line.starts_with("prompt input ticks=") {
-                    input.next()
-                } else {
-                    None
-                })
-            });
+            return prompt::run(
+                &guest,
+                layout,
+                files,
+                stops,
+                |_| {},
+                |line| {
+                    Ok(if line.starts_with("prompt input ticks=") {
+                        input.next()
+                    } else {
+                        None
+                    })
+                },
+            );
         }
         // Judge the records first. An unexpected rejection, for example,
         // explains why the CPU is still using the loader's stack.

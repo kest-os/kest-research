@@ -32,6 +32,7 @@ pub(super) fn scenarios(
             .map(|file| Command {
                 file: file.to_vec(),
                 input: None,
+                output: false,
             })
             .collect();
         session(name, files, commands, stops)
@@ -39,6 +40,13 @@ pub(super) fn scenarios(
     let reader = |input| Command {
         file: observe::prompt::READER.to_vec(),
         input,
+        output: false,
+    };
+    // Append X on handle 1 and exit with the reply.
+    let writer = |output| Command {
+        file: b"KEX1\x0e\0\0\0\xbf\x01\0\0\0\xbeX\0\0\0\xcd\x81\xcd\x80".to_vec(),
+        input: None,
+        output,
     };
     let relaunch = |name, length, stops| {
         session(
@@ -83,6 +91,12 @@ pub(super) fn scenarios(
                 Stop::Deadline,
                 Stop::Exit(42),
             ],
+        ),
+        session(
+            "program-session-output",
+            vec![writer(true), writer(false)],
+            b"12",
+            &[Stop::Exit(0), Stop::Exit(1)],
         ),
         session(
             "program-session-input",
@@ -137,6 +151,9 @@ pub(super) fn scenarios(
 pub fn bundle(commands: &[Command]) -> crate::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     for command in commands {
+        if command.output {
+            bytes.extend_from_slice(b"KOUT");
+        }
         if let Some(input) = &command.input {
             bytes.extend_from_slice(b"KIN1");
             bytes.extend_from_slice(&u32::try_from(input.len())?.to_le_bytes());
@@ -157,6 +174,7 @@ fn snapshot_headers_and_bytes_count_towards_the_page_limit() {
     let mut commands = [None, Some(vec![])].map(|input| Command {
         file: b"KEX1\x02\0\0\0\xcd\x80".to_vec(),
         input,
+        output: false,
     });
     let exact = b"KEX1\x02\0\0\0\xcd\x80KIN1\0\0\0\0KEX1\x02\0\0\0\xcd\x80";
     assert_eq!(bundle(&commands).unwrap(), exact);
@@ -181,6 +199,7 @@ pub fn run(
     layout: &observe::Layout,
     files: &[Command],
     expected: Option<&[Stop]>,
+    show: impl Fn(&[u8]),
     mut respond: impl FnMut(&str) -> crate::Result<Option<u8>>,
 ) -> Result<Verified, Failure> {
     let bundle = guest.bundle.expect("prompt bundle");
@@ -200,8 +219,9 @@ pub fn run(
         let (_, available) = super::parse_memory(memory, u64::from(MEMORY_MIB) * 256)?;
         let (roots, results) = judge(rest, &commands, available, waiting, native)?;
         let trace = std::fs::read_to_string(guest.trace())?;
+        let mut output = None;
         let inspection = if native.is_some() {
-            let (inspection, stops) = observe::prompt::session(
+            let (inspection, launches) = observe::prompt::session(
                 &trace,
                 &roots,
                 &commands,
@@ -209,7 +229,17 @@ pub fn run(
                 waiting,
                 expected.is_some(),
             )?;
-            if !stops.iter().copied().map(super::stop_record).eq(results) {
+            let mut records = Vec::new();
+            let mut stops = Vec::new();
+            for launch in launches {
+                if let Some(bytes) = &launch.output {
+                    records.push(super::output_record(launch.root, bytes));
+                }
+                records.push(super::stop_record(launch.stop));
+                stops.push(launch.stop);
+                output = launch.output;
+            }
+            if records != results {
                 return Err("command records disagree with QEMU".into());
             }
             if let Some(expected) = expected
@@ -220,12 +250,19 @@ pub fn run(
             }
             inspection
         } else {
-            observe::prompt::verify(&trace, roots.try_into().unwrap(), &commands)?
+            observe::prompt::verify(&trace, roots.as_slice().try_into().unwrap(), &commands)?
         };
         let counts = layout.verify(dump, None, "halt", bundle, inspection, |address| {
             monitor.page(guest.name, address)
         });
         memory_counts(memory, u64::from(MEMORY_MIB) * 256, &counts)?;
+        // A timeout repeats the previous wait. An unknown choice has no launch.
+        if (waiting || commands.len() == limit)
+            && roots[commands.len()] != 0
+            && let Some(bytes) = output
+        {
+            show(&bytes);
+        }
         Ok(())
     };
     let outcome = qemu::boot_with_input(
@@ -353,7 +390,11 @@ fn judge<'a>(
         if *slot == root_from_prompt || super::decimal(free) != Some(both) {
             return Err("incorrect resident child charge or root".into());
         }
-        let result = next()?;
+        let mut result = next()?;
+        if native.is_some() && result.starts_with("output ") {
+            results.push(result);
+            result = next()?;
+        }
         if let Some(stop) = stop {
             super::exactly(&[result], &[stop])?;
         }
@@ -385,7 +426,7 @@ fn judge<'a>(
             &format!(
                 "session commands={} launches={} held=0",
                 commands.len(),
-                results.len()
+                roots[1..].iter().filter(|&&address| address != 0).count()
             ),
         ],
     )?;

@@ -9,6 +9,7 @@ pub(super) mod workload;
 use crate::arch::serial;
 use crate::memory::program::{kex1, prepare_inline as prepare, reserve_inline};
 use crate::memory::{Frames, Prepared};
+use crate::report_output;
 use core::arch::asm;
 use core::iter::repeat_n;
 use core::num::NonZeroU8;
@@ -339,16 +340,6 @@ fn survive(frames: &mut Frames<'_>, peer: &[u8], turns: u8, stop: Outcome) -> Ve
             (b, turns, stop, Output::default()),
         ],
     )
-}
-
-fn report_output(root: u64, bytes: &[u8]) {
-    // A program must never be able to inject a serial record.
-    let mut line = serial::record();
-    line.bytes(b"kest: output root=");
-    line.hex(&root.to_be_bytes());
-    line.bytes(b" hex=");
-    line.hex(bytes);
-    line.finish();
 }
 
 fn output_ends_on_fault(frames: &mut Frames<'_>) -> Verdict {

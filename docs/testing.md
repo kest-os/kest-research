@@ -33,7 +33,9 @@ To try `run program` after `cargo xtask build`, run `cargo xtask run program tar
 
 The regular [interactive prompt](architecture.md#interactive-prompt) accepts two or three trusted KEX1 files. Each adds one choice and one command to the session. You can repeat a choice. Each byte except a line ending counts as a command, including an unknown one.
 
-Add `--input FILE` immediately after a program to grant that choice a [read-only snapshot](architecture.md#command-input). For example, `cargo xtask run prompt A --input X A --input Y` runs the same program on X or Y by number. Programs, snapshots and headers together must fit in 4096 bytes.
+Add `--input FILE` after a program to grant that choice a [read-only snapshot](architecture.md#command-input). For example, `cargo xtask run prompt A --input X A --input Y` runs the same program on X or Y by number. Programs, snapshots and headers together must fit in 4096 bytes.
+
+Add `--output` after a program to grant it [up to 64 bytes of output](architecture.md#program-output) per launch. In `cargo xtask run prompt A --output A` only choice `1` can write. The runner shows accepted bytes on a separate line such as `Child output "hello\n"`. You can combine both options in either order.
 
 ## Build a Rust command
 
@@ -100,6 +102,7 @@ Use `cargo xtask test guest FILTER` to run every scenario whose name contains `F
 | `program-session` | Regular | The [prompt](architecture.md#interactive-prompt) accepts either order and repeated choices. An unknown choice launches nothing. Kest rejects a truncated file. |
 | `program-session-recovery` | Regular | A fault, a timer deadline and a return of 42 in one boot. |
 | `program-session-input` | Regular | [Snapshot reads](architecture.md#command-input) cover a partial block, an exact block and empty input. Kest rejects a truncated snapshot and denies a later read without a grant. |
+| `program-session-output` | Regular | The same command appends a byte with permission and receives a denial without it. |
 | `program-prompt` | Test | The fixed prompt runs a successful command after a fault or an unknown choice. |
 | `program-resident` | Test | [Two programs](architecture.md#two-resident-programs) each release six frames, in either order. |
 | `program-switch` | Test | Two counters take turns and resume with their own state. |

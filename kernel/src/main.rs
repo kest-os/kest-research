@@ -147,6 +147,16 @@ fn run_program<'a>(
     Ok(outcome)
 }
 
+fn report_output(root: u64, bytes: &[u8]) {
+    // A program must never be able to inject a serial record.
+    let mut line = serial::record();
+    line.bytes(b"kest: output root=");
+    line.hex(&root.to_be_bytes());
+    line.bytes(b" hex=");
+    line.hex(bytes);
+    line.finish();
+}
+
 fn report_outcome(outcome: Outcome, reclaimed: u32, available: u32) {
     let mut line = serial::record();
     match outcome {

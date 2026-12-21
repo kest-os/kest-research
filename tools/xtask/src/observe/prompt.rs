@@ -147,9 +147,38 @@ fn gate<'a>(
 pub const READER: &[u8] = b"KEX1\x1f\0\0\0\xbf\x0b\0\0\0\xcd\x82\x83\xc6\x40\x83\xf8\x40\x74\xf6\
     \x83\xf8\x3e\x74\x07\x83\xf8\x3f\x74\x04\xcd\x80\x0f\x0b\xeb\xfe";
 
-pub struct Command {
-    pub file: Vec<u8>,
-    pub input: Option<Vec<u8>>,
+#[derive(Debug, PartialEq)]
+pub struct Command<T = Vec<u8>> {
+    pub file: T,
+    pub input: Option<T>,
+    pub output: bool,
+}
+
+pub struct Launch {
+    pub root: u64,
+    pub stop: Stop,
+    pub output: Option<Vec<u8>>,
+}
+
+fn writes(trace: &str, root: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for start in user_events(trace) {
+        let (before, event) = trace.split_at(start);
+        if register(event.lines().next().unwrap(), "v")? != 0x81 {
+            continue;
+        }
+        let (header, dump) = super::delivery(before, event, root, 0x81)?;
+        if register(header, "i")? != 1
+            || register(header, "e")? != 0
+            || register(header, "pc")? != register(dump, "RIP")?
+        {
+            return Err("invalid append request".into());
+        }
+        if register(dump, "RDI")? == 1 && bytes.len() < 64 {
+            bytes.push(register(dump, "RSI")? as u8);
+        }
+    }
+    Ok(bytes)
 }
 
 pub fn session(
@@ -159,7 +188,7 @@ pub fn session(
     files: &[Command],
     waiting: bool,
     scripted: bool,
-) -> Result<(Inspection, Vec<Stop>)> {
+) -> Result<(Inspection, Vec<Launch>)> {
     let root = roots[0];
     // A scripted input session runs the same reader even when the
     // selected command has no grant. Check those replies too.
@@ -175,7 +204,7 @@ pub fn session(
         return Err("expected initial prompt read".into());
     }
     let mut last = None;
-    let mut stops = Vec::new();
+    let mut launches = Vec::new();
     let mut reply = 0;
     for (index, &byte) in commands.iter().enumerate() {
         let selected = files.get(usize::from(byte.wrapping_sub(b'1')));
@@ -204,7 +233,11 @@ pub fn session(
                 _ => 0x0601_0000_0000 | u64::from(stop.vector()),
             };
             last = Some((address, file.clone()));
-            stops.push(stop);
+            launches.push(Launch {
+                root: address,
+                stop,
+                output: command.output.then(|| writes(child, address)).transpose()?,
+            });
         } else if user_events(child).next().is_some() {
             return Err("execution after unknown command".into());
         }
@@ -234,7 +267,7 @@ pub fn session(
             frame,
             waiting,
         },
-        stops,
+        launches,
     ))
 }
 
