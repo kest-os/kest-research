@@ -159,6 +159,24 @@ Expect a page fault (vector 14) and a source line in [faults.rs](../kernel/src/s
 
 The runner uses GNU `addr2line`. If it misses an assembly instruction, the runner can retry after loading line tables using the code ranges from `readelf`. It fails if the file or line for the exact address is unknown.
 
+## Prepare a search input
+
+Use Python 3 on the host to pack a literal and an ordered list of source files into one [prompt input](#try-the-prompt). The first argument selects the directory where the [packer](../user/search/pack.py) looks up names. Only the relative names appear in the snapshot.
+
+```sh
+mkdir -p target/kest
+python3 user/search/pack.py user 'count::bytes(' words.rs fibonacci.rs lines.rs > target/kest/query
+python3 user/search/pack.py user 'count::bytes(' words.rs --missing missing.rs lines.rs > target/kest/partial
+```
+
+Use `--missing NAME` to include a name without looking it up, even if the file exists. Other operands must name regular files below the selected directory. The packer rejects symbolic links in those names, absolute paths, empty components, `.` and `..`. An unreadable file fails the command before it writes any snapshot bytes.
+
+The snapshot can use 12 KiB, leaving a full page for programs and headers. The runner checks the [total session size](architecture.md#interactive-prompt), including any other inputs. The kernel treats the snapshot as opaque bytes. The [test image search](architecture.md#project-search) uses its own fixed inputs.
+
+The first NUL-terminated field holds a nonempty single-line literal. Each following field holds a relative name, a newline and the exact file bytes. A missing file has only the name. An empty file still has the newline. An empty field ends the snapshot. Names cannot contain newlines and source text cannot contain NUL.
+
+Run [`python3 -B user/search/test_pack.py`](../user/search/test_pack.py) to check the format, selection and size limit. The first example places the match in `lines.rs` across two 64-byte reads.
+
 ## Compare search programs
 
 To compare the native program with [sbase grep](https://dl.suckless.org/sbase/) on Linux and its [source port](architecture.md#search-comparison) in the test image, install `make` and use these commands. The optional comparison needs a writable temporary directory that permits running programs.

@@ -36,6 +36,9 @@ jobs:
       - name: Test the Codex review policy
         run: python3 -B .github/test_review.py
 
+      - name: Check project snapshots for search
+        run: python3 -B user/search/test_pack.py
+
       # The merge commit's first parent is the precise baseline for this run.
       - name: Prepare the base checkout
         if: github.event_name == 'pull_request'
