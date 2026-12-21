@@ -161,13 +161,18 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
         session(name, files, commands, stops)
     };
     let pattern = |length: usize| (0..length).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
-    // Read at successive 64-byte offsets until a short reply. Leave
-    // the reply registers intact for QEMU at the next request or exit.
-    let readers = [pattern(129), vec![], vec![0xff; 64]].map(|input| prompt::Command {
-        file: b"KEX1\x11\0\0\0\xbf\x0b\0\0\0\xcd\x82\x83\xc6\x40\x83\xf8\x40\x74\xf6\xcd\x80"
-            .to_vec(),
-        input: Some(input),
-    });
+    let reader = |input| prompt::Command {
+        file: observe::prompt::READER.to_vec(),
+        input,
+    };
+    let relaunch = |name, length, stops| {
+        session(
+            name,
+            vec![reader(Some(pattern(length))), reader(None)],
+            b"12",
+            stops,
+        )
+    };
     let storage = |name, case| {
         scenario(
             name,
@@ -289,9 +294,32 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
         ),
         session(
             "program-session-input",
-            readers.into(),
+            [pattern(129), vec![], vec![0xff; 64]]
+                .map(|input| reader(Some(input)))
+                .into(),
             b"312",
             &[Stop::Exit(0), Stop::Exit(1), Stop::Exit(0)],
+        ),
+        relaunch(
+            "program-session-input-exit",
+            61,
+            &[Stop::Exit(61), Stop::Exit(u32::MAX)],
+        ),
+        relaunch(
+            "program-session-input-fault",
+            62,
+            &[
+                Stop::Fault {
+                    vector: 6,
+                    rip: observe::USER_ENTRY + 27,
+                },
+                Stop::Exit(u32::MAX),
+            ],
+        ),
+        relaunch(
+            "program-session-input-deadline",
+            63,
+            &[Stop::Deadline, Stop::Exit(u32::MAX)],
         ),
         Scenario {
             purpose: qemu::Purpose::Session,

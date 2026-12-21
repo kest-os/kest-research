@@ -508,6 +508,15 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         &["guest", "program-session-reverse"],
         "wrong command byte or reply",
     )?;
+    // A denial can still disclose data while the exit value, serial
+    // records and frame charges all agree.
+    challenge(
+        "kernel/src/arch/x86_64/mod.rs",
+        "Err(reply) => context.reply(reply),",
+        "Err(reply) => context.data(reply, [1; 8]),",
+        &["guest", "program-session-input-deadline"],
+        "service data differs from input",
+    )?;
     // Hold one frame only while waiting after the deadline. Leave its
     // bytes, the serial records and the final pool bitmap unchanged.
     let (path, source) = change(
