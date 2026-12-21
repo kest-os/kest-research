@@ -37,7 +37,7 @@ Kest has three crates and no third-party dependencies in Cargo.
 
 - [Core](kernel/core) validates the loader's handoff, tracks frame ownership and plans mappings. It forbids `unsafe`.
 - The [kernel image](kernel/src) applies those decisions on the machine and checks the result.
-- The [runner](tools/xtask) builds both images and independently inspects registers, page tables and memory in QEMU.
+- The [runner](tools/xtask) builds [both images](docs/architecture.md#what-each-image-runs) and independently inspects registers, page tables and memory in QEMU.
 
 Read the [architecture](docs/architecture.md) to follow a boot or the [engineering guide](AGENTS.md) to build, test and debug.
 

@@ -14,24 +14,26 @@ Run `cargo xtask` to list individual stages. See the [engineering guide](../AGEN
 
 `cargo xtask build` writes both images and both examples to `target/kest/`. The examples use `cc` and the same [linker script](../user/kex.ld). The runner prints checksums on standard output and memory use on standard error. The total rounds each segment up to a 4 KiB page boundary and includes zero-filled data and stack guards.
 
-| Command | What to expect |
-| --- | --- |
-| `cargo xtask run` | Boot with the data bundle, print records through `kest: halt` and show the [memory counts](architecture.md#records). |
-| `cargo xtask run example` | Rebuild and run the [assembly example](../user/return-42.s). It returns 42. |
-| `cargo xtask run rust` | Rebuild and run the [Rust example](../user/fibonacci.rs). Fibonacci(10) returns 55. |
-| `cargo xtask run recovery` | The test image [stops an infinite loop](architecture.md#forced-stops), reclaims its six frames and runs the assembly example. |
+| Command | [Image](architecture.md#what-each-image-runs) | What to expect |
+| --- | --- | --- |
+| `cargo xtask run` | Regular | Boot with the data bundle, print records through `kest: halt` and show the [memory counts](architecture.md#records). |
+| `cargo xtask run example` | Regular | Rebuild and run the [assembly example](../user/return-42.s). It returns 42. |
+| `cargo xtask run rust` | Regular | Rebuild and run the [Rust example](../user/fibonacci.rs). Fibonacci(10) returns 55. |
+| `cargo xtask run program FILE` | Regular | Run one trusted [KEX1 program](architecture.md#programs) without grants. |
+| `cargo xtask run prompt A B [C]` | Regular | [Choose supplied commands](#try-the-prompt) by number. |
+| `cargo xtask run prompt` | Test | Type `f` to see a fault, then `r` to return 42. |
+| `cargo xtask run recovery` | Test | [Stop an infinite loop](architecture.md#forced-stops), reclaim its six frames and run the assembly example. |
+| `cargo xtask run test-image` | Test | Run the machine checks in one boot and inspect memory at halt. |
 
 Try changing `N` in the Rust example to `11` and running `cargo xtask run rust` again. The result should be `89`. Restore `N` to `10` before running the suite. The `program-rust` scenario checks for `55` in both QEMU's CPU trace and the kernel's exit record.
 
-Run a trusted [KEX1 program](architecture.md#programs) you built yourself with `cargo xtask run program FILE`. For example, after `cargo xtask build`, run `cargo xtask run program target/kest/fibonacci.kex`. The regular image runs it without grants. Success means the runner verified how the program stopped and that it returned all six private frames. A fault or deadline can pass this check. Logs are in `target/kest/guests/run-program/`.
+To try `run program` after `cargo xtask build`, run `cargo xtask run program target/kest/fibonacci.kex`. Success means the runner verified how the program stopped and that it returned all six private frames. A fault or deadline can pass this check. Logs are in `target/kest/guests/run-program/`.
 
 ## Try the prompt
 
-The [interactive prompt](architecture.md#interactive-prompt) accepts two or three trusted KEX1 files. Each adds one choice and one command to the session. You can repeat a choice. Each byte except a line ending counts as a command, including an unknown one.
+The regular [interactive prompt](architecture.md#interactive-prompt) accepts two or three trusted KEX1 files. Each adds one choice and one command to the session. You can repeat a choice. Each byte except a line ending counts as a command, including an unknown one.
 
 Add `--input FILE` immediately after a program to grant that choice a [read-only snapshot](architecture.md#command-input). For example, `cargo xtask run prompt A --input X A --input Y` runs the same program on X or Y by number. Programs, snapshots and headers together must fit in 4096 bytes.
-
-With no files, `cargo xtask run prompt` runs the test image. Type `f` to see a fault, then `r` to return 42.
 
 ## Build a Rust command
 
@@ -84,26 +86,29 @@ Each script builds its counter once. After a fault in the same boot, the counter
 
 ## Inspect a scenario
 
-Run `cargo xtask run test-image` to watch each check in one boot. The runner verifies the records and inspects memory at halt. A failed check or inspection makes the command fail even if the kernel halted cleanly.
+Use `cargo xtask test guest FILTER` to select scenarios by name. The table identifies the image for the matching scenarios. The runner also boots the test image for `checks` to discover the available faults.
 
-Use `cargo xtask test guest FILTER` to select scenarios by name. The runner also runs `checks` to discover the available faults. If it cannot verify a program's result or reclamation, it reports the remaining frame count as unknown. To [locate a fatal report](architecture.md#fatal-reports), keep the serial log and matching image and use GNU `addr2line` and `readelf` through `cargo xtask locate`.
+| Filter | Image | What to look for |
+| --- | --- | --- |
+| `program` | Both | [Stops, faults and refusals](architecture.md#programs), including malformed files and a launch refused before it claims any frames. |
+| `program-session` | Regular | The [prompt](architecture.md#interactive-prompt) runs supplied commands and survives a fault and a deadline. |
+| `program-session-input` | Regular | A child reads its [snapshot](architecture.md#command-input). The same program launched without a grant gets a denial. |
+| `program-prompt` | Test | The fixed prompt runs a successful command after a fault or an unknown choice. |
+| `program-resident` | Test | [Two programs](architecture.md#two-resident-programs) each release six frames, in either order. |
+| `program-switch` | Test | Two counters take turns and resume with their own state. |
+| `program-survives` | Test | One program returns 42,500,000 after its peer faults or runs out of time. |
+| `program-output` | Test | [Granted and denied writes](architecture.md#program-output) leave the deadline in force. |
+| `program-service` | Test | A [client](architecture.md#reading-from-a-service) counts 17, 29 and 0 newlines while another program runs during the wait. |
+| `program-service-recovery` | Test | A [replacement service](architecture.md#recovering-a-read) completes a read despite a delayed fragment and a duplicate reply. |
+| `program-service-workloads` | Test | A [restarted client](architecture.md#workload-limits) gets `busy` until the service gives up its old read. |
+| `program-storage` | Test | The same client reads from a [read-only VirtIO disk](architecture.md#reading-a-sector). Other boots exercise a missing disk, a short disk and a stopped provider. |
+| `program-search` | Test | A [project search](architecture.md#project-search) reports a denied read and still finds a later match. |
 
-| Filter | What to look for |
-| --- | --- |
-| `program` | [Stops, faults and refusals](architecture.md#programs), including malformed files and a launch refused before it claims any frames. |
-| `program-resident` | [Two programs](architecture.md#two-resident-programs) each release six frames, in either order. |
-| `program-switch` | Two counters take turns and resume with their own state. |
-| `program-survives` | One program returns 42,500,000 after its peer faults or runs out of time. |
-| `program-output` | [Granted and denied writes](architecture.md#program-output) leave the deadline in force. |
-| `program-service` | A [client](architecture.md#reading-from-a-service) counts 17, 29 and 0 newlines while another program runs during the wait. |
-| `program-service-recovery` | A [replacement service](architecture.md#recovering-a-read) completes a read despite a delayed fragment and a duplicate reply. |
-| `program-service-workloads` | A [restarted client](architecture.md#workload-limits) gets `busy` until the service gives up its old read. |
-| `program-storage` | The same client reads from a [read-only VirtIO disk](architecture.md#reading-a-sector). Other boots exercise a missing disk, a short disk and a stopped provider. |
-| `program-search` | A [project search](architecture.md#project-search) reports a denied read and still finds a later match. |
+A failed check or inspection fails the run even if the kernel halted cleanly. If the runner cannot verify a program's result or reclamation, it reports the remaining frame count as unknown. To [locate a fatal report](architecture.md#fatal-reports), keep the serial log and matching image and use GNU `addr2line` and `readelf` through `cargo xtask locate`.
 
 ## Compare search programs
 
-To compare the native program with [sbase grep](https://dl.suckless.org/sbase/) on Linux and its [source port](architecture.md#search-comparison) on Kest, install `make` and use these commands. The optional comparison needs a writable temporary directory that permits running programs.
+To compare the native program with [sbase grep](https://dl.suckless.org/sbase/) on Linux and its [source port](architecture.md#search-comparison) in the test image, install `make` and use these commands. The optional comparison needs a writable temporary directory that permits running programs.
 
 ```sh
 mkdir -p target
