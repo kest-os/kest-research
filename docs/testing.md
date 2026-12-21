@@ -53,17 +53,27 @@ This optional run needs GCC, GNU binutils, the host C headers, tar and bzip2. Su
 cargo xtask tinycc /path/to/tcc_0.9.27+git20200814.62c30a4a.orig.tar.bz2
 ```
 
-The [host build](../user/tinycc/build.sh) produces one compiler and one inspector. The regular image runs them through [result handoff](architecture.md#result-handoff). The valid boot passes the [50-byte source](../user/search/tree/src/a.c) unchanged. The syntax-error boot replaces the digit at byte 29 with a space. Each run reports elapsed host time from launch through QEMU verification, excluding the host build and subsequent host tests.
+The regular image runs the compiler and inspector through [result handoff](architecture.md#result-handoff). The valid boot passes the [50-byte source](../user/search/tree/src/a.c) unchanged. The syntax-error boot replaces the digit at byte 29 with a space. Each run reports elapsed host time from launch through QEMU verification, excluding the host build and subsequent host tests.
 
 - The valid run must publish a 676-byte x86-64 ELF relocatable with seven sections and a global 23-byte function named `tick`. The runner checks the full digest measured with the same library on Linux using `-nostdinc -nostdlib`, `TCC_OUTPUT_OBJ` and `tcc_compile_string`.
 - The syntax error must produce `<string>:1: error: identifier expected` followed by LF, exit 1, accept no result bytes and skip the inspector.
 
-After publication the Linux host runs two checks in the private directory.
+Three more boots each select two attempts before launch. The first must retire without handoff or publication. Only then can the second compile the unchanged source with a fresh tag and a 676-byte allowance. It must pass the same checks as the valid run.
+
+| Boot | First attempt | Accepted bytes |
+| --- | --- | --- |
+| `tinycc-recover-syntax` | Repeat the syntax error and check the exact diagnostic. | 0 |
+| `tinycc-recover-full` | Allow 675 bytes. Refuse the final 36-byte write in full. The compiler must exit 1 without requesting finish. | 640 |
+| `tinycc-recover-deadline` | Accept finish, then stop the producer at its eighth timer interrupt before it can exit. | 676 |
+
+The [host build](../user/tinycc/build.sh) links the same compiler and runtime with a second [entry stub](../user/tinycc/entry.S) for the deadline boot. Both attempts use this program. Only the first stalls after a successful finish. The runner checks the loop address on every turn and verifies the full object offered in both the full and deadline cases.
+
+For each publication the Linux host runs two checks in a fresh private directory.
 
 1. The [reader test](../user/tinycc/test-inspector.c) gives the inspector every strict prefix, an extra byte and objects with altered metadata. These inputs stay in the test process.
 2. GCC compiles the same source snapshot as `gcc_tick` and links it alongside the published object and an [independent test program](../user/tinycc/test-tick.c). Only the Kest object supplies `tick`. The host executes both functions and checks each result against a fixed answer. The largest input is `INT_MAX - 1` because adding one to `INT_MAX` would overflow a signed `int`. The runner reports the reference build, link and execution time separately.
 
-The runner removes the scratch directory, keeps the original release and notices under `target/kest/tinycc-notices/` and saves boot evidence under `target/kest/guests/tinycc-valid/` and `target/kest/guests/tinycc-syntax/`.
+The runner removes the scratch directory, keeps the original release and notices under `target/kest/tinycc-notices/` and saves boot evidence under `target/kest/guests/` by boot name (`tinycc-valid`, `tinycc-syntax` and the three recovery boots above).
 
 ## Try the prompt
 

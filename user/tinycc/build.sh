@@ -22,9 +22,16 @@ compile() {
 
 compile compiler.c compiler.o
 compile runtime.c runtime.o -Wall -Wextra -Werror
-compile entry.S entry.o
-ld --gc-sections -T "$port/producer.ld" entry.o runtime.o compiler.o -o producer
-objcopy -O binary producer producer.kex
+link_producer() {
+    name=$1
+    shift
+    compile entry.S entry.o "$@"
+    ld --gc-sections -T "$port/producer.ld" entry.o runtime.o compiler.o -o "$name"
+    objcopy -O binary "$name" "$name.kex"
+}
+link_producer producer
+link_producer stalled -DSTALL_FIRST
+
 compile inspect.c inspect.o -Wall -Wextra -Werror
 gcc -DINSPECT -c "$port/entry.S" -o reader.o
 ld --oformat=binary -T "$port/../kex.ld" reader.o inspect.o -o inspector.kex

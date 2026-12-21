@@ -16,11 +16,40 @@ const OBJECT: &str = "2b2aed70c33dd0ac5233d23f0d15a6269cbb0bbecea45573f2107c5a7b
 pub(super) const SOURCE: &[u8; 50] = include_bytes!("../../../../../user/search/tree/src/a.c");
 const ERROR: &[u8] = b"<string>:1: error: identifier expected\n";
 const SIZE: usize = 676;
+const FULL_PREFIX: usize = 640;
+const STALL_OFFSET: usize = 0x100;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(in crate::guest) enum Input {
     Valid,
     Syntax,
+    Full,
+    Deadline,
+}
+
+use Input::{Deadline, Full, Syntax, Valid};
+
+const BOOTS: &[(&str, &[Input])] = &[
+    ("tinycc-valid", &[Valid]),
+    ("tinycc-syntax", &[Syntax]),
+    ("tinycc-recover-syntax", &[Syntax, Valid]),
+    ("tinycc-recover-full", &[Full, Valid]),
+    ("tinycc-recover-deadline", &[Deadline, Valid]),
+];
+
+fn bundle(inputs: &[Input], producer: &[u8], inspector: &[u8]) -> Vec<u8> {
+    let mut bytes = b"KRS1".to_vec();
+    bytes.extend((producer.len() as u32).to_le_bytes());
+    bytes.push(inputs.len() as u8);
+    for &input in inputs {
+        let limit = if input == Full { SIZE - 1 } else { SIZE };
+        bytes.extend((limit as u16).to_le_bytes());
+        bytes.extend([1, SOURCE.len() as u8]);
+        bytes.extend(input.source());
+    }
+    bytes.extend(inspector);
+    bytes.extend(producer);
+    bytes
 }
 
 impl Input {
@@ -31,52 +60,60 @@ impl Input {
         }
         bytes
     }
-
-    fn bundle(self, producer: &[u8], inspector: &[u8]) -> Vec<u8> {
-        let mut bytes = b"KRS1".to_vec();
-        bytes.extend((producer.len() as u32).to_le_bytes());
-        bytes.push(1);
-        bytes.extend((SIZE as u16).to_le_bytes());
-        bytes.extend([1, SOURCE.len() as u8]);
-        bytes.extend(self.source());
-        bytes.extend(inspector);
-        bytes.extend(producer);
-        bytes
-    }
 }
 
 pub(super) fn produce(
     run: Launch<'_, '_>,
     input: Input,
+    id: u8,
     bytes: &mut Vec<u8>,
 ) -> Result<Production> {
     let mut run = run.with_stack(8);
     run.read(0, &input.source())?;
-    let (stop, diagnostic) = match input {
-        Input::Valid => {
-            let tag = 1 << 32;
-            while bytes.len() < SIZE {
-                let count = (SIZE - bytes.len()).min(64);
-                let arg = tag | ((count as u64) << 16) | bytes.len() as u64;
-                let chunk = run.collect(arg)?;
-                bytes.extend(&chunk[..count]);
-            }
+    let tag = u64::from(id) << 32;
+    let diagnostic = if input == Syntax { ERROR } else { &[] };
+    for &byte in diagnostic {
+        run.call(1, u64::from(byte), 0)?;
+    }
+    if input != Syntax {
+        while bytes.len() < SIZE {
+            let count = (SIZE - bytes.len()).min(64);
+            let arg = tag | ((count as u64) << 16) | bytes.len() as u64;
+            let refused = input == Full && bytes.len() == FULL_PREFIX;
+            let chunk = run.collect(arg, if refused { 2 } else { 0 })?;
+            bytes.extend(&chunk[..count]);
+        }
+        // Failed producers get no inspector. Check the entire offer here,
+        // including the final 36 bytes refused by a full slot.
+        if input != Valid && !matches_reference(bytes) {
+            return Err("unexpected object offered before failure".into());
+        }
+    }
+    let stop = match input {
+        Syntax => Stop::Exit(1),
+        Full => {
+            bytes.truncate(FULL_PREFIX);
+            Stop::Exit(1)
+        }
+        Valid | Deadline => {
             run.call(13, tag | SIZE as u64, 0)?;
-            (Stop::Exit(0), &[][..])
-        }
-        Input::Syntax => {
-            for &byte in ERROR {
-                run.call(1, u64::from(byte), 0)?;
+            if input == Deadline {
+                Stop::Deadline
+            } else {
+                Stop::Exit(0)
             }
-            (Stop::Exit(1), ERROR)
         }
+    };
+    let frame = match stop {
+        Stop::Deadline => run.deadline_at(STALL_OFFSET)?,
+        _ => run.stop(stop)?,
     };
     let hex: String = diagnostic.iter().map(|b| format!("{b:02x}")).collect();
     Ok(Production {
         stop,
-        frame: run.stop(stop)?,
+        frame,
         accepted: bytes.len(),
-        eligible: input == Input::Valid,
+        eligible: input == Valid,
         diagnostics: format!(" truncated=0 hex={hex}"),
     })
 }
@@ -133,7 +170,7 @@ fn build_and_boot(scratch: &Path, bytes: &[u8]) -> Result<()> {
     )?;
     let producer = fs::read(scratch.join("producer.kex"))?;
     let inspector = fs::read(scratch.join("inspector.kex"))?;
-    let count = observe::native::File::parse(&producer)?.frames();
+    let stalled = fs::read(scratch.join("stalled.kex"))?;
     let notices = root.join(build::OUTPUT).join("tinycc-notices");
     fs::create_dir_all(&notices)?;
     // Keep the complete verified release with its per-file notices.
@@ -152,19 +189,21 @@ fn build_and_boot(scratch: &Path, bytes: &[u8]) -> Result<()> {
     }
     println!("{}", qemu::version()?);
     println!(
-        "TinyCC 0.9.27+git20200814.62c30a4a. Producer {} bytes, {count} frames. Inspector {} bytes.",
-        producer.len(),
+        "TinyCC 0.9.27+git20200814.62c30a4a. Inspector {} bytes.",
         inspector.len()
     );
     let loader = limine::loader()?;
     let kernel = build::image(&root, build::Image::Kernel, &[])?;
     let layout = observe::Layout::read(&fs::read(&kernel)?)?;
     println!("{}", layout.footprint("Kernel"));
-    for (name, input) in [
-        ("tinycc-valid", Input::Valid),
-        ("tinycc-syntax", Input::Syntax),
-    ] {
-        let bundle = input.bundle(&producer, &inspector);
+    for &(name, inputs) in BOOTS {
+        let program = if inputs.contains(&Deadline) {
+            &stalled
+        } else {
+            &producer
+        };
+        let count = observe::native::File::parse(program)?.frames();
+        let bundle = bundle(inputs, program, &inspector);
         let module = bundle.len().div_ceil(4096);
         let boot = 7 + module;
         let guest = Guest {
@@ -179,40 +218,45 @@ fn build_and_boot(scratch: &Path, bytes: &[u8]) -> Result<()> {
             disk: None,
         };
         let start = Instant::now();
-        let results = super::session(&guest, &layout, Case::Compile(input), |_| {})
+        let results = super::session(&guest, &layout, Case::Compile(inputs), |_| {})
             .map_err(|f| format!("{name}: {}", f.reason))?;
-        let [published] = results.as_slice() else {
-            return Err("expected one attempt".into());
-        };
+        if results.len() != inputs.len() {
+            return Err("unexpected number of attempts".into());
+        }
         println!(
-            "{name} ({} ms including boot and verification). {} Pool peak {}, final {boot}. Reserved module frames {module}.",
+            "{name} ({} ms including boot and verification). Producer {} bytes, {count} frames. Pool peak {}, final {boot}. Reserved module frames {module}.",
             start.elapsed().as_millis(),
-            published.summary,
+            program.len(),
             boot + count + 1
         );
-        match (input, &published.object) {
-            (Input::Valid, Some(object)) => {
-                println!(
-                    "Published {} bytes. ELF64 x86-64 relocatable, 7 sections, tick (23 bytes). SHA-256 {}",
-                    object.len(),
-                    sha256::of_bytes(object)
-                );
-                test_published(scratch, &port, object)?;
+        for (&input, published) in inputs.iter().zip(results) {
+            println!("{}", published.summary);
+            match (input, published.object) {
+                (Valid, Some(object)) => {
+                    println!(
+                        "Published {} bytes. ELF64 x86-64 relocatable, 7 sections, tick (23 bytes). SHA-256 {}",
+                        object.len(),
+                        sha256::of_bytes(&object)
+                    );
+                    test_published(scratch, &port, name, &object)?;
+                }
+                (Syntax, None) => println!("No object. {}", std::str::from_utf8(ERROR)?.trim_end()),
+                (Full | Deadline, None) => println!("No object."),
+                _ => return Err("unexpected compilation result".into()),
             }
-            (Input::Syntax, None) => {
-                println!("No object. {}", std::str::from_utf8(ERROR)?.trim_end())
-            }
-            _ => return Err("unexpected compilation result".into()),
         }
     }
     Ok(())
 }
 
-fn test_published(scratch: &Path, port: &Path, object: &[u8]) -> Result<()> {
+fn test_published(root: &Path, port: &Path, name: &str, object: &[u8]) -> Result<()> {
+    let directory = root.join(name);
+    fs::create_dir(&directory)?;
+    let scratch = directory.as_path();
     let published = scratch.join("published.o");
     fs::File::create_new(&published)?.write_all(object)?;
     execute(
-        Command::new(scratch.join("test-inspector"))
+        Command::new(root.join("test-inspector"))
             .current_dir(scratch)
             .stdin(Stdio::from(fs::File::open(&published)?)),
     )?;
@@ -253,13 +297,37 @@ mod tests {
     #[test]
     fn both_inputs_launch_the_same_programs_with_only_the_source_changed() {
         for input in [Input::Valid, Input::Syntax] {
-            let bundle = input.bundle(b"producer", b"reader");
+            let bundle = bundle(&[input], b"producer", b"reader");
             assert_eq!(&bundle[..13], b"KRS1\x08\0\0\0\x01\xa4\x02\x01\x32");
             let source = &bundle[13..63];
             assert_eq!(&source[..29], &SOURCE[..29]);
             assert_eq!(source[29], if input == Input::Valid { b'1' } else { b' ' });
             assert_eq!(&source[30..], &SOURCE[30..]);
             assert_eq!(&bundle[63..], b"readerproducer");
+        }
+    }
+
+    #[test]
+    fn recovery_selects_two_attempts_up_front_with_only_one_compiler() {
+        for (name, first, limit) in [
+            ("tinycc-recover-syntax", Syntax, 676u16),
+            ("tinycc-recover-full", Full, 675),
+            ("tinycc-recover-deadline", Deadline, 676),
+        ] {
+            let &(_, inputs) = BOOTS.iter().find(|(boot, _)| *boot == name).expect(name);
+            assert_eq!(inputs, [first, Valid]);
+            let bytes = bundle(inputs, b"compiler", b"reader");
+            assert_eq!(&bytes[..9], b"KRS1\x08\0\0\0\x02");
+            assert_eq!(&bytes[9..11], &limit.to_le_bytes());
+            assert_eq!(&bytes[11..13], &[1, 50]);
+            let mut source = *SOURCE;
+            if first == Syntax {
+                source[29] = b' ';
+            }
+            assert_eq!(&bytes[13..63], &source);
+            assert_eq!(&bytes[63..67], b"\xa4\x02\x01\x32");
+            assert_eq!(&bytes[67..117], SOURCE);
+            assert_eq!(&bytes[117..], b"readercompiler");
         }
     }
 
