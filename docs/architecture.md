@@ -26,8 +26,8 @@ At `_start` the loader's stack and page tables are still active. [`enter`](../ke
 
 1. Check the protocol revision, CPU state and loader pointers. Copy the memory map into the image so the kernel can stop borrowing loader memory.
 2. Validate the whole map and turn usable RAM into [extents](../kernel/core/src/inventory.rs). Check any [selected program](#programs) before creating the frame pool over those extents.
-3. Claim eight frames together. Copy the bundle into one and write seven page tables into the others. Read back every byte of the copy and every table entry.
-4. [Check the transition](../kernel/core/src/paging/transition.rs). Each image page that stays mapped must keep the same backing and permissions. Check the loader's direct map for the frames in use and the current stack. If preparation fails after allocation, return all eight frames.
+3. Claim seven frames for page tables and one frame per bundle page in a single batch. Copy the bundle, leave the final page zero-padded and write the tables. Read back every byte of the copy and every table entry.
+4. [Check the transition](../kernel/core/src/paging/transition.rs). Each image page that stays mapped must keep the same backing and permissions. Check the loader's direct map for the frames in use and the current stack. If preparation fails after allocation, return the whole batch.
 
 The switch moves execution onto the kernel's boot stack and loads its root table. [`run`](../kernel/src/main.rs) checks the stack, root table, empty window and bundle checksum. It allocates and releases one frame through the new mappings, prints the boot records and runs any selected program. With a data bundle the [test image](../kernel/src/selftest) runs its checks or triggers a selected fault. With a selected program it first [stops a built-in loop](#forced-stops).
 
@@ -87,7 +87,7 @@ In the test image scenarios the [runner](../tools/xtask/src/observe/output.rs) c
 
 ### Interactive prompt
 
-For a [prompt with supplied programs](testing.md#try-the-prompt), the runner packs two or three commands in argument order and selects `module_string: session`. Each command contains an optional `KOUT` marker granting [output](#program-output), an optional [input](#command-input) and one complete KEX1 file, in that order. The bundle must fit in one page. Before any frame claim, core checks every header and length and rejects any trailing bytes. The [regular image](../kernel/src/prompt.rs) supplies the prompt. Its user-mode code interprets `1`, `2` and, when present, `3` as positions in this list.
+For a [prompt with supplied programs](testing.md#try-the-prompt), the runner packs two or three commands in argument order and selects `module_string: session`. Each command contains an optional `KOUT` marker granting [output](#program-output), an optional [input](#command-input) and one complete KEX1 file, in that order. The whole session must fit in 16 KiB. Programs, headers and output markers together must fit in 4 KiB, so only input bytes can use the extra space. Before any frame claim, core checks every header and length and rejects any trailing bytes. The [regular image](../kernel/src/prompt.rs) supplies the prompt. Its user-mode code interprets `1`, `2` and, when present, `3` as positions in this list.
 
 With no files the [test image](../kernel/src/selftest/checks/prompt.rs) supplies a prompt and two fixed programs. Its prompt interprets `f` as a request for the program that faults on an invalid instruction and `r` as a request for the program that returns 42.
 
@@ -103,11 +103,11 @@ Kest keeps one result slot per command and reports the final command, launch and
 
 In the [prompt scenarios](testing.md#inspect-a-scenario), the [runner](../tools/xtask/src/guest/prompt.rs) compares the [user instructions, arguments and replies](../tools/xtask/src/observe/prompt.rs) with QEMU's trace. It checks the command byte in `EDX`, the selected position in `RSI` and the last copied reply in `RBX` against the child's observed stop.
 
-Before sending the next command, the runner checks the pool bitmap against the loader's map. Only the kernel's eight frames and the six frames found by walking the waiting prompt's tables may remain charged. If a child ran, the runner inspects its mappings and checks its code before the next launch can reuse those frames. At halt only the kernel's eight frames may remain.
+Before sending the next command, the runner checks the pool bitmap against the loader's map. Only the kernel's boot allocations and the six frames found by walking the waiting prompt's tables may remain charged. If a child ran, the runner inspects its mappings and checks its code before the next launch can reuse those frames. At halt only the boot allocations may remain.
 
 #### Command input
 
-The [runner](../tools/xtask/src/guest/prompt.rs) copies the file named by `--input` before boot. It prefixes the selected program with `KIN1`, a little-endian 32-bit byte count and exactly that many bytes. [Core](../kernel/core/src/program.rs) accepts this prefix only in a session. The kernel owns the read-only bundle page. The prompt sees only positions. The child receives no mapping of the bundle and no access to the host path.
+The [runner](../tools/xtask/src/guest/prompt.rs) copies the file named by `--input` before boot. It prefixes the selected program with `KIN1`, a little-endian 32-bit byte count and exactly that many bytes. [Core](../kernel/core/src/program.rs) accepts this prefix only in a session. The kernel owns the read-only bundle pages. The prompt sees only positions. The child receives no mapping of the bundle and no access to the host path.
 
 To read, put handle 11 in `RDI`, a byte offset in `RSI` and execute `int 0x82`. [Core](../kernel/core/src/dispatch.rs) checks the handle and the selected range on every call. The reply gives the count in `RAX` and up to 64 bytes in `R8` through `R15`, low byte first, with unused bytes zeroed. An offset at or beyond the end returns zero, including for an empty input. A missing grant or wrong handle returns −1 and leaves the data registers unchanged. Reads leave the deadline running. The grant ends with the child.
 
@@ -281,7 +281,7 @@ The [serial writer](../kernel/src/arch/x86_64/serial.rs) prints both lowercase h
 
 For boots that reach the new address space, the runner also [inspects registers, page tables and physical memory](../tools/xtask/src/observe.rs). It reads the loader's original memory map from reserved RAM and counts usable frames and runs of adjacent usable frames. It checks that the seven page-table frames and the bundle copy all came from usable regions in that map.
 
-The boot memory table covers the frames Kest tracks. Free frames equal `managed` minus `allocated`. The frames in use are the seven page tables and the bundle copy. Reserved frames include loader memory, frame zero when marked usable, the image span from the ELF and one frame for the module. The rows can add up to less than the machine’s RAM because Kest leaves some ranges untracked.
+The boot memory table covers the frames Kest tracks. Free frames equal `managed` minus `allocated`. The pool keeps seven table frames and one to four frames for the bundle copy charged through halt. Reserved frames include loader memory, frame zero when marked usable, the image span from the ELF and one frame for each page of the original module. The rows can add up to less than the machine’s RAM because Kest leaves some ranges untracked.
 
 For a prepared program the runner walks the reported root separately from the active root in CR3. It checks every slot against the [program layout](#program-address-space), including the link to the active kernel tables. All six private frames must be distinct, come from usable RAM and lie outside the kernel's holdings. The runner compares the code with the original bundle or the expected instructions for a built-in program and checks the padding for zeroes. In tests the stack must contain exactly the bytes the scenario leaves behind, with every other byte zero. The runner inspects only frames that have had no further use before halt.
 

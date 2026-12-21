@@ -221,7 +221,7 @@ fn prompt(paths: &[&str]) -> Result<()> {
             let file = guest::read_program(fs::File::open(choice.file)?)?;
             let input = choice
                 .input
-                .map(|name| guest::read_file(fs::File::open(name)?))
+                .map(|name| guest::read_file(fs::File::open(name)?, guest::prompt::SESSION_BYTES))
                 .transpose()?;
             Ok(Choice {
                 file,

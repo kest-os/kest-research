@@ -9,7 +9,7 @@
 use crate::fits_span;
 use crate::inventory::{ByteSpan, LiveSpans, MAX_MAP_ENTRIES, MapEntry, PAGE_SIZE};
 use crate::machine::Cpu;
-use crate::paging::{HIGH_HALF, IMAGE};
+use crate::paging::{HIGH_HALF, IMAGE, MAX_BUNDLE_BYTES};
 use crate::reject::Reject;
 use core::ops::Range;
 
@@ -116,7 +116,7 @@ pub struct Machine {
 }
 
 /// Where the loader put its copy of the bundle: an address inside its
-/// direct map and a length between one byte and one page.
+/// direct map and a length bounded by the selected purpose.
 pub struct Module {
     pub address: u64,
     pub length: usize,
@@ -229,7 +229,7 @@ pub fn handoff(
     if version != 0 {
         return Err(Reject::Modules);
     }
-    if !(1..=PAGE_SIZE).contains(&size) {
+    if !(1..=MAX_BUNDLE_BYTES as u64).contains(&size) {
         return Err(Reject::ModuleSize);
     }
     if !fits_span(address, size, PAGE_SIZE, base..IMAGE) {
@@ -237,10 +237,14 @@ pub fn handoff(
     }
     // The file's fourth word is the path. Its fifth points to the string.
     let [string, ..] = words(file + 32, 1, base)?;
+    let purpose = purpose(string, base, byte)?;
+    if purpose != Purpose::Session && size > PAGE_SIZE {
+        return Err(Reject::ModuleSize);
+    }
     let module = Module {
         address,
         length: size as usize,
-        purpose: purpose(string, base, byte)?,
+        purpose,
     };
 
     let [version, physical, linked] =

@@ -5,7 +5,7 @@ use crate::descriptors::{PROGRAM_FAULTS, TIMER_VECTOR};
 use crate::frames::{Frame, Pool};
 use crate::inventory::PAGE_SIZE;
 use crate::output::Output;
-use crate::paging::user;
+use crate::paging::{MAX_BUNDLE_BYTES, user};
 use crate::reject::Reject;
 use core::num::NonZeroU8;
 use core::ops::Range;
@@ -73,19 +73,31 @@ pub enum Catalogue {
 
 impl Catalogue {
     pub fn parse(length: usize, mut read: impl FnMut(usize) -> u8) -> Result<Self, Reject> {
-        if length > PAGE_SIZE as usize {
+        if length > MAX_BUNDLE_BYTES {
             return Err(Reject::ModuleSize);
         }
         let first = Program::command(0, length, &mut read)?;
         let second = Program::command(first.end, length, &mut read)?;
-        if second.end == length {
-            return Ok(Self::Two([first, second]));
+        let files = if second.end == length {
+            Self::Two([first, second])
+        } else {
+            let third = Program::command(second.end, length, read)?;
+            if third.end != length {
+                return Err(Reject::ProgramLength);
+            }
+            Self::Three([first, second, third])
+        };
+        // Only snapshot payloads may use the additional pages.
+        let inputs: usize = files
+            .programs()
+            .iter()
+            .filter_map(|p| p.input())
+            .map(|r| r.len())
+            .sum();
+        if length - inputs > PAGE_SIZE as usize {
+            return Err(Reject::ModuleSize);
         }
-        let third = Program::command(second.end, length, read)?;
-        if third.end != length {
-            return Err(Reject::ProgramLength);
-        }
-        Ok(Self::Three([first, second, third]))
+        Ok(files)
     }
 
     pub fn programs(&self) -> &[Program] {
@@ -136,6 +148,9 @@ impl Program {
     /// Check the entire file by reading just the header. The little-endian
     /// length must account for every subsequent byte, with no padding.
     pub fn parse(length: usize, read: impl FnMut(usize) -> u8) -> Result<Self, Reject> {
+        if length > PAGE_SIZE as usize {
+            return Err(Reject::ModuleSize);
+        }
         let file = Self::at(0, length, read)?;
         if file.end != length {
             return Err(Reject::ProgramLength);
@@ -146,9 +161,6 @@ impl Program {
     fn at(offset: usize, length: usize, mut read: impl FnMut(usize) -> u8) -> Result<Self, Reject> {
         if length - offset < HEADER {
             return Err(Reject::ProgramHeader);
-        }
-        if length > PAGE_SIZE as usize {
-            return Err(Reject::ModuleSize);
         }
         if core::array::from_fn(|i| read(offset + i)) != *b"KEX1" {
             return Err(Reject::ProgramFormat);
@@ -415,7 +427,7 @@ mod tests {
             }
         }
         assert_eq!(
-            Catalogue::parse(4097, |_| panic!()),
+            Catalogue::parse(16385, |_| panic!()),
             Err(Reject::ModuleSize)
         );
         for i in [0, 9, 20] {
@@ -423,6 +435,35 @@ mod tests {
                 Catalogue::parse(30, |j| if i == j { 0 } else { bytes[j] }),
                 Err(Reject::ProgramFormat)
             );
+        }
+    }
+
+    #[test]
+    fn only_snapshots_can_use_the_extra_session_space() {
+        // The headers, output marker and first program take 37 bytes.
+        // Move one byte from the first snapshot into code at the same total size.
+        for (input, code) in [(4096usize, 4059usize), (4095, 4060)] {
+            let bytes = [
+                b"KOUTKIN1".as_slice(),
+                &(input as u32).to_le_bytes(),
+                &[0; 4096][..input],
+                b"KEX1\x01\0\0\0aKIN1\0\x20\0\0",
+                &[0; 8192],
+                b"KEX1",
+                &(code as u32).to_le_bytes(),
+                &[0; 4060][..code],
+            ]
+            .concat();
+            assert_eq!(bytes.len(), 16384);
+            let files = Catalogue::parse(bytes.len(), |i| bytes[i]);
+            if input == 4096 {
+                let files = files.unwrap();
+                assert_eq!(files.programs()[0].input(), Some(12..4108));
+                assert_eq!(files.programs()[1].input(), Some(4125..12317));
+                assert_eq!(files.programs()[1].code(), 12325..16384);
+            } else {
+                assert_eq!(files, Err(Reject::ModuleSize));
+            }
         }
     }
 

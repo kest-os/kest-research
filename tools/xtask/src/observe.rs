@@ -802,7 +802,7 @@ pub enum Inspection {
 struct KernelMappings {
     load: u64,
     shared: u64,
-    claimed: [u64; 8],
+    claimed: Vec<u64>,
     owned: BTreeSet<u64>,
 }
 
@@ -810,6 +810,12 @@ struct KernelMappings {
 /// checked before it becomes an argument to a physical memory read.
 fn table<const N: usize>(bytes: &Page, entries: [(u64, u64); N]) -> Result<[u64; N]> {
     let mut addresses = [0; N];
+    table_into(bytes, &entries, &mut addresses)?;
+    Ok(addresses)
+}
+
+fn table_into(bytes: &Page, entries: &[(u64, u64)], addresses: &mut [u64]) -> Result<()> {
+    assert_eq!(entries.len(), addresses.len());
     for (slot, word) in bytes.as_chunks::<8>().0.iter().enumerate() {
         let entry = u64::from_le_bytes(*word);
         if let Some(i) = entries.iter().position(|&(index, _)| index == slot as u64) {
@@ -826,7 +832,7 @@ fn table<const N: usize>(bytes: &Page, entries: [(u64, u64); N]) -> Result<[u64;
             return Err(format!("unexpected mapping in slot {slot}: {entry:#x}").into());
         }
     }
-    Ok(addresses)
+    Ok(())
 }
 
 fn padded(page: &Page, bytes: &[u8]) -> bool {
@@ -868,6 +874,7 @@ impl Layout {
     fn counts(
         &self,
         requests: u64,
+        module_pages: u64,
         mut read: impl FnMut(u64) -> Result<Page>,
     ) -> Result<(Counts, Vec<bool>)> {
         const USABLE: u64 = 0;
@@ -909,9 +916,9 @@ impl Layout {
         let entries = word(map, 2)?;
 
         // Mark individual frames, then count runs. The image and the
-        // single-frame module are reserved independently of map kinds.
+        // module are reserved independently of map kinds.
         let mut usable = vec![false; (RAM / SIZE) as usize];
-        let mut reserved = self.image_bytes() / SIZE + 1;
+        let mut reserved = self.image_bytes() / SIZE + module_pages;
         let mut previous_end = 0;
         for index in 0..count {
             let entry = word(entries, index)?;
@@ -972,14 +979,24 @@ impl Layout {
         }
         let [window, copy, image] = leaves;
         table(&read(window)?, [])?;
-        let [frame] = table(&read(copy)?, [(0, CONSTANT)])?;
-        owned.insert(frame);
-        let claimed = [root, shared, dirs[0], dirs[1], dirs[2], copy, image, frame];
-        if owned.len() != 9 {
+        let pages = bundle.len().div_ceil(PAGE);
+        if !(1..=4).contains(&pages) {
+            return Err("unexpected bundle size".into());
+        }
+        let slots: Vec<_> = (0..pages as u64).map(|i| (i, CONSTANT)).collect();
+        let mut claimed = vec![root, shared, dirs[0], dirs[1], dirs[2], copy, image];
+        let tables = claimed.len();
+        claimed.resize(tables + pages, 0);
+        let frames = &mut claimed[tables..];
+        table_into(&read(copy)?, &slots, frames)?;
+        owned.extend(frames.iter().copied());
+        if owned.len() != 8 + pages {
             return Err("page tables and bundle must occupy distinct frames".into());
         }
-        if !padded(&read(frame)?, bundle) {
-            return Err("physical bundle bytes or padding differ".into());
+        for (&frame, bytes) in frames.iter().zip(bundle.chunks(PAGE)) {
+            if !padded(&read(frame)?, bytes) {
+                return Err("physical bundle bytes or padding differ".into());
+            }
         }
 
         // The loader places the image contiguously. Only the window table
@@ -1135,7 +1152,11 @@ impl Layout {
         if let Some(frame) = saved {
             entry_frame(&read(kernel.load + (entry.end - IMAGE) - SIZE)?, frame)?;
         }
-        let (counts, usable) = self.counts(kernel.load + (self.data - IMAGE), &mut read)?;
+        let (counts, usable) = self.counts(
+            kernel.load + (self.data - IMAGE),
+            bundle.len().div_ceil(PAGE) as u64,
+            &mut read,
+        )?;
         let check_pool = matches!(
             inspection,
             Inspection::Storage { .. }
@@ -1284,8 +1305,8 @@ impl KernelMappings {
         usable: &[bool],
         mut read: impl FnMut(u64) -> Result<Page>,
     ) -> Result<Vec<u64>> {
-        let mut charged = self.claimed.to_vec();
-        for address in self.claimed {
+        let mut charged = self.claimed;
+        for &address in &charged {
             if usable.get((address / SIZE) as usize) != Some(&true) {
                 return Err(format!("boot frame at {address:#x} is not in usable RAM").into());
             }

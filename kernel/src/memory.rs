@@ -27,7 +27,7 @@ use kest_kernel_core::inventory::{
     self, ByteSpan, Extent, MAX_EXTENTS, MAX_MAP_ENTRIES, MapEntry, PAGE_SIZE,
 };
 use kest_kernel_core::limine::Purpose;
-use kest_kernel_core::paging::{BUNDLE, CLAIM_COUNT, transition::EntryState};
+use kest_kernel_core::paging::{BUNDLE, BUNDLE_SLOT, transition::EntryState};
 use kest_kernel_core::program::{Catalogue, Program};
 use kest_kernel_core::reject::Reject;
 use space::AddressSpace;
@@ -177,17 +177,25 @@ impl Memory {
     /// Call once, after [`crate::arch::switch`] made `root` the active root
     /// table.
     pub(crate) unsafe fn activate(&mut self, root: u64) -> Frames<'_> {
-        assert!(self.root() == root && self.pool.allocated() as usize == CLAIM_COUNT);
+        let pages = self.summary.bundle_bytes.div_ceil(PAGE_SIZE as usize);
+        assert_eq!(pages, self.space.plan.bundle_pages());
+        assert_eq!(self.root(), root);
+        assert_eq!(self.pool.allocated() as usize, BUNDLE_SLOT + pages);
         // SAFETY: The new root maps only the image and bundle in RAM.
         // The boot CPU has not yet handed the window to the pool.
         if let Err(reason) = unsafe { window::route_timer() } {
             crate::reject::report(reason);
         }
+        // SAFETY: The caller switched to this root table, the checks above
+        // found the window's page table mapped and empty, and this is the
+        // pool that bootstrap built.
+        let frames = unsafe { Frames::new(&mut self.pool, &self.space.plan) };
         // The bundle must read back through its new mapping exactly as it
         // was copied, followed by zeroes to the end of the page.
         let mut crc = Crc32::new();
-        for offset in 0..PAGE_SIZE as usize {
-            let byte = bundle_byte(offset);
+        let read = frames.bundle_reader();
+        for offset in 0..pages * PAGE_SIZE as usize {
+            let byte = read(offset);
             if offset < self.summary.bundle_bytes {
                 crc.update(&[byte]);
             } else {
@@ -195,17 +203,20 @@ impl Memory {
             }
         }
         assert!(crc.finish() == self.summary.bundle_crc32);
-        // SAFETY: The caller switched to this root table, the checks above
-        // found the window's page table mapped and empty, and this is the
-        // pool that bootstrap built.
-        unsafe { Frames::new(&mut self.pool, &self.space.plan) }
+        frames
     }
 }
 
-pub(crate) fn bundle_byte(offset: usize) -> u8 {
-    assert!(offset < PAGE_SIZE as usize);
-    // SAFETY: Activation, program preparation and command reads all
-    // run after the switch under the kernel root, which maps the entire
-    // initialized, kernel-owned page read-only at `BUNDLE`.
-    unsafe { read_volatile(without_provenance(BUNDLE as usize + offset)) }
+impl Frames<'_> {
+    /// Keep only the immutable mapping bound across a dispatch. A read must
+    /// not borrow the pool while the kernel is using it to run a program.
+    pub(crate) fn bundle_reader(&self) -> impl Fn(usize) -> u8 + use<> {
+        let mapped = self.kernel.bundle_pages() * PAGE_SIZE as usize;
+        move |offset| {
+            assert!(offset < mapped);
+            // SAFETY: The active kernel plan maps this entire range read-only.
+            // Its initialized frames stay charged for the rest of the boot.
+            unsafe { read_volatile(without_provenance(BUNDLE as usize + offset)) }
+        }
+    }
 }

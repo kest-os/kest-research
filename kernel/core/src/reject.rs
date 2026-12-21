@@ -22,7 +22,7 @@ pub enum Reject {
     MissingModule,
     /// The loader passed something other than exactly one module.
     Modules,
-    /// The module is empty or larger than one page.
+    /// The module is empty or exceeds its total or non-input allowance.
     ModuleSize,
     /// The loader supplied an unknown purpose for the module.
     ModuleString,

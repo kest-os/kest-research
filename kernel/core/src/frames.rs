@@ -244,26 +244,28 @@ impl<'a> Pool<'a> {
     /// this call claimed is released again before it returns.
     pub fn allocate_array<const N: usize>(
         &mut self,
-        mut clear: impl FnMut(u64),
+        clear: impl FnMut(u64),
     ) -> Result<[Frame; N], Exhausted> {
-        let mut claimed: [Option<Frame>; N] = [const { None }; N];
-        let mut exhausted = false;
-        for slot in &mut claimed {
-            match self.allocate(&mut clear) {
-                Ok(frame) => *slot = Some(frame),
-                Err(Exhausted) => {
-                    exhausted = true;
-                    break;
+        Ok(self.allocate_prefix(N, clear)?.map(Option::unwrap))
+    }
+
+    /// Claim only the first `count` slots of a bounded batch.
+    pub fn allocate_prefix<const N: usize>(
+        &mut self,
+        count: usize,
+        mut clear: impl FnMut(u64),
+    ) -> Result<[Option<Frame>; N], Exhausted> {
+        let mut claimed = [const { None }; N];
+        for slot in claimed.get_mut(..count).ok_or(Exhausted)? {
+            let Ok(frame) = self.allocate(&mut clear) else {
+                for frame in claimed.into_iter().rev().flatten() {
+                    self.release(frame);
                 }
-            }
+                return Err(Exhausted);
+            };
+            *slot = Some(frame);
         }
-        if exhausted {
-            for frame in claimed.into_iter().rev().flatten() {
-                self.release(frame);
-            }
-            return Err(Exhausted);
-        }
-        Ok(claimed.map(|frame| frame.expect("every slot was filled")))
+        Ok(claimed)
     }
 
     /// Release several frames, last one first.

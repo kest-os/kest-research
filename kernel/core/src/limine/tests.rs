@@ -390,3 +390,27 @@ fn only_an_exact_session_tag_selects_a_catalogue() {
         assert_eq!(loader.rejection(), Reject::ModuleString);
     }
 }
+
+#[test]
+fn only_sessions_may_supply_up_to_four_pages() {
+    for (tag, limit) in [
+        (b"\0".as_slice(), 4096),
+        (b"program\0", 4096),
+        (b"session\0", 16384),
+    ] {
+        for size in [4096, 4097, 8192, 12289, 16384, 16385] {
+            let mut l = loader();
+            l.string(STRING, tag);
+            l.write(FILE, &[0, MODULE, size]);
+            if size <= limit {
+                assert_eq!(l.handoff().0.unwrap().live.module.length, size);
+            } else {
+                assert_eq!(l.rejection(), Reject::ModuleSize);
+            }
+        }
+    }
+    let mut l = loader();
+    l.string(STRING, b"session\0");
+    l.write(FILE, &[0, IMAGE - PAGE_SIZE, 4097]);
+    assert_eq!(l.rejection(), Reject::Address);
+}

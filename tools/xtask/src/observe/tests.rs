@@ -495,7 +495,7 @@ fn counts_come_from_the_loader_entries_and_the_linked_image() {
             put(offset, entry);
         }
         put(2 * PAGE - 8, &[pointer]);
-        LAYOUT.counts(0, |address| {
+        LAYOUT.counts(0, 1, |address| {
             let start = address as usize;
             Ok(bytes[start..start + PAGE].try_into().unwrap())
         })
@@ -1041,4 +1041,43 @@ fn a_supplied_exit_saves_the_address_past_the_whole_instruction() {
     let (_, frame) = check(b"KEX1\x03\0\0\0\x66\xcd\x80").unwrap();
     assert_eq!(frame.rip, 0x1003);
     assert!(check(b"KEX1\x03\0\0\0\x90\xcd\x80").is_err());
+}
+
+#[test]
+fn every_bundle_page_has_its_own_read_only_frame_and_exact_bytes() {
+    let data: Vec<_> = (0..3 * PAGE + 1).map(|i| (i % 251) as u8).collect();
+    let check = |frame, offset, bit| {
+        LAYOUT.memory(SIZE, &data, |address| {
+            let number = address / SIZE;
+            let mut page = match number {
+                6 => {
+                    let mut table = [0; PAGE];
+                    for (i, n) in [11, 8, 10, 9].into_iter().enumerate() {
+                        table[i * 8..i * 8 + 8]
+                            .copy_from_slice(&(0x8000_0000_0000_0021u64 + n * SIZE).to_le_bytes());
+                    }
+                    table
+                }
+                8..=11 => {
+                    let index = [1, 3, 2, 0][number as usize - 8];
+                    let chunk = data.chunks(PAGE).nth(index).unwrap();
+                    let mut page = [0; PAGE];
+                    page[..chunk.len()].copy_from_slice(chunk);
+                    page
+                }
+                _ => memory(number, &[]),
+            };
+            if number == frame {
+                page[offset] ^= bit;
+            }
+            Ok(page)
+        })
+    };
+    check(0, 0, 0).unwrap();
+    for page in 0..4 {
+        assert!(check(6, 8 * page, 2).is_err());
+        assert!(check(8 + page as u64, 0, 1).is_err());
+    }
+    assert!(check(6, 32, 1).is_err());
+    assert!(check(9, PAGE - 1, 1).is_err());
 }
