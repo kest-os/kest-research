@@ -81,6 +81,8 @@ The [append gate](../kernel/src/arch/x86_64/user.s) saves the same context as th
 
 For each granted prompt launch, the [runner](../tools/xtask/src/observe/prompt.rs) reconstructs the accepted bytes from QEMU's interrupt trace and checks the entire record. After checking frame release it shows the bytes once as a quoted line with ASCII escapes. The prompt receives only the usual stop and frame counts.
 
+In `program-session-output-full` the same writer runs with and without a grant. It tries an invalid handle, then writes consecutive bytes starting at zero. After byte 63 and each retry it waits about 16 ms of guest time. The next interrupt exposes the previous reply in `RAX`. Both launches must stop during the fourth delay, after byte 66. Only bytes 0 through 63 from the granted launch may appear in the output record.
+
 In the test image scenarios the [runner](../tools/xtask/src/observe/output.rs) checks the arguments and the first instruction after each reply in QEMU. In `program-output-limit` both programs try an invalid handle and then 65 bytes with handle 1. Only A has a grant. In `program-output-deadline` each program tries to append A through E, with about 16 ms of emulated work after each request. The timer interrupts both during the fourth delay. A pauses, B runs out of time despite repeated denials, and A resumes to append E. The `output-ends-on-fault` check also verifies that a fault leaves accepted bytes available for reporting and that a later launch receives no access.
 
 ### Interactive prompt

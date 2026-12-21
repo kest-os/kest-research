@@ -147,6 +147,11 @@ fn gate<'a>(
 pub const READER: &[u8] = b"KEX1\x1f\0\0\0\xbf\x0b\0\0\0\xcd\x82\x83\xc6\x40\x83\xf8\x40\x74\xf6\
     \x83\xf8\x3e\x74\x07\x83\xf8\x3f\x74\x04\xcd\x80\x0f\x0b\xeb\xfe";
 
+// Try a handle with bit 32 set, then append 0 through 67 on handle 1.
+// Delay after byte 63 and each retry. Leave RAX intact between interrupts.
+pub const FULL_WRITER: &[u8] = b"KEX1\x29\0\0\0\x48\xbf\x01\0\0\0\x01\0\0\0\xcd\x81\xbf\x01\0\0\0\
+    \xcd\x81\x83\xfe\x3f\x72\x08\xb9\x20\xa1\x07\0\x90\xe2\xfd\xff\xc6\x83\xfe\x44\x72\xea\xcd\x80";
+
 #[derive(Debug, PartialEq)]
 pub struct Command<T = Vec<u8>> {
     pub file: T,
@@ -226,6 +231,9 @@ pub fn session(
             if check_reads {
                 reads(child, address, command.input.as_deref())?;
             }
+            if scripted && file == FULL_WRITER {
+                full_output(child, address, command.output)?;
+            }
             let (stop, _) = super::supplied_stop(child, address, file)?;
             reply = match stop {
                 Stop::Exit(value) => 0x0600_0000_0000 | u64::from(value),
@@ -269,6 +277,49 @@ pub fn session(
         },
         launches,
     ))
+}
+
+// The next interrupt exposes the previous append reply, including the
+// last refusal before the timer. A renewed turn would allow byte 67.
+fn full_output(trace: &str, root: u64, granted: bool) -> Result<()> {
+    let mut events = user_events(trace);
+    let mut next = |vector| {
+        let (before, event) = trace.split_at(events.next().ok_or("missing writer event")?);
+        super::delivery(before, event, root, vector)
+    };
+    let mut reply = 0;
+    let invalid = (0x1_0000_0001, 0, 10);
+    for (handle, byte, offset) in [invalid].into_iter().chain((0..=66).map(|n| (1, n, 17))) {
+        let (header, dump) = next(0x81)?;
+        let ip = USER_ENTRY + offset;
+        if register(header, "i")? != 1
+            || register(header, "e")? != 0
+            || register(header, "pc")? != ip
+            || register(dump, "RIP")? != ip
+            || register(dump, "RDI")? != handle
+            || register(dump, "RSI")? != byte
+            || register(dump, "RAX")? != reply
+        {
+            return Err(format!("wrong append request or reply at byte {byte}").into());
+        }
+        reply = match (granted, handle, byte) {
+            (true, 1, 0..64) => 0,
+            (true, 1, _) => 2,
+            _ => 1,
+        };
+    }
+    // One million instructions per delay at 16 ns each.
+    let (_, dump) = next(super::TIMER_VECTOR)?;
+    if !matches!(
+        register(dump, "RIP")?.checked_sub(USER_ENTRY),
+        Some(29 | 30)
+    ) || !(1..=500_000).contains(&register(dump, "RCX")?)
+        || register(dump, "RSI")? != 66
+        || register(dump, "RAX")? != reply
+    {
+        return Err("expected the deadline during the fourth writer delay".into());
+    }
+    Ok(())
 }
 
 /// The scripted reader leaves every reply intact until the next

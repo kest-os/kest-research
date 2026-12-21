@@ -103,6 +103,7 @@ Use `cargo xtask test guest FILTER` to run every scenario whose name contains `F
 | `program-session-recovery` | Regular | A fault, a timer deadline and a return of 42 in one boot. |
 | `program-session-input` | Regular | [Snapshot reads](architecture.md#command-input) cover a partial block, an exact block and empty input. Kest rejects a truncated snapshot and denies a later read without a grant. |
 | `program-session-output` | Regular | After exit, fault or deadline, the same writer runs without permission and must receive a denial. A fresh grant reports only the new byte. |
+| `program-session-output-full` | Regular | The [writer](architecture.md#program-output) retries after filling its buffer. Both a full buffer and a missing grant leave the original deadline in force. |
 | `program-prompt` | Test | The fixed prompt runs a successful command after a fault or an unknown choice. |
 | `program-resident` | Test | [Two programs](architecture.md#two-resident-programs) each release six frames, in either order. |
 | `program-switch` | Test | Two counters take turns and resume with their own state. |
