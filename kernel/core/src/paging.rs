@@ -133,6 +133,11 @@ pub const MAX_BUNDLE_PAGES: usize = 4;
 pub const MAX_BUNDLE_BYTES: usize = MAX_BUNDLE_PAGES * PAGE_SIZE as usize;
 pub const MAX_CLAIMS: usize = BUNDLE_SLOT + MAX_BUNDLE_PAGES;
 
+/// Frames held through halt for the tables and the read-only bundle.
+pub(crate) fn boot_frames(bundle_bytes: u64) -> u64 {
+    BUNDLE_SLOT as u64 + bundle_bytes.div_ceil(PAGE_SIZE)
+}
+
 /// The eight page tables of the address space. Below the shared root and
 /// PDPT, each region has its own page directory (PD) and page table (PT).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -251,7 +256,7 @@ impl Layout {
     }
 
     pub fn claim_count(&self) -> usize {
-        BUNDLE_SLOT + self.live.module.length.div_ceil(PAGE_SIZE) as usize
+        boot_frames(self.live.module.length) as usize
     }
 
     /// Bind seven table frames followed by one frame per bundle page.

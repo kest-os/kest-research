@@ -128,7 +128,9 @@ pub(crate) unsafe fn bootstrap(
     let launch = match module.purpose {
         Purpose::Data => Launch::Data,
         Purpose::Program => Launch::Program(Program::parse(module.length, read)?),
-        Purpose::Session => Launch::Session(Catalogue::parse(module.length, read)?),
+        Purpose::Session => {
+            Launch::Session(Catalogue::admit(module.length, inventory.frames, read)?)
+        }
     };
 
     let storage = &raw mut POOL_STORAGE;
