@@ -1114,3 +1114,51 @@ fn fatal_fields_match_the_saved_state_of_each_vector() {
         }
     }
 }
+
+#[test]
+fn supplied_program_records_must_agree_with_the_observed_stop_and_release() {
+    let file = b"KEX1\x02\0\0\0\xeb\xfe";
+    let bundle = format!("bundle bytes=10 crc32={:08x}", crc32(file));
+    let check = |result: &str, release: &str, stop| {
+        let cost = "program bytes=2 required=6 limit=6 available=53008 claimed=6";
+        let records = [
+            BOOT[0], &bundle, BOOT[2], cost, PREPARED, result, release, "halt",
+        ]
+        .map(str::to_owned);
+        let counts = Counts {
+            managed: 53016,
+            reserved: 10931,
+            extents: 10,
+        };
+        confirm_supplied(&records, file, stop, counts)
+    };
+    let deadline = "stopped reason=deadline";
+    assert_eq!(
+        check(deadline, RECLAIMED, Stop::Deadline).unwrap(),
+        "Stopped at the timer deadline. 6 private frames reclaimed, 0 held."
+    );
+    assert!(check(EXIT, RECLAIMED, Stop::Deadline).is_err());
+    assert!(check(EXIT, RECLAIMED, Stop::Exit(43)).is_err());
+    assert!(
+        check(
+            deadline,
+            "reclaimed frames=6 available=53007",
+            Stop::Deadline
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn supplied_files_must_fit_one_page_without_truncation() {
+    let mut file = b"KEX1\xf8\x0f\0\0".to_vec();
+    file.resize(4096, 0x90);
+    assert_eq!(read_program(&file[..]).unwrap(), file);
+    assert!(read_program(&file[..4095]).is_err());
+    file.extend_from_slice(&[0; 2]);
+    let mut input = file.as_slice();
+    assert!(read_program(&mut input).is_err());
+    assert_eq!(input, &[0]);
+    file[0] = b'X';
+    assert!(read_program(&file[..4096]).is_err());
+}

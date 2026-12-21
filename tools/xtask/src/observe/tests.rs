@@ -960,3 +960,84 @@ fn the_survivor_must_resume_its_partial_sum_after_the_peer_stops() {
         }
     }
 }
+
+#[test]
+fn supplied_code_can_use_the_stack_and_request_a_denied_operation_before_exit() {
+    let file = b"KEX1\x04\0\0\0\xcd\x81\xcd\x80";
+    let trace = concat!(
+        "  0: v=81 e=0000 i=1 cpl=3 pc=1000\nRIP=1000 RSP=3ff8 CPL=3 CR3=9000\n",
+        "  1: v=80 e=0000 i=1 cpl=3 pc=1002\n",
+        "RAX=ffffffff00000001 RSP=3ff8 RIP=1002 RFL=202 CPL=3 CR3=9000\n",
+    );
+    let check = |log: &str| supplied_stop(log, 0x9000, file);
+    let (stop, frame) = check(trace).unwrap();
+    assert!(matches!(stop, Stop::Exit(1)));
+    assert_eq!((frame.rip, frame.rsp), (0x1004, 0x3ff8));
+    for (from, to) in [
+        ("v=80", "v=82"),
+        ("v=80", "v=02"),
+        ("pc=1002", "pc=1000"),
+        ("CR3=9000", "CR3=1000"),
+        ("i=1", "i=0"),
+        ("CPL=3", "CPL=0"),
+        ("RAX=", "RBX="),
+    ] {
+        assert!(check(&trace.replace(from, to)).is_err(), "accepted {to}");
+    }
+    assert!(check("").is_err());
+    assert!(check(&trace.repeat(2)).is_err());
+    assert!(supplied_stop(trace, 0x9000, &file[..11]).is_err());
+}
+
+#[test]
+fn a_supplied_program_can_time_out_anywhere_or_fault_with_an_error_code() {
+    let file = b"KEX1\x02\0\0\0\xeb\xfe";
+    let trace = concat!(
+        "Servicing hardware INT=0x20\n  1: v=20 e=0000 i=0 cpl=3 pc=1000\n",
+        "RSP=4000 RIP=1000 RFL=202 CPL=3 CR3=9000\n",
+    );
+    let check = |log: &str| supplied_stop(log, 0x9000, file);
+    assert!(matches!(check(trace), Ok((Stop::Deadline, _))));
+    assert!(check(trace.lines().nth(1).unwrap()).is_err());
+    assert!(check(&trace.replace("hardware", "software")).is_err());
+    let fault = concat!(
+        "  1: v=0e e=0004 i=0 cpl=3 pc=1000 CR2=1234\n",
+        "RSP=0 RIP=1000 RFL=202 CPL=3 CR3=9000 CR2=1234\n",
+    );
+    let (stop, frame) = check(fault).unwrap();
+    assert!(matches!(
+        stop,
+        Stop::PageFault {
+            address: 0x1234,
+            error: 4,
+            ..
+        }
+    ));
+    assert_eq!(frame.error, Some(4));
+    assert!(check(&fault.replacen("CR2=1234", "CR2=1235", 1)).is_err());
+}
+
+#[test]
+fn a_software_attempt_at_the_timer_gate_can_fault_but_cannot_expire_the_turn() {
+    let file = b"KEX1\x02\0\0\0\xcd\x20";
+    let trace = concat!(
+        "  1: v=20 e=0000 i=1 cpl=3 pc=1000\nRSP=4000 RIP=1000 RFL=202 CPL=3 CR3=9000\n",
+        "  2: v=0d e=0102 i=0 cpl=3 pc=1000\nRSP=4000 RIP=1000 RFL=202 CPL=3 CR3=9000\n",
+    );
+    let (stop, frame) = supplied_stop(trace, 0x9000, file).unwrap();
+    assert!(matches!(stop, Stop::Fault { vector: 13, .. }));
+    assert_eq!(frame.error, Some(0x102));
+    assert!(supplied_stop(&trace[..trace.find("  2:").unwrap()], 0x9000, file).is_err());
+}
+
+#[test]
+fn a_supplied_exit_saves_the_address_past_the_whole_instruction() {
+    let trace = concat!(
+        "  0: v=80 e=0000 i=1 cpl=3 pc=1000\n",
+        "RAX=1 RSP=4000 RIP=1000 RFL=202 CPL=3 CR3=9000\n",
+    );
+    let check = |code| supplied_stop(trace, 0x9000, code);
+    let (_, frame) = check(b"KEX1\x03\0\0\0\x66\xcd\x80").unwrap();
+    assert_eq!(frame.rip, 0x1003);
+    assert!(check(b"KEX1\x03\0\0\0\x90\xcd\x80").is_err());
+}

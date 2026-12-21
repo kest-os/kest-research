@@ -272,6 +272,81 @@ pub fn user_stop(
     stop_frame(header, dump, bundle, stop, expected_rsp)
 }
 
+/// For a supplied file there is no known answer, final stack pointer
+/// or loop address. Derive the stop from QEMU before reading the result.
+pub fn supplied_stop(trace: &str, root: u64, file: &[u8]) -> Result<(Stop, EntryFrame)> {
+    let mut events = user_events(trace).peekable();
+    while let Some(start) = events.next() {
+        let (before, event) = trace.split_at(start);
+        let header = event.lines().next().unwrap();
+        let vector = u32::try_from(register(header, "v")?)?;
+        let software = register(header, "i")?;
+        // QEMU logs even a refused INT before the protection fault.
+        // Only the exit gate can end a launch by software interrupt.
+        if software == 1 && vector != 0x80 {
+            continue;
+        }
+        if events.peek().is_some() {
+            return Err("user execution after stop".into());
+        }
+        let (header, dump) = delivery(before, event, root, vector)?;
+        let rip = register(dump, "RIP")?;
+        if software != u64::from(vector == 0x80) || register(header, "pc")? != rip {
+            return Err("unexpected user interrupt".into());
+        }
+        let error = u32::try_from(register(header, "e")?)?;
+        if error != 0 && !has_error_code(vector) {
+            return Err("unexpected interrupt error code".into());
+        }
+        let mut frame = EntryFrame {
+            error: has_error_code(vector).then_some(error.into()),
+            rip,
+            rflags: register(dump, "RFL")?,
+            rsp: register(dump, "RSP")?,
+        };
+        let stop = match vector {
+            0x80 => {
+                // QEMU reports the first prefix. The CPU saves the address
+                // after the entire INT instruction, at most 15 bytes long.
+                let code = rip
+                    .checked_sub(USER_ENTRY)
+                    .and_then(|offset| file.get(8..)?.get(offset as usize..))
+                    .ok_or("exit outside program")?;
+                let prefixes = code
+                    .iter()
+                    .take(13)
+                    .take_while(|byte| {
+                        matches!(byte,
+                            0x26 | 0x2e | 0x36 | 0x3e | 0x40..=0x4f | 0x64..=0x67 | 0xf2 | 0xf3
+                        )
+                    })
+                    .count();
+                if !code[prefixes..].starts_with(&[0xcd, 0x80]) {
+                    return Err(format!("no exit instruction at {rip:#x} in the program").into());
+                }
+                frame.rip += prefixes as u64 + 2;
+                Stop::Exit(register(dump, "RAX")? as u32)
+            }
+            TIMER_VECTOR => Stop::Deadline,
+            14 => {
+                let address = register(header, "CR2")?;
+                if address != register(dump, "CR2")? {
+                    return Err("page fault address differs from CR2".into());
+                }
+                Stop::PageFault {
+                    rip,
+                    error,
+                    address,
+                }
+            }
+            0 | 1 | 3..=7 | 11..=13 | 16 | 17 | 19 => Stop::Fault { vector, rip },
+            _ => return Err(format!("unexpected user vector {vector}").into()),
+        };
+        return Ok((stop, frame));
+    }
+    Err("missing user stop".into())
+}
+
 fn stop_frame(
     header: &str,
     dump: &str,
@@ -672,6 +747,10 @@ pub fn switching(mut trace: &str, roots: [u64; 2]) -> Result<EntryFrame> {
 /// The kernel is always inspected. A scenario may name additional memory
 /// that must still be intact at halt.
 pub enum Inspection {
+    Supplied {
+        root: u64,
+        frame: EntryFrame,
+    },
     Search {
         root: u64,
         frame: Option<EntryFrame>,
@@ -1028,9 +1107,12 @@ impl Layout {
                 rflags: 2,
                 rsp: 0,
             }),
-            (_, Inspection::Prompt { frame, .. } | Inspection::Storage { frame, .. }) => {
-                Some(*frame)
-            }
+            (
+                _,
+                Inspection::Prompt { frame, .. }
+                | Inspection::Storage { frame, .. }
+                | Inspection::Supplied { frame, .. },
+            ) => Some(*frame),
             (
                 _,
                 Inspection::Program { frame, .. }
@@ -1048,7 +1130,7 @@ impl Layout {
         let (counts, usable) = self.counts(kernel.load + (self.data - IMAGE), &mut read)?;
         if matches!(
             inspection,
-            Inspection::Storage { .. } | Inspection::Search { .. }
+            Inspection::Storage { .. } | Inspection::Search { .. } | Inspection::Supplied { .. }
         ) {
             self.released(&kernel, &usable, &mut read)?;
         }
@@ -1203,7 +1285,7 @@ impl KernelMappings {
             read(address)
         };
         // A single ownership set covers every walk, including both resident roots.
-        let mut program = |root: u64, file: &[u8], expected: &[u8]| -> Result<()> {
+        let mut program_stack = |root: u64, file: &[u8]| -> Result<Page> {
             let link = (0, LINK | USER);
             let [pdpt, kernel] = table(&private(root)?, [link, (511, LINK)])?;
             if kernel != self.shared {
@@ -1221,12 +1303,19 @@ impl KernelMappings {
             if !padded(&private(code)?, payload) {
                 return Err("program code or padding differs from the bundle".into());
             }
-            if !padded(&private(stack)?, expected) {
+            private(stack)
+        };
+        let mut program = |root: u64, file: &[u8], expected: &[u8]| -> Result<()> {
+            if !padded(&program_stack(root, file)?, expected) {
                 return Err("unexpected contents of the program stack".into());
             }
             Ok(())
         };
         match inspection {
+            Inspection::Supplied { root, .. } => {
+                // Its stack contents are private to the supplied program.
+                program_stack(root, bundle)?;
+            }
             Inspection::Storage {
                 roots: [client, provider],
                 reply,

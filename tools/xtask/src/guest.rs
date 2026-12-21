@@ -1329,6 +1329,60 @@ fn is_fatal_detail(detail: &str) -> bool {
     words.next().is_none()
 }
 
+pub const SUPPLIED: &str = "run-program";
+
+/// Read one byte beyond the limit so an oversized file cannot become
+/// a valid program by truncation.
+pub fn read_program(input: impl std::io::Read) -> crate::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = Vec::new();
+    input
+        .take(observe::PAGE as u64 + 1)
+        .read_to_end(&mut file)?;
+    kest_kernel_core::program::Program::parse(file.len(), |i| file[i])
+        .map_err(|reason| reason.name())?;
+    Ok(file)
+}
+
+pub fn inspect_supplied(
+    guest: &Guest<'_>,
+    monitor: &mut qemu::Monitor,
+    dump: &str,
+    records: &[String],
+) -> crate::Result<(Stop, Counts)> {
+    let file = guest.bundle.ok_or("missing program")?;
+    let root = records
+        .iter()
+        .find_map(|r| prepared_root(r, MEMORY_MIB))
+        .ok_or("missing prepared root")?;
+    let trace = std::fs::read_to_string(guest.trace())?;
+    let (stop, frame) = observe::supplied_stop(&trace, root, file)?;
+    let layout = observe::Layout::read(&std::fs::read(guest.kernel)?)?;
+    let counts = layout.verify(
+        dump,
+        None,
+        "halt",
+        file,
+        Inspection::Supplied { root, frame },
+        |address| monitor.page(guest.name, address),
+    )?;
+    Ok((stop, counts))
+}
+
+pub fn confirm_supplied(
+    records: &[String],
+    file: &[u8],
+    stop: Stop,
+    counts: Counts,
+) -> Result<String, String> {
+    let records: Vec<_> = records.iter().map(String::as_str).collect();
+    let (memory, rest) = booted(&records, file)?;
+    let (_, free) = memory_counts(memory, u64::from(MEMORY_MIB) * 256, &Ok(counts))?;
+    let rest = launch(rest, MEMORY_MIB, free, file.len() - 8, stop)?;
+    exactly(rest, &["halt"])?;
+    Ok(summary(stop))
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub struct ExampleRun {
     pub exit: u32,

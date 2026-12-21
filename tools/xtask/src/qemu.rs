@@ -277,7 +277,11 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
         // trace must not consume a program's turn.
         qemu.args(["-icount", "shift=4"]);
     }
-    if guest.program || matches!(guest.test, Some(Test::Check(_) | Test::Storage { .. })) {
+    if guest.name == guest::SUPPLIED {
+        // A supplied loop can revisit its entry millions of times. Each
+        // interrupt already includes the registers at the point of delivery.
+        qemu.args(["-d", "int", "-D"]).arg(guest.trace());
+    } else if guest.program || matches!(guest.test, Some(Test::Check(_) | Test::Storage { .. })) {
         // A resumed turn can start anywhere on the code page. Interrupt
         // events include their own register dump regardless of the filter.
         let length = match guest.test {
