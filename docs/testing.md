@@ -33,6 +33,16 @@ Add `--input FILE` immediately after a program to grant that choice a [read-only
 
 With no files, `cargo xtask run prompt` runs the test image. Type `f` to see a fault, then `r` to return 42.
 
+## Build a Rust command
+
+[`user/build.sh NAME`](../user/build.sh) compiles `user/NAME.rs` and prints the path to the KEX1 file. The build needs only the pinned Rust toolchain and `cc`. To run both counters on the same source file, choose `1` and then `2` at the prompt.
+
+```sh
+lines=$(user/build.sh lines)
+words=$(user/build.sh words)
+cargo xtask run prompt "$lines" --input user/fibonacci.rs "$words" --input user/fibonacci.rs
+```
+
 ## Compare the counters with wc
 
 Run [`user/test-lines.sh`](../user/test-lines.sh) to compare the [line counter](../user/lines.rs) with `wc -l`, or [`user/test-words.sh`](../user/test-words.sh) to compare the [word counter](../user/words.rs) with `LC_ALL=C wc -w`. Both use the same [input loop](../user/count.rs). The word counter splits on space and bytes `0x09` through `0x0d`. The boundary test sets `POSIXLY_CORRECT=1` for `wc` so GNU versions agree on byte `0xa0`.

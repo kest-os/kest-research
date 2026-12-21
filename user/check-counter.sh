@@ -9,22 +9,9 @@ case "$name" in
     words) mode=-w ;;
     *) exit 2 ;;
 esac
-out=target/kest/$name
-mkdir -p "$out"
+counter=$(user/build.sh "$name")
+out=${counter%/*}
 cat > "$out/boundary"
-
-link() {
-    cc -nostdlib -static -Wl,--oformat=binary,--build-id=none,--orphan-handling=error,-T,user/kex.ld \
-        -o "$out/$1.kex" "$2"
-}
-
-# KEX1 has a fixed code address and no dynamic linker.
-rustc --target x86_64-unknown-none --edition=2024 \
-    --crate-type=lib --emit=obj -Copt-level=z -Crelocation-model=static \
-    -Cpanic=abort -Dwarnings \
-    "user/$name.rs" -o "$out/$name.o"
-link "$name" "$out/$name.o"
-counter=$out/$name.kex
 
 check() {
     printf '123\n' | cargo xtask run prompt "$@" > "$out/run"
@@ -33,9 +20,8 @@ check() {
     diff -u "$out/expected" "$out/actual"
 }
 
-# Fault first so both reads must run in the surviving session.
-printf '.global _start\n_start: ud2\n' > "$out/fault.s"
-link fault "$out/fault.s"
+# Fault first with a KEX1 file containing just UD2 (0f 0b).
+printf 'KEX1\002\000\000\000\017\013' > "$out/fault.kex"
 rust=user/fibonacci.rs
 c=user/search/tree/t/a.c
 printf 'Child faulted on vector 6.\n' > "$out/expected"
