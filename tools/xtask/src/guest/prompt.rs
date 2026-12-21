@@ -1,9 +1,138 @@
 use super::{
-    End, Failure, Guest, MEMORY_MIB, Stop, Verified, booted, memory_counts, observe, qemu,
-    unverified,
+    End, Expect, Failure, Guest, Image, MEMORY_MIB, Scenario, Stop, Verified, boot, booted,
+    memory_counts, observe, pattern, qemu, unverified,
 };
 
 pub use observe::prompt::Command;
+
+pub(super) fn scenarios(
+    data: &[u8],
+    example: &[u8],
+    rust: &[u8],
+) -> impl IntoIterator<Item = Scenario> {
+    let fixed = |name, commands| Scenario {
+        expect: Expect::Prompt(commands),
+        ..boot(name, Image::TestImage, data.to_vec())
+    };
+    let supplied = |name, bytes, expect| Scenario {
+        purpose: qemu::Purpose::Session,
+        expect,
+        ..boot(name, Image::Kernel, bytes)
+    };
+    let session = |name, files: Vec<Command>, commands, stops| {
+        supplied(
+            name,
+            bundle(&files).unwrap(),
+            Expect::Session(commands, files, stops),
+        )
+    };
+    let plain = |name, files: &[&[u8]], commands, stops| {
+        let files = files
+            .iter()
+            .map(|file| Command {
+                file: file.to_vec(),
+                input: None,
+            })
+            .collect();
+        session(name, files, commands, stops)
+    };
+    let reader = |input| Command {
+        file: observe::prompt::READER.to_vec(),
+        input,
+    };
+    let relaunch = |name, length, stops| {
+        session(
+            name,
+            vec![reader(Some(pattern(length))), reader(None)],
+            b"12",
+            stops,
+        )
+    };
+    [
+        plain(
+            "program-session",
+            &[example, rust],
+            b"12",
+            &[Stop::Exit(42), Stop::Exit(55)],
+        ),
+        plain(
+            "program-session-reverse",
+            &[example, rust],
+            b"21",
+            &[Stop::Exit(55), Stop::Exit(42)],
+        ),
+        plain(
+            "program-session-repeat",
+            &[example, rust, b"KEX1\x02\0\0\0\xcd\x80"],
+            b"323",
+            &[Stop::Exit(0), Stop::Exit(55), Stop::Exit(0)],
+        ),
+        plain(
+            "program-session-recovery",
+            &[
+                b"KEX1\x02\0\0\0\x0f\x0b",
+                b"KEX1\x02\0\0\0\xeb\xfe",
+                example,
+            ],
+            b"123",
+            &[
+                Stop::Fault {
+                    vector: 6,
+                    rip: observe::USER_ENTRY,
+                },
+                Stop::Deadline,
+                Stop::Exit(42),
+            ],
+        ),
+        session(
+            "program-session-input",
+            [pattern(129), vec![], vec![0xff; 64]]
+                .map(|input| reader(Some(input)))
+                .into(),
+            b"312",
+            &[Stop::Exit(0), Stop::Exit(1), Stop::Exit(0)],
+        ),
+        relaunch(
+            "program-session-input-exit",
+            61,
+            &[Stop::Exit(61), Stop::Exit(u32::MAX)],
+        ),
+        relaunch(
+            "program-session-input-fault",
+            62,
+            &[
+                Stop::Fault {
+                    vector: 6,
+                    rip: observe::USER_ENTRY + 27,
+                },
+                Stop::Exit(u32::MAX),
+            ],
+        ),
+        relaunch(
+            "program-session-input-deadline",
+            63,
+            &[Stop::Deadline, Stop::Exit(u32::MAX)],
+        ),
+        supplied(
+            "program-session-input-truncated",
+            [example, b"KIN1\x02\0\0\0x"].concat(),
+            Expect::Reject(&["input-length"]),
+        ),
+        plain(
+            "program-session-unknown",
+            &[example, rust],
+            b"31",
+            &[Stop::Exit(42)],
+        ),
+        supplied(
+            "program-session-truncated",
+            [example, &rust[..rust.len() - 1]].concat(),
+            Expect::Reject(&["program-length"]),
+        ),
+        fixed("program-prompt", *b"fr"),
+        fixed("program-prompt-unknown", *b"?r"),
+    ]
+}
 
 pub fn bundle(commands: &[Command]) -> crate::Result<Vec<u8>> {
     let mut bytes = Vec::new();
