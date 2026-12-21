@@ -72,6 +72,45 @@ impl Prepared {
 type Dispatch = ControlFlow<(Result<Outcome, Wait>, u32, Option<Accepted>), (Wait, Runnable)>;
 
 impl Runnable {
+    fn enter(&mut self, role: Role<'_>) -> Result<Outcome, Wait> {
+        // SAFETY: The boot CPU owns the verified frames with interrupts
+        // masked. The context and grants stay with this launch across
+        // waits. A copied reply changes only the designated result registers.
+        unsafe {
+            arch::run_program(
+                self.prepared.root(),
+                &mut self.context,
+                &mut self.output,
+                role,
+            )
+        }
+    }
+
+    /// Only the inspector can hold this read grant. Map the frozen
+    /// frame on each request and remove it before resuming user mode.
+    pub(super) fn inspect_result(
+        mut self,
+        frames: &mut Frames<'_>,
+        frame: &Frame,
+        len: usize,
+    ) -> (Outcome, u32) {
+        frames.assert_program_charged(&self.prepared.0);
+        let mut read = |offset| {
+            frames.assert_program_inactive();
+            frames.inspect(frame, |word| {
+                kest_kernel_core::dispatch::snapshot(0..len, offset, |i| {
+                    word(i / 8).to_le_bytes()[i % 8]
+                })
+            })
+        };
+        let Ok(outcome) = self.enter(Role::Inspector(&mut read)) else {
+            unreachable!("inspection cannot wait")
+        };
+        let (count, output) = self.release(frames);
+        assert!(output.is_none());
+        (outcome, count)
+    }
+
     /// Each suspension keeps its original context, root and charge.
     /// A final return consumes the only way to resume this program.
     pub(crate) fn dispatch(
@@ -86,17 +125,7 @@ impl Runnable {
         }
         // A peer may have released frames since the last dispatch.
         frames.assert_program_charged(&self.prepared.0);
-        // SAFETY: The boot CPU owns the verified frames with interrupts
-        // masked. The context and grants stay with this launch across
-        // waits. A copied reply changes only the designated result registers.
-        let result = unsafe {
-            arch::run_program(
-                self.prepared.root(),
-                &mut self.context,
-                &mut self.output,
-                role,
-            )
-        };
+        let result = self.enter(role);
         frames.assert_program_inactive();
         let outcome = match result {
             Ok(outcome) => outcome,

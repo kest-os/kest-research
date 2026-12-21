@@ -12,7 +12,7 @@ use crate::arch::{self, image};
 use kest_kernel_core::checksum::Crc32;
 use kest_kernel_core::frames::{Frame, Pool};
 use kest_kernel_core::inventory::{MapEntry, PAGE_SIZE};
-use kest_kernel_core::limine::{Handoff, Module};
+use kest_kernel_core::limine::{Handoff, Module, Purpose};
 use kest_kernel_core::paging::transition::{EntryState, Loader};
 use kest_kernel_core::paging::{BUNDLE_SLOT, Layout, MAX_CLAIMS, Plan, ROOT_SLOT, Table};
 use kest_kernel_core::reject::Reject;
@@ -131,7 +131,7 @@ pub(super) fn build(
     entries: &[MapEntry],
     entry: EntryState,
 ) -> Result<(AddressSpace, Bundle), Reject> {
-    let validate = if handoff.module.purpose == kest_kernel_core::limine::Purpose::Native {
+    let validate = if matches!(handoff.module.purpose, Purpose::Native | Purpose::Result) {
         Layout::for_native
     } else {
         Layout::new

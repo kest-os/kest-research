@@ -7,6 +7,7 @@ use std::fmt::Write;
 use std::ops::Range;
 
 pub mod native;
+pub mod result;
 
 pub const PAGE: usize = 4096;
 const SIZE: u64 = PAGE as u64;
@@ -202,7 +203,7 @@ const RESUME: u64 = 1 << 16;
 
 // Firmware can raise the same exception before launch. Count all
 // events from user mode and every attempt to use the exit gate.
-fn user_events(trace: &str) -> impl Iterator<Item = usize> {
+pub(crate) fn user_events(trace: &str) -> impl Iterator<Item = usize> {
     trace.match_indices(": v=").filter_map(|(start, _)| {
         let header = trace[start..].lines().next().unwrap();
         (header.starts_with(": v=80 ") || header.contains(" cpl=3 ")).then_some(start)
@@ -789,6 +790,12 @@ pub enum Inspection {
         provider: &'static [u8],
         frame: Option<EntryFrame>,
     },
+    Result {
+        root: u64,
+        slot: u64,
+        file: Range<usize>,
+        frame: EntryFrame,
+    },
     Native {
         root: u64,
         frame: EntryFrame,
@@ -1169,12 +1176,20 @@ impl Layout {
         if let Some(name) = fault {
             self.fault(name, report, register(dump, "CR2")?)?;
         }
-        if bundle.len() > 4 * PAGE && !matches!(inspection, Inspection::Native { .. }) {
+        if bundle.len() > 4 * PAGE
+            && !matches!(
+                inspection,
+                Inspection::Native { .. } | Inspection::Result { .. }
+            )
+        {
             return Err("oversized ordinary bundle".into());
         }
         let kernel = self.memory(register(dump, "CR3")?, bundle, &mut read)?;
         self.task_state(dump, kernel.load, &mut read)?;
-        if matches!(inspection, Inspection::Native { .. }) {
+        if matches!(
+            inspection,
+            Inspection::Native { .. } | Inspection::Result { .. }
+        ) {
             // The batch of frame tokens lives on the boot stack. Look
             // for any spill into its bottom quarter, initially zero.
             for page in 0..4 {
@@ -1199,6 +1214,7 @@ impl Layout {
                 | Inspection::Prompt { frame, .. }
                 | Inspection::Storage { frame, .. }
                 | Inspection::Native { frame, .. }
+                | Inspection::Result { frame, .. }
                 | Inspection::Supplied { frame, .. },
             ) => Some(*frame),
             (
@@ -1228,6 +1244,7 @@ impl Layout {
                 | Inspection::Storage { .. }
                 | Inspection::Search { .. }
                 | Inspection::Native { .. }
+                | Inspection::Result { .. }
                 | Inspection::Supplied { .. }
                 | Inspection::Session { .. }
         );
@@ -1465,6 +1482,19 @@ impl KernelMappings {
                     }
                     charged.extend(source);
                     charged.extend(command);
+                }
+            }
+            Inspection::Result {
+                root, slot, file, ..
+            } => {
+                let bytes = &bundle[file];
+                if bytes.starts_with(b"KEX1") {
+                    program(root, bytes, &[])?;
+                } else {
+                    native::File::parse(bytes)?.inspect(root, self.shared, None, &mut private)?;
+                }
+                if private(slot)? != [0; PAGE] {
+                    return Err("retired result frame still contains data".into());
                 }
             }
             Inspection::Native { root, expected, .. } => {

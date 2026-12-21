@@ -296,7 +296,11 @@ impl Program {
         Ok(file)
     }
 
-    fn at(offset: usize, length: usize, mut read: impl FnMut(usize) -> u8) -> Result<Self, Reject> {
+    pub(crate) fn at(
+        offset: usize,
+        length: usize,
+        mut read: impl FnMut(usize) -> u8,
+    ) -> Result<Self, Reject> {
         if length - offset < HEADER {
             return Err(Reject::ProgramHeader);
         }

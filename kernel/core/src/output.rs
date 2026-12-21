@@ -19,12 +19,8 @@ pub struct Output(Option<Accepted>);
 pub struct Accepted {
     bytes: [u8; CAPACITY],
     len: usize,
-}
-
-impl Accepted {
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
-    }
+    /// Only a refused append on a granted handle counts as truncation.
+    truncated: bool,
 }
 
 impl Output {
@@ -33,6 +29,7 @@ impl Output {
         Self(Some(Accepted {
             bytes: [0; CAPACITY],
             len: 0,
+            truncated: false,
         }))
     }
 
@@ -42,7 +39,10 @@ impl Output {
         let (HANDLE, Some(buffer)) = (handle, &mut self.0) else {
             return Err(AppendError::Denied);
         };
-        let slot = buffer.bytes.get_mut(buffer.len).ok_or(AppendError::Full)?;
+        let Some(slot) = buffer.bytes.get_mut(buffer.len) else {
+            buffer.truncated = true;
+            return Err(AppendError::Full);
+        };
         *slot = byte;
         buffer.len += 1;
         Ok(())
@@ -58,6 +58,16 @@ impl Output {
     /// ```
     pub fn finish(self) -> Option<Accepted> {
         self.0
+    }
+}
+
+impl Accepted {
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
     }
 }
 
@@ -100,7 +110,9 @@ mod tests {
                 assert_eq!(output.append(1, used), Ok(()));
             }
         }
-        assert!(output.finish().unwrap().bytes().iter().copied().eq(0..64));
+        let report = output.finish().unwrap();
+        assert!(!report.truncated());
+        assert!(report.bytes().iter().copied().eq(0..64));
     }
 
     #[test]
@@ -113,7 +125,9 @@ mod tests {
         for byte in [0xff, 0, 42] {
             assert_eq!(output.append(1, byte), Err(Full));
         }
-        assert_eq!(output.finish().unwrap().bytes(), expected);
+        let report = output.finish().unwrap();
+        assert!(report.truncated());
+        assert_eq!(report.bytes(), expected);
     }
 
     #[test]

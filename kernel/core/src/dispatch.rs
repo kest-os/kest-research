@@ -34,9 +34,28 @@ const INPUT: u64 = 11;
 pub const ABSENT: u64 = DENIED - 4;
 
 /// The number of valid bytes followed by the zero-padded register values.
-pub(crate) type Data = (u64, [u64; 8]);
+pub type Data = (u64, [u64; 8]);
+
+pub fn snapshot(range: core::ops::Range<usize>, key: u64, read: impl Fn(usize) -> u8) -> Data {
+    // Clamp before adding the user offset to the bundle position.
+    let offset = key.min(range.len() as u64) as usize;
+    let mut bytes = [[0; 8]; 8];
+    let dest = bytes.as_flattened_mut();
+    let count = dest.len().min(range.len() - offset);
+    for (i, byte) in dest[..count].iter_mut().enumerate() {
+        *byte = read(range.start + offset + i);
+    }
+    (count as u64, bytes.map(u64::from_le_bytes))
+}
 
 pub enum Role<'a> {
+    Producer(
+        core::ops::Range<usize>,
+        &'a dyn Fn(usize) -> u8,
+        &'a mut crate::service::result::Writer,
+        &'a mut dyn FnMut(usize, &[u8]),
+    ),
+    Inspector(&'a mut dyn FnMut(u64) -> Data),
     /// The selected command's range in the immutable bundle and the image's reader.
     Snapshot(core::ops::Range<usize>, &'a dyn Fn(usize) -> u8),
     Reader(&'a mut project::Port, Workload),
@@ -64,6 +83,8 @@ impl Role<'_> {
         remaining: impl FnOnce() -> u32,
     ) -> Result<Wait, u64> {
         match self {
+            Self::Producer(_, _, writer, store) => Err(writer.request(handle, id, words, store)),
+            Self::Inspector(_) => Err(DENIED),
             Self::Reader(port, owner) if handle == INPUT => port.read(*owner, id, remaining),
             Self::Reader(..) => Err(DENIED),
             Self::Source(port) => port.provide(handle, id, words, remaining),
@@ -83,7 +104,7 @@ impl Role<'_> {
 
     /// Fixed inputs have immediate replies. Other roles use their
     /// ordinary request path, which cannot grant access to this table.
-    pub fn input(&self, handle: u64, key: u64) -> Option<Result<Data, u64>> {
+    pub fn input(&mut self, handle: u64, key: u64) -> Option<Result<Data, u64>> {
         let inputs = match self {
             Self::Inputs(_) | Self::Reader(..) | Self::Snapshot(..) if handle != INPUT => {
                 return Some(Err(DENIED));
@@ -92,16 +113,16 @@ impl Role<'_> {
                 return Some(Err(DENIED));
             }
             Self::Reader(port, _) if port.eof(key) => return Some(Ok((0, [0; 8]))),
-            Self::Snapshot(range, read) => {
-                // Clamp before adding the user offset to the bundle position.
-                let offset = key.min(range.len() as u64) as usize;
-                let mut bytes = [[0; 8]; 8];
-                let dest = bytes.as_flattened_mut();
-                let count = dest.len().min(range.len() - offset);
-                for (i, byte) in dest[..count].iter_mut().enumerate() {
-                    *byte = read(range.start + offset + i);
-                }
-                return Some(Ok((count as u64, bytes.map(u64::from_le_bytes))));
+            Self::Snapshot(range, read) | Self::Producer(range, read, ..) if handle == INPUT => {
+                return Some(Ok(snapshot(range.clone(), key, *read)));
+            }
+            Self::Producer(..) => return None,
+            Self::Inspector(read) => {
+                return Some(if handle == INPUT {
+                    Ok(read(key))
+                } else {
+                    Err(DENIED)
+                });
             }
             Self::Inputs(inputs) => inputs,
             _ => return None,
@@ -136,7 +157,7 @@ fn a_read_requires_the_exact_handle_and_an_unambiguous_granted_key() {
             value: None,
         },
     ];
-    let role = Role::Inputs(&inputs);
+    let mut role = Role::Inputs(&inputs);
     for handle in [0, 1, 4, 10, 12, (1 << 32) | 11] {
         assert_eq!(role.input(handle, 7), Some(Err(DENIED)));
     }
@@ -195,7 +216,7 @@ mod tests {
 fn snapshot_reads_are_bounded_by_the_grant_at_every_offset() {
     for size in [0, 1, 63, 64, 65, 129, 4000, 16384 - 87] {
         let start = 87;
-        let role = Role::Snapshot(start..start + size, &|i| i as u8);
+        let mut role = Role::Snapshot(start..start + size, &|i| i as u8);
         for offset in (0..=size as u64 + 1).chain([1 << 32, u64::MAX]) {
             let mut expected = [0; 64];
             let mut count = 0;
@@ -210,7 +231,7 @@ fn snapshot_reads_are_bounded_by_the_grant_at_every_offset() {
             assert!(words.into_iter().flat_map(u64::to_le_bytes).eq(expected));
         }
     }
-    let denied = Role::Snapshot(8..16, &|_| panic!("read without authority"));
+    let mut denied = Role::Snapshot(8..16, &|_| panic!("read without authority"));
     for handle in [0, 1, 2, 3, 12, (1 << 32) | 11] {
         assert_eq!(denied.input(handle, 0), Some(Err(DENIED)));
     }

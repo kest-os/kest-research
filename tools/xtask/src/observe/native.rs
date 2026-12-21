@@ -147,7 +147,7 @@ impl<'a> File<'a> {
                     fixture.stop.vector()
                 };
                 let event = next_turn(&mut trace, root, vector)?;
-                check_entry(&event.entry, root, saved)?;
+                check_entry(&event.entry, root, saved, 0)?;
                 let (stop, frame) = program_event(event.header, event.dump, vector, self.code)?;
                 if frame.rsp != STACK {
                     return Err("unexpected native stack pointer".into());
@@ -185,7 +185,7 @@ impl<'a> File<'a> {
 }
 
 // QEMU pads two-character names and may set RF on interrupt return.
-fn check_entry(entry: &str, root: u64, saved: Option<&str>) -> Result<()> {
+pub(super) fn check_entry(entry: &str, root: u64, saved: Option<&str>, tag: u64) -> Result<()> {
     let entry = entry.replace(" =", "=");
     let saved = saved.map(|s| s.replace(" =", "="));
     for key in [
@@ -199,6 +199,7 @@ fn check_entry(entry: &str, root: u64, saved: Option<&str>) -> Result<()> {
                 "CPL" => 3,
                 "CR3" => root,
                 "RIP" => USER_ENTRY,
+                "RDI" => tag,
                 "RSP" => STACK,
                 "RFL" => USER_FLAGS,
                 "CS" => 0x33,

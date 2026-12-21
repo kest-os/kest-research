@@ -91,7 +91,7 @@ impl<'a> Frames<'a> {
     }
 
     /// The exclusive borrow prevents another window user from entering.
-    /// Only the two operations below can touch the mapping. No pointer
+    /// Only the operations below can touch the mapping. No pointer
     /// into it escapes, including on a failed comparison.
     fn mapped<T>(
         &mut self,
@@ -110,6 +110,25 @@ impl<'a> Frames<'a> {
         // SAFETY: The operation has ended with the same exclusive borrow.
         unsafe { set_entry(0) };
         result
+    }
+
+    /// Store only an admitted chunk. Keep the byte bounds independent
+    /// of the grant and check each write before reporting acceptance.
+    pub(super) fn store(&mut self, frame: &mut Frame, offset: usize, bytes: &[u8]) {
+        self.assert_program_inactive();
+        self.pool.assert_allocated(frame);
+        assert!(offset <= PAGE_SIZE as usize && bytes.len() <= PAGE_SIZE as usize - offset);
+        self.mapped(frame, WindowAccess::Write, || {
+            for (i, &byte) in bytes.iter().enumerate() {
+                let dest = without_provenance_mut::<u8>(WINDOW as usize + offset + i);
+                // SAFETY: The checked span lies inside this exclusively
+                // owned frame. No pointer survives the temporary mapping.
+                unsafe {
+                    write_volatile(dest, byte);
+                    assert_eq!(read_volatile(dest), byte);
+                }
+            }
+        });
     }
 
     /// Overwrite one inactive frame, in order, through a non-executable mapping.

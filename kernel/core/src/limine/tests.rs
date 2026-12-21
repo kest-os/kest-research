@@ -430,3 +430,18 @@ fn only_the_exact_native_tag_allows_a_half_mebibyte() {
         assert_eq!(l.rejection(), Reject::ModuleString);
     }
 }
+
+#[test]
+fn result_requires_the_complete_tag_and_fits_the_native_bundle_limit() {
+    let mut l = loader();
+    l.string(IMAGE - 7, b"result\0");
+    l.write(FILE, &[0, MODULE, 524288]);
+    assert_eq!(l.handoff().0.unwrap().module.purpose, Purpose::Result);
+    l.write(FILE, &[0, MODULE, 524289]);
+    assert_eq!(l.rejection(), Reject::ModuleSize);
+    l.write(FILE, &[0, MODULE, 1]);
+    for tag in [b"resul\0".as_slice(), b"results\0"] {
+        l.string(STRING, tag);
+        assert_eq!(l.rejection(), Reject::ModuleString);
+    }
+}

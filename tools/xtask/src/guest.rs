@@ -13,6 +13,7 @@ pub mod locate;
 pub mod native;
 pub mod project;
 pub mod prompt;
+mod result;
 pub mod search;
 mod service;
 mod storage;
@@ -37,6 +38,7 @@ pub struct Scenario {
 }
 
 enum Expect {
+    Result(result::Case),
     Native(Option<observe::native::Fixture>),
     Project(project::Case),
     Prompt([u8; 2]),
@@ -482,6 +484,7 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
         boot("checks", Image::TestImage, bundle.to_vec()),
     ]);
     cases.extend(native::scenarios());
+    cases.extend(result::scenarios());
     cases
 }
 
@@ -549,6 +552,9 @@ impl Scenario {
                 _ => fault.map(qemu::Test::Fault),
             },
         };
+        if let Expect::Result(case) = self.expect {
+            return result::run(&guest, layout, case, echo);
+        }
         if let Expect::Native(expected) = self.expect {
             return native::run(&guest, layout, expected, echo);
         }
@@ -773,6 +779,7 @@ impl Scenario {
         };
         let (memory, verified) = match &self.expect {
             Expect::Native(_)
+            | Expect::Result(_)
             | Expect::Project(_)
             | Expect::Prompt(_)
             | Expect::Session(..)
