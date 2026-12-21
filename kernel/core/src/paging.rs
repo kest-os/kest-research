@@ -103,9 +103,10 @@ pub enum Error {
     PhysicalWidth(u8),
     /// The image is not page-aligned, lies outside RAM or has the wrong size.
     Image,
-    /// The module is empty, larger than a page, outside RAM or inside the
-    /// image.
+    /// The module is empty, too large, outside RAM or overlaps the image.
     Module,
+    /// The number of claims does not match the module span.
+    ClaimCount,
     /// The segment boundaries are unaligned, out of order or leave no room
     /// for the tail.
     Permissions,
@@ -128,7 +129,9 @@ pub struct Layout {
 /// keeps the frame tokens in the same slots as the plan's addresses.
 pub const ROOT_SLOT: usize = 0;
 pub const BUNDLE_SLOT: usize = 7;
-pub const CLAIM_COUNT: usize = BUNDLE_SLOT + 1;
+pub const MAX_BUNDLE_PAGES: usize = 4;
+pub const MAX_BUNDLE_BYTES: usize = MAX_BUNDLE_PAGES * PAGE_SIZE as usize;
+pub const MAX_CLAIMS: usize = BUNDLE_SLOT + MAX_BUNDLE_PAGES;
 
 /// The eight page tables of the address space. Below the shared root and
 /// PDPT, each region has its own page directory (PD) and page table (PT).
@@ -177,7 +180,7 @@ impl Table {
 /// A [`Layout`] bound to the frames it will be built in.
 pub struct Plan {
     layout: Layout,
-    claims: [u64; CLAIM_COUNT],
+    claims: [u64; MAX_CLAIMS],
 }
 
 /// A frame may back a table, the bundle or a window mapping only if it lies
@@ -188,7 +191,9 @@ fn check_backing(live: LiveSpans, base: u64) -> Result<(), Error> {
     if !fits_span(base, PAGE_SIZE, PAGE_SIZE, PAGE_SIZE..RAM_BYTES) {
         return Err(Error::Backing(base));
     }
-    if base == live.module.base || base.wrapping_sub(live.kernel.base) < live.kernel.length {
+    if base.wrapping_sub(live.module.base) < live.module.length
+        || base.wrapping_sub(live.kernel.base) < live.kernel.length
+    {
         return Err(Error::Alias(base));
     }
     Ok(())
@@ -228,9 +233,10 @@ impl Layout {
         {
             return Err(Error::Image);
         }
-        if !(1..=PAGE_SIZE).contains(&module.length)
-            || !fits_span(module.base, PAGE_SIZE, PAGE_SIZE, PAGE_SIZE..RAM_BYTES)
-            || (kernel.base..kernel.base + kernel.length).contains(&module.base)
+        if !(1..=MAX_BUNDLE_BYTES as u64).contains(&module.length)
+            || !fits_span(module.base, module.length, PAGE_SIZE, PAGE_SIZE..RAM_BYTES)
+            || (module.base < kernel.base + kernel.length
+                && kernel.base < module.base + module.length)
         {
             return Err(Error::Module);
         }
@@ -244,14 +250,23 @@ impl Layout {
         Ok(Self { live, rodata, data })
     }
 
-    /// Bind the layout to the physical addresses of the claimed frames.
-    /// [`Table::slot`] assigns the tables and [`BUNDLE_SLOT`] holds the copy.
+    pub fn claim_count(&self) -> usize {
+        BUNDLE_SLOT + self.live.module.length.div_ceil(PAGE_SIZE) as usize
+    }
+
+    /// Bind seven table frames followed by one frame per bundle page.
     /// All frames must be distinct and outside the image and module.
-    pub fn bind(self, claims: [u64; CLAIM_COUNT]) -> Result<Plan, Error> {
-        check_claims(self.live, &claims, &[])?;
+    pub fn bind(self, claims: impl AsRef<[u64]>) -> Result<Plan, Error> {
+        let claims = claims.as_ref();
+        if claims.len() != self.claim_count() {
+            return Err(Error::ClaimCount);
+        }
+        check_claims(self.live, claims, &[])?;
+        let mut addresses = [0; MAX_CLAIMS];
+        addresses[..claims.len()].copy_from_slice(claims);
         Ok(Plan {
             layout: self,
-            claims,
+            claims: addresses,
         })
     }
 
@@ -278,10 +293,18 @@ impl Layout {
 }
 
 impl Plan {
+    fn claims(&self) -> &[u64] {
+        &self.claims[..self.layout.claim_count()]
+    }
+
+    pub fn bundle_pages(&self) -> usize {
+        self.claims().len() - BUNDLE_SLOT
+    }
+
     /// A temporary mapping must never alias the kernel's permanent
     /// claims. The caller must also hold the frame exclusively.
     pub fn window_entry(&self, base: u64, access: WindowAccess) -> Result<u64, Error> {
-        check_claims(self.layout.live, &[base], &self.claims)?;
+        check_claims(self.layout.live, &[base], self.claims())?;
         let flags = match access {
             WindowAccess::Read => READ_ONLY,
             WindowAccess::Write => READ_WRITE,
@@ -321,8 +344,8 @@ impl Plan {
     pub fn entries(&self, table: Table) -> impl ExactSizeIterator<Item = u64> + '_ {
         (0..ENTRIES).map(move |entry| match table {
             Table::ImagePt => self.layout.image_entry(entry),
-            Table::BundlePt if entry == index(BUNDLE, PT_SHIFT) => {
-                self.claims[BUNDLE_SLOT] | READ_ONLY
+            Table::BundlePt if entry < self.bundle_pages() => {
+                self.claims[BUNDLE_SLOT + entry] | READ_ONLY
             }
             _ => match Self::child(table, entry) {
                 Some(child) => self.address(child) | LINK,

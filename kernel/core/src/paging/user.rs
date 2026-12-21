@@ -51,7 +51,7 @@ pub struct Plan {
 
 impl Plan {
     pub fn new(kernel: &super::Plan, claims: [u64; CLAIM_COUNT]) -> Result<Self, Error> {
-        check_claims(kernel.layout.live, &claims, &kernel.claims)?;
+        check_claims(kernel.layout.live, &claims, kernel.claims())?;
         Ok(Self {
             claims,
             kernel_pdpt: kernel.address(super::Table::Pdpt),

@@ -180,11 +180,13 @@ impl Loader<'_> {
         }
         // The kernel used the direct map for every claimed frame and
         // for the module it copied the bundle from.
-        for &frame in &plan.claims {
+        for &frame in plan.claims() {
             check(self.direct_map + frame, frame, None)?;
         }
-        let module = plan.layout.live.module.base;
-        check(self.direct_map + module, module, None)?;
+        for page in 0..plan.bundle_pages() {
+            let frame = plan.layout.live.module.base + page as u64 * PAGE_SIZE;
+            check(self.direct_map + frame, frame, None)?;
+        }
 
         // And the stack the kernel is still running on.
         for page in 0..LOADER_STACK / PAGE_SIZE {

@@ -28,6 +28,13 @@ printf 'Child faulted on vector 6.\n' > "$out/expected"
 printf 'Child returned %s.\n' "$(wc "$mode" < "$rust")" "$(wc "$mode" < "$c")" >> "$out/expected"
 check "$out/fault.kex" "$counter" --input "$rust" "$counter" --input "$c"
 
+if [ "$name" = words ]; then
+    kernel=kernel/src/main.rs
+    printf 'Child faulted on vector 6.\nChild returned %s.\nChild returned 4294967295.\n' \
+        "$(wc -w < "$kernel")" > "$out/expected"
+    check "$out/fault.kex" "$counter" --input "$kernel" "$counter"
+fi
+
 # GNU wc versions differ on byte 0xa0. Use only C locale separators
 # for the boundary case. An empty input and a denial differ.
 expected=$(POSIXLY_CORRECT=1 wc "$mode" < "$out/boundary")

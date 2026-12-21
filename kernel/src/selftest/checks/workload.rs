@@ -91,8 +91,9 @@ pub(in crate::selftest) fn run(frames: &mut Frames<'_>, bundle_bytes: usize) -> 
     }
     let mut code = [0; SERVER.len() + INPUT];
     code[..SERVER.len()].copy_from_slice(SERVER);
+    let bundle = frames.bundle_reader();
     for (i, byte) in code[SERVER.len()..].iter_mut().enumerate() {
-        *byte = crate::memory::bundle_byte(i);
+        *byte = bundle(i);
     }
     let before = frames.free();
     let mut port = Shared::default();

@@ -441,3 +441,37 @@ fn both_uncounted_searches_claim_and_clear_the_frames_reported_by_replay() {
         assert!(plain.is_full() && counted.is_full());
     }
 }
+
+#[test]
+fn a_variable_claim_takes_exactly_its_prefix_or_restores_the_pool() {
+    for count in 8..=11 {
+        for available in 0..=12 {
+            let mut storage = storage();
+            let mut pool = Pool::new(&mut storage, &EXTENTS).unwrap();
+            let mut held = drain(&mut pool);
+            for frame in held.drain(..available) {
+                pool.release(frame);
+            }
+            let before = pool.storage.words;
+            let mut cleared = 0;
+            let result = pool.allocate_prefix::<11>(count, |_| cleared += 1);
+            assert_eq!(cleared, available.min(count));
+            if available < count {
+                assert_eq!(result.unwrap_err(), Exhausted);
+            } else {
+                let frames = result.unwrap();
+                assert!(frames[..count].iter().all(Option::is_some));
+                assert!(frames[count..].iter().all(Option::is_none));
+                for frame in frames.into_iter().flatten() {
+                    pool.release(frame);
+                }
+            }
+            assert_eq!(pool.storage.words, before);
+            assert_eq!(pool.free() as usize, available);
+            for frame in held {
+                pool.release(frame);
+            }
+            assert!(pool.is_full());
+        }
+    }
+}

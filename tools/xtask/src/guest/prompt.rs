@@ -162,6 +162,11 @@ pub(super) fn scenarios(
             &[Stop::Exit(0), Stop::Exit(1), Stop::Exit(0)],
         ),
         relaunch(
+            "program-session-input-large",
+            3 * observe::PAGE + 1,
+            &[Stop::Exit(1), Stop::Exit(u32::MAX)],
+        ),
+        relaunch(
             "program-session-input-exit",
             61,
             &[Stop::Exit(61), Stop::Exit(u32::MAX)],
@@ -203,8 +208,11 @@ pub(super) fn scenarios(
     ]
 }
 
+pub const SESSION_BYTES: usize = 4 * observe::PAGE;
+
 pub fn bundle(commands: &[Command]) -> crate::Result<Vec<u8>> {
     let mut bytes = Vec::new();
+    let mut snapshots = 0;
     for command in commands {
         if command.output {
             bytes.extend_from_slice(b"KOUT");
@@ -212,13 +220,17 @@ pub fn bundle(commands: &[Command]) -> crate::Result<Vec<u8>> {
         if let Some(input) = &command.input {
             bytes.extend_from_slice(b"KIN1");
             bytes.extend_from_slice(&u32::try_from(input.len())?.to_le_bytes());
+            snapshots += input.len();
             bytes.extend_from_slice(input);
         }
         bytes.extend_from_slice(&command.file);
     }
-    if bytes.len() > observe::PAGE {
+    if bytes.len() - snapshots > observe::PAGE {
+        return Err("the supplied programs and headers must fit together in 4096 bytes".into());
+    }
+    if bytes.len() > SESSION_BYTES {
         return Err(
-            "the supplied programs, inputs and headers must fit together in 4096 bytes".into(),
+            format!("the session including inputs must fit in {SESSION_BYTES} bytes").into(),
         );
     }
     Ok(bytes)
@@ -236,7 +248,16 @@ fn snapshot_headers_and_bytes_count_towards_the_page_limit() {
     let remaining = observe::PAGE - exact.len();
     commands[1].input = Some(vec![42; remaining]);
     assert_eq!(bundle(&commands).unwrap().len(), observe::PAGE);
-    commands[1].input = Some(vec![42; remaining + 1]);
+    for total in [4097, 8192, 12289, 16384] {
+        commands[1].input = Some(vec![42; total - exact.len()]);
+        assert_eq!(bundle(&commands).unwrap().len(), total);
+    }
+    commands[1].input = Some(vec![42; 16385 - exact.len()]);
+    assert!(bundle(&commands).is_err());
+    commands[1].input = Some(vec![42; 64]);
+    commands[0].file.extend(vec![0; remaining]);
+    assert_eq!(bundle(&commands).unwrap().len(), 4096 + 64);
+    commands[0].output = true;
     assert!(bundle(&commands).is_err());
 }
 

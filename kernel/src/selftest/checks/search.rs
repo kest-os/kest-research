@@ -4,7 +4,6 @@
 use super::{
     FRAME_LIMIT, Frames, NonZeroU8, Output, Program, Refusal, Verdict, report_output, serial,
 };
-use crate::memory::bundle_byte;
 use core::ops::ControlFlow;
 use kest_kernel_core::dispatch::{Input, Role};
 
@@ -37,7 +36,8 @@ pub(in crate::selftest) fn run(frames: &mut Frames<'_>, bundle_bytes: usize) -> 
             value: None,
         },
     ];
-    let program = Program::parse(bundle_bytes, bundle_byte).map_err(|_| "invalid search file")?;
+    let program =
+        Program::parse(bundle_bytes, frames.bundle_reader()).map_err(|_| "invalid search file")?;
     let before = frames.free();
     let reservation = frames
         .reserve(program, FRAME_LIMIT)

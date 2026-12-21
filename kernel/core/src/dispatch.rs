@@ -37,7 +37,7 @@ type Data = (u64, [u64; 8]);
 
 pub enum Role<'a> {
     /// The selected command's range in the immutable bundle and the image's reader.
-    Snapshot(core::ops::Range<usize>, fn(usize) -> u8),
+    Snapshot(core::ops::Range<usize>, &'a dyn Fn(usize) -> u8),
     Ordinary,
     Inputs(&'a [Input]),
     Prompt(&'a mut Session),
@@ -181,9 +181,9 @@ mod tests {
 
 #[test]
 fn snapshot_reads_are_bounded_by_the_grant_at_every_offset() {
-    for size in [0, 1, 63, 64, 65, 129, 4000] {
+    for size in [0, 1, 63, 64, 65, 129, 4000, 16384 - 87] {
         let start = 87;
-        let role = Role::Snapshot(start..start + size, |i| i as u8);
+        let role = Role::Snapshot(start..start + size, &|i| i as u8);
         for offset in (0..=size as u64 + 1).chain([1 << 32, u64::MAX]) {
             let mut expected = [0; 64];
             let mut count = 0;
@@ -198,7 +198,7 @@ fn snapshot_reads_are_bounded_by_the_grant_at_every_offset() {
             assert!(words.into_iter().flat_map(u64::to_le_bytes).eq(expected));
         }
     }
-    let denied = Role::Snapshot(8..16, |_| panic!("read without authority"));
+    let denied = Role::Snapshot(8..16, &|_| panic!("read without authority"));
     for handle in [0, 1, 2, 3, 12, (1 << 32) | 11] {
         assert_eq!(denied.input(handle, 0), Some(Err(DENIED)));
     }

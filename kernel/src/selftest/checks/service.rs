@@ -31,8 +31,9 @@ pub(in crate::selftest) fn run(frames: &mut Frames<'_>, bundle_bytes: usize) -> 
     }
     let mut code = [0; PROVIDER.len() + SIZE];
     code[..PROVIDER.len()].copy_from_slice(PROVIDER);
+    let bundle = frames.bundle_reader();
     for (i, byte) in code[PROVIDER.len()..].iter_mut().enumerate() {
-        *byte = crate::memory::bundle_byte(i);
+        *byte = bundle(i);
     }
 
     let before = frames.free();
@@ -180,8 +181,9 @@ fn round(
     let mut code = [0; REPLACE.len() + PEER_OFFSET];
     let len = instructions.len() + input.len();
     code[..instructions.len()].copy_from_slice(instructions);
+    let bundle = frames.bundle_reader();
     for (byte, offset) in code[instructions.len()..len].iter_mut().zip(input) {
-        *byte = crate::memory::bundle_byte(offset);
+        *byte = bundle(offset);
     }
     let provider = match prepare(frames, &code[..len]) {
         Ok(program) => program,

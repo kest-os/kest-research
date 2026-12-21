@@ -1107,8 +1107,17 @@ fn numbers<const N: usize>(words: &[&str], keys: [&str; N]) -> Option<[u64; N]> 
     Some(values)
 }
 
+#[derive(Clone, Copy)]
+struct MemoryRecord<'a> {
+    line: &'a str,
+    bundle_pages: u64,
+}
+
 /// Check the boot and bundle records and return the memory record and what follows.
-fn booted<'a>(records: &'a [&'a str], bundle: &[u8]) -> Result<(&'a str, &'a [&'a str]), String> {
+fn booted<'a>(
+    records: &'a [&'a str],
+    bundle: &[u8],
+) -> Result<(MemoryRecord<'a>, &'a [&'a str]), String> {
     let [boot, reported, memory, rest @ ..] = records else {
         return Err(format!("boot did not complete: {records:?}"));
     };
@@ -1116,7 +1125,14 @@ fn booted<'a>(records: &'a [&'a str], bundle: &[u8]) -> Result<(&'a str, &'a [&'
     let expected = format!("bundle bytes={} crc32={:08x}", bundle.len(), crc32(bundle));
     exactly(&[reported], &[&expected])?;
 
-    Ok((memory, rest))
+    let bundle_pages = bundle.len().div_ceil(observe::PAGE) as u64;
+    Ok((
+        MemoryRecord {
+            line: memory,
+            bundle_pages,
+        },
+        rest,
+    ))
 }
 
 fn boot_memory(counts: Counts, free: u64) -> Vec<String> {
@@ -1134,7 +1150,7 @@ fn boot_memory(counts: Counts, free: u64) -> Vec<String> {
 
 /// Return the inventory and free count only if they agree with the loader's map.
 fn memory_counts(
-    memory: &str,
+    memory: MemoryRecord<'_>,
     frames: u64,
     observation: &crate::Result<Counts>,
 ) -> Result<(Counts, u64), String> {
@@ -1147,13 +1163,15 @@ fn memory_counts(
             extents,
         } = expected;
         return Err(format!(
-            "loader map yields managed={managed} reserved={reserved} extents={extents}, found `{memory}`"
+            "loader map yields managed={managed} reserved={reserved} extents={extents}, found `{}`",
+            memory.line
         ));
     }
     Ok((reported, available))
 }
 
-fn parse_memory(memory: &str, frames: u64) -> Result<(Counts, u64), String> {
+fn parse_memory(record: MemoryRecord<'_>, frames: u64) -> Result<(Counts, u64), String> {
+    let memory = record.line;
     let words: Vec<&str> = memory.split(' ').collect();
     let counts = match words.split_first() {
         Some((&"memory", fields)) => {
@@ -1163,12 +1181,13 @@ fn parse_memory(memory: &str, frames: u64) -> Result<(Counts, u64), String> {
     };
     let [managed, allocated, reserved, extents] =
         counts.ok_or_else(|| format!("malformed memory record `{memory}`"))?;
-    // The address space owns seven page tables and the bundle's frame.
-    if allocated != 8 {
-        return Err(format!("expected 8 allocated frames: `{memory}`"));
+    // The pool supplies seven tables and one frame per bundle page.
+    let expected = 7 + record.bundle_pages;
+    if allocated != expected {
+        return Err(format!("expected {expected} allocated frames: `{memory}`"));
     }
     let total = managed.checked_add(reserved);
-    // Boot also takes and releases a ninth frame. Each extent contains
+    // Boot also takes and releases a spare frame. Each extent contains
     // at least one frame, and the image and module are reserved.
     if managed <= allocated
         || !(1..=managed).contains(&extents)
@@ -1336,17 +1355,15 @@ pub const SUPPLIED: &str = "run-program";
 
 /// Read one byte beyond the limit so an oversized file cannot become
 /// a valid program by truncation.
-pub fn read_file(input: impl std::io::Read) -> crate::Result<Vec<u8>> {
+pub fn read_file(input: impl std::io::Read, limit: usize) -> crate::Result<Vec<u8>> {
     use std::io::Read;
     let mut file = Vec::new();
-    input
-        .take(observe::PAGE as u64 + 1)
-        .read_to_end(&mut file)?;
+    input.take(limit as u64 + 1).read_to_end(&mut file)?;
     Ok(file)
 }
 
 pub fn read_program(input: impl std::io::Read) -> crate::Result<Vec<u8>> {
-    let file = read_file(input)?;
+    let file = read_file(input, observe::PAGE)?;
     kest_kernel_core::program::Program::parse(file.len(), |i| file[i])
         .map_err(|reason| reason.name())?;
     Ok(file)

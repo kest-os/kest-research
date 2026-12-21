@@ -1,6 +1,6 @@
 //! Prepare a private address space and hold it until the program stops.
 
-use super::{Frames, bundle_byte};
+use super::Frames;
 use crate::arch;
 use core::iter::repeat_n;
 use core::num::NonZeroU8;
@@ -133,8 +133,9 @@ impl Runnable {
     ) -> ControlFlow<(Outcome, u32, Option<Accepted>), Self> {
         // Only a validated session entry can carry a snapshot. The
         // binding follows this reservation, never the reusable root.
+        let read = frames.bundle_reader();
         let role = match self.prepared.0.program.input() {
-            Some(range) => Role::Snapshot(range, bundle_byte),
+            Some(range) => Role::Snapshot(range, &read),
             None => Role::Ordinary,
         };
         match self.dispatch(frames, role, None, inspect) {
@@ -149,7 +150,7 @@ impl Runnable {
 
 impl Frames<'_> {
     pub(crate) fn prepare(&mut self, reservation: Reservation) -> Result<Prepared, Reject> {
-        self.prepare_with(reservation, bundle_byte)
+        self.prepare_with(reservation, self.bundle_reader())
     }
 
     pub(crate) fn prepare_with(

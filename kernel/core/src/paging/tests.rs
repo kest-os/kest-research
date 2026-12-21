@@ -226,6 +226,7 @@ fn the_module_must_be_at_most_one_page_outside_the_image() {
     }
     for length in [0, PAGE_SIZE + 1, u64::MAX] {
         let mut resized = live(SMALLEST);
+        resized.module.base = LOAD - PAGE_SIZE;
         resized.module.length = length;
         assert_eq!(
             layout(resized).unwrap_err(),
@@ -510,5 +511,59 @@ fn the_local_apic_requires_the_reference_base_mode_and_uncached_pat_entry() {
     }
     for pat in 1..=255 {
         assert_eq!(super::apic_entry(enabled, pat), None);
+    }
+}
+
+#[test]
+fn a_bundle_can_end_on_any_of_four_read_only_pages() {
+    let mut large = live(SMALLEST);
+    large.module.length = 16385;
+    assert_eq!(layout(large).unwrap_err(), Error::Module);
+    for length in [1, 4096, 4097, 8192, 8193, 12288, 12289, 16384] {
+        let mut spans = live(SMALLEST);
+        spans.module = ByteSpan {
+            base: LOAD - 4 * PAGE_SIZE,
+            length,
+        };
+        let pages = length.div_ceil(PAGE_SIZE) as usize;
+        let addresses = [90, 25, 67, 3, 61, 42, 24, 75, 51, 27, 44].map(|n| n * PAGE_SIZE);
+        let count = 7 + pages;
+        assert_eq!(
+            layout(spans).unwrap().bind(&addresses[..count - 1]).err(),
+            Some(Error::ClaimCount)
+        );
+        let plan = layout(spans).unwrap().bind(&addresses[..count]).unwrap();
+        for (i, entry) in plan.entries(Table::BundlePt).enumerate() {
+            assert_eq!(
+                entry,
+                if i < pages {
+                    addresses[7 + i] | READ_ONLY
+                } else {
+                    0
+                }
+            );
+        }
+        for i in 0..pages {
+            let module = spans.module.base + i as u64 * PAGE_SIZE;
+            for address in [module, addresses[7 + i]] {
+                assert_eq!(
+                    plan.window_entry(address, WindowAccess::Write),
+                    Err(Error::Alias(address))
+                );
+                let mut private = PRIVATE;
+                private[0] = address;
+                assert_eq!(
+                    user::Plan::new(&plan, private).err(),
+                    Some(Error::Alias(address))
+                );
+            }
+        }
+        if pages == 1 {
+            continue;
+        }
+        spans.module.base = LOAD - PAGE_SIZE;
+        assert_eq!(layout(spans).unwrap_err(), Error::Module);
+        spans.module.base = RAM_BYTES - PAGE_SIZE;
+        assert_eq!(layout(spans).unwrap_err(), Error::Module);
     }
 }

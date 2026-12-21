@@ -14,12 +14,12 @@ use kest_kernel_core::frames::{Frame, Pool};
 use kest_kernel_core::inventory::{MapEntry, PAGE_SIZE};
 use kest_kernel_core::limine::{Handoff, Module};
 use kest_kernel_core::paging::transition::{EntryState, Loader};
-use kest_kernel_core::paging::{BUNDLE_SLOT, CLAIM_COUNT, Layout, Plan, ROOT_SLOT, Table};
+use kest_kernel_core::paging::{BUNDLE_SLOT, Layout, MAX_CLAIMS, Plan, ROOT_SLOT, Table};
 use kest_kernel_core::reject::Reject;
 
 /// The frame tokens stay here for the lifetime of the address space.
 pub(super) struct AddressSpace {
-    frames: [Frame; CLAIM_COUNT],
+    frames: [Option<Frame>; MAX_CLAIMS],
     pub(super) plan: Plan,
 }
 
@@ -36,30 +36,35 @@ struct Mismatch;
 impl AddressSpace {
     /// Physical address of the root table, to load into CR3.
     pub(super) fn root(&self) -> u64 {
-        self.frames[ROOT_SLOT].address()
+        self.frames[ROOT_SLOT].as_ref().unwrap().address()
     }
 
     fn populate(
-        frames: &mut [Frame; CLAIM_COUNT],
+        frames: &mut [Option<Frame>; MAX_CLAIMS],
         layout: Layout,
         module: &Module,
         map: &DirectMap,
     ) -> Result<(Plan, Bundle), Mismatch> {
-        let plan = layout
-            .bind(frames.each_ref().map(Frame::address))
-            .map_err(|_| Mismatch)?;
+        let addresses = frames
+            .each_ref()
+            .map(|frame| frame.as_ref().map_or(0, Frame::address));
+        let count = layout.claim_count();
+        let plan = layout.bind(&addresses[..count]).map_err(|_| Mismatch)?;
 
-        // The pool zeroed the bundle frame, so only the module's own bytes
-        // need copying. The rest of the page stays zero.
+        // Only the module is contiguous. The pool cleared the last frame's padding.
+        let page = PAGE_SIZE as usize;
         for offset in 0..module.length {
             let byte = map.module_byte(module, offset);
-            map.write_byte(&mut frames[BUNDLE_SLOT], offset, byte);
+            let frame = frames[BUNDLE_SLOT + offset / page]
+                .as_mut()
+                .ok_or(Mismatch)?;
+            map.write_byte(frame, offset % page, byte);
         }
         for table in Table::BUILD_ORDER {
             let Some(slot) = table.slot() else {
                 continue;
             };
-            let frame = &mut frames[slot];
+            let frame = frames[slot].as_mut().ok_or(Mismatch)?;
             if frame.address() != plan.address(table) {
                 return Err(Mismatch);
             }
@@ -71,8 +76,11 @@ impl AddressSpace {
         // Read everything back after all writes finish, so an unexpected
         // alias cannot overwrite an earlier entry unnoticed.
         let mut crc = Crc32::new();
-        for offset in 0..PAGE_SIZE as usize {
-            let byte = map.read_byte(&frames[BUNDLE_SLOT], offset);
+        for offset in 0..plan.bundle_pages() * page {
+            let frame = frames[BUNDLE_SLOT + offset / page]
+                .as_ref()
+                .ok_or(Mismatch)?;
+            let byte = map.read_byte(frame, offset % page);
             let expected = if offset < module.length {
                 crc.update(&[byte]);
                 map.module_byte(module, offset)
@@ -86,7 +94,7 @@ impl AddressSpace {
         for table in Table::BUILD_ORDER {
             for (index, entry) in plan.entries(table).enumerate() {
                 let found = match table.slot() {
-                    Some(slot) => map.read(&frames[slot], index),
+                    Some(slot) => map.read(frames[slot].as_ref().ok_or(Mismatch)?, index),
                     // The window's table is in the image and starts empty.
                     None => window::entry_at(index),
                 };
@@ -131,7 +139,7 @@ pub(super) fn build(
     )
     .map_err(|_| Reject::AddressSpace)?;
     let mut frames = pool
-        .allocate_array(|number| {
+        .allocate_prefix(layout.claim_count(), |number| {
             // SAFETY: The pool has just charged this frame and nothing else
             // can reach it yet.
             unsafe { map.clear(number) }
@@ -147,7 +155,9 @@ pub(super) fn build(
             Ok((AddressSpace { frames, plan }, bundle))
         }
         _ => {
-            pool.release_array(frames);
+            for frame in frames.into_iter().rev().flatten() {
+                pool.release(frame);
+            }
             Err(Reject::AddressSpace)
         }
     }

@@ -33,7 +33,7 @@ To try `run program` after `cargo xtask build`, run `cargo xtask run program tar
 
 The regular [interactive prompt](architecture.md#interactive-prompt) accepts two or three trusted KEX1 files. Each adds one choice and one command to the session. You can repeat a choice. Each byte except a line ending counts as a command, including an unknown one.
 
-Add `--input FILE` after a program to grant that choice a [read-only snapshot](architecture.md#command-input). For example, `cargo xtask run prompt A --input X A --input Y` runs the same program on X or Y by number. Programs, snapshots and headers together must fit in 4096 bytes.
+Add `--input FILE` after a program to grant that choice a [read-only snapshot](architecture.md#command-input). For example, `cargo xtask run prompt A --input X A --input Y` runs the same program on X or Y by number. The [session limits](architecture.md#interactive-prompt) apply to all choices together.
 
 Add `--output` after a program to grant it [up to 64 bytes of output](architecture.md#program-output) per launch. In `cargo xtask run prompt A --output A` only choice `1` can write. The runner shows accepted bytes on a separate line such as `Child output "hello\n"`. You can combine both options in either order.
 
@@ -93,7 +93,7 @@ The runner verifies how each command stopped and reports `Verified three command
 Run [`user/test-counters.sh`](../user/test-counters.sh) for the same formatting checks and comparisons that [CI](../.github/workflows/ci.yml) runs after the suite. Each script builds its command once and reads the [Rust sample](../user/fibonacci.rs) and the [C sample](../user/search/tree/t/a.c) through separate grants. The C sample ends without a newline, so its final word counts and its final line does not.
 
 - [`user/test-lines.sh`](../user/test-lines.sh) compares the [line counter](../user/lines.rs) with `wc -l`.
-- [`user/test-words.sh`](../user/test-words.sh) compares the [word counter](../user/words.rs) with `LC_ALL=C wc -w`. The [word boundary rule](../user/word.rs) splits on space and bytes `0x09` through `0x0d`. The boundary test sets `POSIXLY_CORRECT=1` so GNU versions agree on byte `0xa0`.
+- [`user/test-words.sh`](../user/test-words.sh) compares the [word counter](../user/words.rs) with `LC_ALL=C wc -w`. It also reads [the kernel entry point](../kernel/src/main.rs) after a child fault and checks that a fresh launch without input gets a denial. The [word boundary rule](../user/word.rs) splits on space and bytes `0x09` through `0x0d`. The boundary test sets `POSIXLY_CORRECT=1` so GNU versions agree on byte `0xa0`.
 - [`user/test-summary.sh`](../user/test-summary.sh) compares the exact output text with both counts from `wc` and checks denial of each grant separately.
 
 All three tests cover a read boundary, an empty snapshot and a denied read. The individual counters also run after a fault in the same boot.
@@ -113,7 +113,7 @@ Use `cargo xtask test guest FILTER` to run every scenario whose name contains `F
 | `program-forced-stop` | Regular | The [timer](architecture.md#forced-stops) stops an infinite loop. A host timeout fails the scenario. |
 | `program-session` | Regular | The [prompt](architecture.md#interactive-prompt) accepts either order and repeated choices. An unknown choice launches nothing. Kest rejects a truncated file. |
 | `program-session-recovery` | Regular | A fault, a timer deadline and a return of 42 in one boot. |
-| `program-session-input` | Regular | [Snapshot reads](architecture.md#command-input) cover a partial block, an exact block and empty input. Kest rejects a truncated snapshot and denies a later read without a grant. |
+| `program-session-input` | Regular | [Snapshot reads](architecture.md#command-input) cover a partial block, an exact block, empty input and a snapshot spanning four pages. Kest rejects a truncated snapshot and denies a later read without a grant. |
 | `program-session-output` | Regular | After exit, fault or deadline, the same writer runs without permission and must receive a denial. A fresh grant reports only the new byte. |
 | `program-session-output-full` | Regular | The [writer](architecture.md#program-output) retries after filling its buffer. Both a full buffer and a missing grant leave the original deadline in force. |
 | `program-prompt` | Test | The fixed prompt runs a successful command after a fault or an unknown choice. |

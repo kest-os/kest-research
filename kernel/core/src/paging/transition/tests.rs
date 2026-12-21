@@ -131,6 +131,33 @@ fn check_with_flipped(
 }
 
 #[test]
+fn the_loader_must_back_every_page_of_the_module_and_its_copy() {
+    let mut live = smallest_plan().layout.live;
+    live.module = ByteSpan {
+        base: 100 * PAGE_SIZE,
+        length: 3 * PAGE_SIZE + 1,
+    };
+    let layout =
+        crate::paging::Layout::new(40, live, IMAGE + PAGE_SIZE, IMAGE + 2 * PAGE_SIZE).unwrap();
+    let plan = layout
+        .bind(core::array::from_fn::<_, 11, _>(|i| {
+            (10 + i as u64) * PAGE_SIZE
+        }))
+        .unwrap();
+    for frame in (17..21).chain(100..104) {
+        let result = loader().check(CPU, &plan, |page, shift, address| {
+            let entry = loader_entry(page, shift, address, 12);
+            if page == DIRECT_MAP + frame * PAGE_SIZE && shift == 12 {
+                entry ^ PAGE_SIZE
+            } else {
+                entry
+            }
+        });
+        assert_eq!(result, Err(Error::Backing), "frame {frame}");
+    }
+}
+
+#[test]
 fn the_model_passes_with_every_direct_map_page_size() {
     let plan = smallest_plan();
     for direct_shift in [12, 21, 30] {
