@@ -206,11 +206,20 @@ The command shares the [input gate](../user/input.rs) with the counters and the 
 
 ### Compare prompt search with Linux
 
-Run [`user/test-search.sh`](../user/test-search.sh) with GNU `grep` and `wc` on Linux for the same checks as CI. The [comparison](../user/search/compare.py) gives the packer and `LC_ALL=C grep -Fl -- LITERAL FILE...` the same temporary copies of the sources. It checks the expected paths, diagnostics and exit status on Linux, then checks the exact output and exit of one Kest build across six queries. The missing name stays absent from the temporary directory even if it exists in the checkout.
+Run [`user/test-search.sh`](../user/test-search.sh) with GNU `grep` and `wc` on Linux for the same checks as CI. To check another KEX1 command too, keep it outside the build directory and pass its path to the script. Both programs must fit the [session limits](architecture.md#interactive-prompt) when used twice in one boot.
 
-The cases cover both operand orders, a case-sensitive miss, a missing operand between hits, a match on a final line without a newline and repeated hits in one file. The comparison checks that the match in the packed `lines.rs` still spans two reads.
+```sh
+mkdir -p target/kest
+user/test-search.sh --save target/kest/queries path/to/other.kex > target/kest/results
+```
 
-The script also runs three commands in one regular boot. The [first command](../user/echo_fault.rs) echoes its one-byte input `!` and faults on vector 6. Search then lists the counters from its own snapshot. Finally, summary reads a separate copy of [the kernel entry point](../kernel/src/main.rs). The test checks both answers against `grep` and `wc -lw`, keeps the marker confined to the first output and checks [frame release](architecture.md#interactive-prompt) after each command and at halt.
+The [comparison](../user/search/compare.py) prepares the inputs and expected results once, then runs every session for each program. Each must agree independently with the expected stops, ordered output including diagnostics, and [frame release](architecture.md#interactive-prompt) after each command and at halt. The transcript lists the command and input paths. A mismatch prints the program path and a diff. Use `--save` with a new directory to keep the inputs. Otherwise they are temporary.
+
+The packer and `LC_ALL=C grep -Fl -- LITERAL FILE...` read the same copies of the sources. The comparison checks Linux paths, diagnostics and exit status against known answers. Cases cover both operand orders, a case-sensitive miss, a missing operand between hits, a match on a final line without a newline and repeated hits in one file. The missing name stays absent even if it exists in the checkout. The match in the packed `lines.rs` must span two reads.
+
+The [faulting command](../user/echo_fault.rs) echoes its one-byte input `!` and faults on vector 6. In the same boot, search lists the counters from its own snapshot and summary counts a separate copy of [the kernel entry point](../kernel/src/main.rs) against `wc -lw`. Two more boots repeat this sequence with repository-relative paths. Ending the list with `user/word.rs` fills the 64-byte buffer exactly. With `user/words.rs` the final newline no longer fits and search must return 3.
+
+Fixed cases also check denied grants, truncated diagnostics, malformed inputs and difficult matches. A [test of the comparison](../user/search/test_compare.py) removes the second matching path from a successful transcript. The diff must identify the lost path even when the exit and frame counts are correct.
 
 ## Compare search programs
 
