@@ -43,6 +43,37 @@ words=$(user/build.sh words)
 cargo xtask run prompt "$lines" --input user/fibonacci.rs "$words" --input user/fibonacci.rs
 ```
 
+## Write a Rust command
+
+Write a command that counts ASCII digits in its own source. Create `user/digits.rs` alongside [`count.rs`](../user/count.rs), which supplies the entry point and input loop.
+
+```rust
+#![no_std]
+
+mod count;
+
+extern "C" fn main() -> u32 {
+    count::bytes(|byte| byte.is_ascii_digit())
+}
+```
+
+Build the command once. Give the first two choices a [read-only snapshot](architecture.md#command-input) and leave the third without a grant.
+
+```sh
+digits=$(user/build.sh digits)
+cargo xtask run prompt "$digits" --input user/digits.rs "$digits" --input /dev/null "$digits"
+```
+
+Type `1`, `2`, then `3`, pressing Enter after each. Check the values printed after `Child returned` against the table.
+
+| Choice | Input | Result |
+| --- | --- | --- |
+| 1 | The source above | `2` for the two digits in `u32` |
+| 2 | An empty snapshot from `/dev/null` | `0` because the read succeeded and found no bytes |
+| 3 | No input grant | `4294967295` (`u32::MAX`), the value `count::bytes` returns on denial |
+
+The runner verifies how each command stopped and reports `Verified three commands in one boot. All private frames reclaimed.`
+
 ## Compare the counters with wc
 
 Run [`user/test-counters.sh`](../user/test-counters.sh) for the same formatting checks and comparisons that [CI](../.github/workflows/ci.yml) runs after the suite. To repeat one comparison, use [`user/test-lines.sh`](../user/test-lines.sh) for `wc -l` or [`user/test-words.sh`](../user/test-words.sh) for `LC_ALL=C wc -w`.
