@@ -5,7 +5,7 @@
 //! hanging or re-entering the fatal path. The boot CPU owns the port alone
 //! with maskable interrupts disabled.
 
-use super::halt;
+use super::{halt, timer};
 use core::arch::asm;
 
 const COM1: u16 = 0x3f8;
@@ -154,4 +154,41 @@ impl Record {
         self.bytes(b"\r\n");
         self.wait(ALL_BYTES_SENT);
     }
+}
+
+// Idle on the only CPU with delivery masked. No other program is
+// runnable during the wait. Each interval uses a fresh PIT countdown.
+pub(crate) fn receive<const N: usize>(intervals: usize) -> Result<Option<[u8; N]>, &'static str> {
+    const DATA_READY: u8 = 1;
+    // Overrun, parity, framing or break.
+    const INPUT_ERRORS: u8 = 0x1e;
+    const POLLS_PER_INTERVAL: usize = 1_000_000;
+    let mut bytes = [0; N];
+    let mut dest = bytes.iter_mut();
+    for _ in 0..intervals {
+        timer::arm();
+        assert_eq!(timer::retire(), 0);
+        for poll in 0..POLLS_PER_INTERVAL {
+            // Multi-byte frames share one deadline. Check in batches to
+            // drain the FIFO and bound the volume of PIT observations.
+            if (N == 1 || poll % 128 == 0) && timer::remaining() == 0 {
+                break;
+            }
+            let status = read(LINE_STATUS);
+            if status & INPUT_ERRORS != 0 {
+                return Err("serial input failed");
+            }
+            if status & DATA_READY != 0 {
+                *dest.next().unwrap() = read(DATA);
+                if dest.len() == 0 {
+                    return Ok(Some(bytes));
+                }
+            }
+            core::hint::spin_loop();
+        }
+        if timer::remaining() != 0 {
+            return Err("idle timer failed");
+        }
+    }
+    Ok(None)
 }

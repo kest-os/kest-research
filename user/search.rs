@@ -21,6 +21,12 @@ struct Block {
 impl Block {
     fn read(start: usize) -> Self {
         let (count, words) = input::read(start);
+        // A failed read, even during the final EOF check, invalidates
+        // the whole result. Preserve the gate status and accepted output.
+        if count > size_of_val(&words) {
+            // SAFETY: The exit gate consumes only EAX and never resumes us.
+            unsafe { core::arch::asm!("int 0x80", in("eax") count as u32, options(noreturn)) }
+        }
         Self {
             start,
             count,
@@ -121,11 +127,6 @@ impl Literal {
 
 fn search() -> Option<u32> {
     let mut input = Block::read(0);
-    // The grant is fixed for this launch. Distinguish denial from an
-    // empty or malformed snapshot before parsing the first field.
-    if input.count == usize::MAX {
-        return Some(u32::MAX);
-    }
     let literal = Literal::read(&mut input)?;
     let mut pos = literal.len + 1;
     let mut status = 1;

@@ -122,6 +122,88 @@ impl Catalogue {
     }
 }
 
+/// One reader and one separate provider. Neither program carries a snapshot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Project {
+    pub reader: Program,
+    pub provider: Program,
+    pub bytes: usize,
+}
+
+impl Project {
+    pub const LIMIT: usize = 32 * 1024;
+
+    pub fn admit(
+        length: usize,
+        available: u64,
+        mut read: impl FnMut(usize) -> u8,
+    ) -> Result<Self, Reject> {
+        if length > PAGE_SIZE as usize {
+            return Err(Reject::ModuleSize);
+        }
+        if length < HEADER {
+            return Err(Reject::ProgramHeader);
+        }
+        if core::array::from_fn(&mut read) != *b"KPR1" {
+            return Err(Reject::ProgramFormat);
+        }
+        let bytes = u32::from_le_bytes(core::array::from_fn(|i| read(4 + i))) as usize;
+        if bytes > Self::LIMIT {
+            return Err(Reject::InputLength);
+        }
+        let reader = Program::command(HEADER, length, &mut read)?;
+        if reader.input().is_some() {
+            return Err(Reject::ProgramFormat);
+        }
+        let provider = Program::at(reader.end, length, read)?;
+        if provider.end != length {
+            return Err(Reject::ProgramLength);
+        }
+        if available < boot_frames(length as u64) + 2 * user::CLAIM_COUNT as u64 {
+            return Err(Reject::AddressSpace);
+        }
+        Ok(Self {
+            reader,
+            provider,
+            bytes,
+        })
+    }
+}
+
+#[test]
+fn project_admission_checks_both_roles_and_capacity_before_launch() {
+    let file = b"KPR1\0\x80\0\0KOUTKEX1\x01\0\0\0aKEX1\x01\0\0\0b";
+    let admit = |bytes: &[u8], frames| Project::admit(bytes.len(), frames, |i| bytes[i]);
+    let launch = admit(file, 20).unwrap();
+    assert_eq!(launch.bytes, 32768);
+    assert_eq!(&file[launch.reader.code()], b"a");
+    assert_eq!(&file[launch.provider.code()], b"b");
+    assert!(launch.reader.output().finish().is_some());
+    assert!(launch.provider.output().finish().is_none());
+    for end in 0..file.len() {
+        assert!(admit(&file[..end], 20).is_err());
+    }
+    assert_eq!(admit(file, 19), Err(Reject::AddressSpace));
+    let mut bad = *file;
+    bad[4] = 1;
+    assert_eq!(admit(&bad, 20), Err(Reject::InputLength));
+    assert_eq!(
+        admit(
+            b"KPR1\0\0\0\0KIN1\0\0\0\0KEX1\x01\0\0\0aKEX1\x01\0\0\0b",
+            20
+        ),
+        Err(Reject::ProgramFormat)
+    );
+    assert_eq!(
+        admit(b"KPR1\0\0\0\0KEX1\x01\0\0\0aKOUTKEX1\x01\0\0\0b", 20),
+        Err(Reject::ProgramFormat)
+    );
+    assert_eq!(
+        admit(b"KPR1\0\0\0\0KEX1\x01\0\0\0aKEX1\x01\0\0\0bc", 20),
+        Err(Reject::ProgramLength)
+    );
+}
+
 /// A launch can be refused even when the pool has ample free memory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Refusal {

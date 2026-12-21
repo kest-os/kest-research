@@ -14,6 +14,7 @@ mod arch;
 mod fatal;
 mod limine;
 mod memory;
+mod project;
 mod prompt;
 mod reject;
 #[cfg(feature = "selftest")]
@@ -91,6 +92,7 @@ unsafe extern "C" fn run(memory: &'static mut memory::Memory, root: u64) -> ! {
             selftest::stop_loop(&mut frames);
             let _ = run_program(&mut frames, program, FRAME_LIMIT, memory::Frames::prepare);
         }
+        memory::Launch::Project(project) => project::run(&mut frames, project),
         memory::Launch::Session(files) => prompt::run(&mut frames, files),
         memory::Launch::Data => {
             #[cfg(feature = "selftest")]

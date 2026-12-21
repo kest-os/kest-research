@@ -117,6 +117,7 @@ Use `cargo xtask test guest FILTER` to run every scenario whose name contains `F
 | `program-access` | Regular | A push to the [bottom of the stack](architecture.md#program-address-space) succeeds and the program returns 42. A push eight bytes lower, a kernel read, a code write and a stack instruction fetch each fault. |
 | `program-fault` | Regular | Kest reclaims all six frames after [faults](architecture.md#running-a-program) with and without a hardware error code, even with an unusable stack. |
 | `program-forced-stop` | Regular | The [timer](architecture.md#forced-stops) stops an infinite loop. A host timeout fails the scenario. |
+| `project-` | Regular | Check [project input](architecture.md#project-input) at zero, short and maximum lengths, a read across offset 512, denial, EOF, an excessive length and an interrupted transfer. |
 | `program-session` | Regular | The [prompt](architecture.md#interactive-prompt) accepts either order and repeated choices. An unknown choice launches nothing. Kest rejects a truncated file. |
 | `program-session-recovery` | Regular | A fault, a timer deadline and a return of 42 in one boot. |
 | `program-session-input` | Regular | [Snapshot reads](architecture.md#command-input) cover empty input and a snapshot spanning four pages. Kest rejects a truncated snapshot and denies a later read without a grant. |
@@ -140,7 +141,7 @@ Use `cargo xtask test guest FILTER` to run every scenario whose name contains `F
 
 Start with the reason under `FAIL`. A failed check or inspection fails the run even if the kernel halted cleanly. If the runner cannot verify a program's result or reclamation, it reports the remaining frame count as unknown.
 
-Save `target/kest/guests/NAME/` before retrying. The runner replaces the directory on the next boot with that name. Tests use the scenario name. Manual boots use `run` except for a supplied program (`run-program`), a prompt with files (`run-prompt`), the fixed prompt (`program-prompt`) and recovery (`program-recovery`).
+Save `target/kest/guests/NAME/` before retrying. The runner replaces the directory on the next boot with that name. Tests use the scenario name. Manual boots use `run` except for a supplied program (`run-program`), a prompt with files (`run-prompt`), a project command (`run-project`), the fixed prompt (`program-prompt`) and recovery (`program-recovery`).
 
 - Read `serial.log` for the last [kernel record](architecture.md#records). A [rejection](architecture.md#rejections) names the failed condition.
 - Check `qemu.log` for emulator errors, especially if no records appeared.
@@ -204,7 +205,22 @@ Filling the buffer exactly can succeed. The first failed append stops search wit
 
 The command shares the [input gate](../user/input.rs) with the counters and the [append gate](../user/output.rs) with summary.
 
-### Compare prompt search with Linux
+## Search a project
+
+Use the same command and [source selection rules](#prepare-a-search-input) for a larger query. The [project service](architecture.md#project-input) supplies bytes on demand. The input limit includes names and framing.
+
+```sh
+search=$(user/build.sh search)
+python3 user/search/pack.py --project . ptr kernel/src/arch/x86_64/image.rs \
+    kernel/src/memory/direct.rs kernel/src/memory/window.rs > target/kest/project
+cargo xtask run project "$search" target/kest/project --output
+```
+
+Expect `direct.rs` and `window.rs` with their repository-relative paths in that order and exit 0. Omit `--output` to withhold the output grant. No keyboard input is needed. Search returns a read error as the low 32 bits of the gate status, even after a match. Treat any earlier output as incomplete. For example, exhausting the read budget returns 4294967290.
+
+`user/test-search.sh` also runs the [project comparison](../user/search/project.py). It checks the ordered paths against Linux, fills the maximum object and forces a failure after an earlier hit. Each run reports host bytes, pool usage, reserved module storage and the kernel footprint.
+
+## Compare prompt search with Linux
 
 Run [`user/test-search.sh`](../user/test-search.sh) with GNU `grep` and `wc` on Linux for the same checks as CI. To check another KEX1 command too, keep it outside the build directory and pass its path to the script. Both programs must fit the [session limits](architecture.md#interactive-prompt) when used twice in one boot.
 

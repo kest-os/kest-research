@@ -93,6 +93,23 @@ pub(crate) unsafe fn run_program(
     mut role: Role<'_>,
 ) -> Result<Outcome, Wait> {
     let budget = match &mut role {
+        Role::Reader(port) => {
+            if let Some(result) = port.take() {
+                match result {
+                    Ok((count, words)) => context.data(count, words),
+                    Err(status) => context.reply(status),
+                }
+            }
+            Some(port.reader_ticks())
+        }
+        Role::Source(port) => {
+            if let Some((count, words)) = port.fetch() {
+                context.data(count, words);
+            } else {
+                context.reply(0);
+            }
+            Some(port.provider_ticks())
+        }
         Role::Prompt(session) => Some(session.ticks()),
         Role::Client(_, client) => {
             if client.admitted() {

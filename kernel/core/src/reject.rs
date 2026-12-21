@@ -34,7 +34,7 @@ pub enum Reject {
     ProgramSize,
     /// The declared length does not account for all the bytes after the header.
     ProgramLength,
-    /// A command input extends beyond the bundle.
+    /// A command input exceeds its backing or launch limit.
     InputLength,
     /// The loader did not place the image where it was linked.
     Executable,

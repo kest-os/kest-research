@@ -747,6 +747,12 @@ pub fn switching(mut trace: &str, roots: [u64; 2]) -> Result<EntryFrame> {
 /// The kernel is always inspected. A scenario may name additional memory
 /// that must still be intact at halt.
 pub enum Inspection {
+    Project {
+        roots: [u64; 2],
+        reader: Vec<u8>,
+        provider: &'static [u8],
+        frame: Option<EntryFrame>,
+    },
     Supplied {
         root: u64,
         frame: EntryFrame,
@@ -1125,6 +1131,7 @@ impl Layout {
         let kernel = self.memory(register(dump, "CR3")?, bundle, &mut read)?;
         self.task_state(dump, kernel.load, &mut read)?;
         let saved = match (fault, &inspection) {
+            (_, Inspection::Project { frame, .. }) => *frame,
             (Some("user-entry"), _) => Some(EntryFrame {
                 error: Some(0x14),
                 rip: UNMAPPED,
@@ -1159,7 +1166,8 @@ impl Layout {
         )?;
         let check_pool = matches!(
             inspection,
-            Inspection::Storage { .. }
+            Inspection::Project { .. }
+                | Inspection::Storage { .. }
                 | Inspection::Search { .. }
                 | Inspection::Supplied { .. }
                 | Inspection::Session { .. }
@@ -1352,6 +1360,22 @@ impl KernelMappings {
             Ok(frames)
         };
         match inspection {
+            Inspection::Project {
+                roots: [a, b],
+                reader,
+                provider,
+                frame,
+            } => {
+                let source = program(b, provider, &[])?;
+                let (stack, command) = program_stack(a, &reader)?;
+                if frame.is_none() {
+                    if stack != [0; PAGE] {
+                        return Err("reader stack not clear before launch".into());
+                    }
+                    charged.extend(source);
+                    charged.extend(command);
+                }
+            }
             Inspection::Supplied { root, .. } => {
                 // Its stack contents are private to the supplied program.
                 program_stack(root, bundle)?;
@@ -1460,6 +1484,7 @@ impl KernelMappings {
 
 pub mod output;
 
+pub mod project;
 pub mod prompt;
 pub mod search;
 pub mod service;

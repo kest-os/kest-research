@@ -221,6 +221,7 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
     match guest.purpose {
         Purpose::Data => (),
         Purpose::Program => config.push("    module_string: program"),
+        Purpose::Project => config.push("    module_string: project"),
         Purpose::Session => config.push("    module_string: session"),
     }
     fs::write(
@@ -280,7 +281,15 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
         // trace must not consume a program's turn.
         qemu.args(["-icount", "shift=4"]);
     }
-    if guest.name == guest::SUPPLIED || guest.purpose == Purpose::Session {
+    if guest.purpose == Purpose::Project {
+        // Observe return registers at gate continuations without tracing
+        // every iteration of the supplied command's inner loop.
+        qemu.args(["-d", "int,cpu", "-dfilter"])
+            .arg(guest::project::filter(guest.bundle.unwrap()))
+            .args(["-trace", "enable=pit_ioport_*"])
+            .arg("-D")
+            .arg(guest.trace());
+    } else if guest.name == guest::SUPPLIED || guest.purpose == Purpose::Session {
         // A supplied loop can revisit its entry millions of times. Each
         // interrupt already includes the registers at the point of delivery.
         qemu.args(["-d", "int", "-D"]).arg(guest.trace());
@@ -357,7 +366,7 @@ fn start(guest: &Guest<'_>, configure: impl FnOnce(&mut Command) -> Result<()>) 
     let serial_log = File::create(directory.join("serial.log"))?;
     let mut child = qemu
         .stdin(
-            if guest.purpose == Purpose::Session
+            if matches!(guest.purpose, Purpose::Session | Purpose::Project)
                 || matches!(
                     guest.test,
                     Some(Test::Check("program-prompt") | Test::Storage { .. })
@@ -414,6 +423,18 @@ pub fn boot_with_input(
     mut respond: impl FnMut(&str, &[String], &Path) -> Result<Option<u8>>,
     inspect: impl FnOnce(&mut Monitor, &str, &[String]) -> Result<()>,
 ) -> Result<Outcome> {
+    boot_with_bytes(
+        guest,
+        |line, records, path| Ok(respond(line, records, path)?.map(|byte| [byte])),
+        inspect,
+    )
+}
+
+pub fn boot_with_bytes<B: AsRef<[u8]>>(
+    guest: &Guest<'_>,
+    mut respond: impl FnMut(&str, &[String], &Path) -> Result<Option<B>>,
+    inspect: impl FnOnce(&mut Monitor, &str, &[String]) -> Result<()>,
+) -> Result<Outcome> {
     let control = socket("qmp");
     let mut machine = start(guest, |qemu| {
         qemu.arg("-qmp")
@@ -437,14 +458,14 @@ pub fn boot_with_input(
                 let last = is_final(&record);
                 records.push(record);
                 let response = respond(records.last().unwrap(), &records, &control);
-                if let Err(error) = response.and_then(|byte| {
-                    if let Some(byte) = byte {
+                if let Err(error) = response.and_then(|bytes| {
+                    if let Some(bytes) = bytes {
                         machine
                             .child
                             .stdin
                             .as_mut()
                             .ok_or("no serial input")?
-                            .write_all(&[byte])?;
+                            .write_all(bytes.as_ref())?;
                     }
                     Ok(())
                 }) {

@@ -140,6 +140,7 @@ pub struct Handoff {
 pub enum Purpose {
     Data,
     Program,
+    Project,
     Session,
 }
 
@@ -152,14 +153,18 @@ fn purpose(string: u64, base: u64, mut byte: impl FnMut(u64) -> u8) -> Result<Pu
         }
         Ok(byte(address))
     };
-    let (kind, tag) = match read(0)? {
+    let (kind, tag, start): (_, &[u8], _) = match read(0)? {
         0 => return Ok(Purpose::Data),
-        b'p' => (Purpose::Program, b"program\0"),
-        b's' => (Purpose::Session, b"session\0"),
+        b'p' if read(1)? == b'r' && read(2)? == b'o' => match read(3)? {
+            b'g' => (Purpose::Program, b"ram\0", 4),
+            b'j' => (Purpose::Project, b"ect\0", 4),
+            _ => return Err(Reject::ModuleString),
+        },
+        b's' => (Purpose::Session, b"ession\0", 1),
         _ => return Err(Reject::ModuleString),
     };
-    for (i, &expected) in tag.iter().enumerate().skip(1) {
-        if read(i)? != expected {
+    for (i, &expected) in tag.iter().enumerate() {
+        if read(start + i)? != expected {
             return Err(Reject::ModuleString);
         }
     }
