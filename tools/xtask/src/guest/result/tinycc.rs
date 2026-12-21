@@ -2,6 +2,7 @@
 //! part of the ordinary build. Only the source goes into the input grant.
 use super::{Case, Guest, Launch, Pending, Production, Stop, Verdict, observe, qemu};
 use crate::{Result, build, execute, limine, sha256};
+use std::io::Write;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -106,7 +107,9 @@ pub fn run(archive: &Path) -> Result<()> {
     if sha256::of_bytes(&bytes) != RELEASE {
         return Err("expected the pinned TinyCC source archive".into());
     }
-    let scratch = env::temp_dir().join(format!("kest-tinycc-{}", std::process::id()));
+    // The linker runs inside scratch, even when TMPDIR is relative.
+    let scratch =
+        std::path::absolute(env::temp_dir())?.join(format!("kest-tinycc-{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&scratch)?;
     let result = build_and_boot(&scratch, &bytes);
     fs::remove_dir_all(scratch)?;
@@ -194,17 +197,7 @@ fn build_and_boot(scratch: &Path, bytes: &[u8]) -> Result<()> {
                     object.len(),
                     sha256::of_bytes(object)
                 );
-                // Replay only this published value, as data, against the
-                // host build of the inspector. Never use an old pathname.
-                let path = scratch.join("published");
-                fs::write(&path, object)?;
-                execute(
-                    Command::new(scratch.join("test-inspector"))
-                        .stdin(Stdio::from(fs::File::open(path)?)),
-                )?;
-                println!(
-                    "Host reader rejected every strict prefix, an extra byte and altered metadata."
-                );
+                test_published(scratch, &port, object)?;
             }
             (Input::Syntax, None) => {
                 println!("No object. {}", std::str::from_utf8(ERROR)?.trim_end())
@@ -212,6 +205,44 @@ fn build_and_boot(scratch: &Path, bytes: &[u8]) -> Result<()> {
             _ => return Err("unexpected compilation result".into()),
         }
     }
+    Ok(())
+}
+
+fn test_published(scratch: &Path, port: &Path, object: &[u8]) -> Result<()> {
+    let published = scratch.join("published.o");
+    fs::File::create_new(&published)?.write_all(object)?;
+    execute(
+        Command::new(scratch.join("test-inspector"))
+            .current_dir(scratch)
+            .stdin(Stdio::from(fs::File::open(&published)?)),
+    )?;
+    println!("Host reader rejected every strict prefix, an extra byte and altered metadata.");
+
+    // Use the same snapshot the guest received. Rename only the reference
+    // so a missing definition in the published object fails the link.
+    let start = Instant::now();
+    fs::write(scratch.join("reference.c"), SOURCE)?;
+    execute(Command::new("gcc").current_dir(scratch).args([
+        "-Dtick=gcc_tick",
+        "-c",
+        "reference.c",
+        "-o",
+        "reference.o",
+    ]))?;
+    execute(
+        Command::new("gcc")
+            .current_dir(scratch)
+            .args(["-Wall", "-Wextra", "-Werror", "-Wl,-z,noexecstack"])
+            .arg(port.join("test-tick.c"))
+            .arg(&published)
+            .args(["reference.o", "-o", "test-tick"]),
+    )?;
+    println!("Linux host linked the Kest object and GCC reference with the tick test.");
+    execute(Command::new(scratch.join("test-tick")).current_dir(scratch))?;
+    println!(
+        "Linux host verified both implementations ({} ms including reference build and link).",
+        start.elapsed().as_millis()
+    );
     Ok(())
 }
 
