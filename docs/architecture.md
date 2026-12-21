@@ -252,7 +252,9 @@ cargo xtask run test-image write-to-code
 cargo xtask locate target/kest/guests/run/serial.log target/kest/test-image.elf
 ```
 
-For a regular boot use `target/kest/kernel.elf`. The [runner](../tools/xtask/src/guest/locate.rs) reads both files without rebuilding. It requires one fatal report, a matching build ID and an address in the image’s code. It prints the file and line from GNU `addr2line` or fails if the line is unknown. A breakpoint saves the address after the trap. Panics, double faults and machine checks have no saved instruction to look up.
+For a regular boot use `target/kest/kernel.elf`. The [runner](../tools/xtask/src/guest/locate.rs) reads both files without rebuilding. It requires one fatal report, a matching build ID and an address in the image’s code. A breakpoint saves the address after the trap. Panics, double faults and machine checks have no saved instruction to look up.
+
+Some versions of GNU `addr2line` miss assembly instructions until they load the enclosing compilation unit’s line table. If the line is unknown, the runner can retry after looking up the code ranges listed by `readelf` in the same image. The runner prints the file and line for the exact saved address or fails if either is unknown.
 
 ## Records
 
