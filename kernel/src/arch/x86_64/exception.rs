@@ -136,6 +136,12 @@ impl Context {
         };
     }
 
+    pub(crate) fn producer(tag: u64) -> Self {
+        let mut context = Self::native();
+        context.registers[Self::RDI] = tag;
+        context
+    }
+
     pub(crate) fn native() -> Self {
         Self {
             rsp: kest_kernel_core::paging::native::STACK_TOP,

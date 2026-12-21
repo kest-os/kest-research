@@ -34,7 +34,13 @@ fn scenario(name: &str, file: Vec<u8>, expect: Expect) -> Scenario {
     }
 }
 
-fn file(code: &[u8], constants: &[u8], data: &[u8], writable: u32, stack: u32) -> Vec<u8> {
+pub(super) fn file(
+    code: &[u8],
+    constants: &[u8],
+    data: &[u8],
+    writable: u32,
+    stack: u32,
+) -> Vec<u8> {
     let mut bytes = b"KEX2".to_vec();
     for value in [
         code.len() as u32,

@@ -1,7 +1,7 @@
 //! One native launch owns a bounded batch for the entire run. Keep the
 //! batch in place across timer returns instead of copying it per turn.
 
-use super::Frames;
+use super::{Frames, result::Producer};
 use crate::arch::{self, serial};
 use core::num::NonZeroU8;
 use kest_kernel_core::dispatch::Role;
@@ -16,6 +16,16 @@ type Batch = [Option<Frame>; MAX_FRAMES];
 
 impl Frames<'_> {
     pub(crate) fn run_native(&mut self, file: Native, cancel_on_pause: bool) {
+        self.launch_native(file, cancel_on_pause, None, &mut Output::default());
+    }
+
+    pub(super) fn launch_native(
+        &mut self,
+        file: Native,
+        cancel_on_pause: bool,
+        producer: Option<Producer<'_>>,
+        output: &mut Output,
+    ) -> Option<Outcome> {
         let available = self.free();
         let count = file.count();
         let mut batch: Batch = self
@@ -39,7 +49,13 @@ impl Frames<'_> {
             line.bytes(b" available=");
             line.decimal(self.free().into());
             line.finish();
-            self.enter_native(&batch[..count], plan.root(), cancel_on_pause)
+            self.enter_native(
+                &batch[..count],
+                plan.root(),
+                cancel_on_pause,
+                producer,
+                output,
+            )
         } else {
             None
         };
@@ -61,6 +77,7 @@ impl Frames<'_> {
             serial::line(b"kest: stopped reason=cancelled");
             crate::report_release(count as u32, available);
         }
+        result
     }
 
     fn populate_native(&mut self, batch: &mut Batch, file: Native, plan: &Plan<'_>) -> bool {
@@ -97,19 +114,30 @@ impl Frames<'_> {
         batch: &[Option<Frame>],
         root: u64,
         cancel_on_pause: bool,
+        mut producer: Option<Producer<'_>>,
+        output: &mut Output,
     ) -> Option<Outcome> {
-        let mut context = arch::Context::native();
-        let mut output = Output::default();
+        let mut context = match &producer {
+            Some(p) => arch::Context::producer(p.writer.tag()),
+            None => arch::Context::native(),
+        };
+        let read = self.bundle_reader();
         let mut turns = NonZeroU8::new(TURNS).unwrap();
         loop {
             for slot in batch {
                 self.pool.assert_allocated(slot.as_ref().unwrap());
             }
+            let mut store;
+            let role = if let Some(p) = &mut producer {
+                store = |offset, bytes: &[u8]| self.store(p.frame, offset, bytes);
+                Role::Producer(p.attempt.source(), &read, p.writer, &mut store)
+            } else {
+                Role::Ordinary
+            };
             // SAFETY: Only the boot CPU runs. Readback verified every
             // private frame and the supervisor link. The batch stays
             // charged until this context can no longer resume.
-            let outcome =
-                unsafe { arch::run_program(root, &mut context, &mut output, Role::Ordinary) };
+            let outcome = unsafe { arch::run_program(root, &mut context, output, role) };
             self.assert_program_inactive();
             let Ok(outcome) = outcome else {
                 unreachable!("no service grants")

@@ -11,6 +11,7 @@
 mod direct;
 mod native;
 pub(crate) mod program;
+mod result;
 mod space;
 mod window;
 
@@ -56,6 +57,7 @@ static mut POOL_STORAGE: Storage = Storage::new();
 #[derive(Clone, Copy)]
 pub(crate) enum Launch {
     Data,
+    Result(kest_kernel_core::service::result::Job),
     Native(kest_kernel_core::paging::native::Native),
     Program(Program),
     Session(Catalogue),
@@ -130,6 +132,11 @@ pub(crate) unsafe fn bootstrap(
     let read = |i| map.module_byte(module, i);
     let launch = match module.purpose {
         Purpose::Data => Launch::Data,
+        Purpose::Result => Launch::Result(kest_kernel_core::service::result::Job::admit(
+            module.length,
+            inventory.frames,
+            read,
+        )?),
         Purpose::Native => Launch::Native(kest_kernel_core::paging::native::Native::admit(
             module.length,
             inventory.frames,

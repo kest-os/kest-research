@@ -28,6 +28,7 @@ pub const MAX_FRAMES: usize = TABLES + PAYLOAD;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Native {
+    base: usize,
     code: usize,
     constants: usize,
     data: usize,
@@ -41,13 +42,26 @@ impl Native {
         available: u64,
         read: impl FnMut(usize) -> u8,
     ) -> Result<Self, Reject> {
+        let file = Self::at(0, length, read)?;
+        if available < boot_frames(length as u64) + file.count() as u64 {
+            return Err(Reject::AddressSpace);
+        }
+        Ok(file)
+    }
+
+    pub(crate) fn at(
+        base: usize,
+        end: usize,
+        read: impl FnMut(usize) -> u8,
+    ) -> Result<Self, Reject> {
+        let length = end - base;
         if length > BUNDLE_LIMIT {
             return Err(Reject::ModuleSize);
         }
         if length < HEADER {
             return Err(Reject::ProgramHeader);
         }
-        let mut bytes = (0..HEADER).map(read);
+        let mut bytes = (base..base + HEADER).map(read);
         let mut word = || u32::from_le_bytes(core::array::from_fn(|_| bytes.next().unwrap()));
         if word() != u32::from_le_bytes(*b"KEX2") {
             return Err(Reject::ProgramFormat);
@@ -67,17 +81,14 @@ impl Native {
         {
             return Err(Reject::ProgramSize);
         }
-        let file = Self {
+        Ok(Self {
+            base,
             code: code as usize,
             constants: constants as usize,
             data: data as usize,
             writable: writable as usize,
             stack: stack as usize,
-        };
-        if available < boot_frames(length as u64) + file.count() as u64 {
-            return Err(Reject::AddressSpace);
-        }
-        Ok(file)
+        })
     }
 
     fn pages(self) -> usize {
@@ -91,7 +102,7 @@ impl Native {
     /// File bytes for one payload frame, excluding padding and zero fill.
     pub fn source(self, mut page: usize) -> Range<usize> {
         assert!(page < self.count() - TABLES);
-        let mut offset = HEADER;
+        let mut offset = self.base + HEADER;
         for bytes in [self.code, self.constants, self.data] {
             let pages = bytes.div_ceil(PAGE);
             if page < pages {

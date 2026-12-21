@@ -39,6 +39,12 @@ cargo xtask run native target/kest/guests/native-full/esp/kest/bundle.bin
 
 The program jumps into its second code page, adds a constant to initialised data, writes the sum through the second leaf table and returns 42. The [runner](../tools/xtask/src/observe/native.rs) compares all private bytes for fixtures. For a supplied file it checks immutable contents, mappings, the observed stop and the final pool bitmap. It also checks the bottom quarter of the boot stack for changes.
 
+## Inspect a result handoff
+
+Run `cargo xtask test guest result-` to exercise [result handoff](architecture.md#result-handoff) with a [synthetic producer and inspector](../tools/xtask/src/guest/result/fixture.rs) in the regular image. No external compiler input is required. The producer deliberately ignores failed writes.
+
+In `result-retry`, both attempts are selected before boot. With 675 bytes available, ten writes succeed and the final 36-byte write fails. The producer returns zero with 640 bytes accepted. Only the second attempt, with room for all 676 bytes, can publish. The inspector checks the ELF header and the extent of the section table. The runner also rejects a damaged instruction, an early successful exit and stale or interrupted evidence. In `result-maximum` the bundle, producer and result slot reach their limits together.
+
 ## Try the prompt
 
 The regular [interactive prompt](architecture.md#interactive-prompt) accepts two or three trusted KEX1 files. Each adds one choice and one command to the session. You can repeat a choice. Each byte except a line ending counts as a command, including an unknown one.

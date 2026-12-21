@@ -33,7 +33,7 @@ The switch moves execution onto the kernel's boot stack and loads its root table
 
 ## Programs
 
-Setting [`module_string: program`](https://github.com/Limine-Bootloader/Limine/blob/v12.12.0/CONFIG.md) in the loader configuration selects a KEX1 program. The other selections are [`module_string: native`](#native-working-memory), [`module_string: session`](#interactive-prompt) and [`module_string: project`](#project-input). Kest rejects unknown nonempty module strings. [Core](../kernel/core/src/program.rs) checks the eight-byte header for `KEX1` followed by a little-endian 32-bit code length. The code must be nonempty, fill the rest of the file exactly and fit with its header in one page.
+Setting [`module_string: program`](https://github.com/Limine-Bootloader/Limine/blob/v12.12.0/CONFIG.md) in the loader configuration selects a KEX1 program. The other selections are [`module_string: native`](#native-working-memory), [`module_string: result`](#result-handoff), [`module_string: session`](#interactive-prompt) and [`module_string: project`](#project-input). Kest rejects unknown nonempty module strings. [Core](../kernel/core/src/program.rs) checks the eight-byte header for `KEX1` followed by a little-endian 32-bit code length. The code must be nonempty, fill the rest of the file exactly and fit with its header in one page.
 
 Headers stay in the bundle. The selection and validated code and input ranges cross the switch as metadata.
 
@@ -75,9 +75,32 @@ Before any claims, core checks the full file against 512 KiB and counts the code
 
 [Preparation](../kernel/src/memory/native.rs) writes through the window and reads back every private byte and table entry before entry. A launch has eight [timed turns](#forced-stops). Each pause retains the context and the whole charge. The supervisor can cancel at a pause. After a permanent stop Kest verifies the kernel root and empty window before reclaiming the batch. The `native` record gives the root, private count and remaining free frames.
 
+### Result handoff
+
+`module_string: result` binds a KEX2 producer and a separate KEX1 inspector to one workload. [Core](../kernel/core/src/service/result.rs) checks the whole bundle before allocation. It fits the native bundle limit. The fields are little-endian and have no padding.
+
+| Field | Encoding |
+| --- | --- |
+| Header | `KRS1`, producer file length (32 bits), attempt count (one byte, 1 or 2) |
+| Each attempt, in order | Capacity (16 bits, 0–4096), diagnostic grant (one byte, 0 or 1), source length (one byte, 0–64), then the source |
+| Programs | One exact KEX1 file followed by one exact KEX2 file |
+
+Attempts start at 1 within a boot. Each has a new [kernel-owned frame](../kernel/src/memory/result.rs) that neither program maps. The producer gets its attempt number shifted left 32 bits in `RDI`, [offset reads](#command-input) of its own source and optionally [diagnostic output](#program-output). The result grant is write-only. To use it, issue `int 0x82` with the handle in `RDI` and the launch tag in the upper half of `RSI`.
+
+| Handle | Low 32 bits of `RSI` | Effect |
+| --- | --- | --- |
+| 12 | Count in bits 16–31 and offset in bits 0–15 | Append 1–64 bytes from `R8` through `R15` in little-endian order, exactly at the next offset. |
+| 13 | Total byte count | Freeze the slot if the total is nonzero and matches the accepted count. |
+
+`RAX` returns zero on success. A wrong grant, stale tag or closed writer returns all ones without changing state. A full slot (2), wrong offset (3), invalid length (4) or bad total (5) accepts nothing and permanently fails the attempt. No request restarts the timer. The image reports accepted bytes and diagnostics, including truncation, even on failure.
+
+Only a frozen slot, exit zero and verified producer teardown permit handoff. The inspector gets one timed turn and only offset reads of the frozen range. Reads return zero padding and exact EOF. The image reclaims each launch separately. After the last use it clears the slot, checks readback and the empty window, then verifies release before any next attempt. A failed check halts progress. The slot adds one frame to the native peak for a maximum of 909 during production and 142 during inspection.
+
+The [runner](../tools/xtask/src/guest/result.rs) reconstructs the result from [QEMU's register trace](../tools/xtask/src/observe/result.rs). It checks each write and read against the selected input, requires complete coverage through EOF and a successful inspector exit, and compares the entire object with the expected ELF. The trace and boot logs are private test evidence. The runner holds at most one page of result bytes per attempt in addition to inputs, diagnostics and evidence. It releases a fresh value only after verifying the final mappings, pool, record stream and halt. Interrupted observation preserves the last proven stage, leaves unconfirmed effects unknown and never triggers a retry.
+
 ### Running a program
 
-The [launch code](../kernel/src/arch/x86_64/user.s) saves the kernel call on the boot stack and loads the private root. On the first turn, `iretq` enters user mode at the entry point with the stack pointer above and all other general registers zero. Only user execution enables maskable interrupts. The program has no I/O permission or floating-point state of its own. [CR0.TS and CR0.MP](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=72) trap attempts to use x87 or MMX state.
+The [launch code](../kernel/src/arch/x86_64/user.s) saves the kernel call on the boot stack and loads the private root. On the first turn, `iretq` enters user mode at the entry point with the stack pointer above and all other general registers zero except for the [producer tag](#result-handoff). Only user execution enables maskable interrupts. The program has no I/O permission or floating-point state of its own. [CR0.TS and CR0.MP](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=72) trap attempts to use x87 or MMX state.
 
 A program exits with `int 0x80` and an unsigned 32-bit result in `EAX`. Kest discards the upper half of `RAX` and reports the result in an `exit` record. The [assembly example](../user/return-42.s) sets `EAX` directly.
 

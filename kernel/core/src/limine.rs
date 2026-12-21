@@ -143,6 +143,7 @@ pub enum Purpose {
     Project,
     Session,
     Native,
+    Result,
 }
 
 /// Stop at the first mismatch. A short string must never cause an extra read.
@@ -161,6 +162,7 @@ fn purpose(string: u64, base: u64, mut byte: impl FnMut(u64) -> u8) -> Result<Pu
             b'j' => (Purpose::Project, b"ect\0", 4),
             _ => return Err(Reject::ModuleString),
         },
+        b'r' => (Purpose::Result, b"esult\0", 1),
         b'n' => (Purpose::Native, b"ative\0", 1),
         b's' => (Purpose::Session, b"ession\0", 1),
         _ => return Err(Reject::ModuleString),
@@ -247,7 +249,7 @@ pub fn handoff(
     let purpose = purpose(string, base, byte)?;
     let limit = match purpose {
         Purpose::Session => MAX_BUNDLE_BYTES as u64,
-        Purpose::Native => crate::paging::native::BUNDLE_LIMIT as u64,
+        Purpose::Native | Purpose::Result => crate::paging::native::BUNDLE_LIMIT as u64,
         _ => PAGE_SIZE,
     };
     if size > limit {
