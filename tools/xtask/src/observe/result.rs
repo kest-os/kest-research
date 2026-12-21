@@ -11,6 +11,7 @@ pub struct Launch<'a, 't> {
     code: &'a [u8],
     event: Turn<'t>,
     stack: u64,
+    bottom: u64,
 }
 
 fn next<'t>(trace: &mut &'t str, root: u64) -> Result<Turn<'t>> {
@@ -49,19 +50,33 @@ impl<'a, 't> Launch<'a, 't> {
             code,
             event,
             stack,
+            bottom: stack,
         })
+    }
+
+    // Compiled code calls the gates on its private stack. The assembly
+    // fixtures keep RSP at its initial value throughout.
+    pub fn with_stack(mut self, pages: u64) -> Self {
+        self.bottom = self.stack - pages * 4096;
+        self
     }
 
     pub fn call(&mut self, handle: u64, arg: u64, status: u64) -> Result<()> {
         let event = &self.event;
         let vector = if handle == 1 { 0x81 } else { 0x82 };
         let ip = register(event.dump, "RIP")?;
+        let actual = register(event.header, "v")?;
+        if actual != u64::from(vector) {
+            return Err(format!(
+                "unexpected vector {actual:#x} at {ip:#x}, expected gate {vector:#x}"
+            )
+            .into());
+        }
         let resume = code_return(self.code, ip, vector)?;
-        if register(event.header, "v")? != u64::from(vector)
-            || register(event.header, "i")? != 1
+        if register(event.header, "i")? != 1
             || register(event.header, "e")? != 0
             || register(event.header, "pc")? != ip
-            || register(event.dump, "RSP")? != self.stack
+            || !(self.bottom..=self.stack).contains(&register(event.dump, "RSP")?)
             || register(event.dump, "RDI")? != handle
             || register(event.dump, "RSI")? != arg
         {
@@ -81,6 +96,12 @@ impl<'a, 't> Launch<'a, 't> {
         }
         self.event = next;
         Ok(())
+    }
+
+    pub fn collect(&mut self, arg: u64) -> Result<[u8; 64]> {
+        let bytes = data(self.event.dump)?;
+        self.call(12, arg, 0)?;
+        Ok(bytes)
     }
 
     pub fn write(&mut self, arg: u64, chunk: &[u8], status: u64) -> Result<()> {

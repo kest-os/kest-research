@@ -1,6 +1,7 @@
 //! A boot is a fresh session. Keep all results private until the runner
 //! has checked the entire trace, final records, mappings and pool.
 mod fixture;
+pub mod tinycc;
 
 use super::{
     Expect, Failure, Guest, Image, Inspection, MEMORY_MIB, Scenario, Verified, native, observe,
@@ -11,6 +12,7 @@ use observe::{Stop, result::Launch};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Case {
+    Compile(tinycc::Input),
     Retry,
     Maximum,
     Unfinished,
@@ -276,12 +278,15 @@ fn verify(
     progress: &mut Progress,
 ) -> Result<(Inspection, Vec<Pending>)> {
     let split = bundle.len() - u32::from_le_bytes(bundle[4..8].try_into()?) as usize;
-    let reader = 9 + 5 * usize::from(case.attempts());
+    let reader = match case {
+        Case::Compile(_) => 9 + 4 + tinycc::SOURCE.len(),
+        _ => 9 + 5 * usize::from(case.attempts()),
+    };
     let producer = &bundle[split..];
     let count = observe::native::File::parse(producer)?.frames();
     let code_len = u32::from_le_bytes(producer[4..8].try_into()?) as usize;
     let (code, constants) = producer[24..].split_at(code_len);
-    let object = &constants[..case.size() - usize::from(case == Case::Short)];
+
     if case == Case::Maximum && (count != 773 || bundle.len() != 512 * 1024) {
         return Err("incomplete maximum launch".into());
     }
@@ -303,7 +308,17 @@ fn verify(
             return Err("slot aliases producer root".into());
         }
         let run = Launch::start(&mut trace, root, code, Some(u64::from(id) << 32))?;
-        let production = produce(run, case, id, code, object)?;
+        let mut bytes = Vec::with_capacity(case.size());
+        let production = match case {
+            Case::Compile(input) => tinycc::produce(run, input, &mut bytes)?,
+            _ => produce(
+                run,
+                case,
+                id,
+                code,
+                &constants[..case.size() - usize::from(case == Case::Short)],
+            )?,
+        };
         super::exactly(
             launch,
             &[
@@ -334,7 +349,7 @@ fn verify(
             production,
             inspection: None,
             verdict: Verdict::Withheld,
-            bytes: Vec::with_capacity(case.size()),
+            bytes,
         };
         records = rest;
         if pending.production.eligible {
@@ -354,7 +369,16 @@ fn verify(
             let code = &bundle[reader + 8..split];
             let run = Launch::start(&mut trace, root, code, None)?;
             progress.stage = "handed off, inspection unknown";
-            let frame = inspect(run, case, code, object, &mut pending)?;
+            let frame = match case {
+                Case::Compile(_) => tinycc::inspect(run, &mut pending)?,
+                _ => inspect(
+                    run,
+                    case,
+                    code,
+                    &constants[..pending.production.accepted],
+                    &mut pending,
+                )?,
+            };
             last = Some(Inspection::Result {
                 root,
                 slot,
@@ -504,6 +528,22 @@ pub(super) fn run(
     case: Case,
     echo: impl FnMut(&str),
 ) -> std::result::Result<Verified, Failure> {
+    let mut verified = Verified::default();
+    for result in session(guest, layout, case, echo)? {
+        let size = result.object.as_ref().map_or(0, |o| o.len());
+        verified
+            .summaries
+            .push(format!("{} Published {size} bytes.", result.summary));
+    }
+    Ok(verified)
+}
+
+fn session(
+    guest: &Guest<'_>,
+    layout: &observe::Layout,
+    case: Case,
+    echo: impl FnMut(&str),
+) -> std::result::Result<Vec<Published>, Failure> {
     let mut proof = None;
     let mut progress = Progress::default();
     let outcome = qemu::boot(guest, echo, |monitor, dump, raw| {
@@ -518,7 +558,7 @@ pub(super) fn run(
         for item in &results {
             let expected = match case {
                 Case::Retry if item.id == 2 => Verdict::Valid,
-                Case::Maximum => Verdict::Valid,
+                Case::Maximum | Case::Compile(tinycc::Input::Valid) => Verdict::Valid,
                 Case::Lost | Case::Short => Verdict::InspectorFailed,
                 Case::Partial => Verdict::Incomplete,
                 Case::Corrupt => Verdict::Invalid,
@@ -540,14 +580,7 @@ pub(super) fn run(
         outcome: None,
     })?;
     if let Some(results) = proof.and_then(|p| p.publish(&outcome.end, outcome.records.len())) {
-        let mut verified = Verified::default();
-        for result in results {
-            let size = result.object.as_ref().map_or(0, |o| o.len());
-            verified
-                .summaries
-                .push(format!("{} Published {size} bytes.", result.summary));
-        }
-        return Ok(verified);
+        return Ok(results);
     }
     if progress.previous.is_empty() && progress.producer.is_empty() {
         // A timeout may bypass the halt callback. Recover only the proven

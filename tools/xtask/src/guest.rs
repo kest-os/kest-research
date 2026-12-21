@@ -13,7 +13,7 @@ pub mod locate;
 pub mod native;
 pub mod project;
 pub mod prompt;
-mod result;
+pub mod result;
 pub mod search;
 mod service;
 mod storage;

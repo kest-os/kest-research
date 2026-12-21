@@ -98,6 +98,14 @@ Only a frozen slot, exit zero and verified producer teardown permit handoff. The
 
 The [runner](../tools/xtask/src/guest/result.rs) reconstructs the result from [QEMU's register trace](../tools/xtask/src/observe/result.rs). It checks each write and read against the selected input, requires complete coverage through EOF and a successful inspector exit, and compares the entire object with the expected ELF. The trace and boot logs are private test evidence. The runner holds at most one page of result bytes per attempt in addition to inputs, diagnostics and evidence. It releases a fresh value only after verifying the final mappings, pool, record stream and halt. Interrupted observation preserves the last proven stage, leaves unconfirmed effects unknown and never triggers a retry.
 
+#### Compiling a C function
+
+The [TinyCC port](../user/tinycc/compiler.c) uses the same grants as the synthetic producer. Its [KEX2 layout](../user/tinycc/producer.ld) puts entry and gate continuations on the first code page so QEMU can observe replies without tracing the compiler's inner loops. A 2 MiB arena in zeroed writable storage lasts for one invocation. The stack has eight pages. The port supports the [selected integer function](testing.md#compile-a-c-function-on-kest) and its syntax error. It has no filesystem, include search service, floating-point context or runtime linker.
+
+TinyCC emits an ELF object in pieces and can return zero after a failed close. The [runtime](../user/tinycc/runtime.c) counts intended bytes separately from accepted bytes, buffers one chunk and flushes the last partial chunk at close. It requests finish only after a successful compilation and close with matching totals.
+
+The [KEX1 inspector](../user/tinycc/inspect.c) reads through EOF, checks the target, section and string bounds, and verifies the function definition. It clears its stack before exit. The runner compares every byte received with the corresponding producer write and the complete object with the Linux reference digest. The kernel has no knowledge of C or ELF object structure.
+
 ### Running a program
 
 The [launch code](../kernel/src/arch/x86_64/user.s) saves the kernel call on the boot stack and loads the private root. On the first turn, `iretq` enters user mode at the entry point with the stack pointer above and all other general registers zero except for the [producer tag](#result-handoff). Only user execution enables maskable interrupts. The program has no I/O permission or floating-point state of its own. [CR0.TS and CR0.MP](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=72) trap attempts to use x87 or MMX state.
