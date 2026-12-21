@@ -109,6 +109,8 @@ Before sending the next command, the runner checks the pool bitmap against the l
 
 The [runner](../tools/xtask/src/guest/prompt.rs) copies the file named by `--input` before boot. It prefixes the selected program with `KIN1`, a little-endian 32-bit byte count and exactly that many bytes. [Core](../kernel/core/src/program.rs) accepts this prefix only in a session. The kernel owns the read-only bundle pages. The prompt sees only positions. The child receives no mapping of the bundle and no access to the host path.
 
+An oversized session fails with `module-size`. An input that extends past the end of the bundle fails with `input-length`. After validating the catalogue, core checks that the [boot allocations](#boot) will leave one free frame for the first allocation through the window. A shortage fails with `address-space`. All three rejections occur before Kest creates the pool.
+
 To read, put handle 11 in `RDI`, a byte offset in `RSI` and execute `int 0x82`. [Core](../kernel/core/src/dispatch.rs) checks the handle and the selected range on every call. The reply gives the count in `RAX` and up to 64 bytes in `R8` through `R15`, low byte first, with unused bytes zeroed. An offset at or beyond the end returns zero, including for an empty input. A missing grant or wrong handle returns −1 and leaves the data registers unchanged. Reads leave the deadline running. The grant ends with the child.
 
 For [input scenarios](testing.md#inspect-a-scenario), the [runner](../tools/xtask/src/observe/prompt.rs) compares every reply register in QEMU with the original bytes.

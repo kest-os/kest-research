@@ -5,7 +5,7 @@ use crate::descriptors::{PROGRAM_FAULTS, TIMER_VECTOR};
 use crate::frames::{Frame, Pool};
 use crate::inventory::PAGE_SIZE;
 use crate::output::Output;
-use crate::paging::{MAX_BUNDLE_BYTES, user};
+use crate::paging::{MAX_BUNDLE_BYTES, boot_frames, user};
 use crate::reject::Reject;
 use core::num::NonZeroU8;
 use core::ops::Range;
@@ -72,7 +72,21 @@ pub enum Catalogue {
 }
 
 impl Catalogue {
-    pub fn parse(length: usize, mut read: impl FnMut(usize) -> u8) -> Result<Self, Reject> {
+    /// Validate the whole session before checking the inventory. The first
+    /// allocation through the window needs one free frame after the switch.
+    pub fn admit(
+        length: usize,
+        available: u64,
+        read: impl FnMut(usize) -> u8,
+    ) -> Result<Self, Reject> {
+        let files = Self::parse(length, read)?;
+        if available <= boot_frames(length as u64) {
+            return Err(Reject::AddressSpace);
+        }
+        Ok(files)
+    }
+
+    fn parse(length: usize, mut read: impl FnMut(usize) -> u8) -> Result<Self, Reject> {
         if length > MAX_BUNDLE_BYTES {
             return Err(Reject::ModuleSize);
         }
@@ -436,6 +450,47 @@ mod tests {
                 Err(Reject::ProgramFormat)
             );
         }
+    }
+
+    #[test]
+    fn a_session_must_leave_one_frame_for_the_boot_check() {
+        let files = b"KEX1\x01\0\0\0aKEX1\x01\0\0\0b";
+        for (length, held) in [
+            (4096, 8),
+            (4097, 9),
+            (8192, 9),
+            (8193, 10),
+            (12288, 10),
+            (12289, 11),
+            (16384, 11),
+        ] {
+            let mut bytes = [0; 16384];
+            let input = length - 8 - files.len();
+            bytes[..4].copy_from_slice(b"KIN1");
+            bytes[4..8].copy_from_slice(&(input as u32).to_le_bytes());
+            bytes[8 + input..length].copy_from_slice(files);
+            let admit = |available| Catalogue::admit(length, available, |i| bytes[..length][i]);
+            for available in 0..=held {
+                assert_eq!(admit(available).unwrap_err().name(), "address-space");
+            }
+            assert_eq!(
+                admit(held + 1).unwrap().programs()[0].input(),
+                Some(8..8 + input)
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_input_takes_precedence_over_a_short_inventory() {
+        let bytes = b"KEX1\x01\0\0\0aKIN1\x02\0\0\0x";
+        assert_eq!(
+            Catalogue::admit(bytes.len(), 0, |i| bytes[i]),
+            Err(Reject::InputLength)
+        );
+        assert_eq!(
+            Catalogue::admit(16385, 0, |_| panic!()),
+            Err(Reject::ModuleSize)
+        );
     }
 
     #[test]

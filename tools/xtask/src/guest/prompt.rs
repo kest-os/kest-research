@@ -4,6 +4,7 @@ use super::{
 };
 
 pub use observe::prompt::Command;
+use observe::prompt::READER;
 
 pub(super) fn scenarios(
     data: &[u8],
@@ -38,7 +39,7 @@ pub(super) fn scenarios(
         session(name, files, commands, stops)
     };
     let reader = |input| Command {
-        file: observe::prompt::READER.to_vec(),
+        file: READER.to_vec(),
         input,
         output: false,
     };
@@ -84,6 +85,25 @@ pub(super) fn scenarios(
     // Use distinct data for the full final block followed by EOF.
     let mut exact = pattern(observe::PAGE);
     exact.reverse();
+    // Build the rejected sessions directly so they reach the kernel.
+    const FULL_INPUT: usize = SESSION_BYTES - 2 * READER.len() - INPUT_HEADER;
+    let oversized = [
+        READER,
+        b"KIN1",
+        &((FULL_INPUT + 1) as u32).to_le_bytes(),
+        &pattern(FULL_INPUT + 1),
+        READER,
+    ]
+    .concat();
+    // Keep the module at the limit but declare one more byte than remains.
+    let remaining = SESSION_BYTES - READER.len() - INPUT_HEADER;
+    let truncated = [
+        READER,
+        b"KIN1",
+        &((remaining + 1) as u32).to_le_bytes(),
+        &pattern(remaining),
+    ]
+    .concat();
     [
         plain(
             "program-session",
@@ -172,6 +192,21 @@ pub(super) fn scenarios(
             "program-session-input-large",
             3 * observe::PAGE + 1,
             &[Stop::Exit(1), Stop::Exit(u32::MAX)],
+        ),
+        relaunch(
+            "program-session-input-limit",
+            FULL_INPUT,
+            &[Stop::Exit(42), Stop::Exit(u32::MAX)],
+        ),
+        supplied(
+            "program-session-input-limit-over",
+            oversized,
+            Expect::Reject(&["module-size"]),
+        ),
+        supplied(
+            "program-session-input-limit-truncated",
+            truncated,
+            Expect::Reject(&["input-length"]),
         ),
         session(
             "program-session-input-boundaries",
