@@ -60,7 +60,7 @@ Add `--input FILE` immediately after a program to grant that choice a [read-only
 
 With no files, `cargo xtask run prompt` runs the test image. Type `f` to see a fault, then `r` to return 42.
 
-Run [`user/test-lines.sh`](user/test-lines.sh) to compare the [line counter](user/lines.rs) with `wc -l`, or [`user/test-words.sh`](user/test-words.sh) to compare the [word counter](user/words.rs) with `LC_ALL=C wc -w`. Both use the same [input loop](user/count.rs). The word counter splits on space, bytes `0x09` through `0x0d` and the GNU `wc` no-break space byte `0xa0`.
+Run [`user/test-lines.sh`](user/test-lines.sh) to compare the [line counter](user/lines.rs) with `wc -l`, or [`user/test-words.sh`](user/test-words.sh) to compare the [word counter](user/words.rs) with `LC_ALL=C wc -w`. Both use the same [input loop](user/count.rs). The word counter splits on space and bytes `0x09` through `0x0d`. The boundary test sets `POSIXLY_CORRECT=1` for `wc` so GNU versions agree on byte `0xa0`.
 
 Each script builds its counter once. After a fault in the same boot, the counter reads the [Rust sample](user/fibonacci.rs) and the [C sample](user/search/tree/t/a.c) through separate grants. The C sample ends without a newline, so its final word counts and its final line does not. A second boot checks a read boundary, an empty input and a denied read.
 

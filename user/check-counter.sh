@@ -1,10 +1,9 @@
 #!/bin/sh
 set -eu
 
-# The caller supplies a boundary case on standard input and its count.
+# The caller supplies a boundary case on standard input.
 export LC_ALL=C
 name=$1
-expected=$2
 case "$name" in
     lines) mode=-l ;;
     words) mode=-w ;;
@@ -43,7 +42,9 @@ printf 'Child faulted on vector 6.\n' > "$out/expected"
 printf 'Child returned %s.\n' "$(wc "$mode" < "$rust")" "$(wc "$mode" < "$c")" >> "$out/expected"
 check "$out/fault.kex" "$counter" --input "$rust" "$counter" --input "$c"
 
-# An empty input and a denial differ.
+# GNU wc versions differ on byte 0xa0. Use only C locale separators
+# for the boundary case. An empty input and a denial differ.
+expected=$(POSIXLY_CORRECT=1 wc "$mode" < "$out/boundary")
 : > "$out/empty"
 printf 'Child returned %s.\n' "$expected" 0 4294967295 > "$out/expected"
 check "$counter" --input "$out/boundary" "$counter" --input "$out/empty" "$counter"
