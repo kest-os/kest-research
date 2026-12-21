@@ -98,9 +98,9 @@ impl<'a, 't> Launch<'a, 't> {
         Ok(())
     }
 
-    pub fn collect(&mut self, arg: u64) -> Result<[u8; 64]> {
+    pub fn collect(&mut self, arg: u64, status: u64) -> Result<[u8; 64]> {
         let bytes = data(self.event.dump)?;
-        self.call(12, arg, 0)?;
+        self.call(12, arg, status)?;
         Ok(bytes)
     }
 
@@ -120,7 +120,19 @@ impl<'a, 't> Launch<'a, 't> {
         Ok(bytes)
     }
 
-    pub fn stop(mut self, expected: Stop) -> Result<EntryFrame> {
+    pub fn deadline_at(self, offset: usize) -> Result<EntryFrame> {
+        if self.code.get(offset..offset + 2) != Some(b"\xeb\xfe") {
+            return Err("missing producer loop".into());
+        }
+        self.stop_at(Stop::Deadline, offset)
+    }
+
+    pub fn stop(self, expected: Stop) -> Result<EntryFrame> {
+        let end_loop = self.code.len().saturating_sub(2);
+        self.stop_at(expected, end_loop)
+    }
+
+    fn stop_at(mut self, expected: Stop, loop_offset: usize) -> Result<EntryFrame> {
         let turns = if expected == Stop::Deadline && self.stack != USER_STACK {
             8
         } else {
@@ -133,7 +145,7 @@ impl<'a, 't> Launch<'a, 't> {
             if register(event.header, "v")? != u64::from(vector)
                 || stop != expected
                 || frame.rsp != self.stack
-                || (stop == Stop::Deadline && frame.rip != USER_ENTRY + self.code.len() as u64 - 2)
+                || (stop == Stop::Deadline && frame.rip != USER_ENTRY + loop_offset as u64)
             {
                 return Err(
                     format!("unexpected result stop {stop:?}, expected {expected:?}").into(),

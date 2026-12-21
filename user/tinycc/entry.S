@@ -12,6 +12,17 @@ _start:
     mov $512, %ecx
     rep stosq
     mov %edx, %eax
+#elif defined(STALL_FIRST)
+    // Preserve the tag across the C call. Only attempt one with a
+    // successful finish must wait for the timer instead of exiting.
+    mov %rdi, %rbx
+    call compile
+    test %eax, %eax
+    jne .Lexit
+    shr $32, %rbx
+    cmp $1, %ebx
+    je .Lstall
+.Lexit:
 #else
     call compile
 #endif
@@ -68,5 +79,12 @@ send:
 append:
     int $0x81
     ret
+#endif
+
+#ifdef STALL_FIRST
+// Give the observer a fixed instruction to check on every timed turn.
+.org 0x100
+.Lstall:
+    jmp .Lstall
 #endif
 .section .note.GNU-stack,"",@progbits

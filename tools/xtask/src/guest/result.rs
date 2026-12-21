@@ -12,7 +12,7 @@ use observe::{Stop, result::Launch};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Case {
-    Compile(tinycc::Input),
+    Compile(&'static [tinycc::Input]),
     Retry,
     Maximum,
     Unfinished,
@@ -28,7 +28,11 @@ pub(super) enum Case {
 
 impl Case {
     fn attempts(self) -> u8 {
-        if self == Self::Retry { 2 } else { 1 }
+        match self {
+            Self::Compile(inputs) => inputs.len() as u8,
+            Self::Retry => 2,
+            _ => 1,
+        }
     }
     fn size(self) -> usize {
         if self == Self::Maximum { 4096 } else { 676 }
@@ -279,7 +283,7 @@ fn verify(
 ) -> Result<(Inspection, Vec<Pending>)> {
     let split = bundle.len() - u32::from_le_bytes(bundle[4..8].try_into()?) as usize;
     let reader = match case {
-        Case::Compile(_) => 9 + 4 + tinycc::SOURCE.len(),
+        Case::Compile(inputs) => 9 + inputs.len() * (4 + tinycc::SOURCE.len()),
         _ => 9 + 5 * usize::from(case.attempts()),
     };
     let producer = &bundle[split..];
@@ -310,7 +314,9 @@ fn verify(
         let run = Launch::start(&mut trace, root, code, Some(u64::from(id) << 32))?;
         let mut bytes = Vec::with_capacity(case.size());
         let production = match case {
-            Case::Compile(input) => tinycc::produce(run, input, &mut bytes)?,
+            Case::Compile(inputs) => {
+                tinycc::produce(run, inputs[usize::from(id - 1)], id, &mut bytes)?
+            }
             _ => produce(
                 run,
                 case,
@@ -558,7 +564,12 @@ fn session(
         for item in &results {
             let expected = match case {
                 Case::Retry if item.id == 2 => Verdict::Valid,
-                Case::Maximum | Case::Compile(tinycc::Input::Valid) => Verdict::Valid,
+                Case::Maximum => Verdict::Valid,
+                Case::Compile(inputs)
+                    if inputs[usize::from(item.id - 1)] == tinycc::Input::Valid =>
+                {
+                    Verdict::Valid
+                }
                 Case::Lost | Case::Short => Verdict::InspectorFailed,
                 Case::Partial => Verdict::Incomplete,
                 Case::Corrupt => Verdict::Invalid,
