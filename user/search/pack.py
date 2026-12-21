@@ -1,4 +1,4 @@
-"""Prepare one ordered text search for the regular prompt's --input."""
+"""Prepare one ordered text search for a prompt or project launch."""
 
 import os
 import stat
@@ -30,7 +30,7 @@ def read_source(parts, room):
             return data
 
 
-def pack(literal, operands):
+def pack(literal, operands, limit=LIMIT):
     if not literal or "\n" in literal:
         raise ValueError("expected a nonempty single-line literal")
     result = bytearray(os.fsencode(literal) + b"\0")
@@ -46,22 +46,26 @@ def pack(literal, operands):
         if not missing:
             result.extend(b"\n")
             # Leave room for this terminator and the final empty record.
-            room = LIMIT - len(result) - 2
+            room = limit - len(result) - 2
             if room >= 0:
                 result.extend(read_source(parts, room))
         result.extend(b"\0")
-        if len(result) >= LIMIT:
-            raise ValueError(f"search input exceeds {LIMIT} bytes at {name!r}")
+        if len(result) >= limit:
+            raise ValueError(f"search input exceeds {limit} bytes at {name!r}")
     result.extend(b"\0")
     return result
 
 
 if __name__ == "__main__":
+    limit = LIMIT
+    if sys.argv[1:2] == ["--project"]:
+        limit = 32 * 1024
+        del sys.argv[1]
     if len(sys.argv) < 4:
-        sys.exit("usage: pack.py ROOT LITERAL [--missing] NAME ...")
+        sys.exit("usage: pack.py [--project] ROOT LITERAL [--missing] NAME ...")
     try:
         os.chdir(sys.argv[1])
         # Publish only after every selected file fits and has been read.
-        sys.stdout.buffer.write(pack(sys.argv[2], sys.argv[3:]))
+        sys.stdout.buffer.write(pack(sys.argv[2], sys.argv[3:], limit))
     except (OSError, ValueError) as error:
         sys.exit(f"pack.py: {error}")

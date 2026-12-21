@@ -272,6 +272,28 @@ pub fn user_stop(
     stop_frame(header, dump, bundle, stop, expected_rsp)
 }
 
+fn interrupt_return(file: &[u8], rip: u64, vector: u8) -> Result<u64> {
+    // QEMU reports the first prefix. The CPU saves the address
+    // after the entire INT instruction, at most 15 bytes long.
+    let code = rip
+        .checked_sub(USER_ENTRY)
+        .and_then(|offset| file.get(8..)?.get(offset as usize..))
+        .ok_or("interrupt outside program")?;
+    let prefixes = code
+        .iter()
+        .take(13)
+        .take_while(|byte| {
+            matches!(byte,
+                0x26 | 0x2e | 0x36 | 0x3e | 0x40..=0x4f | 0x64..=0x67 | 0xf2 | 0xf3
+            )
+        })
+        .count();
+    if !code[prefixes..].starts_with(&[0xcd, vector]) {
+        return Err(format!("no INT {vector:#x} at {rip:#x} in the program").into());
+    }
+    Ok(rip + prefixes as u64 + 2)
+}
+
 /// For a supplied file there is no known answer, final stack pointer
 /// or loop address. Derive the stop from QEMU before reading the result.
 pub fn supplied_stop(trace: &str, root: u64, file: &[u8]) -> Result<(Stop, EntryFrame)> {
@@ -306,25 +328,7 @@ pub fn supplied_stop(trace: &str, root: u64, file: &[u8]) -> Result<(Stop, Entry
         };
         let stop = match vector {
             0x80 => {
-                // QEMU reports the first prefix. The CPU saves the address
-                // after the entire INT instruction, at most 15 bytes long.
-                let code = rip
-                    .checked_sub(USER_ENTRY)
-                    .and_then(|offset| file.get(8..)?.get(offset as usize..))
-                    .ok_or("exit outside program")?;
-                let prefixes = code
-                    .iter()
-                    .take(13)
-                    .take_while(|byte| {
-                        matches!(byte,
-                            0x26 | 0x2e | 0x36 | 0x3e | 0x40..=0x4f | 0x64..=0x67 | 0xf2 | 0xf3
-                        )
-                    })
-                    .count();
-                if !code[prefixes..].starts_with(&[0xcd, 0x80]) {
-                    return Err(format!("no exit instruction at {rip:#x} in the program").into());
-                }
-                frame.rip += prefixes as u64 + 2;
+                frame.rip = interrupt_return(file, rip, 0x80)?;
                 Stop::Exit(register(dump, "RAX")? as u32)
             }
             TIMER_VECTOR => Stop::Deadline,
@@ -747,6 +751,12 @@ pub fn switching(mut trace: &str, roots: [u64; 2]) -> Result<EntryFrame> {
 /// The kernel is always inspected. A scenario may name additional memory
 /// that must still be intact at halt.
 pub enum Inspection {
+    Project {
+        roots: [u64; 2],
+        reader: Vec<u8>,
+        provider: &'static [u8],
+        frame: Option<EntryFrame>,
+    },
     Supplied {
         root: u64,
         frame: EntryFrame,
@@ -1125,6 +1135,7 @@ impl Layout {
         let kernel = self.memory(register(dump, "CR3")?, bundle, &mut read)?;
         self.task_state(dump, kernel.load, &mut read)?;
         let saved = match (fault, &inspection) {
+            (_, Inspection::Project { frame, .. }) => *frame,
             (Some("user-entry"), _) => Some(EntryFrame {
                 error: Some(0x14),
                 rip: UNMAPPED,
@@ -1159,7 +1170,8 @@ impl Layout {
         )?;
         let check_pool = matches!(
             inspection,
-            Inspection::Storage { .. }
+            Inspection::Project { .. }
+                | Inspection::Storage { .. }
                 | Inspection::Search { .. }
                 | Inspection::Supplied { .. }
                 | Inspection::Session { .. }
@@ -1352,6 +1364,22 @@ impl KernelMappings {
             Ok(frames)
         };
         match inspection {
+            Inspection::Project {
+                roots: [a, b],
+                reader,
+                provider,
+                frame,
+            } => {
+                let source = program(b, provider, &[])?;
+                let (stack, command) = program_stack(a, &reader)?;
+                if frame.is_none() {
+                    if stack != [0; PAGE] {
+                        return Err("reader stack not clear before launch".into());
+                    }
+                    charged.extend(source);
+                    charged.extend(command);
+                }
+            }
             Inspection::Supplied { root, .. } => {
                 // Its stack contents are private to the supplied program.
                 program_stack(root, bundle)?;
@@ -1460,6 +1488,7 @@ impl KernelMappings {
 
 pub mod output;
 
+pub mod project;
 pub mod prompt;
 pub mod search;
 pub mod service;

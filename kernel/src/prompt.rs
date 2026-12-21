@@ -1,6 +1,6 @@
 //! Supervise a user-mode prompt and one foreground child at a time.
 
-use crate::arch::{serial, timer};
+use crate::arch::serial;
 use crate::memory::{Frames, Prepared, program::prepare_inline};
 use core::num::NonZeroU8;
 use core::ops::ControlFlow;
@@ -39,34 +39,8 @@ pub(crate) fn run(frames: &mut Frames<'_>, files: Catalogue) {
     }
 }
 
-// Idle on the only CPU with delivery masked. No other program is
-// runnable during the wait. Each interval uses a fresh PIT countdown.
 pub(crate) fn input(intervals: usize) -> Result<Option<u8>, &'static str> {
-    const DATA_READY: u8 = 1;
-    // Overrun, parity, framing or break.
-    const INPUT_ERRORS: u8 = 0x1e;
-    const POLLS_PER_INTERVAL: usize = 1_000_000;
-    for _ in 0..intervals {
-        timer::arm();
-        assert_eq!(timer::retire(), 0);
-        for _ in 0..POLLS_PER_INTERVAL {
-            if timer::remaining() == 0 {
-                break;
-            }
-            let status = serial::read(serial::LINE_STATUS);
-            if status & INPUT_ERRORS != 0 {
-                return Err("serial input failed");
-            }
-            if status & DATA_READY != 0 {
-                return Ok(Some(serial::read(serial::DATA)));
-            }
-            core::hint::spin_loop();
-        }
-        if timer::remaining() != 0 {
-            return Err("idle timer failed");
-        }
-    }
-    Ok(None)
+    Ok(serial::receive(intervals)?.map(|[byte]| byte))
 }
 
 pub(crate) fn supervise(

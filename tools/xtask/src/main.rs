@@ -36,6 +36,8 @@ Usage: cargo xtask <command>
   run example             Run the assembly example in QEMU and show its result
   run rust                Run the Rust example in QEMU and show its result
   run program FILE        Run a trusted KEX1 file and verify its stop and frame release
+  run project FILE OBJECT [--output]
+                          Read a frozen object of up to 32 KiB through an isolated provider
   run prompt              Run two commands in a user-mode prompt (f faults, r returns 42)
   run prompt A B [C]      Choose supplied KEX1 programs by number in one boot
                           Add --input FILE after a program to grant it a read-only snapshot
@@ -100,6 +102,18 @@ fn run() -> Result<()> {
         ["run", "example"] => boot(Run::Example(Example::Assembly))?,
         ["run", "rust"] => boot(Run::Example(Example::Rust))?,
         ["run", "program", file] => boot(Run::Program(Path::new(file)))?,
+        ["run", "project", file, object] | ["run", "project", file, object, "--output"] => {
+            let file = guest::read_program(fs::File::open(file)?)?;
+            let object = guest::read_file(fs::File::open(object)?, guest::project::LIMIT)?;
+            let case =
+                guest::project::scenario("run-project", &file, object, arguments.len() == 5, None)?;
+            let (verified, logs) = run_scenario(case)?;
+            println!(
+                "{}\nLogs: {}",
+                verified.summaries.join("\n"),
+                logs.display()
+            );
+        }
         ["run", "prompt", ref files @ ..] => prompt(files)?,
         ["run", "recovery"] => recovery()?,
         ["run", "test-image"] => kernel(Image::TestImage)?,

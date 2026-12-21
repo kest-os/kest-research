@@ -10,6 +10,7 @@
 //! of the bundle, and the build ID that every fatal report must carry.
 
 pub mod locate;
+pub mod project;
 pub mod prompt;
 pub mod search;
 mod service;
@@ -35,6 +36,7 @@ pub struct Scenario {
 }
 
 enum Expect {
+    Project(project::Case),
     Prompt([u8; 2]),
     Session(&'static [u8], Vec<prompt::Command>, &'static [Stop]),
     Service(u32),
@@ -229,6 +231,7 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
             Expect::Service(0),
         ),
     ];
+    cases.extend(project::scenarios());
     cases.extend(prompt::scenarios(bundle, example, rust));
     cases.extend([
         scenario(
@@ -539,6 +542,9 @@ impl Scenario {
                 _ => fault.map(qemu::Test::Fault),
             },
         };
+        if let Expect::Project(case) = &self.expect {
+            return project::run(&guest, layout, case, echo);
+        }
         let prompt = match &self.expect {
             Expect::Prompt(commands) => Some((commands.as_slice(), &[][..], None)),
             Expect::Session(commands, files, stops) => {
@@ -756,7 +762,9 @@ impl Scenario {
             })
         };
         let (memory, verified) = match &self.expect {
-            Expect::Prompt(_) | Expect::Session(..) | Expect::Storage(_) => unreachable!(),
+            Expect::Project(_) | Expect::Prompt(_) | Expect::Session(..) | Expect::Storage(_) => {
+                unreachable!()
+            }
             Expect::Search(case) => {
                 let (rest, available) = before_launch()?;
                 return case.judge(rest, available);
@@ -984,7 +992,12 @@ fn resident(
 
 /// Only a complete launch with the original free count restored gets a summary.
 fn summary(stop: Stop) -> String {
-    let reason = match stop {
+    let reason = stop_reason(stop);
+    format!("{reason}. {REQUIRED} private frames reclaimed, 0 held.")
+}
+
+fn stop_reason(stop: Stop) -> String {
+    match stop {
         Stop::Exit(value) => format!("Returned {value}"),
         Stop::Deadline => "Stopped at the timer deadline".to_owned(),
         Stop::Fault { vector, rip } => {
@@ -1002,8 +1015,7 @@ fn summary(stop: Stop) -> String {
                 stop.vector()
             )
         }
-    };
-    format!("{reason}. {REQUIRED} private frames reclaimed, 0 held.")
+    }
 }
 
 /// Each launch restores the initial free count. Only the last is followed by halt.

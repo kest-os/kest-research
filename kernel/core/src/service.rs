@@ -2,6 +2,7 @@
 //! across service launches. A generation alone grants no access.
 
 pub mod block;
+pub mod project;
 pub mod shared;
 
 use crate::dispatch::{DENIED, TURN, Wait};

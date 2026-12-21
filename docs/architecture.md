@@ -1,12 +1,12 @@
 # Architecture
 
-Kest boots on one emulated CPU with maskable interrupts disabled. It takes ownership of physical memory, switches to its own stack and page tables, reports what it found and runs any selected program or session before halting.
+Kest boots on one emulated CPU with maskable interrupts disabled. It takes ownership of physical memory, switches to its own stack and page tables, reports what it found and runs any selected programs before halting.
 
 ## What each image runs
 
-The **regular image** runs [a single program](testing.md#run-a-program) without grants or [a prompt](testing.md#try-the-prompt) with two or three supplied commands. Only the prompt can read serial input and launch a child. The operator can grant each choice a read-only [input snapshot](#command-input), [buffered output](#program-output) or both. The runner displays the child's output separately from its exit value, fault or deadline.
+The **regular image** runs [a single program](testing.md#run-a-program) without grants, [a prompt](testing.md#try-the-prompt) with two or three supplied commands, or [a project command](#project-input) with its own read service. Only the prompt can read serial input and launch a child. The operator can grant each choice a read-only [input snapshot](#command-input), [buffered output](#program-output) or both. The runner displays the child's output separately from its exit value, fault or deadline.
 
-The **test image** adds [machine checks and fault tests](../kernel/src/selftest). Only its [scenarios](testing.md#inspect-a-scenario) run services, read a disk sector or grant access to files by a fixed set of keys. A [regular prompt search](testing.md#search-at-the-prompt) reads one snapshot through the ordinary command input grant.
+The **test image** adds [machine checks and fault tests](../kernel/src/selftest). Only its [scenarios](testing.md#inspect-a-scenario) read a disk sector or grant access to files by a fixed set of keys. A [regular prompt search](testing.md#search-at-the-prompt) reads one snapshot through the ordinary command input grant.
 
 ## The reference machine
 
@@ -33,7 +33,7 @@ The switch moves execution onto the kernel's boot stack and loads its root table
 
 ## Programs
 
-Setting [`module_string: program`](https://github.com/Limine-Bootloader/Limine/blob/v12.12.0/CONFIG.md) in the loader configuration selects a program. The other explicit selection is [`module_string: session`](#interactive-prompt). Kest rejects unknown nonempty module strings. [Core](../kernel/core/src/program.rs) checks the eight-byte header for `KEX1` followed by a little-endian 32-bit code length. The code must be nonempty, fill the rest of the file exactly and fit with its header in one page.
+Setting [`module_string: program`](https://github.com/Limine-Bootloader/Limine/blob/v12.12.0/CONFIG.md) in the loader configuration selects a program. The other selections are [`module_string: session`](#interactive-prompt) and [`module_string: project`](#project-input). Kest rejects unknown nonempty module strings. [Core](../kernel/core/src/program.rs) checks the eight-byte header for `KEX1` followed by a little-endian 32-bit code length. The code must be nonempty, fill the rest of the file exactly and fit with its header in one page.
 
 Headers stay in the bundle. The selection and validated code and input ranges cross the switch as metadata.
 
@@ -116,6 +116,18 @@ To read, put handle 11 in `RDI`, a byte offset in `RSI` and execute `int 0x82`. 
 For [input scenarios](testing.md#inspect-a-scenario), the [runner](../tools/xtask/src/observe/prompt.rs) compares every reply register in QEMU with the original bytes.
 
 To check when a grant ends, the runner relaunches the same reader after an exit, fault or deadline. In the [restart scenarios](testing.md#inspect-a-scenario), the next snapshot is one page shorter and differs at every shared offset. Both snapshots end with the same read count, so the reader stops the same way even if it sees stale bytes. The final launch has no grant. Its read must return −1 with all eight data registers still zero.
+
+### Project input
+
+For [a noninteractive project launch](testing.md#search-a-project), the [runner](../tools/xtask/src/guest/project.rs) freezes one object of up to 32 KiB on the host. The one-page bundle contains `KPR1`, the object length as a little-endian 32-bit integer, an optional `KOUT` for the reader and exactly two KEX1 files in reader and provider order. Neither can carry a snapshot. [Core](../kernel/core/src/program.rs) checks the whole bundle and capacity for both launches before the first claim.
+
+The reader uses the [same offset and register convention](#command-input). Denials and EOF leave the timer running. Each in-range request spends one of 1,024 admissions. The [port](../kernel/core/src/service/project.rs) binds a single outstanding request to the two launches and their object for the whole boot. A full slot returns −2, service loss −3 and exhausted admissions −6. Errors preserve the data registers.
+
+Only the provider can receive the pending generation on handle 5. It passes that generation in `RSI` to fetch on handle 10 and reply on handle 6. The [image](../kernel/src/project.rs) chooses the span from the reader's offset. It returns the count and zero-padded words to the provider. The reply must match all eight words exactly. The provider cannot choose the count. Committing the copy suspends the provider until the next request. Each program gets one turn. Every wait saves its remaining ticks and costs at least one tick.
+
+Serial input belongs to the image. Before either program runs, the runner confirms the object length in four little-endian bytes. Each `read` record names a fresh generation, offset, count and both remaining budgets. The runner checks the range and responds with the little-endian 64-bit generation, one count byte and 64 bytes of padded data. The image waits up to four timer intervals for a frame with both programs suspended. An incomplete or invalid response ends input for the boot. The image stops the provider and returns service loss without retrying.
+
+The two private address spaces cost six frames each. The port and copies fit on the kernel stack. The [runner](../tools/xtask/src/observe/project.rs) compares the pool bitmap and both sets of mappings with QEMU before the first turn and after release. It checks the timer latches and reloads, register contents at each return, ordered output and stop. Only the eight boot frames remain charged at halt. The loader's module frame and the kernel image are reserved separately.
 
 ### Reading from a service
 

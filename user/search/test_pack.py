@@ -15,9 +15,10 @@ class Snapshot(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
 
-    def pack(self, *args, reject=False):
+    def pack(self, *args, reject=False, project=False):
+        flags = ["--project"] if project else []
         run = subprocess.run(
-            [sys.executable, HERE / "pack.py", self.root, *args],
+            [sys.executable, HERE / "pack.py", *flags, self.root, *args],
             capture_output=True,
             timeout=10,
         )
@@ -71,6 +72,16 @@ class Snapshot(unittest.TestCase):
         self.assertEqual(self.pack("x", "a", "b"), b"x\0a\ny\0b\n" + data + b"\0\0")
         (self.root / "b").write_bytes(data + b"x")
         self.pack("x", "a", "b", reject=True)
+
+    def test_project_uses_the_same_selection_checks_with_a_larger_limit(self):
+        data = b"x" * (32768 - len(b"x\0a\n\0\0"))
+        (self.root / "a").write_bytes(data)
+        self.pack("x", "a", reject=True)
+        self.assertEqual(self.pack("x", "a", project=True), b"x\0a\n" + data + b"\0\0")
+        (self.root / "a").write_bytes(data + b"x")
+        self.pack("x", "a", project=True, reject=True)
+        (self.root / "link").symlink_to("a")
+        self.pack("x", "link", project=True, reject=True)
 
     def test_literal_in_lines_crosses_a_read(self):
         self.root = HERE.parent

@@ -28,7 +28,7 @@ use kest_kernel_core::inventory::{
 };
 use kest_kernel_core::limine::Purpose;
 use kest_kernel_core::paging::{BUNDLE, BUNDLE_SLOT, transition::EntryState};
-use kest_kernel_core::program::{Catalogue, Program};
+use kest_kernel_core::program::{Catalogue, Program, Project};
 use kest_kernel_core::reject::Reject;
 use space::AddressSpace;
 
@@ -57,6 +57,7 @@ pub(crate) enum Launch {
     Data,
     Program(Program),
     Session(Catalogue),
+    Project(Project),
 }
 
 /// What the kernel reports about memory once boot is complete.
@@ -128,6 +129,7 @@ pub(crate) unsafe fn bootstrap(
     let launch = match module.purpose {
         Purpose::Data => Launch::Data,
         Purpose::Program => Launch::Program(Program::parse(module.length, read)?),
+        Purpose::Project => Launch::Project(Project::admit(module.length, inventory.frames, read)?),
         Purpose::Session => {
             Launch::Session(Catalogue::admit(module.length, inventory.frames, read)?)
         }

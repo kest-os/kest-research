@@ -396,6 +396,7 @@ fn only_sessions_may_supply_up_to_four_pages() {
     for (tag, limit) in [
         (b"\0".as_slice(), 4096),
         (b"program\0", 4096),
+        (b"project\0", 4096),
         (b"session\0", 16384),
     ] {
         for size in [4096, 4097, 8192, 12289, 16384, 16385] {
