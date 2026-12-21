@@ -14,6 +14,11 @@ const BOOT: [&str; 3] = [
     "bundle bytes=9 crc32=cbf43926",
     "memory managed=53016 allocated=8 reserved=10931 extents=10",
 ];
+const COUNTS: Counts = Counts {
+    managed: 53016,
+    reserved: 10931,
+    extents: 10,
+};
 const ANNOUNCED: &str = "test fault invalid-opcode expects exception vector=6 rip=ffffffff80000100";
 const FATAL: &str =
     "fatal build=0123456789abcdef phase=ready exception vector=6 rip=ffffffff80000100";
@@ -40,15 +45,7 @@ fn outcome(records: &[&str], end: End) -> Outcome {
 }
 
 fn judge_ended(expect: Expect, records: &[&str], end: End) -> Result<Verified, String> {
-    scenario(expect).judge(
-        &outcome(records, end),
-        BUILD,
-        Ok(Counts {
-            managed: 53016,
-            reserved: 10931,
-            extents: 10,
-        }),
-    )
+    scenario(expect).judge(&outcome(records, end), BUILD, Ok(COUNTS))
 }
 
 fn judge(expect: Expect, records: &[&str]) -> Result<Verified, String> {
@@ -377,6 +374,26 @@ fn a_program_needs_one_prepared_root_in_ram() {
             check(&[cost, wrong, EXIT, RECLAIMED, "halt"]).is_err(),
             "accepted `{wrong}`"
         );
+    }
+}
+
+#[test]
+fn manual_runs_and_scenarios_require_one_final_halt_after_reclamation() {
+    let cost = "program bytes=1 required=6 limit=6 available=53008 claimed=6";
+    let stop = Stop::Exit(42);
+    let accepts = |tail: &[&str]| {
+        let mut lines = after_boot(&[cost, PREPARED, EXIT, RECLAIMED]);
+        lines.extend_from_slice(tail);
+        let records = outcome(&lines, End::Halted).records;
+        [
+            judge(Expect::Program(1, stop), &lines).is_ok(),
+            confirm_example(&records, BUNDLE, 256).is_ok(),
+            confirm_supplied(&records, BUNDLE, stop, COUNTS).is_ok(),
+        ]
+    };
+    assert_eq!(accepts(&["halt"]), [true; 3]);
+    for tail in [&[][..], &["halt", "halt"], &["halt", EXIT], &[EXIT, "halt"]] {
+        assert_eq!(accepts(tail), [false; 3], "accepted {tail:?}");
     }
 }
 
@@ -1125,12 +1142,7 @@ fn supplied_program_records_must_agree_with_the_observed_stop_and_release() {
             BOOT[0], &bundle, BOOT[2], cost, PREPARED, result, release, "halt",
         ]
         .map(str::to_owned);
-        let counts = Counts {
-            managed: 53016,
-            reserved: 10931,
-            extents: 10,
-        };
-        confirm_supplied(&records, file, stop, counts)
+        confirm_supplied(&records, file, stop, COUNTS)
     };
     let deadline = "stopped reason=deadline";
     assert_eq!(
