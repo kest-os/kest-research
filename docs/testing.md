@@ -192,7 +192,13 @@ The first launch returns 0 and prints `Child output "words.rs\nlines.rs\n"`. Eac
 
 A missing operand produces a diagnostic and search continues with the next name. A leading NUL (shown as `\x00`) distinguishes each diagnostic line from a path in the single [output buffer](architecture.md#program-output). A missing operand, invalid snapshot framing or failed read or write gives exit 2. Bytes already accepted remain visible.
 
-Run [`user/test-search.sh`](../user/test-search.sh) for the same checks as CI. The command shares the [input gate](../user/input.rs) with the counters and the [append gate](../user/output.rs) with summary.
+The command shares the [input gate](../user/input.rs) with the counters and the [append gate](../user/output.rs) with summary.
+
+### Compare prompt search with Linux
+
+Run [`user/test-search.sh`](../user/test-search.sh) with GNU `grep` on Linux for the same checks as CI. The [comparison](../user/search/compare.py) gives the packer and `LC_ALL=C grep -Fl -- LITERAL FILE...` the same temporary copies of the sources. It checks the expected paths, diagnostics and exit status on Linux, then checks the exact output and exit of one Kest build across six queries. The missing name stays absent from the temporary directory even if it exists in the checkout.
+
+The cases cover both operand orders, a case-sensitive miss, a missing operand between hits, a match on a final line without a newline and repeated hits in one file. The comparison checks that the match in the packed `lines.rs` still spans two reads.
 
 ## Compare search programs
 
