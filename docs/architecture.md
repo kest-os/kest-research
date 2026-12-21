@@ -39,7 +39,7 @@ Headers stay in the bundle. The selection and validated code and input ranges cr
 
 Kest sets a six-frame allowance for each launch. The allowance reserves no memory. Before taking or clearing any frame, core compares the [number of private frames](#program-address-space) with the allowance. An exact fit can proceed. A larger request fails with `memory-limit` even if the pool is also short. If the request fits but the pool runs out, the pool returns every partial claim and Kest reports `pool-exhausted`.
 
-The `program` record gives the code length in bytes, frames required, limit, free count before the request and frames claimed. A refusal reports `claimed=0` and the reason. It ends the launch before preparation. Run `cargo xtask test guest checks` to see Kest refuse the example with a limit of five frames, then run it with six and check that it returns 42.
+The `program` record gives the code length in bytes, frames required, limit, free count before the request and frames claimed. A refusal reports `claimed=0` and the reason. It ends the launch before preparation. The [launch check](testing.md#inspect-a-scenario) verifies that a refusal leaves the pool unchanged.
 
 ### Program address space
 
@@ -52,8 +52,6 @@ The `program` record gives the code length in bytes, frames required, limit, fre
 | `0x3000` | Stack, growing down from `0x4000` | Read and write |
 
 A launch requires six frames, four for private tables and one each for code and stack. The guard takes no frame. The kernel retains the charge for its shared tables and the bundle. The private frames must be distinct and outside the image, module and kernel's claims.
-
-`cargo xtask test guest program-access` exercises these permissions in user mode. One program pushes 42 into the lowest eight bytes of the stack, pops it and returns it. Moving the push down eight bytes must fault in the guard. Separate programs try to read the kernel image, write to their own code or execute an instruction on the stack. Each must fault on that access.
 
 After the switch, the [image](../kernel/src/memory/program.rs) copies the code from the read-only bundle, zeroes the rest of the code page and builds the private tables from the leaves up. Once all writes have finished, it checks every byte of code and padding, the zeroed stack and every table entry against the plan. Only then does it report the physical address of the private root in the `prepared` record.
 
@@ -85,7 +83,7 @@ The [runner](../tools/xtask/src/observe/output.rs) checks the arguments and the 
 
 ### Interactive prompt
 
-With `cargo xtask run prompt A B [C]`, the runner packs two or three commands in argument order and selects `module_string: session`. Each command contains an optional [input](#command-input) followed by one complete KEX1 file. The bundle must fit in one page. Before any frame claim, core checks every header and length and rejects any trailing bytes. The [regular image](../kernel/src/prompt.rs) supplies the prompt. Its user-mode code interprets `1`, `2` and, when present, `3` as positions in this list.
+For a [prompt with supplied programs](testing.md#try-the-prompt), the runner packs two or three commands in argument order and selects `module_string: session`. Each command contains an optional [input](#command-input) followed by one complete KEX1 file. The bundle must fit in one page. Before any frame claim, core checks every header and length and rejects any trailing bytes. The [regular image](../kernel/src/prompt.rs) supplies the prompt. Its user-mode code interprets `1`, `2` and, when present, `3` as positions in this list.
 
 With no files the [test image](../kernel/src/selftest/checks/prompt.rs) supplies a prompt and two fixed programs. Its prompt interprets `f` as a request for the program that faults on an invalid instruction and `r` as a request for the program that returns 42.
 
@@ -99,11 +97,9 @@ Kest runs one foreground child at a time. It verifies release before returning t
 
 Kest keeps one result slot per command and reports the final command, launch and frame counts independently of the prompt. An input timeout ends the session. Cancellation consumes the dependent at its next kernel entry, preserving any final outcome already reached. Each program releases its own reservation. The `prompt-limits` check exercises cancellation with an unrelated resident, denied child requests, a bad ID and exhaustion after a wait.
 
-Run `cargo xtask test guest program-session` to check supplied programs in both orders, a repeated choice, an unknown byte and a truncated file. QEMU traces interrupts and exceptions. The runner checks the command byte in `EDX`, the selected position in `RSI` and the last copied reply in `RBX` against the child's observed stop. It walks the latest child's mappings before reuse and compares the code with the selected file.
+In the [prompt scenarios](testing.md#inspect-a-scenario), the [runner](../tools/xtask/src/guest/prompt.rs) compares the [user instructions, arguments and replies](../tools/xtask/src/observe/prompt.rs) with QEMU's trace. It checks the command byte in `EDX`, the selected position in `RSI` and the last copied reply in `RBX` against the child's observed stop.
 
-Run `cargo xtask test guest program-session-recovery` to follow a fault, a timer deadline and a return of 42 in one boot. Before sending the next command the runner checks the pool bitmap against the loader's map. Only the kernel's eight frames and the six frames found by walking the waiting prompt's tables may remain charged. At halt only the kernel's eight frames may remain.
-
-Run `cargo xtask test guest program-prompt` to exercise a fault followed by a return and an unknown command followed by a return. The [runner](../tools/xtask/src/guest/prompt.rs) checks the [user instructions, arguments and replies](../tools/xtask/src/observe/prompt.rs) against QEMU's trace. It inspects the prompt and first child's mappings while waiting for the second command, before the next launch can reuse the frames. It checks memory again at halt and requires the original free count.
+Before sending the next command, the runner checks the pool bitmap against the loader's map. Only the kernel's eight frames and the six frames found by walking the waiting prompt's tables may remain charged. If a child ran, the runner inspects its mappings and checks its code before the next launch can reuse those frames. At halt only the kernel's eight frames may remain.
 
 #### Command input
 
@@ -111,13 +107,13 @@ The [runner](../tools/xtask/src/guest/prompt.rs) copies the file named by `--inp
 
 To read, put handle 11 in `RDI`, a byte offset in `RSI` and execute `int 0x82`. [Core](../kernel/core/src/dispatch.rs) checks the handle and the selected range on every call. The reply gives the count in `RAX` and up to 64 bytes in `R8` through `R15`, low byte first, with unused bytes zeroed. An offset at or beyond the end returns zero, including for an empty input. A missing grant or wrong handle returns −1 and leaves the data registers unchanged. Reads leave the deadline running. The grant ends with the child.
 
-Run `cargo xtask test guest program-session-input` to check a partial final read, an exact block and an empty input. The [runner](../tools/xtask/src/observe/prompt.rs) compares every reply register in QEMU with the original bytes and checks rejection of a truncated input.
+For [input scenarios](testing.md#inspect-a-scenario), the [runner](../tools/xtask/src/observe/prompt.rs) compares every reply register in QEMU with the original bytes.
 
-Three more boots run the same reader twice. The first input makes it exit, fault or spin until its deadline. Before the next launch the runner checks the pool bitmap against the waiting prompt’s mappings. The second launch receives no grant. Its read must return −1 with all eight data registers still zero.
+To check when a grant ends, the runner launches the same reader twice. The first input makes it exit, fault or spin until its deadline. Before the next launch the runner checks the pool bitmap against the waiting prompt’s mappings. The second launch receives no grant. Its read must return −1 with all eight data registers still zero.
 
 ### Reading from a service
 
-Among the scenarios in `cargo xtask test guest program-service`, three boot the same [test image](../kernel/src/selftest/checks/service.rs) with different 64-byte [data bundles](../tools/xtask/src/guest/service.rs). Only the bundle changes. Kest checks its length and copies the 64 bytes after the service's instructions in its private read-only code page. The client gets the same instructions and a zeroed stack on every boot. It counts newline bytes, leaving the last incomplete line uncounted.
+Three [service scenarios](testing.md#inspect-a-scenario) boot the same [test image](../kernel/src/selftest/checks/service.rs) with different 64-byte [data bundles](../tools/xtask/src/guest/service.rs). Only the bundle changes. Kest checks its length and copies the 64 bytes after the service's instructions in its private read-only code page. The client gets the same instructions and a zeroed stack on every boot. It counts newline bytes, leaving the last incomplete line uncounted.
 
 Trusted launch code assigns the [roles](../kernel/core/src/dispatch.rs). The client and service each have a separate address space and one timed turn. The [service port](../kernel/core/src/service.rs) holds one outstanding read. Kest checks the running program's grant and the full handle in `RDI` on each `int 0x82`.
 
@@ -159,7 +155,7 @@ The program tags ASCII diagnostics with bit seven in its [output](#program-outpu
 
 ### Search comparison
 
-The optional [comparison](../tools/xtask/src/search.rs) checks the [release checksum](https://dl.suckless.org/sbase/sha256sums.txt) before unpacking sbase in a temporary directory. It builds Linux grep and includes the same unmodified `grep.c` in a [freestanding program](../user/search/port.c). The runner keeps the upstream notices in `target/kest/search-port-notices/`. The regular suite runs the native version without any upstream source.
+For the [optional comparison](testing.md#compare-search-programs), the [runner](../tools/xtask/src/search.rs) checks the [release checksum](https://dl.suckless.org/sbase/sha256sums.txt) before unpacking sbase in a temporary directory. It builds Linux grep and includes the same unmodified `grep.c` in a [freestanding program](../user/search/port.c). The runner keeps the upstream notices in `target/kest/search-port-notices/`. The regular suite runs the native version without any upstream source.
 
 The Linux command is `LC_ALL=C grep -Fl PATTERN PATH...`. It reads real files, including one present with mode `000`. When the runner starts as root it drops privileges for grep. The [same seven cases](../tools/xtask/src/guest/search.rs) run on both Kest implementations. All three must agree with the independent expectations for stdout, stderr and exit status. The runner waits for each Linux process and checks reclamation in Kest. Linux timings include process launch and collection. QEMU timings also include firmware, boot and inspection, so they cannot establish relative search speed.
 
@@ -169,7 +165,7 @@ The port keeps upstream argument parsing, line selection, path iteration and err
 
 A service can send one whole reply or two ordered pieces. The port keeps an accepted prefix private. It still charges the request to the caller and leaves the service timer running. Only the matching suffix can complete that read. A stale, repeated or out-of-order piece returns a denial without changing the data or waking the client. Cancellation or service loss discards the prefix. Kest can restart the port only after verified service stop, preserving its generation counter.
 
-Run `cargo xtask test guest program-service-recovery` to follow three reads in one boot.
+The [recovery scenario](testing.md#inspect-a-scenario) follows three reads in one boot.
 
 1. The service submits 24 bytes and faults on an invalid instruction. The client receives `service-lost` once with its data registers unchanged. An unrelated client keeps its six frames throughout the failure.
 2. That client reads from a fresh service and counts zero newlines.
@@ -211,9 +207,9 @@ For noninteractive program runs, including the combined checks, the [runner](../
 
 An exit or user fault that reaches Kest first keeps its result. A [deadline](../kernel/core/src/program.rs) counts only when the CPU interrupted the running program and the controller confirms IRQ0 was in service. A disagreement is fatal. Only the last deadline ends the program with `stopped reason=deadline`. Kest masks delivery and retires the timer at the end of each turn. Before starting another turn, Kest replaces the old count and clears any pending edge from the previous turn.
 
-Run `cargo xtask test guest program-forced-stop` to exercise a program that clears its stack pointer, sets the direction flag and loops forever. The runner checks QEMU's hardware interrupt at the loop instruction under the private root, the saved state on entry and the return to the kernel root in the same boot. A host timeout fails the scenario.
+In the [forced stop scenario](testing.md#inspect-a-scenario), the program clears its stack pointer, sets the direction flag and loops forever. The runner checks QEMU's hardware interrupt at the loop instruction under the private root, the saved state on entry and the return to the kernel root in the same boot.
 
-Run `cargo xtask run recovery` to follow the same loop with the built example in one boot. The runner checks the timer interrupt and the example's exit with 42 in QEMU's CPU trace, and requires both launches to restore the initial free count. The second launch can reuse the first program's frames, so only the example's mappings and saved entry state are inspected at halt. The records and trace are in `target/kest/guests/program-recovery/`.
+In the [recovery boot](testing.md#run-a-program), the assembly example follows the same loop. The runner checks the timer interrupt and the example's exit with 42 in QEMU's CPU trace, and requires both launches to restore the initial free count. The second launch can reuse the first program's frames, so only the example's mappings and saved entry state are inspected at halt.
 
 The [test image](../kernel/src/selftest/checks.rs) also lets the timer expire after a program exits or faults. In each case it observes IRQ0 change from clear to pending while delivery is masked. It leaves that request pending and launches the example, which must return 42.
 
@@ -223,9 +219,9 @@ On exit, fault, request or timer delivery the CPU switches to the [entry stack](
 
 Restoring the kernel root removes the private mappings from the only CPU and flushes their cached translations. Kest checks its root, boot stack, CPU controls and the entire [window](#the-window) before returning a paused program or releasing any private frame. If these checks fail, all six stay charged and Kest halts with a fatal report. After release, [core](../kernel/core/src/program.rs) checks the increase in the free count and looks up each former frame by number. The `reclaimed` record gives the number of frames returned and the new free count. The initial free count must be restored once all programs have finished.
 
-Run `cargo xtask test guest program-fault` to exercise faults with and without a hardware error code. Run `cargo xtask test guest checks` to verify that the example returns 42 in the same boot after a forced stop or a fault with an unusable stack. The [test image](../kernel/src/selftest/checks.rs) checks the free count after each launch, exercises repeated exits and faults and verifies that a program reusing a dirty stack frame sees only zeroes.
+The [test image](../kernel/src/selftest/checks.rs) checks the free count after each launch, exercises repeated exits and faults and verifies that a program reusing a dirty stack frame sees only zeroes.
 
-[`cargo xtask stress`](../tools/xtask/src/stress.rs) leaves the private root active or a window mapping live on each return path. A trap at the first attempt to release the reservation makes the order observable. Kest must report the bad root or mapping before reaching that trap.
+The [stress test](../tools/xtask/src/stress.rs) leaves the private root active or a window mapping live on each return path. A trap at the first attempt to release the reservation makes the order observable. Kest must report the bad root or mapping before reaching that trap.
 
 Only run trusted examples. The deadline does not extend [the trust model](design.md#what-is-trusted).
 
@@ -233,7 +229,7 @@ Only run trusted examples. The deadline does not extend [the trust model](design
 
 Kest reserves a separate 16 KiB kernel stack for entry from user mode. The [exception setup](../kernel/src/arch/x86_64/exception.rs) puts its top in RSP0 in the CPU's [task-state segment](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=284). The CPU can then save a user fault without writing through the program's stack pointer. Double faults and non-maskable interrupts keep their own stacks.
 
-`cargo xtask test guest entry` checks both guards and the change of privilege. The test image enters user mode with a zero stack pointer and an unmapped instruction address. The first fetch must fault before any instruction runs. The runner checks the CPU's saved state at the top of the entry stack, including the user selectors and the zero stack pointer.
+In the [user entry scenario](testing.md#inspect-a-scenario), the test image enters user mode with a zero stack pointer and an unmapped instruction address. The first fetch must fault before any instruction runs. The runner checks the CPU's saved state at the top of the entry stack, including the user selectors and the zero stack pointer.
 
 ## Memory
 
@@ -259,6 +255,8 @@ The pool then maps one charged frame at a time. The mapping is writable for clea
 
 ## When things go wrong
 
+Use the [boot logs](testing.md#diagnose-a-failed-boot) to identify the last record and compare it with the expected result.
+
 ### Rejections
 
 An unsupported handoff or a failed kernel address-space check produces a `reject` record and halts the CPU before the switch. After the switch, an unsupported local APIC mapping or a failed routing check produces `reject machine`. If the program's private frames fail readback, the kernel releases them and halts with `reject program-space`. [Core](../kernel/core/src/reject.rs) names the reasons.
@@ -269,22 +267,13 @@ A panic or CPU exception can also occur during bootstrap. The [fatal path](../ke
 
 A panic reports its location without formatting its message. Double faults and non-maskable interrupts use dedicated stacks so the handler can run even if the interrupted stack is unusable.
 
-Each report includes the image’s build ID and the boot phase. To find the source line for a saved instruction address (`rip`), keep the serial log and the unstripped image from the same boot.
-
-```sh
-cargo xtask run test-image write-to-code
-cargo xtask locate target/kest/guests/run/serial.log target/kest/test-image.elf
-```
-
-For a regular boot use `target/kest/kernel.elf`. The [runner](../tools/xtask/src/guest/locate.rs) reads both files without rebuilding. It requires one fatal report, a matching build ID and an address in the image’s code. A breakpoint saves the address after the trap. Panics, double faults and machine checks have no saved instruction to look up.
-
-Some versions of GNU `addr2line` miss assembly instructions until they load the enclosing compilation unit’s line table. If the line is unknown, the runner can retry after looking up the code ranges listed by `readelf` in the same image. The runner prints the file and line for the exact saved address or fails if either is unknown.
+Each report includes the image's build ID and the boot phase. A saved instruction address (`rip`) lets the runner [locate the source line](testing.md#locate-a-fatal-report). A breakpoint saves the address after the trap. Panics, double faults and machine checks have no saved instruction to look up.
 
 ## Records
 
 Each serial record starts with `kest: `. The [runner](../tools/xtask/src/guest.rs) checks the records in order and asks QEMU to confirm the CPU halted after `halt`, `reject` or `fatal`.
 
-Run `cargo xtask test guest serial-numbers` to check the [serial writer](../kernel/src/arch/x86_64/serial.rs) at zero, both sides of every change in decimal width and the largest unsigned 64-bit value. Hexadecimal output keeps both lowercase digits of each byte, including leading zeroes.
+The [serial writer](../kernel/src/arch/x86_64/serial.rs) prints both lowercase hexadecimal digits of each byte, including leading zeroes.
 
 For boots that reach the new address space, the runner also [inspects registers, page tables and physical memory](../tools/xtask/src/observe.rs). It reads the loader's original memory map from reserved RAM and counts usable frames and runs of adjacent usable frames. It checks that the seven page-table frames and the bundle copy all came from usable regions in that map.
 
@@ -292,9 +281,9 @@ The boot memory table covers the frames Kest tracks. Free frames equal `managed`
 
 For a prepared program the runner walks the reported root separately from the active root in CR3. It checks every slot against the [program layout](#program-address-space), including the link to the active kernel tables. All six private frames must be distinct, come from usable RAM and lie outside the kernel's holdings. The runner compares the code with the original bundle or the expected instructions for a built-in program and checks the padding for zeroes. In tests the stack must contain exactly the bytes the scenario leaves behind, with every other byte zero. The runner inspects only frames that have had no further use before halt.
 
-The runner reads QEMU's trace in `program.log` in the scenario directory. In tests it checks user privilege, the stack pointer and the private root at the first instruction of each turn and at the interrupt or exception that ends it. The last such event must match the frame the CPU saved at the top of the entry stack. For an exit, the runner locates `int 0x80` in the original code and compares `EAX` and the kernel's record separately with the expected result. For a program fault, the CPU must report the expected vector at the expected instruction.
+The runner reads [QEMU's trace](testing.md#diagnose-a-failed-boot). In tests it checks user privilege, the stack pointer and the private root at the first instruction of each turn and at the interrupt or exception that ends it. The last such event must match the frame the CPU saved at the top of the entry stack. For an exit, the runner locates `int 0x80` in the original code and compares `EAX` and the kernel's record separately with the expected result. For a program fault, the CPU must report the expected vector at the expected instruction.
 
-With `cargo xtask run program FILE` the answer and final user stack contents are unknown. A loop can return to its first instruction millions of times, so the runner traces only interrupts and exceptions. It checks the final event under the private root against the saved entry frame and the records, then verifies the pool bitmap against the loader's map. This establishes how the program stopped and which frames remain in use. It cannot establish whether the program computed the right answer.
+For a [supplied program](testing.md#run-a-program) the answer and final user stack contents are unknown. A loop can return to its first instruction millions of times, so the runner traces only interrupts and exceptions. It checks the final event under the private root against the saved entry frame and the records, then verifies the pool bitmap against the loader's map. This establishes how the program stopped and which frames remain in use. It cannot establish whether the program computed the right answer.
 
 QEMU can log registers before a translated block starts. In traces covering the whole code page, the [runner](../tools/xtask/src/observe.rs) accepts a repeated entry only when QEMU reports stopping before that block and immediately retries it with identical registers. A return to the entry point after making progress fails the scenario.
 

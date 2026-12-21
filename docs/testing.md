@@ -4,7 +4,7 @@ Follow the [quick start](../README.md#quick-start) for setup. Run these commands
 
 ## Run the suite
 
-`cargo xtask test` runs static checks, host tests and QEMU scenarios. It also rebuilds both images, both examples and the native search program in a second directory and compares them byte for byte.
+`cargo xtask test` runs [static checks](../tools/xtask/src/check.rs), host tests and QEMU scenarios. It also rebuilds both images, both examples and the native search program in a second directory and compares them byte for byte.
 
 The storage scenarios need QEMU's [VirtIO monitor commands](https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html#virtio). For QEMU 11.1, use 11.1.4 or later in that series, or a package with the [VirtIO status fix](https://qemu.googlesource.com/qemu/+/b501f21312d88ce8bfce08d91e9b3206cefec0a7). Without it, QEMU can exit when the runner asks for `x-query-virtio-status`. Run `cargo xtask test guest program-storage` to check your installation.
 
@@ -27,7 +27,7 @@ Run `cargo xtask` to list individual stages. See the [engineering guide](../AGEN
 
 Try changing `N` in the Rust example to `11` and running `cargo xtask run rust` again. The result should be `89`. Restore `N` to `10` before running the suite. The `program-rust` scenario checks for `55` in both QEMU's CPU trace and the kernel's exit record.
 
-To try `run program` after `cargo xtask build`, run `cargo xtask run program target/kest/fibonacci.kex`. Success means the runner verified how the program stopped and that it returned all six private frames. A fault or deadline can pass this check. Logs are in `target/kest/guests/run-program/`.
+To try `run program` after `cargo xtask build`, run `cargo xtask run program target/kest/fibonacci.kex`. Success means the runner verified how the program stopped and that it returned all six private frames. A fault or deadline can pass this check.
 
 ## Try the prompt
 
@@ -86,13 +86,20 @@ Each script builds its counter once. After a fault in the same boot, the counter
 
 ## Inspect a scenario
 
-Use `cargo xtask test guest FILTER` to select scenarios by name. The table identifies the image for the matching scenarios. The runner also boots the test image for `checks` to discover the available faults.
+Use `cargo xtask test guest FILTER` to run every scenario whose name contains `FILTER`. For example, `cargo xtask test guest program-access` runs the stack and page permission scenarios. The runner always boots the test image for `checks` to discover the available faults.
 
 | Filter | Image | What to look for |
 | --- | --- | --- |
+| `checks` | Test | Kest refuses the [example](architecture.md#programs) at a limit of five frames and claims none. With six the example returns 42, even after a fault with an unusable stack or a forced stop. |
+| `entry` | Test | Both [entry stack](architecture.md#entry-from-user-mode) guards fault. The first user instruction fetch faults with a zero stack pointer. |
+| `serial-numbers` | Test | The [serial writer](architecture.md#records) prints zero, both sides of every decimal width change, the largest unsigned 64-bit value and zero-padded hexadecimal bytes. |
 | `program` | Both | [Stops, faults and refusals](architecture.md#programs), including malformed files and a launch refused before it claims any frames. |
-| `program-session` | Regular | The [prompt](architecture.md#interactive-prompt) runs supplied commands and survives a fault and a deadline. |
-| `program-session-input` | Regular | A child reads its [snapshot](architecture.md#command-input). The same program launched without a grant gets a denial. |
+| `program-access` | Regular | A push to the [bottom of the stack](architecture.md#program-address-space) succeeds and the program returns 42. A push eight bytes lower, a kernel read, a code write and a stack instruction fetch each fault. |
+| `program-fault` | Regular | Kest reclaims all six frames after [faults](architecture.md#running-a-program) with and without a hardware error code, even with an unusable stack. |
+| `program-forced-stop` | Regular | The [timer](architecture.md#forced-stops) stops an infinite loop. A host timeout fails the scenario. |
+| `program-session` | Regular | The [prompt](architecture.md#interactive-prompt) accepts either order and repeated choices. An unknown choice launches nothing. Kest rejects a truncated file. |
+| `program-session-recovery` | Regular | A fault, a timer deadline and a return of 42 in one boot. |
+| `program-session-input` | Regular | [Snapshot reads](architecture.md#command-input) cover a partial block, an exact block and empty input. Kest rejects a truncated snapshot and denies a later read without a grant. |
 | `program-prompt` | Test | The fixed prompt runs a successful command after a fault or an unknown choice. |
 | `program-resident` | Test | [Two programs](architecture.md#two-resident-programs) each release six frames, in either order. |
 | `program-switch` | Test | Two counters take turns and resume with their own state. |
@@ -104,7 +111,28 @@ Use `cargo xtask test guest FILTER` to select scenarios by name. The table ident
 | `program-storage` | Test | The same client reads from a [read-only VirtIO disk](architecture.md#reading-a-sector). Other boots exercise a missing disk, a short disk and a stopped provider. |
 | `program-search` | Test | A [project search](architecture.md#project-search) reports a denied read and still finds a later match. |
 
-A failed check or inspection fails the run even if the kernel halted cleanly. If the runner cannot verify a program's result or reclamation, it reports the remaining frame count as unknown. To [locate a fatal report](architecture.md#fatal-reports), keep the serial log and matching image and use GNU `addr2line` and `readelf` through `cargo xtask locate`.
+## Diagnose a failed boot
+
+Start with the reason under `FAIL`. A failed check or inspection fails the run even if the kernel halted cleanly. If the runner cannot verify a program's result or reclamation, it reports the remaining frame count as unknown.
+
+Save `target/kest/guests/NAME/` before retrying. The runner replaces the directory on the next boot with that name. Tests use the scenario name. Manual boots use `run` except for a supplied program (`run-program`), a prompt with files (`run-prompt`), the fixed prompt (`program-prompt`) and recovery (`program-recovery`).
+
+- Read `serial.log` for the last [kernel record](architecture.md#records). A [rejection](architecture.md#rejections) names the failed condition.
+- Check `qemu.log` for emulator errors, especially if no records appeared.
+- If `program.log` is present, compare the final interrupt or exception in QEMU's trace with the reported exit, fault or deadline.
+
+### Locate a fatal report
+
+Keep `serial.log` with the unstripped image from the same boot. The boot directory contains the exact copy in `esp/kest/kernel.elf` for either image. To reproduce a [fatal report](architecture.md#fatal-reports), pass a fault name to `run test-image`. For example, trigger a write to read-only code and locate the saved instruction.
+
+```sh
+cargo xtask run test-image write-to-code
+cargo xtask locate target/kest/guests/run/serial.log target/kest/test-image.elf
+```
+
+Expect a page fault (vector 14) and a source line in [faults.rs](../kernel/src/selftest/faults.rs). The [runner](../tools/xtask/src/guest/locate.rs) reads both files without rebuilding. It requires one fatal report, matching build IDs and a saved address in the image's code. A build ID mismatch means the log and image came from different builds.
+
+The runner uses GNU `addr2line`. If it misses an assembly instruction, the runner can retry after loading line tables using the code ranges from `readelf`. It fails if the file or line for the exact address is unknown.
 
 ## Compare search programs
 
@@ -118,6 +146,4 @@ cargo xtask search target/sbase-0.1.tar.gz
 
 ## Compare frame searches
 
-Run `cargo xtask frames` to [compare frame searches](frame-search.md) on the host. Use `cargo xtask frames replay TRACE` to repeat the same requests or [reduce a failure](frame-search.md#reducing-a-failure) to a shorter trace.
-
-Run `cargo xtask frames bench` to compare [timings and image code sizes](frame-search.md#time-and-code-size) after both searches pass the QEMU scenarios.
+The [frame search guide](frame-search.md) covers [timings and image code sizes](frame-search.md#time-and-code-size), [replaying requests](frame-search.md#saved-requests) and [reducing a failure](frame-search.md#reducing-a-failure) to a shorter trace.
