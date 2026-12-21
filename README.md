@@ -15,6 +15,8 @@ Use x86-64 Linux with Git and [rustup](https://rustup.rs). The runner needs `cc`
 | Debian, Ubuntu | `gcc binutils qemu-system-x86 ovmf curl tar xz-utils` |
 | Fedora, Arch | `gcc binutils qemu-system-x86 edk2-ovmf curl tar xz` |
 
+For QEMU 11.1, use 11.1.4 or later in that series, or a package with the [VirtIO status fix](https://qemu.googlesource.com/qemu/+/b501f21312d88ce8bfce08d91e9b3206cefec0a7). Without it, QEMU can exit when the [storage scenarios](docs/architecture.md#reading-a-sector) ask for `x-query-virtio-status`. Run `cargo xtask test guest program-storage` to check your installation.
+
 ```sh
 git clone https://github.com/kest-os/kest
 cd kest
