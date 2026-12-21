@@ -73,6 +73,8 @@ Run `cargo xtask test guest program-survives` to see a program finish a calculat
 
 Run `cargo xtask test guest program-output` to see the same code run with and without an [output grant](docs/architecture.md#program-output). The runner checks each write and verifies that repeated requests leave the deadline in force.
 
+Run `cargo xtask run test-image` to watch each check in one boot. The runner verifies the records and inspects memory at halt. A failed check or inspection makes the command fail even if the kernel halted cleanly.
+
 `cargo xtask test` runs static checks, host tests and QEMU scenarios. It also rebuilds both images, both examples and the native search program in a second directory and compares them byte for byte.
 
 Run `cargo xtask frames` to [compare frame searches](docs/frame-search.md) on the host. It saves each workload and the words read per allocation attempt. Use `cargo xtask frames replay TRACE` to check the same requests again or [reduce a failure](docs/frame-search.md#reducing-a-failure) to a shorter trace.
