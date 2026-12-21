@@ -42,11 +42,32 @@ pub(super) fn scenarios(
         input,
         output: false,
     };
-    // Append X on handle 1 and exit with the reply.
-    let writer = |output| Command {
-        file: b"KEX1\x0e\0\0\0\xbf\x01\0\0\0\xbeX\0\0\0\xcd\x81\xcd\x80".to_vec(),
+    // Append one byte on handle 1. Only success reaches the chosen stop.
+    // A denied launch of the same file must exit with the error.
+    let writer = |output, byte, stop: &[u8; 2]| Command {
+        file: [
+            b"KEX1\x14\0\0\0\xbf\x01\0\0\0\xbe".as_slice(),
+            &[byte],
+            b"\0\0\0\xcd\x81\x85\xc0\x75\x02",
+            stop,
+            b"\xcd\x80",
+        ]
+        .concat(),
         input: None,
         output,
+    };
+    const EXIT: &[u8; 2] = b"\xcd\x80";
+    let output_session = |name, stop, expected| {
+        session(
+            name,
+            vec![
+                writer(true, b'X', stop),
+                writer(false, b'X', stop),
+                writer(true, b'Y', EXIT),
+            ],
+            b"123",
+            expected,
+        )
     };
     let relaunch = |name, length, stops| {
         session(
@@ -94,9 +115,31 @@ pub(super) fn scenarios(
         ),
         session(
             "program-session-output",
-            vec![writer(true), writer(false)],
+            vec![writer(true, b'X', EXIT), writer(false, b'X', EXIT)],
             b"12",
             &[Stop::Exit(0), Stop::Exit(1)],
+        ),
+        output_session(
+            "program-session-output-exit",
+            EXIT,
+            &[Stop::Exit(0), Stop::Exit(1), Stop::Exit(0)],
+        ),
+        output_session(
+            "program-session-output-fault",
+            b"\x0f\x0b",
+            &[
+                Stop::Fault {
+                    vector: 6,
+                    rip: observe::USER_ENTRY + 16,
+                },
+                Stop::Exit(1),
+                Stop::Exit(0),
+            ],
+        ),
+        output_session(
+            "program-session-output-deadline",
+            b"\xeb\xfe",
+            &[Stop::Deadline, Stop::Exit(1), Stop::Exit(0)],
         ),
         session(
             "program-session-input",
