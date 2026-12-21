@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-rustfmt --edition=2024 --check user/search.rs
+rustfmt --edition=2024 --check user/search.rs user/echo_fault.rs
 search=$(user/build.sh search)
 out=${search%/*}
 
