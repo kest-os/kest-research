@@ -142,6 +142,18 @@ pub(super) fn scenarios(
             &[Stop::Deadline, Stop::Exit(1), Stop::Exit(0)],
         ),
         session(
+            "program-session-output-full",
+            [true, false]
+                .map(|output| Command {
+                    file: observe::prompt::FULL_WRITER.to_vec(),
+                    input: None,
+                    output,
+                })
+                .into(),
+            b"12",
+            &[Stop::Deadline, Stop::Deadline],
+        ),
+        session(
             "program-session-input",
             [pattern(129), vec![], vec![0xff; 64]]
                 .map(|input| reader(Some(input)))
