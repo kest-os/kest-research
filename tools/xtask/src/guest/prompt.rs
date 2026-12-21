@@ -70,11 +70,31 @@ pub(super) fn scenarios(
             expected,
         )
     };
+    const DENIED: Stop = Stop::Exit(u32::MAX);
+    const READER_FAULT: Stop = Stop::Fault {
+        vector: 6,
+        rip: observe::USER_ENTRY + 27,
+    };
     let relaunch = |name, length, stops| {
         session(
             name,
             vec![reader(Some(pattern(length))), reader(None)],
             b"12",
+            stops,
+        )
+    };
+    // The same final count makes both readers stop the same way. Change
+    // the length and every shared byte so a stale grant cannot look fresh.
+    let replace_input = |name, tail, stops| {
+        let first = pattern(2 * observe::PAGE + tail);
+        let second = first[..observe::PAGE + tail]
+            .iter()
+            .map(|byte| !byte)
+            .collect();
+        session(
+            name,
+            vec![reader(Some(first)), reader(Some(second)), reader(None)],
+            b"123",
             stops,
         )
     };
@@ -191,12 +211,12 @@ pub(super) fn scenarios(
         relaunch(
             "program-session-input-large",
             3 * observe::PAGE + 1,
-            &[Stop::Exit(1), Stop::Exit(u32::MAX)],
+            &[Stop::Exit(1), DENIED],
         ),
         relaunch(
             "program-session-input-limit",
             FULL_INPUT,
-            &[Stop::Exit(42), Stop::Exit(u32::MAX)],
+            &[Stop::Exit(42), DENIED],
         ),
         supplied(
             "program-session-input-limit-over",
@@ -214,26 +234,27 @@ pub(super) fn scenarios(
             b"12",
             &[Stop::Exit(57), Stop::Exit(0)],
         ),
-        relaunch(
-            "program-session-input-exit",
-            61,
-            &[Stop::Exit(61), Stop::Exit(u32::MAX)],
-        ),
-        relaunch(
-            "program-session-input-fault",
-            62,
-            &[
-                Stop::Fault {
-                    vector: 6,
-                    rip: observe::USER_ENTRY + 27,
-                },
-                Stop::Exit(u32::MAX),
-            ],
-        ),
+        relaunch("program-session-input-exit", 61, &[Stop::Exit(61), DENIED]),
+        relaunch("program-session-input-fault", 62, &[READER_FAULT, DENIED]),
         relaunch(
             "program-session-input-deadline",
             63,
-            &[Stop::Deadline, Stop::Exit(u32::MAX)],
+            &[Stop::Deadline, DENIED],
+        ),
+        replace_input(
+            "program-session-input-restart-exit",
+            61,
+            &[Stop::Exit(61), Stop::Exit(61), DENIED],
+        ),
+        replace_input(
+            "program-session-input-restart-fault",
+            62,
+            &[READER_FAULT, READER_FAULT, DENIED],
+        ),
+        replace_input(
+            "program-session-input-restart-deadline",
+            63,
+            &[Stop::Deadline, Stop::Deadline, DENIED],
         ),
         supplied(
             "program-session-input-truncated",
