@@ -91,13 +91,13 @@ fn run() -> Result<()> {
         ["locate", log, image] => {
             println!("{}", guest::locate::run(Path::new(log), Path::new(image))?)
         }
-        ["run"] => kernel()?,
+        ["run"] => kernel(Image::Kernel)?,
         ["run", "example"] => boot(Run::Example(Example::Assembly))?,
         ["run", "rust"] => boot(Run::Example(Example::Rust))?,
         ["run", "prompt"] => prompt()?,
         ["run", "recovery"] => recovery()?,
-        ["run", "test-image"] => boot(Run::TestImage(None))?,
-        ["run", "test-image", fault] => boot(Run::TestImage(Some(fault)))?,
+        ["run", "test-image"] => kernel(Image::TestImage)?,
+        ["run", "test-image", fault] => boot(Run::Fault(fault))?,
         ["test"] => test::run(None, None, None)?,
         ["test", "--against", path] => test::run(None, None, Some(Path::new(path)))?,
         ["test", stage] if test::STAGES.contains(&stage) => test::run(Some(stage), None, None)?,
@@ -217,8 +217,8 @@ fn run_scenario(scenario: guest::Scenario) -> Result<(guest::Verified, PathBuf)>
     Ok((verified, logs))
 }
 
-fn kernel() -> Result<()> {
-    let (boot, logs) = run_scenario(guest::boot("run", fs::read("boot/bundle.txt")?))?;
+fn kernel(image: Image) -> Result<()> {
+    let (boot, logs) = run_scenario(guest::boot("run", image, fs::read("boot/bundle.txt")?))?;
     println!("\n{}\n", boot.summaries.join("\n"));
     println!("The kernel halted. Logs: {}", logs.display());
     Ok(())
@@ -243,21 +243,21 @@ fn recovery() -> Result<()> {
 
 enum Run<'a> {
     Example(Example),
-    TestImage(Option<&'a str>),
+    Fault(&'a str),
 }
 
 /// Boot one image and show the kernel's records as they arrive.
 fn boot(mode: Run<'_>) -> Result<()> {
     let root = env::current_dir()?;
-    let (image, bundle, program, fault) = match mode {
+    let (image, bundle, fault) = match mode {
         Run::Example(kind) => (
             Image::Kernel,
             fs::read(build::example(&root, kind, &[])?)?,
-            true,
             None,
         ),
-        Run::TestImage(fault) => (Image::TestImage, fs::read("boot/bundle.txt")?, false, fault),
+        Run::Fault(name) => (Image::TestImage, fs::read("boot/bundle.txt")?, Some(name)),
     };
+    let program = fault.is_none();
     let kernel = build::image(&root, image, &[])?;
     let guest = qemu::Guest {
         name: "run",
@@ -265,10 +265,10 @@ fn boot(mode: Run<'_>) -> Result<()> {
         kernel: &kernel,
         bundle: Some(&bundle),
         program,
-        clock: if fault.is_some() {
-            qemu::Clock::Host
-        } else {
+        clock: if program {
             qemu::Clock::Instructions
+        } else {
+            qemu::Clock::Host
         },
         memory_mib: qemu::MEMORY_MIB,
         test: fault.map(qemu::Test::Fault),

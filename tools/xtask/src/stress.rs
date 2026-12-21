@@ -36,6 +36,10 @@ pub fn run() -> Result<()> {
     for (command, summary) in [
         ("run", "Boot memory      Frames        KiB"),
         (
+            "run test-image",
+            "Example refused in the memory limit check",
+        ),
+        (
             "run example",
             "Example returned 42. Kest reclaimed 6 private frames (24 KiB). 0 held,",
         ),
@@ -84,6 +88,7 @@ fn inspection_failures(copy: &Path) -> Result<()> {
         ),
         (&["test", "guest", "program-switch"], "program-switch"),
         (&["run"], "run"),
+        (&["run", "test-image"], "run"),
         (&["run", "example"], "run"),
         (&["run", "rust"], "run"),
         (&["run", "recovery"], "program-recovery"),
@@ -95,7 +100,7 @@ fn inspection_failures(copy: &Path) -> Result<()> {
         let bytes = fs::read(logs.join("serial.log"))?;
         let serial = String::from_utf8_lossy(&bytes);
         let records = serial.lines().filter(|line| line.starts_with("kest: "));
-        let reason = if args == ["run"] {
+        let reason = if matches!(args, ["run"] | ["run", "test-image"]) {
             "lost register dump"
         } else {
             "lost register dump. Private frame count unknown"
@@ -203,15 +208,17 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
 
     let challenge = |file: &str, from: &str, to: &str, args: &[&str], reason: &str| -> Result<()> {
         let (path, source) = change(file, from, to)?;
-        let result = cargo()
-            .current_dir(copy)
-            .args(["xtask", "test"])
-            .args(args)
-            .output()?;
+        let mut command = cargo();
+        command.current_dir(copy).arg("xtask");
+        if !args.starts_with(&["run"]) {
+            command.arg("test");
+        }
+        let result = command.args(args).output()?;
         let output = String::from_utf8_lossy(&result.stdout);
         let errors = String::from_utf8_lossy(&result.stderr);
         let caught = match args {
             ["guest", scenario] => guest_failed(&output, scenario, reason),
+            ["run", "test-image"] => errors.contains(reason) && !output.contains("0 held"),
             _ => output.contains(reason) || errors.contains(reason),
         };
         if result.status.code() != Some(1) || !caught {
@@ -798,20 +805,22 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
     // it must still be caught independently in physical memory at halt.
     let check = "let clean = frames.matches(&frame, repeat_n(0, ENTRIES));";
     let dirty = "frames.write(&mut frame, repeat_n(DIRT, ENTRIES));";
-    challenge(
-        CHECKS,
-        check,
-        &format!("{dirty} {check}"),
-        &["guest", "checks"],
-        "a check did not pass: `test check frames-are-zeroed-on-reuse failed: a reused frame kept its previous contents`",
-    )?;
-    challenge(
-        CHECKS,
-        check,
-        &format!("{check} {dirty}"),
-        &["guest", "checks"],
-        "reused frame contains nonzero bytes",
-    )?;
+    for args in [["guest", "checks"], ["run", "test-image"]] {
+        challenge(
+            CHECKS,
+            check,
+            &format!("{dirty} {check}"),
+            &args,
+            "a check did not pass: `test check frames-are-zeroed-on-reuse failed: a reused frame kept its previous contents`",
+        )?;
+        challenge(
+            CHECKS,
+            check,
+            &format!("{check} {dirty}"),
+            &args,
+            "reused frame contains nonzero bytes",
+        )?;
+    }
     const FAULTS: &str = "kernel/src/selftest/faults.rs";
     // The user fetch faults in exactly the same way. Only the CPU's
     // saved frame reveals that it came from a different stack pointer.

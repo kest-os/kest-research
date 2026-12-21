@@ -68,16 +68,19 @@ impl Expect {
 }
 
 /// A plain data bundle, with the same inspection for manual runs and tests.
-pub fn boot(name: &str, bundle: Vec<u8>) -> Scenario {
+pub fn boot(name: &str, image: Image, bundle: Vec<u8>) -> Scenario {
     Scenario {
         name: name.into(),
-        image: Image::Kernel,
+        image,
         bundle: Some(bundle),
         program: false,
         rsp: observe::USER_STACK,
         stack: &[],
         memory_mib: MEMORY_MIB,
-        expect: Expect::Boot,
+        expect: match image {
+            Image::Kernel => Expect::Boot,
+            Image::TestImage => Expect::Checks,
+        },
     }
 }
 
@@ -151,8 +154,8 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
     full.resize(4096, 0x90);
     full[4..8].copy_from_slice(&4088u32.to_le_bytes());
     vec![
-        boot("boot", bundle.to_vec()),
-        boot("program-as-data", example.to_vec()),
+        boot("boot", Image::Kernel, bundle.to_vec()),
+        boot("program-as-data", Image::Kernel, example.to_vec()),
         program(
             "program-example",
             example,
@@ -446,8 +449,8 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
             b"KEX1\x01\0\0\0\x90\x90",
             Expect::Reject(&["program-length"]),
         ),
-        boot("bundle-one-byte", vec![0xa5]),
-        boot("bundle-fills-a-page", pattern(4096)),
+        boot("bundle-one-byte", Image::Kernel, vec![0xa5]),
+        boot("bundle-fills-a-page", Image::Kernel, pattern(4096)),
         scenario(
             "bundle-too-large",
             Image::Kernel,
@@ -478,13 +481,7 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
             MEMORY_MIB,
             Expect::SerialNumbers,
         ),
-        scenario(
-            "checks",
-            Image::TestImage,
-            Some(bundle.to_vec()),
-            MEMORY_MIB,
-            Expect::Checks,
-        ),
+        boot("checks", Image::TestImage, bundle.to_vec()),
     ]
 }
 
