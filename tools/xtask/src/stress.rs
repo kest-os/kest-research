@@ -169,13 +169,53 @@ fn reduced_failure(copy: &Path) -> Result<()> {
     Ok(())
 }
 
+fn mutate(source: &str, from: &str, to: &str) -> Option<String> {
+    // A target can start inside a line. Only indentation after a
+    // matched newline may vary, never the bytes within an instruction.
+    let mut lines = from.split_inclusive('\n');
+    let first = lines.next()?;
+    let mut sites = source.match_indices(first).filter_map(|(start, _)| {
+        let mut rest = &source[start + first.len()..];
+        for line in lines.clone() {
+            let indent = [' ', '\t'];
+            rest = rest
+                .trim_start_matches(indent)
+                .strip_prefix(line.trim_start_matches(indent))?;
+        }
+        Some(start..source.len() - rest.len())
+    });
+    let site = sites.next()?;
+    if sites.next().is_some() || from == to || &source[site.clone()] == to {
+        return None;
+    }
+    let mut changed = source.to_owned();
+    changed.replace_range(site, to);
+    Some(changed)
+}
+
+#[test]
+fn stress_mutations_ignore_indentation_but_require_one_site() {
+    let from = "pop r12\n    pop r11";
+    let to = "pop r12\n    xor r12d, r12d\n    pop r11";
+    let source = "    pop r12\n\tpop r11\n    pop r10\n";
+    assert_eq!(
+        mutate(source, from, to).unwrap(),
+        format!("    {to}\n    pop r10\n")
+    );
+    assert!(mutate(&format!("{source}{from}"), from, to).is_none());
+    assert!(mutate("pop r12\n    pop r10", from, to).is_none());
+    assert!(mutate("pop r12\n    nop\n    pop r11", from, to).is_none());
+    assert!(mutate("pop r12\n    pop r 11", from, to).is_none());
+    assert!(mutate("pop r12\n\tpop r11", from, "pop r12\n\tpop r11").is_none());
+    assert!(mutate(from, from, from).is_none());
+}
+
 fn replace(copy: &Path, file: &str, from: &str, to: &str) -> Result<(PathBuf, String)> {
     let path = copy.join(file);
     let source = fs::read_to_string(&path)?;
-    if source.matches(from).count() != 1 || from == to {
-        return Err(format!("expected one mutation site in {file}: {from}").into());
-    }
-    fs::write(&path, source.replace(from, to))?;
+    let changed = mutate(&source, from, to)
+        .ok_or_else(|| format!("expected one mutation site in {file}: {from}"))?;
+    fs::write(&path, changed)?;
     Ok((path, source))
 }
 
