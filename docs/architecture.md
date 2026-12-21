@@ -1,6 +1,12 @@
 # Architecture
 
-Kest boots on one emulated CPU with maskable interrupts disabled. It takes ownership of physical memory, switches to its own stack and page tables, reports what it found and halts.
+Kest boots on one emulated CPU with maskable interrupts disabled. It takes ownership of physical memory, switches to its own stack and page tables, reports what it found and runs any selected program or session before halting.
+
+## What each image runs
+
+The **regular image** runs [a single program](testing.md#run-a-program) without grants or [a prompt](testing.md#try-the-prompt) with two or three supplied commands. Only the prompt can read serial input and launch a child. A child's only possible grant is read access to its [input snapshot](#command-input). The runner displays the child's exit value, fault or deadline.
+
+The **test image** adds [machine checks and fault tests](../kernel/src/selftest). Only its [scenarios](testing.md#inspect-a-scenario) grant buffered output, run services, read a disk sector or search a fixed set of files.
 
 ## The reference machine
 
