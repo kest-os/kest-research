@@ -190,7 +190,17 @@ cargo xtask run prompt "$search" --input target/kest/query --output \
 
 The first launch returns 0 and prints `Child output "words.rs\nlines.rs\n"`. Each matching operand appears once, in order. Matching is case-sensitive, so the second launch returns 1 and prints `Child output ""`.
 
-A missing operand produces a diagnostic and search continues with the next name. A leading NUL (shown as `\x00`) distinguishes each diagnostic line from a path in the single [output buffer](architecture.md#program-output). A missing operand, invalid snapshot framing or failed read or write gives exit 2. Bytes already accepted remain visible.
+A missing operand produces a diagnostic and search continues with the next name. A leading NUL (shown as `\x00`) distinguishes each diagnostic line from a path in the single [output buffer](architecture.md#program-output).
+
+| Exit | Search result |
+| --- | --- |
+| 0 | At least one operand matched and all matching paths were printed. |
+| 1 | No operand matched. |
+| 2 | An operand was missing or the snapshot framing was invalid. |
+| 3 | Output is incomplete. An append was denied or the buffer was full. |
+| 4294967295 | Input was denied (`u32::MAX`). |
+
+Filling the buffer exactly can succeed. The first failed append stops search with exit 3 even after a missing operand. The accepted prefix stays visible and may end in the middle of a path or diagnostic. For example, adding `summary.rs` to the [missing-file example](#prepare-a-search-input) leaves room for only the first `s` of that last path.
 
 The command shares the [input gate](../user/input.rs) with the counters and the [append gate](../user/output.rs) with summary.
 

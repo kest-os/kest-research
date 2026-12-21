@@ -6,6 +6,9 @@ mod output;
 use core::num::Wrapping;
 use output::write;
 
+const SEARCH_ERROR: u32 = 2;
+const INCOMPLETE_OUTPUT: u32 = 3;
+
 // Keep one block per position in the immutable snapshot. Names and literals
 // can span any number of reads without having to fit on the stack.
 #[derive(Clone, Copy)]
@@ -37,11 +40,19 @@ impl Block {
             .copied()
     }
 
-    fn print_name(&mut self, start: usize, end: usize) -> Option<()> {
+    fn report(&mut self, start: usize, end: usize, missing: bool) -> Option<()> {
+        if missing {
+            // NUL cannot begin a path. Tag each diagnostic in the single buffer.
+            write(b"\0grep: ").ok()?;
+        }
         for i in start..end {
             write(&[self.byte(i)?]).ok()?;
         }
-        Some(())
+        if missing {
+            write(b": No such file or directory\n").ok()
+        } else {
+            write(b"\n").ok()
+        }
     }
 }
 
@@ -110,6 +121,11 @@ impl Literal {
 
 fn search() -> Option<u32> {
     let mut input = Block::read(0);
+    // The grant is fixed for this launch. Distinguish denial from an
+    // empty or malformed snapshot before parsing the first field.
+    if input.count == usize::MAX {
+        return Some(u32::MAX);
+    }
     let literal = Literal::read(&mut input)?;
     let mut pos = literal.len + 1;
     let mut status = 1;
@@ -124,17 +140,12 @@ fn search() -> Option<u32> {
         let end = pos;
         let missing = input.byte(pos)? == 0;
         pos += 1;
-        if missing {
-            // NUL cannot begin a path. Tag each diagnostic in the single buffer.
-            write(b"\0grep: ").ok()?;
-            input.print_name(name, end)?;
-            write(b": No such file or directory\n").ok()?;
-            status = 2;
-        } else if literal.scan(&mut input, &mut pos)? {
-            input.print_name(name, end)?;
-            write(b"\n").ok()?;
-            if status != 2 {
-                status = 0;
+        if missing || literal.scan(&mut input, &mut pos)? {
+            if input.report(name, end, missing).is_none() {
+                return Some(INCOMPLETE_OUTPUT);
+            }
+            if status != SEARCH_ERROR {
+                status = if missing { SEARCH_ERROR } else { 0 };
             }
         }
         // Only an empty field at EOF terminates the operand list.
@@ -145,5 +156,5 @@ fn search() -> Option<u32> {
 }
 
 extern "C" fn main() -> u32 {
-    search().unwrap_or(2)
+    search().unwrap_or(SEARCH_ERROR)
 }

@@ -5,16 +5,52 @@ rustfmt --edition=2024 --check user/search.rs
 search=$(user/build.sh search)
 out=${search%/*}
 
-check() {
+check_prompt() {
     cat > "$out/expected"
-    printf '12\n' | cargo xtask run prompt "$search" --input "$out/first" --output \
-        "$search" --input "$out/second" --output > "$out/run"
+    printf '12\n' | cargo xtask run prompt "$@" > "$out/run"
     cat "$out/run"
     sed -n 's/^kest> //p; /^Child output /p' "$out/run" > "$out/actual"
     diff -u "$out/expected" "$out/actual"
 }
 
+check() {
+    check_prompt "$search" --input "$out/first" --output \
+        "$search" --input "$out/second" --output
+}
+
 python3 -B user/search/compare.py "$search"
+
+# The missing-file case leaves one byte for summary.rs. A diagnostic can
+# also run out of space before it reaches its newline.
+python3 user/search/pack.py user 'count::bytes(' words.rs --missing missing.rs \
+    lines.rs summary.rs > "$out/first"
+python3 user/search/pack.py user 'count::bytes(' words.rs words.rs words.rs \
+    --missing missing.rs > "$out/second"
+check <<'RESULT'
+Child returned 3.
+Child output "words.rs\n\x00grep: missing.rs: No such file or directory\nlines.rs\ns"
+Child returned 3.
+Child output "words.rs\nwords.rs\nwords.rs\n\x00grep: missing.rs: No such file or di"
+RESULT
+
+# The visible bytes are identical. Only the second search lost a match.
+name=$(printf '%063d' 1)
+printf 'x' > "$out/$name"
+python3 user/search/pack.py "$out" x "$name" > "$out/first"
+python3 user/search/pack.py "$out" x "$name" "$name" > "$out/second"
+check <<RESULT
+Child returned 0.
+Child output "$name\n"
+Child returned 3.
+Child output "$name\n"
+RESULT
+
+# No input grant, then a matching input without an output grant.
+check_prompt "$search" --output "$search" --input "$out/first" <<'RESULT'
+Child returned 4294967295.
+Child output ""
+Child returned 3.
+RESULT
 
 # A match cannot span two files. An empty file is present.
 printf 'a' > "$out/left"
