@@ -1,5 +1,5 @@
 use super::{
-    End, Failure, Guest, MEMORY_MIB, Path, Verified, booted, memory_counts, observe, qemu,
+    End, Failure, Guest, MEMORY_MIB, Stop, Verified, booted, memory_counts, observe, qemu,
     unverified,
 };
 
@@ -13,24 +13,15 @@ pub fn remaining(before: u64, release: &str) -> Option<u64> {
 }
 
 pub fn run(
-    name: &str,
-    loader: &Path,
-    kernel: &Path,
+    guest: &Guest<'_>,
     layout: &observe::Layout,
-    bundle: &[u8],
-    clock: qemu::Clock,
+    files: &[Vec<u8>],
+    expected: Option<&[Stop]>,
     mut respond: impl FnMut(&str) -> crate::Result<Option<u8>>,
 ) -> Result<Verified, Failure> {
-    let guest = Guest {
-        name,
-        loader,
-        kernel,
-        bundle: Some(bundle),
-        program: false,
-        clock,
-        memory_mib: MEMORY_MIB,
-        test: Some(qemu::Test::Check("program-prompt")),
-    };
+    let bundle = guest.bundle.expect("prompt bundle");
+    let native = (guest.purpose == qemu::Purpose::Session).then_some(files.len());
+    let limit = native.unwrap_or(2);
     let commands = std::cell::RefCell::new(Vec::new());
     let mut inspected = 0;
     let mut verified = Err("no prompt evidence".into());
@@ -43,29 +34,44 @@ pub fn run(
         let lines = records.iter().map(String::as_str).collect::<Vec<_>>();
         let (memory, rest) = booted(&lines, bundle)?;
         let (_, available) = super::parse_memory(memory, u64::from(MEMORY_MIB) * 256)?;
-        let roots = judge(rest, &commands, available, waiting)?;
+        let (roots, results) = judge(rest, &commands, available, waiting, native)?;
         let trace = std::fs::read_to_string(guest.trace())?;
-        let inspection = observe::prompt::verify(&trace, roots, &commands)?;
+        let inspection = if native.is_some() {
+            let (inspection, stops) =
+                observe::prompt::session(&trace, &roots, &commands, files, waiting)?;
+            if !stops.iter().copied().map(super::stop_record).eq(results) {
+                return Err("command records disagree with QEMU".into());
+            }
+            if let Some(expected) = expected
+                && ((!waiting && (commands.len() != limit || stops != expected))
+                    || !expected.starts_with(&stops))
+            {
+                return Err(format!("expected {expected:?}, observed {stops:?}").into());
+            }
+            inspection
+        } else {
+            observe::prompt::verify(&trace, roots.try_into().unwrap(), &commands)?
+        };
         let counts = layout.verify(dump, None, "halt", bundle, inspection, |address| {
-            monitor.page(name, address)
+            monitor.page(guest.name, address)
         });
         memory_counts(memory, u64::from(MEMORY_MIB) * 256, &counts)?;
         Ok(())
     };
     let outcome = qemu::boot_with_input(
-        &guest,
+        guest,
         |record, records, control| {
-            // While waiting for input no program can reuse the first
+            // While waiting for input no program can reuse the previous
             // child's frames. Check them before delivering another byte.
             if !record.starts_with("prompt input ticks=") {
                 respond(record)?;
                 return Ok(None);
             }
             let sent = commands.borrow().len();
-            if sent >= 2 {
+            if sent >= limit {
                 return Err("extra input request".into());
             }
-            if sent == 1 {
+            if sent > 0 {
                 let mut monitor = qemu::Monitor::connect(control)?;
                 let dump = monitor.registers()?;
                 inspect(&mut monitor, &dump, records, true)?;
@@ -81,10 +87,12 @@ pub fn run(
             verified = inspect(monitor, dump, records, false)
                 .map(|()| Verified {
                     summaries: vec![
-                        if commands.borrow().len() == 2 {
+                        if commands.borrow().len() < limit {
+                            "Verified input timeout and full reclamation."
+                        } else if limit == 2 {
                             "Verified two commands in one boot. All private frames reclaimed."
                         } else {
-                            "Verified input timeout and full reclamation."
+                            "Verified three commands in one boot. All private frames reclaimed."
                         }
                         .into(),
                     ],
@@ -107,12 +115,17 @@ pub fn run(
     })
 }
 
-fn judge(
-    lines: &[&str],
+fn judge<'a>(
+    lines: &[&'a str],
     commands: &[u8],
     available: u64,
     waiting: bool,
-) -> crate::Result<[u64; 3]> {
+    native: Option<usize>,
+) -> crate::Result<(Vec<u64>, Vec<&'a str>)> {
+    let limit = native.unwrap_or(2);
+    if commands.len() > limit || (waiting && commands.len() == limit) {
+        return Err("extra command or wait".into());
+    }
     let single = available
         .checked_sub(super::REQUIRED)
         .ok_or("missing prompt frames")?;
@@ -127,7 +140,9 @@ fn judge(
         .strip_prefix("prompt root=")
         .and_then(|s| s.split_once(" available="))
         .ok_or("missing prompt")?;
-    let mut roots = [root(address)?, 0, 0];
+    let mut roots = vec![0; limit + 1];
+    roots[0] = root(address)?;
+    let mut results = Vec::new();
     if super::decimal(free) != Some(single) {
         return Err("incorrect prompt charge".into());
     }
@@ -138,7 +153,6 @@ fn judge(
             .ok_or("prompt budget did not decrease")?;
         Ok(())
     };
-    let mut launched = 0;
     let root_from_prompt = roots[0];
     for (byte, slot) in commands.iter().copied().zip(&mut roots[1..]) {
         charge(
@@ -146,9 +160,10 @@ fn judge(
                 .strip_prefix("prompt input ticks=")
                 .ok_or("missing input request")?,
         )?;
-        let (id, stop) = match byte {
-            b'f' => (1, "program fault vector=6"),
-            b'r' => (2, "exit value=42"),
+        let (id, stop) = match (native, byte) {
+            (None, b'f') => (1, Some("program fault vector=6")),
+            (None, b'r') => (2, Some("exit value=42")),
+            (Some(n), b'1'..=b'3') if usize::from(byte - b'0') <= n => (byte - b'0', None),
             _ => continue,
         };
         let (address, rest) = next()?
@@ -163,13 +178,17 @@ fn judge(
         if *slot == root_from_prompt || super::decimal(free) != Some(both) {
             return Err("incorrect resident child charge or root".into());
         }
+        let result = next()?;
+        if let Some(stop) = stop {
+            super::exactly(&[result], &[stop])?;
+        }
+        results.push(result);
         super::exactly(
-            &[next()?, next()?],
-            &[stop, &format!("reclaimed frames=6 available={single}")],
+            &[next()?],
+            &[&format!("reclaimed frames=6 available={single}")],
         )?;
-        launched += 1;
     }
-    let end = if commands.len() < 2 {
+    let end = if commands.len() < limit {
         charge(
             next()?
                 .strip_prefix("prompt input ticks=")
@@ -177,26 +196,29 @@ fn judge(
         )?;
         if waiting {
             super::exactly(&records.collect::<Vec<_>>(), &[])?;
-            return Ok(roots);
+            return Ok((roots, results));
         }
         "session stopped reason=input-timeout"
     } else {
         "exit value=0"
     };
     super::exactly(
-        &records.collect::<Vec<_>>(),
+        &[next()?, next()?, next()?],
         &[
             end,
             &format!("reclaimed frames=6 available={available}"),
             &format!(
-                "session commands={} launches={launched} held=0",
-                commands.len()
+                "session commands={} launches={} held=0",
+                commands.len(),
+                results.len()
             ),
-            "test check program-prompt ok",
-            "halt",
         ],
     )?;
-    Ok(roots)
+    if native.is_none() {
+        super::exactly(&[next()?], &["test check program-prompt ok"])?;
+    }
+    super::exactly(&records.collect::<Vec<_>>(), &["halt"])?;
+    Ok((roots, results))
 }
 
 #[test]
@@ -218,14 +240,14 @@ fn each_child_must_release_before_the_prompt_continues() {
         "halt",
     ];
     assert_eq!(
-        judge(&lines, b"fr", 100, false).unwrap(),
+        judge(&lines, b"fr", 100, false, None).unwrap().0,
         [0x9000, 0xf000, 0xf000]
     );
     assert_eq!(
-        judge(&lines[..6], b"f", 100, true).unwrap(),
+        judge(&lines[..6], b"f", 100, true, None).unwrap().0,
         [0x9000, 0xf000, 0]
     );
-    assert!(judge(&lines[..7], b"f", 100, true).is_err());
+    assert!(judge(&lines[..7], b"f", 100, true, None).is_err());
     assert_eq!(remaining(94, lines[4]), Some(0));
     assert_eq!(remaining(94, "reclaimed frames=5 available=93"), Some(1));
     assert_eq!(remaining(94, "reclaimed frames=6 available=93"), None);
@@ -245,6 +267,6 @@ fn each_child_must_release_before_the_prompt_continues() {
     ] {
         let mut altered = lines;
         altered[index] = bad;
-        assert!(judge(&altered, b"fr", 100, false).is_err());
+        assert!(judge(&altered, b"fr", 100, false, None).is_err());
     }
 }

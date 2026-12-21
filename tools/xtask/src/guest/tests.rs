@@ -23,7 +23,7 @@ fn scenario(expect: Expect) -> Scenario {
         name: "test".into(),
         image: Image::Kernel,
         bundle: Some(BUNDLE.to_vec()),
-        program: false,
+        purpose: qemu::Purpose::Data,
         rsp: observe::USER_STACK,
         stack: &[],
         memory_mib: 256,

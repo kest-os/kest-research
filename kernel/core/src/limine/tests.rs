@@ -4,7 +4,7 @@
 
 extern crate std;
 
-use super::{Handoff, Machine, Requests, Responses, handoff};
+use super::{Handoff, Machine, Purpose, Requests, Responses, handoff};
 use crate::inventory::{LOADER_RECLAIMABLE, MAX_MAP_ENTRIES, MapEntry, PAGE_SIZE, USABLE};
 use crate::machine::Cpu;
 use crate::paging::IMAGE;
@@ -285,9 +285,9 @@ fn there_must_be_exactly_one_module_of_at_most_a_page() {
 #[test]
 fn only_the_exact_module_string_selects_a_program() {
     let mut loader = loader();
-    assert!(!loader.handoff().0.unwrap().module.program);
+    assert_eq!(loader.handoff().0.unwrap().module.purpose, Purpose::Data);
     loader.string(STRING, b"program\0");
-    assert!(loader.handoff().0.unwrap().module.program);
+    assert_eq!(loader.handoff().0.unwrap().module.purpose, Purpose::Program);
     for string in [b"p\0".as_slice(), b"programs\0", b"other\0"] {
         loader.string(STRING, string);
         assert_eq!(loader.rejection(), Reject::ModuleString);
@@ -305,9 +305,9 @@ fn each_module_string_byte_must_be_inside_the_direct_map() {
     loader.string(IMAGE - 7, b"program");
     assert_eq!(loader.rejection(), Reject::Address);
     loader.string(IMAGE - 1, b"\0");
-    assert!(!loader.handoff().0.unwrap().module.program);
+    assert_eq!(loader.handoff().0.unwrap().module.purpose, Purpose::Data);
     loader.string(IMAGE - 8, b"program\0");
-    assert!(loader.handoff().0.unwrap().module.program);
+    assert_eq!(loader.handoff().0.unwrap().module.purpose, Purpose::Program);
 }
 
 #[test]
@@ -376,4 +376,17 @@ fn the_request_block_has_the_layout_the_protocol_defines() {
     assert_eq!(offset_of!(Requests, modules) + 40, 312);
     assert_eq!(offset_of!(super::Request, response), 40);
     assert_eq!(Requests::new().base_revision[2], 6);
+}
+
+#[test]
+fn only_an_exact_session_tag_selects_a_catalogue() {
+    let mut loader = loader();
+    loader.string(IMAGE - 8, b"session\0");
+    assert_eq!(loader.handoff().0.unwrap().module.purpose, Purpose::Session);
+    loader.string(IMAGE - 7, b"session");
+    assert_eq!(loader.rejection(), Reject::Address);
+    for string in [b"s\0".as_slice(), b"sessions\0", b"ses\0"] {
+        loader.string(STRING, string);
+        assert_eq!(loader.rejection(), Reject::ModuleString);
+    }
 }

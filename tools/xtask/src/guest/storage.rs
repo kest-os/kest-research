@@ -160,7 +160,7 @@ pub(super) fn run(
         loader,
         kernel,
         bundle: Some(bundle),
-        program: false,
+        purpose: qemu::Purpose::Data,
         clock: scenario.expect.clock(),
         memory_mib: MEMORY_MIB,
         test: Some(qemu::Test::Storage {

@@ -2,12 +2,12 @@
 //! interprets command bytes. No user address crosses the request gate.
 
 use super::{Frames, Outcome, Verdict, prepare, run_inline};
-use crate::arch::{serial, timer};
+use crate::prompt::input;
 use core::num::NonZeroU8;
 use core::ops::ControlFlow;
 use kest_kernel_core::dispatch::{Role, TURN, Wait};
 use kest_kernel_core::output::Output;
-use kest_kernel_core::prompt::{self, Child, Session};
+use kest_kernel_core::prompt::{self, Session};
 
 // ECX = 2. Read on handle 2. Compare AL with 'f' and 'r' to select
 // ID 1 or 2 in ESI. Skip launch on any other byte. Launch on handle 3,
@@ -18,146 +18,10 @@ const FAULT: &[u8] = b"\x0f\x0b";
 // Try the prompt's input handle before returning 42.
 const RETURN: &[u8] = b"\xbf\x02\0\0\0\xcd\x82\xb8\x2a\0\0\0\xcd\x80";
 
-// Idle on the only CPU with delivery masked. No other program is
-// runnable in this check. Each interval uses a fresh PIT countdown.
-pub(super) fn input(intervals: usize) -> Result<Option<u8>, &'static str> {
-    const DATA_READY: u8 = 1;
-    // Overrun, parity, framing or break.
-    const INPUT_ERRORS: u8 = 0x1e;
-    const POLLS_PER_INTERVAL: usize = 1_000_000;
-    for _ in 0..intervals {
-        timer::arm();
-        assert_eq!(timer::retire(), 0);
-        for _ in 0..POLLS_PER_INTERVAL {
-            if timer::remaining() == 0 {
-                break;
-            }
-            let status = serial::read(serial::LINE_STATUS);
-            if status & INPUT_ERRORS != 0 {
-                return Err("serial input failed");
-            }
-            if status & DATA_READY != 0 {
-                return Ok(Some(serial::read(serial::DATA)));
-            }
-            core::hint::spin_loop();
-        }
-        if timer::remaining() != 0 {
-            return Err("idle timer failed");
-        }
-    }
-    Ok(None)
-}
-
 pub(super) fn run(frames: &mut Frames<'_>) -> Verdict {
-    let before = frames.free();
-    let prompt = prepare(frames, PROMPT)?;
-    let mut line = serial::record();
-    line.bytes(b"kest: prompt root=");
-    line.hex(&prompt.root().to_be_bytes());
-    line.bytes(b" available=");
-    line.decimal(frames.free().into());
-    line.finish();
-
-    let mut session = Session::default();
-    let mut program = prompt.start(NonZeroU8::MIN, Output::default());
-    let mut reply = None;
-    let mut commands = 0;
-    let mut results = [0u64; 2];
-    let mut launches = 0;
-    let success = loop {
-        let wait = match program.dispatch(frames, Role::Prompt(&mut session), reply, |_, _, _| {}) {
-            ControlFlow::Break((Ok(outcome), count, _)) => {
-                crate::report_outcome(outcome, count, frames.free());
-                break outcome == Outcome::Exit(0) && commands == 2;
-            }
-            ControlFlow::Break((Err(reason), released, _)) => {
-                assert_eq!(reason, Wait::Exhausted);
-                serial::line(b"kest: session stopped reason=budget");
-                crate::report_release(released, frames.free());
-                break false;
-            }
-            ControlFlow::Continue((wait, paused)) => {
-                program = paused;
-                wait
-            }
-        };
-        match wait {
-            Wait::Input => {
-                let mut line = serial::record();
-                line.bytes(b"kest: prompt input ticks=");
-                line.decimal(session.ticks().into());
-                line.finish();
-                // Round 30 seconds up to complete 65,536-tick intervals.
-                const TICKS_PER_SECOND: usize = 1_193_182;
-                const TIMEOUT: usize = (30 * TICKS_PER_SECOND).div_ceil(TURN as usize);
-                let byte = match input(TIMEOUT) {
-                    Ok(Some(byte)) => byte,
-                    end => {
-                        let (released, _) = program.release(frames);
-                        let timed_out = matches!(end, Ok(None));
-                        serial::line(if timed_out {
-                            b"kest: session stopped reason=input-timeout"
-                        } else {
-                            b"kest: session stopped reason=input-error"
-                        });
-                        crate::report_release(released, frames.free());
-                        break timed_out;
-                    }
-                };
-                commands += 1;
-                reply = Some(byte.into());
-            }
-            Wait::Launch(child) => {
-                let (id, code) = match child {
-                    Child::Fault => (1, FAULT),
-                    Child::Return => (2, RETURN),
-                };
-                let free = frames.free();
-                let value = match prepare(frames, code) {
-                    Ok(child) => {
-                        let mut line = serial::record();
-                        line.bytes(b"kest: child id=");
-                        line.decimal(id);
-                        line.bytes(b" root=");
-                        line.hex(&child.root().to_be_bytes());
-                        line.bytes(b" ticks=");
-                        line.decimal(session.ticks().into());
-                        line.bytes(b" available=");
-                        line.decimal(frames.free().into());
-                        line.finish();
-                        let (outcome, count) = child.run(frames);
-                        assert_eq!(frames.free(), free);
-                        crate::report_outcome(outcome, count, frames.free());
-                        prompt::reply(outcome, count)
-                    }
-                    Err(reason) => {
-                        assert_eq!(frames.free(), free);
-                        let mut line = serial::record();
-                        line.bytes(b"kest: child refused reason=");
-                        line.bytes(reason.as_bytes());
-                        line.finish();
-                        prompt::REFUSED
-                    }
-                };
-                results[launches] = value;
-                reply = Some(results[launches]);
-                launches += 1;
-            }
-            _ => unreachable!(),
-        }
-    };
-    assert_eq!(frames.free(), before);
-    let mut line = serial::record();
-    line.bytes(b"kest: session commands=");
-    line.decimal(commands);
-    line.bytes(b" launches=");
-    line.decimal(launches as u64);
-    line.bytes(b" held=");
-    line.decimal((before - frames.free()).into());
-    line.finish();
-    if !success {
-        return Err("prompt ended early");
-    }
+    crate::prompt::supervise(frames, PROMPT, 2, |frames, id| {
+        prepare(frames, [FAULT, RETURN][usize::from(id - 1)])
+    })?;
     Ok(None)
 }
 
@@ -212,7 +76,7 @@ pub(super) fn limits(frames: &mut Frames<'_>) -> Verdict {
     else {
         return Err("missing command");
     };
-    let ControlFlow::Continue((Wait::Launch(Child::Return), owner)) = paused.dispatch(
+    let ControlFlow::Continue((Wait::Launch(2), owner)) = paused.dispatch(
         frames,
         Role::Prompt(&mut session),
         Some(b'r'.into()),

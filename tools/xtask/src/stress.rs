@@ -244,7 +244,7 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
     let (path, source) = change(
         "tools/xtask/src/qemu.rs",
         "inspect(monitor, dump, &records)",
-        r#"if guest.name == "run" || guest.program || matches!(guest.test, Some(Test::Check(_))) { return Err("lost register dump".into()); }
+        r#"if guest.name == "run" || guest.purpose == Purpose::Program || matches!(guest.test, Some(Test::Check(_))) { return Err("lost register dump".into()); }
            inspect(monitor, dump, &records)"#,
     )?;
     inspection_failures(copy)?;
@@ -495,11 +495,18 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
     )?;
     // A wrong reply can leave both children and every record unchanged.
     challenge(
-        "kernel/src/selftest/checks/prompt.rs",
+        "kernel/src/prompt.rs",
         "reply = Some(results[launches]);",
         "reply = Some(results[launches] ^ 1);",
         &["guest", "program-prompt"],
         "wrong prompt request or reply at 0x1020",
+    )?;
+    challenge(
+        "kernel/src/prompt.rs",
+        "reply = Some(results[launches]);",
+        "reply = Some(results[launches] ^ 1);",
+        &["guest", "program-session-reverse"],
+        "wrong command byte or reply",
     )?;
     // Advance the Fibonacci sequence by one term without changing the entry code.
     challenge(

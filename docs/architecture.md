@@ -27,9 +27,9 @@ The switch moves execution onto the kernel's boot stack and loads its root table
 
 ## Programs
 
-Setting [`module_string: program`](https://github.com/Limine-Bootloader/Limine/blob/v12.12.0/CONFIG.md) in the loader configuration selects a program. Kest rejects other nonempty module strings. [Core](../kernel/core/src/program.rs) checks the eight-byte header for `KEX1` followed by a little-endian 32-bit code length. The code must be nonempty, fill the rest of the file exactly and fit with its header in one page.
+Setting [`module_string: program`](https://github.com/Limine-Bootloader/Limine/blob/v12.12.0/CONFIG.md) in the loader configuration selects a program. The other explicit selection is [`module_string: session`](#interactive-prompt). Kest rejects unknown nonempty module strings. [Core](../kernel/core/src/program.rs) checks the eight-byte header for `KEX1` followed by a little-endian 32-bit code length. The code must be nonempty, fill the rest of the file exactly and fit with its header in one page.
 
-The header stays in the bundle. Only the code range crosses the switch as metadata.
+Headers stay in the bundle. Only the selection and validated code ranges cross the switch as metadata.
 
 Kest sets a six-frame allowance for each launch. The allowance reserves no memory. Before taking or clearing any frame, core compares the [number of private frames](#program-address-space) with the allowance. An exact fit can proceed. A larger request fails with `memory-limit` even if the pool is also short. If the request fits but the pool runs out, the pool returns every partial claim and Kest reports `pool-exhausted`.
 
@@ -79,15 +79,21 @@ The [runner](../tools/xtask/src/observe/output.rs) checks the arguments and the 
 
 ### Interactive prompt
 
-In `cargo xtask run prompt`, the [test image](../kernel/src/selftest/checks/prompt.rs) supplies three fixed programs. The prompt runs in user mode. It reads two bytes, interpreting `f` as a request for the program that faults on an invalid instruction and `r` as a request for the program that returns 42. An unknown byte consumes a command without launching anything. The runner skips line endings and sends one byte over COM1 only when Kest requests input.
+With `cargo xtask run prompt A B [C]`, the runner concatenates two or three complete KEX1 files in argument order and selects `module_string: session`. The files together must fit in one page. Before any frame claim, core checks every header and length and rejects any trailing bytes. The [regular image](../kernel/src/prompt.rs) supplies the prompt. Its user-mode code interprets `1`, `2` and, when present, `3` as positions in this list.
 
-Only the prompt receives [input and launch grants](../kernel/core/src/prompt.rs). Each `int 0x82` checks the full handle in `RDI` against the running owner's grants. Handle 2 reads one byte into `RAX`. Handle 3 spends the current command's one launch attempt. It takes a program ID in `RSI`, 1 for the fault or 2 for the return. An unlisted ID consumes the attempt before any frames are claimed. The caller supplies no addresses, permissions or budgets. A child gets six private frames, one timed turn and no grants.
+With no files the [test image](../kernel/src/selftest/checks/prompt.rs) supplies a prompt and two fixed programs. Its prompt interprets `f` as a request for the program that faults on an invalid instruction and `r` as a request for the program that returns 42.
+
+Both prompts read as many bytes as there are programs to choose from. A choice may repeat. An unknown byte consumes a command without launching anything. The runner skips line endings and sends one byte over COM1 only when Kest requests input.
+
+Only the prompt receives [input and launch grants](../kernel/core/src/prompt.rs). Each `int 0x82` checks the full handle in `RDI` against the running owner's grants. Handle 2 reads one byte into `RAX`. Handle 3 spends the current command's one launch attempt. It takes a one-based program ID in `RSI`. An unlisted ID consumes the attempt before any frames are claimed. The caller supplies no addresses, permissions or budgets. A child gets six private frames, one timed turn and no grants.
 
 The prompt keeps its context and six frames while waiting. At each wait Kest latches the timer's status and count together, charges at least one tick and checks for expiry before admitting the wait. The prompt has [one turn](#forced-stops) in total. Each resume loads only the remaining ticks and checks the actual countdown before entry. An immediate denial or refusal leaves the timer running. While idle Kest polls the serial port with interrupt delivery masked. A read times out after 30 seconds of guest time rounded up to a whole timer interval.
 
 Kest runs one foreground child at a time. It verifies release before returning the result in `RAX`. Bits 0–31 hold the exit value or fault vector. Bits 32–39 give the reason (0 for exit, 1 for fault, 2 for deadline). Bits 40–47 give the reclaimed frame count. The upper bits are zero because no child frames remain charged. A denied request returns all ones and a refused launch returns one less. The prompt never receives access to the child's address space.
 
-Kest keeps two result slots and reports the final command, launch and frame counts independently of the prompt. An input timeout ends the session. Cancellation consumes the dependent at its next kernel entry, preserving any final outcome already reached. Each program releases its own reservation. The `prompt-limits` check exercises cancellation with an unrelated resident, denied child requests, a bad ID and exhaustion after a wait.
+Kest keeps one result slot per command and reports the final command, launch and frame counts independently of the prompt. An input timeout ends the session. Cancellation consumes the dependent at its next kernel entry, preserving any final outcome already reached. Each program releases its own reservation. The `prompt-limits` check exercises cancellation with an unrelated resident, denied child requests, a bad ID and exhaustion after a wait.
+
+Run `cargo xtask test guest program-session` to check supplied programs in both orders, a repeated choice, an unknown byte and a truncated file. QEMU traces interrupts and exceptions. The runner checks the command byte in `EDX`, the selected position in `RSI` and the last copied reply in `RBX` against the child's observed stop. It walks the latest child's mappings before reuse, compares the code with the selected file and checks the pool bitmap at halt.
 
 Run `cargo xtask test guest program-prompt` to exercise a fault followed by a return and an unknown command followed by a return. The [runner](../tools/xtask/src/guest/prompt.rs) checks the [user instructions, arguments and replies](../tools/xtask/src/observe/prompt.rs) against QEMU's trace. It inspects the prompt and first child's mappings while waiting for the second command, before the next launch can reuse the frames. It checks memory again at halt and requires the original free count.
 

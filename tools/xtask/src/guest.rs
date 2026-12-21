@@ -25,7 +25,7 @@ pub struct Scenario {
     pub name: String,
     pub image: Image,
     bundle: Option<Vec<u8>>,
-    program: bool,
+    purpose: qemu::Purpose,
     /// Expected user stack pointer when the program stops.
     rsp: u64,
     /// Expected bytes at the bottom of the program stack. The rest must be zero.
@@ -36,6 +36,7 @@ pub struct Scenario {
 
 enum Expect {
     Prompt([u8; 2]),
+    Session(&'static [u8], Vec<Vec<u8>>, &'static [Stop]),
     Service(u32),
     ServiceRecovery,
     Workloads,
@@ -73,7 +74,7 @@ pub fn boot(name: &str, image: Image, bundle: Vec<u8>) -> Scenario {
         name: name.into(),
         image,
         bundle: Some(bundle),
-        program: false,
+        purpose: qemu::Purpose::Data,
         rsp: observe::USER_STACK,
         stack: &[],
         memory_mib: MEMORY_MIB,
@@ -90,7 +91,7 @@ pub fn recovery(example: &[u8]) -> Scenario {
         name: "program-recovery".into(),
         image: Image::TestImage,
         bundle: Some(example.to_vec()),
-        program: true,
+        purpose: qemu::Purpose::Program,
         rsp: observe::USER_STACK,
         stack: &[],
         memory_mib: MEMORY_MIB,
@@ -118,14 +119,14 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
         name: name.to_owned(),
         image,
         bundle,
-        program: false,
+        purpose: qemu::Purpose::Data,
         rsp: observe::USER_STACK,
         stack: &[],
         memory_mib,
         expect,
     };
     let program = |name: &str, bytes: &[u8], expect| Scenario {
-        program: true,
+        purpose: qemu::Purpose::Program,
         ..scenario(
             name,
             Image::Kernel,
@@ -138,6 +139,20 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
         let length = u32::try_from(code.len()).unwrap().to_le_bytes();
         let file = [b"KEX1".as_slice(), &length, code].concat();
         program(name, &file, Expect::Program(code.len(), stop))
+    };
+    let session = |name: &str, files: &[&[u8]], commands, stops| Scenario {
+        purpose: qemu::Purpose::Session,
+        ..scenario(
+            name,
+            Image::Kernel,
+            Some(files.concat()),
+            MEMORY_MIB,
+            Expect::Session(
+                commands,
+                files.iter().map(|file| file.to_vec()).collect(),
+                stops,
+            ),
+        )
     };
     let pattern = |length: usize| (0..length).map(|i| (i % 251) as u8).collect::<Vec<u8>>();
     let storage = |name, case| {
@@ -224,6 +239,40 @@ pub fn scenarios(bundle: &[u8], example: &[u8], rust: &[u8]) -> Vec<Scenario> {
             MEMORY_MIB,
             Expect::Service(0),
         ),
+        session(
+            "program-session",
+            &[example, rust],
+            b"12",
+            &[Stop::Exit(42), Stop::Exit(55)],
+        ),
+        session(
+            "program-session-reverse",
+            &[example, rust],
+            b"21",
+            &[Stop::Exit(55), Stop::Exit(42)],
+        ),
+        session(
+            "program-session-repeat",
+            &[example, rust, b"KEX1\x02\0\0\0\xcd\x80"],
+            b"323",
+            &[Stop::Exit(0), Stop::Exit(55), Stop::Exit(0)],
+        ),
+        session(
+            "program-session-unknown",
+            &[example, rust],
+            b"31",
+            &[Stop::Exit(42)],
+        ),
+        Scenario {
+            purpose: qemu::Purpose::Session,
+            ..scenario(
+                "program-session-truncated",
+                Image::Kernel,
+                Some([example, &rust[..rust.len() - 1]].concat()),
+                MEMORY_MIB,
+                Expect::Reject(&["program-length"]),
+            )
+        },
         scenario(
             "program-prompt",
             Image::TestImage,
@@ -493,7 +542,7 @@ pub fn faults(names: &[String], bundle: &[u8]) -> Vec<Scenario> {
             name: format!("fault-{name}"),
             image: Image::TestImage,
             bundle: Some(bundle.to_vec()),
-            program: false,
+            purpose: qemu::Purpose::Data,
             rsp: observe::USER_STACK,
             stack: &[],
             memory_mib: MEMORY_MIB,
@@ -522,24 +571,6 @@ impl Scenario {
         if let Expect::Storage(case) = self.expect {
             return storage::run(self, case, loader, kernel, layout);
         }
-        if let Expect::Prompt(commands) = self.expect {
-            let mut input = commands.into_iter();
-            return prompt::run(
-                &self.name,
-                loader,
-                kernel,
-                layout,
-                self.bundle.as_deref().unwrap(),
-                self.expect.clock(),
-                |line| {
-                    Ok(if line.starts_with("prompt input ticks=") {
-                        input.next()
-                    } else {
-                        None
-                    })
-                },
-            );
-        }
         let fault = match &self.expect {
             Expect::Fault(name) => Some(name.as_str()),
             _ => None,
@@ -549,10 +580,11 @@ impl Scenario {
             loader,
             kernel,
             bundle: self.bundle.as_deref(),
-            program: self.program,
+            purpose: self.purpose,
             clock: self.expect.clock(),
             memory_mib: self.memory_mib,
             test: match self.expect {
+                Expect::Prompt(_) => Some(qemu::Test::Check("program-prompt")),
                 Expect::Service(_) => Some(qemu::Test::Check("program-service")),
                 Expect::Search(_) => Some(qemu::Test::Check("program-search")),
                 Expect::SerialNumbers
@@ -562,6 +594,23 @@ impl Scenario {
                 _ => fault.map(qemu::Test::Fault),
             },
         };
+        let prompt = match &self.expect {
+            Expect::Prompt(commands) => Some((commands.as_slice(), &[][..], None)),
+            Expect::Session(commands, files, stops) => {
+                Some((*commands, files.as_slice(), Some(*stops)))
+            }
+            _ => None,
+        };
+        if let Some((commands, files, stops)) = prompt {
+            let mut input = commands.iter().copied();
+            return prompt::run(&guest, layout, files, stops, |line| {
+                Ok(if line.starts_with("prompt input ticks=") {
+                    input.next()
+                } else {
+                    None
+                })
+            });
+        }
         // Judge the records first. An unexpected rejection, for example,
         // explains why the CPU is still using the loader's stack.
         let mut observation = Err("machine state was not observed".into());
@@ -758,7 +807,7 @@ impl Scenario {
             })
         };
         let (memory, verified) = match &self.expect {
-            Expect::Prompt(_) | Expect::Storage(_) => unreachable!(),
+            Expect::Prompt(_) | Expect::Session(..) | Expect::Storage(_) => unreachable!(),
             Expect::Search(case) => {
                 let (rest, available) = before_launch()?;
                 return case.judge(rest, available);
@@ -1029,15 +1078,19 @@ fn launch<'a>(
         "program bytes={bytes} required={REQUIRED} limit=6 available={available} claimed={REQUIRED}"
     );
     exactly(&[reported], &[&program])?;
-    let expected = match stop {
-        Stop::Exit(value) => format!("exit value={value}"),
-        Stop::Deadline => "stopped reason=deadline".to_owned(),
-        _ => format!("program fault vector={}", stop.vector()),
-    };
+    let expected = stop_record(stop);
     exactly(&[result], &[&expected])?;
     let recovery = format!("reclaimed frames={REQUIRED} available={available}");
     exactly(&[reclaimed], &[&recovery])?;
     Ok(rest)
+}
+
+fn stop_record(stop: Stop) -> String {
+    match stop {
+        Stop::Exit(value) => format!("exit value={value}"),
+        Stop::Deadline => "stopped reason=deadline".to_owned(),
+        _ => format!("program fault vector={}", stop.vector()),
+    }
 }
 
 fn exactly(records: &[&str], expected: &[&str]) -> Result<(), String> {

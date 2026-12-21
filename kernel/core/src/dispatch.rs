@@ -1,6 +1,6 @@
 //! Grants supplied by trusted launch code for a single dispatch.
 
-use crate::prompt::{Child, Session};
+use crate::prompt::Session;
 use crate::service::block::Block;
 use crate::service::shared::{Shared, Workload};
 use crate::service::{Client, Port};
@@ -17,7 +17,7 @@ pub enum Wait {
     Busy,
     Receive,
     Device,
-    Launch(Child),
+    Launch(u8),
     Exhausted,
     Cancelled,
 }

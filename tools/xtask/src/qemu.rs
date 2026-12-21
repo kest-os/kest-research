@@ -7,6 +7,7 @@
 //! plain files. Nothing a previous run left behind can influence the next.
 
 use crate::{Result, guest};
+pub use kest_kernel_core::limine::Purpose;
 use std::env;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -72,8 +73,8 @@ pub struct Guest<'a> {
     pub kernel: &'a Path,
     /// The bundle, or `None` to boot without a module.
     pub bundle: Option<&'a [u8]>,
-    /// Explicitly select the bundle as a program in the loader configuration.
-    pub program: bool,
+    /// The loader selects whether and how to run this bundle.
+    pub purpose: Purpose,
     pub clock: Clock,
     pub memory_mib: u32,
     pub test: Option<Test<'a>>,
@@ -217,8 +218,10 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
         }
         None => config.lines().filter(|line| !names_module(line)).collect(),
     };
-    if guest.program {
-        config.push("    module_string: program");
+    match guest.purpose {
+        Purpose::Data => (),
+        Purpose::Program => config.push("    module_string: program"),
+        Purpose::Session => config.push("    module_string: session"),
     }
     fs::write(
         partition.join("EFI/BOOT/limine.conf"),
@@ -277,11 +280,13 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
         // trace must not consume a program's turn.
         qemu.args(["-icount", "shift=4"]);
     }
-    if guest.name == guest::SUPPLIED {
+    if guest.name == guest::SUPPLIED || guest.purpose == Purpose::Session {
         // A supplied loop can revisit its entry millions of times. Each
         // interrupt already includes the registers at the point of delivery.
         qemu.args(["-d", "int", "-D"]).arg(guest.trace());
-    } else if guest.program || matches!(guest.test, Some(Test::Check(_) | Test::Storage { .. })) {
+    } else if guest.purpose == Purpose::Program
+        || matches!(guest.test, Some(Test::Check(_) | Test::Storage { .. }))
+    {
         // A resumed turn can start anywhere on the code page. Interrupt
         // events include their own register dump regardless of the filter.
         let length = match guest.test {
@@ -352,10 +357,12 @@ fn start(guest: &Guest<'_>, configure: impl FnOnce(&mut Command) -> Result<()>) 
     let serial_log = File::create(directory.join("serial.log"))?;
     let mut child = qemu
         .stdin(
-            if matches!(
-                guest.test,
-                Some(Test::Check("program-prompt") | Test::Storage { .. })
-            ) {
+            if guest.purpose == Purpose::Session
+                || matches!(
+                    guest.test,
+                    Some(Test::Check("program-prompt") | Test::Storage { .. })
+                )
+            {
                 Stdio::piped()
             } else {
                 Stdio::null()
@@ -414,7 +421,9 @@ pub fn boot_with_input(
         Ok(())
     })?;
 
-    let deadline = if machine.child.stdin.is_some() {
+    let deadline = if guest.purpose == Purpose::Session {
+        DEADLINE + Duration::from_secs(90)
+    } else if machine.child.stdin.is_some() {
         DEADLINE + Duration::from_secs(60)
     } else {
         DEADLINE
@@ -647,7 +656,7 @@ pub fn debug(loader: &Path, kernel: &Path) -> Result<()> {
         loader,
         kernel,
         bundle: Some(&fs::read("boot/bundle.txt")?),
-        program: false,
+        purpose: Purpose::Data,
         clock: Clock::Host,
         memory_mib: MEMORY_MIB,
         test: None,

@@ -14,6 +14,7 @@ mod arch;
 mod fatal;
 mod limine;
 mod memory;
+mod prompt;
 mod reject;
 #[cfg(feature = "selftest")]
 mod selftest;
@@ -84,13 +85,17 @@ unsafe extern "C" fn run(memory: &'static mut memory::Memory, root: u64) -> ! {
     line.decimal(summary.extents as u64);
     line.finish();
 
-    if let Some(program) = summary.program {
-        #[cfg(feature = "selftest")]
-        selftest::stop_loop(&mut frames);
-        let _ = run_program(&mut frames, program, FRAME_LIMIT, memory::Frames::prepare);
-    } else {
-        #[cfg(feature = "selftest")]
-        selftest::run(&mut frames, summary.bundle_bytes);
+    match summary.launch {
+        memory::Launch::Program(program) => {
+            #[cfg(feature = "selftest")]
+            selftest::stop_loop(&mut frames);
+            let _ = run_program(&mut frames, program, FRAME_LIMIT, memory::Frames::prepare);
+        }
+        memory::Launch::Session(files) => prompt::run(&mut frames, files),
+        memory::Launch::Data => {
+            #[cfg(feature = "selftest")]
+            selftest::run(&mut frames, summary.bundle_bytes);
+        }
     }
 
     serial::line(b"kest: halt");

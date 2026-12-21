@@ -120,8 +120,7 @@ pub struct Machine {
 pub struct Module {
     pub address: u64,
     pub length: usize,
-    /// Only the loader can select the bundle as a program.
-    pub program: bool,
+    pub purpose: Purpose,
 }
 
 /// Everything the kernel keeps from the loader, as plain values.
@@ -136,21 +135,35 @@ pub struct Handoff {
     pub physical_bits: u8,
 }
 
-/// Limine supplies an empty string for a module without a purpose. Stop
-/// at the first mismatch so a short string never causes an extra read.
-fn is_program(string: u64, base: u64, mut byte: impl FnMut(u64) -> u8) -> Result<bool, Reject> {
-    for (index, &expected) in b"program\0".iter().enumerate() {
+/// Only the loader may opt into execution.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Purpose {
+    Data,
+    Program,
+    Session,
+}
+
+/// Stop at the first mismatch. A short string must never cause an extra read.
+fn purpose(string: u64, base: u64, mut byte: impl FnMut(u64) -> u8) -> Result<Purpose, Reject> {
+    let mut read = |index: usize| {
         let address = string.checked_add(index as u64).ok_or(Reject::Address)?;
         if !(base..IMAGE).contains(&address) {
             return Err(Reject::Address);
         }
-        match byte(address) {
-            0 if index == 0 => return Ok(false),
-            actual if actual == expected => (),
-            _ => return Err(Reject::ModuleString),
+        Ok(byte(address))
+    };
+    let (kind, tag) = match read(0)? {
+        0 => return Ok(Purpose::Data),
+        b'p' => (Purpose::Program, b"program\0"),
+        b's' => (Purpose::Session, b"session\0"),
+        _ => return Err(Reject::ModuleString),
+    };
+    for (i, &expected) in tag.iter().enumerate().skip(1) {
+        if read(i)? != expected {
+            return Err(Reject::ModuleString);
         }
     }
-    Ok(true)
+    Ok(kind)
 }
 
 /// Judge the loader's handoff and copy its memory map into `entries`.
@@ -227,7 +240,7 @@ pub fn handoff(
     let module = Module {
         address,
         length: size as usize,
-        program: is_program(string, base, byte)?,
+        purpose: purpose(string, base, byte)?,
     };
 
     let [version, physical, linked] =

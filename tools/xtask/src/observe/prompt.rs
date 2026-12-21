@@ -1,5 +1,5 @@
-//! Follow the prompt across child entries. The same six child frames
-//! can be used twice. Inspect the latest child at each input wait and halt.
+//! Follow the prompt across child entries. Each child can reuse the same six frames.
+//! Inspect the latest child at each input wait and halt.
 
 use super::{
     Inspection, Result, Stop, Turn, USER_ENTRY, USER_STACK, fresh_entry, next_turn,
@@ -106,4 +106,115 @@ pub fn verify(mut trace: &str, roots: [u64; 3], commands: &[u8]) -> Result<Inspe
         return Err("execution after prompt exit".into());
     }
     Ok(Inspection::Prompt { root, last, frame })
+}
+
+/// A command may revisit any instruction, so trace interrupts alone.
+/// Split at the next prompt event to isolate the preceding child.
+fn gate<'a>(
+    trace: &mut &'a str,
+    root: u64,
+    offset: u64,
+    left: usize,
+) -> Result<(&'a str, &'a str)> {
+    for start in user_events(trace) {
+        let (before, event) = trace.split_at(start);
+        let (_, rest) = event.split_once('\n').ok_or("missing prompt registers")?;
+        let dump = rest.split_once(": v=").map_or(rest, |(d, _)| d);
+        if register(dump, "CR3")? != root {
+            continue;
+        }
+        let vector = if left == 0 { 0x80 } else { REQUEST };
+        let (header, dump) = super::delivery(before, event, root, vector)?;
+        let ip = USER_ENTRY + offset;
+        if register(header, "i")? != 1
+            || register(header, "e")? != 0
+            || register(header, "pc")? != ip
+            || register(dump, "RIP")? != ip
+            || register(dump, "RSP")? != USER_STACK
+            || register(dump, "RCX")? != left as u64
+        {
+            return Err(format!("unexpected prompt state at {ip:#x}").into());
+        }
+        *trace = rest;
+        return Ok((before, dump));
+    }
+    Err("missing prompt event".into())
+}
+
+pub fn session(
+    mut trace: &str,
+    roots: &[u64],
+    commands: &[u8],
+    files: &[Vec<u8>],
+    waiting: bool,
+) -> Result<(Inspection, Vec<Stop>)> {
+    let root = roots[0];
+    let mut left = files.len();
+    let mut code = b"KEX1\x26\0\0\0\xb9\x02\0\0\0\xbf\x02\0\0\0\xcd\x82\x89\xc2\x2c\x31\x3c\x02\
+        \x73\x0c\x0f\xb6\xf0\xff\xc6\xff\xc7\xcd\x82\x48\x89\xc3\xe2\xe3\x31\xc0\xcd\x80"
+        .to_vec();
+    code[8 + 1] = left as u8;
+    code[8 + 17] = left as u8;
+    let (before, mut prompt) = gate(&mut trace, root, 10, left)?;
+    if user_events(before).next().is_some() || register(prompt, "RDI")? != 2 {
+        return Err("expected initial prompt read".into());
+    }
+    let mut last = None;
+    let mut stops = Vec::new();
+    let mut reply = 0;
+    for (index, &byte) in commands.iter().enumerate() {
+        let selected = files.get(usize::from(byte.wrapping_sub(b'1')));
+        if selected.is_some() {
+            let (before, launch) = gate(&mut trace, root, 27, left)?;
+            if user_events(before).next().is_some()
+                || register(launch, "RDI")? != 3
+                || register(launch, "RSI")? != u64::from(byte - b'0')
+                || register(launch, "RDX")? != u64::from(byte)
+            {
+                return Err("wrong command selection".into());
+            }
+        }
+        left -= 1;
+        let (child, resumed) = gate(&mut trace, root, if left == 0 { 36 } else { 10 }, left)?;
+        if let Some(file) = selected {
+            let address = roots[index + 1];
+            let (stop, _) = super::supplied_stop(child, address, file)?;
+            reply = match stop {
+                Stop::Exit(value) => 0x0600_0000_0000 | u64::from(value),
+                Stop::Deadline => 0x0602_0000_0000,
+                _ => 0x0601_0000_0000 | u64::from(stop.vector()),
+            };
+            last = Some((address, file.clone()));
+            stops.push(stop);
+        } else if user_events(child).next().is_some() {
+            return Err("execution after unknown command".into());
+        }
+        if register(resumed, "RDX")? != u64::from(byte)
+            || register(resumed, "RBX")? != reply
+            || (left != 0 && register(resumed, "RDI")? != 2)
+            || (left == 0 && register(resumed, "RAX")? != 0)
+        {
+            return Err("wrong command byte or reply".into());
+        }
+        prompt = resumed;
+    }
+    if user_events(trace).next().is_some() {
+        return Err("execution after final prompt event".into());
+    }
+    let frame = super::EntryFrame {
+        error: None,
+        rip: register(prompt, "RIP")? + 2,
+        rflags: register(prompt, "RFL")?,
+        rsp: USER_STACK,
+    };
+    Ok((
+        Inspection::Session {
+            root,
+            code,
+            last,
+            frame,
+            waiting,
+        },
+        stops,
+    ))
 }
