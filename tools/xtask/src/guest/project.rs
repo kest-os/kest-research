@@ -11,11 +11,34 @@ pub const LIMIT: usize = kest_kernel_core::program::Project::LIMIT;
 const PROVIDER: &[u8] = b"KEX1\x1a\0\0\0\xbf\x05\0\0\0\xcd\x82\x48\x89\xc6\
     \xbf\x0a\0\0\0\xcd\x82\xbf\x06\0\0\0\xcd\x82\xeb\xe6";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Serial,
+    Virtio,
+    Missing,
+    Short,
+}
+
+pub fn disk_bytes(length: usize) -> usize {
+    length.max(1).next_multiple_of(512)
+}
+
 pub struct Case {
+    source: Source,
     input: Vec<u8>,
     output: bool,
     expected: Option<observe::Stop>,
     interrupt: Option<u64>,
+}
+
+impl Case {
+    pub(super) fn disk(&self) -> Option<&[u8]> {
+        match self.source {
+            Source::Serial | Source::Missing => None,
+            Source::Virtio => Some(&self.input),
+            Source::Short => Some(&self.input[..512]),
+        }
+    }
 }
 
 pub fn scenario(
@@ -24,11 +47,17 @@ pub fn scenario(
     input: Vec<u8>,
     output: bool,
     expected: Option<observe::Stop>,
+    source: Source,
 ) -> Result<Scenario> {
     if input.len() > LIMIT {
         return Err("project input exceeds 32768 bytes".into());
     }
-    let mut bundle = b"KPR1".to_vec();
+    let mut bundle = if source == Source::Serial {
+        b"KPR1"
+    } else {
+        b"KPD1"
+    }
+    .to_vec();
     bundle.extend((input.len() as u32).to_le_bytes());
     if output {
         bundle.extend(b"KOUT");
@@ -40,6 +69,7 @@ pub fn scenario(
     Ok(Scenario {
         purpose: qemu::Purpose::Project,
         expect: Expect::Project(Case {
+            source,
             input,
             output,
             expected,
@@ -51,48 +81,62 @@ pub fn scenario(
 
 pub(super) fn scenarios() -> Vec<Scenario> {
     let mut cases = Vec::new();
-    for (name, size, expected) in [
-        ("project-empty", 0, 0),
-        ("project-short", 9, 9),
-        ("project-maximum", LIMIT, 64),
-        ("project-interrupt", 512, u32::MAX - 2),
-    ] {
-        let mut code = Vec::new();
-        for (handle, offset) in [
-            (11u64, 0u64),
-            (11 + (1 << 32), 0),
-            (11, 511),
-            (11, size as u64),
-            (11, u64::MAX),
-            (11, 0),
+    for source in [Source::Serial, Source::Virtio] {
+        for (name, size, expected) in [
+            ("project-empty", 0, 0),
+            ("project-short", 9, 9),
+            ("project-maximum", LIMIT, 64),
+            ("project-interrupt", 512, u32::MAX - 2),
         ] {
-            code.extend([0x48, 0xbf]);
-            code.extend(handle.to_le_bytes());
-            code.extend([0x48, 0xbe]);
-            code.extend(offset.to_le_bytes());
-            code.extend([0xcd, 0x82]);
+            let mut code = Vec::new();
+            for (handle, offset) in [
+                (11u64, 0u64),
+                (11 + (1 << 32), 0),
+                (11, 511),
+                (11, size.saturating_sub(3) as u64),
+                (11, size as u64),
+                (11, u64::MAX),
+                (11, 0),
+            ] {
+                code.extend([0x48, 0xbf]);
+                code.extend(handle.to_le_bytes());
+                code.extend([0x48, 0xbe]);
+                code.extend(offset.to_le_bytes());
+                code.extend([0xcd, 0x82]);
+            }
+            code.extend([0xcd, 0x80]);
+            let file = [
+                b"KEX1".as_slice(),
+                &(code.len() as u32).to_le_bytes(),
+                &code,
+            ]
+            .concat();
+            let mut trial = scenario(
+                &if source == Source::Serial {
+                    name.to_string()
+                } else {
+                    name.replace("project-", "project-virtio-")
+                },
+                &file,
+                super::pattern(size),
+                false,
+                Some(observe::Stop::Exit(expected)),
+                source,
+            )
+            .unwrap();
+            if name == "project-interrupt"
+                && let Expect::Project(case) = &mut trial.expect
+            {
+                case.interrupt = Some(2);
+            }
+            cases.push(trial);
         }
-        code.extend([0xcd, 0x80]);
-        let file = [
-            b"KEX1".as_slice(),
-            &(code.len() as u32).to_le_bytes(),
-            &code,
-        ]
-        .concat();
-        let mut trial = scenario(
-            name,
-            &file,
-            super::pattern(size),
-            false,
-            Some(observe::Stop::Exit(expected)),
-        )
-        .unwrap();
-        if name == "project-interrupt"
-            && let Expect::Project(case) = &mut trial.expect
-        {
-            case.interrupt = Some(2);
-        }
-        cases.push(trial);
+    }
+    for (name, source) in [
+        ("project-virtio-missing", Source::Missing),
+        ("project-virtio-capacity", Source::Short),
+    ] {
+        cases.push(scenario(name, PROVIDER, super::pattern(513), false, None, source).unwrap());
     }
     // A segment prefix changes the return address for both gates.
     cases.push(
@@ -102,6 +146,7 @@ pub(super) fn scenarios() -> Vec<Scenario> {
             vec![1],
             true,
             Some(observe::Stop::Exit(0)),
+            Source::Serial,
         )
         .unwrap(),
     );
@@ -115,6 +160,7 @@ pub(super) fn scenarios() -> Vec<Scenario> {
                 vector: 13,
                 rip: observe::USER_ENTRY,
             }),
+            Source::Serial,
         )
         .unwrap(),
     );
@@ -130,10 +176,19 @@ pub(super) fn scenarios() -> Vec<Scenario> {
             vec![1],
             false,
             Some(observe::Stop::Deadline),
+            Source::Serial,
         )
         .unwrap(),
     );
-    let mut excess = scenario("project-excess", PROVIDER, Vec::new(), false, None).unwrap();
+    let mut excess = scenario(
+        "project-excess",
+        PROVIDER,
+        Vec::new(),
+        false,
+        None,
+        Source::Serial,
+    )
+    .unwrap();
     excess.bundle.as_mut().unwrap()[4..8].copy_from_slice(&32769u32.to_le_bytes());
     excess.expect = Expect::Reject(&["input-length"]);
     cases.push(excess);
@@ -167,7 +222,12 @@ fn read(line: &str) -> Result<[u64; 5]> {
         .ok_or_else(|| "invalid project read".into())
 }
 
-fn response(line: &str, next: u64, case: &Case) -> Result<Vec<u8>> {
+fn response(
+    line: &str,
+    next: u64,
+    case: &Case,
+    inspect_disk: impl FnOnce(usize) -> Result<()>,
+) -> Result<Vec<u8>> {
     let [id, offset, count, ..] = read(line)?;
     let data = case
         .input
@@ -175,6 +235,12 @@ fn response(line: &str, next: u64, case: &Case) -> Result<Vec<u8>> {
         .ok_or("invalid project offset")?;
     if id != next || id > 1024 || count == 0 || count != data.len().min(64) as u64 {
         return Err("unexpected project request".into());
+    }
+    if case.source == Source::Virtio {
+        inspect_disk(offset as usize)?;
+        // Refuse the completed transfer before the image can commit it.
+        let ack = if case.interrupt == Some(id) { 0 } else { id };
+        return Ok(ack.to_le_bytes().to_vec());
     }
     let mut frame = id.to_le_bytes().to_vec();
     frame.push(count as u8);
@@ -185,6 +251,10 @@ fn response(line: &str, next: u64, case: &Case) -> Result<Vec<u8>> {
         frame.truncate(9);
     }
     Ok(frame)
+}
+
+fn queue(resident: &str) -> Option<u64> {
+    super::root_address(resident.split_once(" queue=")?.1, MEMORY_MIB)
 }
 
 fn inspect(
@@ -201,11 +271,46 @@ fn inspect(
     let (memory, rest) = super::booted(&lines, bundle)?;
     let ram = u64::from(MEMORY_MIB) * 256;
     let (_, free) = super::parse_memory(memory, ram)?;
+    if matches!(case.source, Source::Missing | Source::Short) {
+        let rejection = if case.source == Source::Short {
+            observe::storage::device(monitor.storage()?, None, false)?;
+            "reject block-capacity"
+        } else {
+            "reject block-missing"
+        };
+        if live
+            || rest != [rejection]
+            || observe::project::trace(&guest.trace())?.contains(" CPL=3 ")
+        {
+            return Err("invalid project device rejection".into());
+        }
+        let counts = layout.verify(
+            dump,
+            None,
+            "halt",
+            bundle,
+            Inspection::ProjectRefused,
+            |address| monitor.page(guest.name, address),
+        );
+        super::memory_counts(memory, ram, &counts)?;
+        return Ok(Verified::default());
+    }
     let (resident, rest) = rest.split_first().ok_or("missing project launch")?;
     let roots = super::resident_roots(resident, MEMORY_MIB).ok_or("invalid project roots")?;
     let [a, b] = roots;
-    let held = free.checked_sub(12).ok_or("missing private frames")?;
-    if *resident != format!("resident a={a:016x} b={b:016x} available={held}") {
+    let disk = case.source == Source::Virtio;
+    let extra = u64::from(disk);
+    let queue = if disk {
+        observe::storage::device(monitor.storage()?, None, false)?;
+        Some(queue(resident).ok_or("invalid device frame")?)
+    } else {
+        None
+    };
+    let suffix = queue.map_or_else(String::new, |base| format!(" queue={base:016x}"));
+    let held = free
+        .checked_sub(12 + extra)
+        .ok_or("missing private frames")?;
+    if *resident != format!("resident a={a:016x} b={b:016x} available={held}{suffix}") {
         return Err("incorrect peak charges".into());
     }
     let reader = files(bundle)[0];
@@ -233,8 +338,8 @@ fn inspect(
         let mut records = rest.iter().copied();
 
         let mut next = || records.next().ok_or("incomplete project records");
-        let first = format!("reclaimed frames=6 available={}", free - 6);
-        let last = format!("reclaimed frames=6 available={free}");
+        let first = format!("reclaimed frames=6 available={}", free - 6 - extra);
+        let last = format!("reclaimed frames=6 available={}", free - extra);
         for (i, observed) in result.reads.iter().enumerate() {
             let offset = observed.offset;
             let [id, reported, count, r, p] = read(next()?)?;
@@ -270,6 +375,7 @@ fn inspect(
         if next()? != super::stop_record(result.stop)
             || (case.interrupt.is_none() && next()? != first)
             || next()? != last
+            || (disk && next()? != format!("reclaimed frames=1 available={free}"))
             || next()? != "halt"
             || records.next().is_some()
         {
@@ -280,15 +386,22 @@ fn inspect(
             super::stop_reason(result.stop)
         ));
         verified.summaries.push(format!(
-            "Verified {} reads from {} host bytes. Pool peak 20 frames, final 8. \
-             One reserved module frame, no device storage.",
+            "Verified {} reads from {} host bytes. Pool peak {} frames, final 8. \
+             One reserved module frame, {}.",
             result.reads.len(),
-            case.input.len()
+            case.input.len(),
+            20 + extra,
+            if disk {
+                format!("{} device bytes", disk_bytes(case.input.len()))
+            } else {
+                "no device storage".into()
+            }
         ));
         verified.summaries.push(layout.footprint("Kernel"));
         Some(result.frame)
     };
     let inspection = Inspection::Project {
+        queue,
         roots,
         reader: reader.to_vec(),
         provider: PROVIDER,
@@ -310,6 +423,7 @@ pub(super) fn run(
     let mut verified = None;
     let mut next = 1;
     let mut ready = false;
+    let mut base = None;
     let outcome = qemu::boot_with_bytes(
         guest,
         |line, records, control| {
@@ -318,6 +432,7 @@ pub(super) fn run(
                 let dump = monitor.registers()?;
                 inspect(guest, layout, &mut monitor, &dump, records, case, true)?;
                 monitor.trace_io()?;
+                base = queue(line);
                 ready = true;
                 return Ok(Some((case.input.len() as u32).to_le_bytes().to_vec()));
             }
@@ -325,7 +440,13 @@ pub(super) fn run(
                 if !ready || case.interrupt.is_some_and(|id| next > id) {
                     return Err("read on closed transport".into());
                 }
-                let bytes = response(line, next, case)?;
+                let bytes = response(line, next, case, |offset| {
+                    let address = base.ok_or("missing device frame")?;
+                    let mut monitor = qemu::Monitor::connect(control)?;
+                    observe::storage::device(monitor.storage()?, Some(address), true)?;
+                    let page = monitor.page(guest.name, address)?;
+                    observe::storage::project_queue(&page, address, &case.input, offset)
+                })?;
                 next += 1;
                 return Ok(Some(bytes));
             }
@@ -346,7 +467,7 @@ pub(super) fn run(
         reason: error.to_string(),
         outcome: None,
     })?;
-    if ready
+    if ready != matches!(case.source, Source::Missing | Source::Short)
         && outcome.end == qemu::End::Halted
         && let Some((n, result)) = verified
         && n == outcome.records.len()
@@ -361,14 +482,31 @@ pub(super) fn run(
 
 #[test]
 fn project_host_refuses_excess_and_serves_only_the_whole_selected_span() {
-    assert!(scenario("too-large", PROVIDER, vec![0; 32769], false, None).is_err());
+    assert!(
+        scenario(
+            "too-large",
+            PROVIDER,
+            vec![0; 32769],
+            false,
+            None,
+            Source::Serial
+        )
+        .is_err()
+    );
     let case = Case {
+        source: Source::Serial,
         input: vec![7, 8, 9],
         output: false,
         expected: None,
         interrupt: None,
     };
-    let frame = response("read id=1 offset=1 count=2 reader=5 provider=4", 1, &case).unwrap();
+    let frame = response(
+        "read id=1 offset=1 count=2 reader=5 provider=4",
+        1,
+        &case,
+        |_| unreachable!(),
+    )
+    .unwrap();
     assert_eq!(&frame[..11], &[1, 0, 0, 0, 0, 0, 0, 0, 2, 8, 9]);
     assert_eq!(frame[11..], [0; 62]);
     for line in [
@@ -379,6 +517,31 @@ fn project_host_refuses_excess_and_serves_only_the_whole_selected_span() {
         "read id=1 offset=18446744073709551615 count=1 reader=5 provider=4",
         "read id=1 offset=1 count=2 reader=5 provider=4 path=a",
     ] {
-        assert!(response(line, 1, &case).is_err(), "{line}");
+        assert!(
+            response(line, 1, &case, |_| unreachable!()).is_err(),
+            "{line}"
+        );
     }
+}
+
+#[test]
+fn a_disk_read_acknowledges_only_the_inspected_generation() {
+    let mut case = Case {
+        source: Source::Virtio,
+        input: vec![9; 513],
+        output: false,
+        expected: None,
+        interrupt: None,
+    };
+    let line = "read id=256 offset=511 count=2 reader=5 provider=4";
+    assert!(response(line, 255, &case, |_| unreachable!()).is_err());
+    assert!(response(line, 256, &case, |_| Err("bad queue".into())).is_err());
+    let ack = response(line, 256, &case, |offset| {
+        assert_eq!(offset, 511);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(ack, 256u64.to_le_bytes());
+    case.interrupt = Some(256);
+    assert_eq!(response(line, 256, &case, |_| Ok(())).unwrap(), [0; 8]);
 }

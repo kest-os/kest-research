@@ -36,7 +36,7 @@ Usage: cargo xtask <command>
   run example             Run the assembly example in QEMU and show its result
   run rust                Run the Rust example in QEMU and show its result
   run program FILE        Run a trusted KEX1 file and verify its stop and frame release
-  run project FILE OBJECT [--output]
+  run project FILE OBJECT [--output] [--virtio]
                           Read a frozen object of up to 32 KiB through an isolated provider
   run prompt              Run two commands in a user-mode prompt (f faults, r returns 42)
   run prompt A B [C]      Choose supplied KEX1 programs by number in one boot
@@ -102,11 +102,29 @@ fn run() -> Result<()> {
         ["run", "example"] => boot(Run::Example(Example::Assembly))?,
         ["run", "rust"] => boot(Run::Example(Example::Rust))?,
         ["run", "program", file] => boot(Run::Program(Path::new(file)))?,
-        ["run", "project", file, object] | ["run", "project", file, object, "--output"] => {
+        ["run", "project", file, object, ref flags @ ..]
+            if matches!(
+                flags,
+                [] | ["--output"]
+                    | ["--virtio"]
+                    | ["--output", "--virtio"]
+                    | ["--virtio", "--output"]
+            ) =>
+        {
             let file = guest::read_program(fs::File::open(file)?)?;
             let object = guest::read_file(fs::File::open(object)?, guest::project::LIMIT)?;
-            let case =
-                guest::project::scenario("run-project", &file, object, arguments.len() == 5, None)?;
+            let case = guest::project::scenario(
+                "run-project",
+                &file,
+                object,
+                flags.contains(&"--output"),
+                None,
+                if flags.contains(&"--virtio") {
+                    guest::project::Source::Virtio
+                } else {
+                    guest::project::Source::Serial
+                },
+            )?;
             let (verified, logs) = run_scenario(case)?;
             println!(
                 "{}\nLogs: {}",
@@ -300,6 +318,7 @@ fn prompt(paths: &[&str]) -> Result<()> {
             },
             clock: qemu::Clock::Host,
             memory_mib: qemu::MEMORY_MIB,
+            disk: None,
             test: files
                 .is_empty()
                 .then_some(qemu::Test::Check("program-prompt")),
@@ -445,6 +464,7 @@ fn boot(mode: Run<'_>) -> Result<()> {
             qemu::Clock::Host
         },
         memory_mib: qemu::MEMORY_MIB,
+        disk: None,
         test: fault.map(qemu::Test::Fault),
     };
     let mut observed = None;

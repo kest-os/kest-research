@@ -128,6 +128,7 @@ pub struct Project {
     pub reader: Program,
     pub provider: Program,
     pub bytes: usize,
+    pub disk: Option<crate::virtio::Disk>,
 }
 
 impl Project {
@@ -144,13 +145,16 @@ impl Project {
         if length < HEADER {
             return Err(Reject::ProgramHeader);
         }
-        if core::array::from_fn(&mut read) != *b"KPR1" {
-            return Err(Reject::ProgramFormat);
-        }
+        let magic = core::array::from_fn(&mut read);
         let bytes = u32::from_le_bytes(core::array::from_fn(|i| read(4 + i))) as usize;
         if bytes > Self::LIMIT {
             return Err(Reject::InputLength);
         }
+        let disk = match &magic {
+            b"KPR1" => None,
+            b"KPD1" => Some(crate::virtio::Disk::new(bytes)?),
+            _ => return Err(Reject::ProgramFormat),
+        };
         let reader = Program::command(HEADER, length, &mut read)?;
         if reader.input().is_some() {
             return Err(Reject::ProgramFormat);
@@ -159,15 +163,28 @@ impl Project {
         if provider.end != length {
             return Err(Reject::ProgramLength);
         }
-        if available < boot_frames(length as u64) + 2 * user::CLAIM_COUNT as u64 {
+        if available
+            < boot_frames(length as u64) + 2 * user::CLAIM_COUNT as u64 + u64::from(disk.is_some())
+        {
             return Err(Reject::AddressSpace);
         }
         Ok(Self {
             reader,
             provider,
             bytes,
+            disk,
         })
     }
+}
+
+#[test]
+fn disk_launch_reserves_one_more_frame_before_admission() {
+    let mut file = *b"KPD1\0\0\0\0KEX1\x01\0\0\0aKEX1\x01\0\0\0b";
+    let admit = |bytes: &[u8], frames| Project::admit(bytes.len(), frames, |i| bytes[i]);
+    assert_eq!(admit(&file, 20), Err(Reject::AddressSpace));
+    assert_eq!(admit(&file, 21).unwrap().disk.unwrap().sectors(), 1);
+    file[2] = b'X';
+    assert_eq!(admit(&file, 21), Err(Reject::ProgramFormat));
 }
 
 #[test]
@@ -176,6 +193,7 @@ fn project_admission_checks_both_roles_and_capacity_before_launch() {
     let admit = |bytes: &[u8], frames| Project::admit(bytes.len(), frames, |i| bytes[i]);
     let launch = admit(file, 20).unwrap();
     assert_eq!(launch.bytes, 32768);
+    assert!(launch.disk.is_none());
     assert_eq!(&file[launch.reader.code()], b"a");
     assert_eq!(&file[launch.provider.code()], b"b");
     assert!(launch.reader.output().finish().is_some());

@@ -2,6 +2,7 @@
 //! to this boot. A failed exchange closes it for the rest of the launch.
 use crate::arch::serial;
 use crate::memory::{Frames, Prepared, program::Runnable};
+use crate::storage::{Disk, Stage};
 use core::num::NonZeroU8;
 use core::ops::ControlFlow::{Break, Continue};
 use kest_kernel_core::dispatch::{Role, Wait};
@@ -10,7 +11,7 @@ use kest_kernel_core::reject::Reject;
 use kest_kernel_core::service::project::Port;
 
 // PIT intervals. The runner walks both address spaces before the first
-// byte, while a read needs only a bounded slice of the frozen object.
+// byte. Each read waits for one serial response or disk acknowledgement.
 const START_TIMEOUT: usize = 180;
 const READ_TIMEOUT: usize = 4;
 const FRAME_BYTES: usize = 8 + 1 + 64;
@@ -35,15 +36,32 @@ pub(crate) fn run(frames: &mut Frames<'_>, project: Project) {
             crate::reject::report(reason)
         }
     };
+    let provider_root = provider.root();
+    let provider = provider.start(NonZeroU8::MIN, project.provider.output());
+    let mut disk = match project
+        .disk
+        .map(|layout| Disk::open(frames, layout))
+        .transpose()
+    {
+        Ok(disk) => disk,
+        Err(reason) => {
+            reader.release(frames);
+            provider.release(frames);
+            crate::reject::report(reason)
+        }
+    };
     let mut line = serial::record();
     line.bytes(b"kest: resident a=");
     line.hex(&root.to_be_bytes());
     line.bytes(b" b=");
-    line.hex(&provider.root().to_be_bytes());
+    line.hex(&provider_root.to_be_bytes());
     line.bytes(b" available=");
     line.decimal(frames.free().into());
+    if let Some(disk) = &disk {
+        line.bytes(b" queue=");
+        line.hex(&disk.address().to_be_bytes());
+    }
     line.finish();
-    let provider = provider.start(NonZeroU8::MIN, project.provider.output());
     let mut port = Port::new(project.bytes);
     // Before either launch, require the runner to confirm the backing length.
     if serial::receive(START_TIMEOUT)
@@ -54,6 +72,9 @@ pub(crate) fn run(frames: &mut Frames<'_>, project: Project) {
     {
         reader.release(frames);
         provider.release(frames);
+        if let Some(disk) = disk {
+            disk.release(frames);
+        }
         crate::reject::report(Reject::InputLength)
     }
     let mut provider = Some(provider);
@@ -64,6 +85,7 @@ pub(crate) fn run(frames: &mut Frames<'_>, project: Project) {
                 provider = serve(
                     frames,
                     &mut port,
+                    disk.as_mut(),
                     provider.take().expect("closed port admitted a read"),
                 );
                 if provider.is_none() {
@@ -89,15 +111,24 @@ pub(crate) fn run(frames: &mut Frames<'_>, project: Project) {
         let (count, _) = provider.release(frames);
         crate::report_release(count, frames.free());
     }
+    if let Some(disk) = disk {
+        disk.release(frames);
+        crate::report_release(1, frames.free());
+    }
     assert_eq!(frames.free(), before);
 }
 
-fn serve(frames: &mut Frames<'_>, port: &mut Port, mut provider: Runnable) -> Option<Runnable> {
+fn serve(
+    frames: &mut Frames<'_>,
+    port: &mut Port,
+    mut disk: Option<&mut Disk>,
+    mut provider: Runnable,
+) -> Option<Runnable> {
     loop {
         match provider.dispatch(frames, Role::Source(port), None, |_, _, _| {}) {
             Continue((Wait::Device, paused)) => {
                 provider = paused;
-                if !exchange(port) {
+                if !exchange(frames, port, disk.as_deref_mut()) {
                     let (count, _) = provider.release(frames);
                     crate::report_release(count, frames.free());
                     return None;
@@ -119,7 +150,7 @@ fn serve(frames: &mut Frames<'_>, port: &mut Port, mut provider: Runnable) -> Op
     }
 }
 
-fn exchange(port: &mut Port) -> bool {
+fn report_read(port: &Port) {
     let request = port.request().unwrap();
     let mut line = serial::record();
     line.bytes(b"kest: read id=");
@@ -133,6 +164,29 @@ fn exchange(port: &mut Port) -> bool {
     line.bytes(b" provider=");
     line.decimal(port.provider_ticks().into());
     line.finish();
+}
+
+fn exchange(frames: &mut Frames<'_>, port: &mut Port, disk: Option<&mut Disk>) -> bool {
+    if let Some(disk) = disk {
+        let request = port.request().unwrap();
+        let result = disk.read(frames, request.offset, request.count, |stage, _, _| {
+            if matches!(stage, Stage::Used) {
+                // Keep the completed chain stable for independent inspection.
+                // Serial carries only the acknowledgement, never the payload.
+                report_read(port);
+                if serial::receive(READ_TIMEOUT).ok().flatten() != Some(request.id.to_le_bytes()) {
+                    return Err(Reject::BlockCompletion);
+                }
+            }
+            Ok(())
+        });
+        return match result {
+            Ok(bytes) => port.complete(request.id, request.count, bytes),
+            Err(Reject::BlockActive) => crate::reject::report(Reject::BlockActive),
+            Err(_) => false,
+        };
+    }
+    report_read(port);
     // Both programs are suspended. End input permanently on the first
     // timeout or framing error, even if a partial response arrived.
     let Ok(Some(frame)) = serial::receive::<FRAME_BYTES>(READ_TIMEOUT) else {

@@ -531,6 +531,10 @@ impl Scenario {
             purpose: self.purpose,
             clock: self.expect.clock(),
             memory_mib: self.memory_mib,
+            disk: match &self.expect {
+                Expect::Project(case) => case.disk(),
+                _ => None,
+            },
             test: match self.expect {
                 Expect::Prompt(_) => Some(qemu::Test::Check("program-prompt")),
                 Expect::Service(_) => Some(qemu::Test::Check("program-service")),

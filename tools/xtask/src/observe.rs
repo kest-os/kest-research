@@ -751,7 +751,9 @@ pub fn switching(mut trace: &str, roots: [u64; 2]) -> Result<EntryFrame> {
 /// The kernel is always inspected. A scenario may name additional memory
 /// that must still be intact at halt.
 pub enum Inspection {
+    ProjectRefused,
     Project {
+        queue: Option<u64>,
         roots: [u64; 2],
         reader: Vec<u8>,
         provider: &'static [u8],
@@ -1171,6 +1173,7 @@ impl Layout {
         let check_pool = matches!(
             inspection,
             Inspection::Project { .. }
+                | Inspection::ProjectRefused
                 | Inspection::Storage { .. }
                 | Inspection::Search { .. }
                 | Inspection::Supplied { .. }
@@ -1365,6 +1368,7 @@ impl KernelMappings {
         };
         match inspection {
             Inspection::Project {
+                queue,
                 roots: [a, b],
                 reader,
                 provider,
@@ -1372,6 +1376,15 @@ impl KernelMappings {
             } => {
                 let source = program(b, provider, &[])?;
                 let (stack, command) = program_stack(a, &reader)?;
+                if let Some(address) = queue {
+                    let page = private(address)?;
+                    if frame.is_none() {
+                        if page != [0; PAGE] {
+                            return Err("device frame not clear before launch".into());
+                        }
+                        charged.push(address);
+                    }
+                }
                 if frame.is_none() {
                     if stack != [0; PAGE] {
                         return Err("reader stack not clear before launch".into());
@@ -1445,7 +1458,7 @@ impl KernelMappings {
                 program(client, service::CLIENT, &bundle[24..88])?;
                 program(provider, &service::replacement(bundle), &[])?;
             }
-            Inspection::Kernel => (),
+            Inspection::Kernel | Inspection::ProjectRefused => (),
             Inspection::ReusedFrame(number) => {
                 let address = number.checked_mul(SIZE).ok_or("invalid reused frame")?;
                 if private(address)? != [0; PAGE] {

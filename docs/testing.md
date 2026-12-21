@@ -6,7 +6,7 @@ Follow the [quick start](../README.md#quick-start) for setup. Run these commands
 
 `cargo xtask test` runs [static checks](../tools/xtask/src/check.rs), host tests and QEMU scenarios. It also rebuilds both images, both examples and the native search program in a second directory and compares them byte for byte.
 
-The storage scenarios need QEMU's [VirtIO monitor commands](https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html#virtio). For QEMU 11.1, use 11.1.4 or later in that series, or a package with the [VirtIO status fix](https://qemu.googlesource.com/qemu/+/b501f21312d88ce8bfce08d91e9b3206cefec0a7). Without it, QEMU can exit when the runner asks for `x-query-virtio-status`. Run `cargo xtask test guest program-storage` to check your installation.
+The storage scenarios and VirtIO project runs need QEMU's [VirtIO monitor commands](https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html#virtio). For QEMU 11.1, use 11.1.4 or later in that series, or a package with the [VirtIO status fix](https://qemu.googlesource.com/qemu/+/b501f21312d88ce8bfce08d91e9b3206cefec0a7). Without it, QEMU can exit when the runner asks for `x-query-virtio-status`. Run `cargo xtask test guest program-storage` to check your installation.
 
 Run `cargo xtask` to list individual stages. See the [engineering guide](../AGENTS.md#testing) for base comparisons, stress runs and CI.
 
@@ -117,7 +117,7 @@ Use `cargo xtask test guest FILTER` to run every scenario whose name contains `F
 | `program-access` | Regular | A push to the [bottom of the stack](architecture.md#program-address-space) succeeds and the program returns 42. A push eight bytes lower, a kernel read, a code write and a stack instruction fetch each fault. |
 | `program-fault` | Regular | Kest reclaims all six frames after [faults](architecture.md#running-a-program) with and without a hardware error code, even with an unusable stack. |
 | `program-forced-stop` | Regular | The [timer](architecture.md#forced-stops) stops an infinite loop. A host timeout fails the scenario. |
-| `project-` | Regular | Check [project input](architecture.md#project-input) at zero, short and maximum lengths, a read across offset 512, denial, EOF, an excessive length, a deadline at the read gate, prefixed gates, a refused interrupt and an interrupted transfer. |
+| `project-` | Regular | Check [project input](architecture.md#project-input) at zero, short and maximum lengths, a read across offset 512, denial, EOF, an excessive length, a deadline at the read gate, prefixed gates, a refused interrupt and an interrupted transfer. The `project-virtio-` scenarios also check missing and undersized disks. |
 | `program-session` | Regular | The [prompt](architecture.md#interactive-prompt) accepts either order and repeated choices. An unknown choice launches nothing. Kest rejects a truncated file. |
 | `program-session-recovery` | Regular | A fault, a timer deadline and a return of 42 in one boot. |
 | `program-session-input` | Regular | [Snapshot reads](architecture.md#command-input) cover empty input and a snapshot spanning four pages. Kest rejects a truncated snapshot and denies a later read without a grant. |
@@ -214,11 +214,12 @@ search=$(user/build.sh search)
 python3 user/search/pack.py --project . ptr kernel/src/arch/x86_64/image.rs \
     kernel/src/memory/direct.rs kernel/src/memory/window.rs > target/kest/project
 cargo xtask run project "$search" target/kest/project --output
+cargo xtask run project "$search" target/kest/project --output --virtio
 ```
 
-Expect `direct.rs` and `window.rs` with their repository-relative paths in that order and exit 0. Omit `--output` to withhold the output grant. No keyboard input is needed. Search returns a read error as the low 32 bits of the gate status, even after a match. Treat any earlier output as incomplete. For example, exhausting the read budget returns 4294967290.
+The first boot reads over serial. The second uses a dedicated read-only VirtIO disk. In both runs expect `direct.rs` and `window.rs` with their repository-relative paths in that order and exit 0. Omit `--output` to withhold the output grant. No keyboard input is needed. Search returns a read error as the low 32 bits of the gate status, even after a match. Treat any earlier output as incomplete. For example, exhausting the read budget returns 4294967290.
 
-`user/test-search.sh` also runs the [project comparison](../user/search/project.py). It checks the ordered paths against Linux, fills the maximum object and forces a failure after an earlier hit. Each run reports host bytes, pool usage, reserved module storage and the kernel footprint.
+`user/test-search.sh` also runs the [project comparison](../user/search/project.py). It compares the command bytes and read sequence across providers, checks the ordered paths against Linux, fills the maximum object and forces a failure after an earlier hit. Each run reports host bytes, device storage, pool usage, reserved module storage and the kernel footprint.
 
 ## Compare prompt search with Linux
 
