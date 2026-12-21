@@ -115,7 +115,7 @@ To read, put handle 11 in `RDI`, a byte offset in `RSI` and execute `int 0x82`. 
 
 For [input scenarios](testing.md#inspect-a-scenario), the [runner](../tools/xtask/src/observe/prompt.rs) compares every reply register in QEMU with the original bytes.
 
-To check when a grant ends, the runner launches the same reader twice. The first input makes it exit, fault or spin until its deadline. Before the next launch the runner checks the pool bitmap against the waiting prompt’s mappings. The second launch receives no grant. Its read must return −1 with all eight data registers still zero.
+To check when a grant ends, the runner relaunches the same reader after an exit, fault or deadline. In the [restart scenarios](testing.md#inspect-a-scenario), the next snapshot is one page shorter and differs at every shared offset. Both snapshots end with the same read count, so the reader stops the same way even if it sees stale bytes. The final launch has no grant. Its read must return −1 with all eight data registers still zero.
 
 ### Reading from a service
 
