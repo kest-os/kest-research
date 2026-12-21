@@ -4,9 +4,9 @@ Kest boots on one emulated CPU with maskable interrupts disabled. It takes owner
 
 ## What each image runs
 
-The **regular image** runs [a single program](testing.md#run-a-program) without grants or [a prompt](testing.md#try-the-prompt) with two or three supplied commands. Only the prompt can read serial input and launch a child. A child's only possible grant is read access to its [input snapshot](#command-input). The runner displays the child's exit value, fault or deadline.
+The **regular image** runs [a single program](testing.md#run-a-program) without grants or [a prompt](testing.md#try-the-prompt) with two or three supplied commands. Only the prompt can read serial input and launch a child. The operator can grant each choice a read-only [input snapshot](#command-input), [buffered output](#program-output) or both. The runner displays the child's output separately from its exit value, fault or deadline.
 
-The **test image** adds [machine checks and fault tests](../kernel/src/selftest). Only its [scenarios](testing.md#inspect-a-scenario) grant buffered output, run services, read a disk sector or search a fixed set of files.
+The **test image** adds [machine checks and fault tests](../kernel/src/selftest). Only its [scenarios](testing.md#inspect-a-scenario) run services, read a disk sector or search a fixed set of files.
 
 ## The reference machine
 
@@ -67,7 +67,7 @@ A [synchronous exception](../kernel/core/src/descriptors.rs) such as division by
 
 ### Program output
 
-Only trusted launch code can grant a program permission to append to its own [64-byte buffer](../kernel/core/src/output.rs). A selected program gets no grant. The test image grants output to specific launches before their first turn. Kest owns the buffer separately from the program's six private frames.
+Only trusted launch code can grant a program permission to append to its own [64-byte buffer](../kernel/core/src/output.rs). The operator opts in with `--output` after a [prompt choice](testing.md#try-the-prompt). Each launch of that choice starts with an empty buffer. Other choices and standalone programs have no output by default. Kest owns the buffer separately from the program's six private frames.
 
 To request an append, put handle `1` in `RDI`, the byte in `SIL` and execute `int 0x81`. Kest checks the full handle against the running program's grant on every request. Execution resumes after the interrupt with the result in `RAX`.
 
@@ -77,19 +77,21 @@ To request an append, put handle `1` in `RDI`, the byte in `SIL` and execute `in
 | 1 | The launch has no grant or the handle is invalid. The buffer is unchanged. |
 | 2 | The buffer is full. The buffer is unchanged. |
 
-The [append gate](../kernel/src/arch/x86_64/user.s) saves the same context as the timer gate. Kest restores its own root and stack, processes the request and changes only the saved result register. The [turn](../kernel/src/arch/x86_64/mod.rs) keeps its original timer, including any pending interrupt. A pause preserves the grant, contents and remaining capacity. A permanent stop consumes the grant before frame release. The test image reports accepted bytes in hexadecimal with the owner's root so even a newline followed by `kest: halt` stays inside one `output` record.
+The [append gate](../kernel/src/arch/x86_64/user.s) saves the same context as the timer gate. Kest restores its own root and stack, processes the request and changes only the saved result register. The [turn](../kernel/src/arch/x86_64/mod.rs) keeps its original timer, including any pending interrupt. A pause preserves the grant, contents and remaining capacity. A permanent stop consumes the grant before frame release. Kest reports accepted bytes in hexadecimal with the owner's root so even a newline followed by `kest: halt` stays inside one `output` record.
 
-The [runner](../tools/xtask/src/observe/output.rs) checks the arguments and the first instruction after each reply in QEMU. In `program-output-limit` both programs try an invalid handle and then 65 bytes with handle 1. Only A has a grant. In `program-output-deadline` each program tries to append A through E, with about 16 ms of emulated work after each request. The timer interrupts both during the fourth delay. A pauses, B runs out of time despite repeated denials, and A resumes to append E. The `output-ends-on-fault` check also verifies that a fault leaves accepted bytes available for reporting and that a later launch receives no access.
+For each granted prompt launch, the [runner](../tools/xtask/src/observe/prompt.rs) reconstructs the accepted bytes from QEMU's interrupt trace and checks the entire record. After checking frame release it shows the bytes once as a quoted line with ASCII escapes. The prompt receives only the usual stop and frame counts.
+
+In the test image scenarios the [runner](../tools/xtask/src/observe/output.rs) checks the arguments and the first instruction after each reply in QEMU. In `program-output-limit` both programs try an invalid handle and then 65 bytes with handle 1. Only A has a grant. In `program-output-deadline` each program tries to append A through E, with about 16 ms of emulated work after each request. The timer interrupts both during the fourth delay. A pauses, B runs out of time despite repeated denials, and A resumes to append E. The `output-ends-on-fault` check also verifies that a fault leaves accepted bytes available for reporting and that a later launch receives no access.
 
 ### Interactive prompt
 
-For a [prompt with supplied programs](testing.md#try-the-prompt), the runner packs two or three commands in argument order and selects `module_string: session`. Each command contains an optional [input](#command-input) followed by one complete KEX1 file. The bundle must fit in one page. Before any frame claim, core checks every header and length and rejects any trailing bytes. The [regular image](../kernel/src/prompt.rs) supplies the prompt. Its user-mode code interprets `1`, `2` and, when present, `3` as positions in this list.
+For a [prompt with supplied programs](testing.md#try-the-prompt), the runner packs two or three commands in argument order and selects `module_string: session`. Each command contains an optional `KOUT` marker granting [output](#program-output), an optional [input](#command-input) and one complete KEX1 file, in that order. The bundle must fit in one page. Before any frame claim, core checks every header and length and rejects any trailing bytes. The [regular image](../kernel/src/prompt.rs) supplies the prompt. Its user-mode code interprets `1`, `2` and, when present, `3` as positions in this list.
 
 With no files the [test image](../kernel/src/selftest/checks/prompt.rs) supplies a prompt and two fixed programs. Its prompt interprets `f` as a request for the program that faults on an invalid instruction and `r` as a request for the program that returns 42.
 
 Both prompts read as many bytes as there are programs to choose from. A choice may repeat. An unknown byte consumes a command without launching anything. The runner skips line endings and sends one byte over COM1 only when Kest requests input.
 
-Only the prompt receives [serial input and launch grants](../kernel/core/src/prompt.rs). Each `int 0x82` checks the full handle in `RDI` against the running owner's grants. Handle 2 reads one byte into `RAX`. Handle 3 spends the current command's one launch attempt. It takes a one-based program ID in `RSI`. An unlisted ID consumes the attempt before any frames are claimed. The caller supplies no addresses, permissions or budgets. A child gets six private frames, one timed turn and only the input explicitly bound to that choice.
+Only the prompt receives [serial input and launch grants](../kernel/core/src/prompt.rs). Each `int 0x82` checks the full handle in `RDI` against the running owner's grants. Handle 2 reads one byte into `RAX`. Handle 3 spends the current command's one launch attempt. It takes a one-based program ID in `RSI`. An unlisted ID consumes the attempt before any frames are claimed. The caller supplies no addresses, permissions or budgets. A child gets six private frames, one timed turn and only the grants bound to that choice.
 
 The prompt keeps its context and six frames while waiting. At each wait Kest latches the timer's status and count together, charges at least one tick and checks for expiry before admitting the wait. The prompt has [one turn](#forced-stops) in total. Each resume loads only the remaining ticks and checks the actual countdown before entry. An immediate denial or refusal leaves the timer running. While idle Kest polls the serial port with interrupt delivery masked. A read times out after 30 seconds of guest time rounded up to a whole timer interval.
 

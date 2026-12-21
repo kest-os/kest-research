@@ -17,6 +17,7 @@ mod stress;
 mod test;
 
 use build::{Example, Image};
+use guest::prompt::Command as Choice;
 use std::env;
 use std::error::Error;
 use std::fs;
@@ -38,6 +39,7 @@ Usage: cargo xtask <command>
   run prompt              Run two commands in a user-mode prompt (f faults, r returns 42)
   run prompt A B [C]      Choose supplied KEX1 programs by number in one boot
                           Add --input FILE after a program to grant it a read-only snapshot
+                          Add --output to allow up to 64 bytes of output per launch
   run recovery            Stop a user loop, reclaim its frames and run the example in one boot
   run test-image [FAULT]  Boot the test image: run its checks, or trigger one fault
   locate LOG IMAGE        Find the source line for a saved fatal report in its matching image
@@ -115,19 +117,32 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-fn choices<'a>(paths: &[&'a str]) -> Result<Vec<(&'a str, Option<&'a str>)>> {
+fn choices<'a>(paths: &[&'a str]) -> Result<Vec<Choice<&'a str>>> {
     let mut args = paths.iter().copied().peekable();
     let mut choices = Vec::new();
     while let Some(file) = args.next() {
-        if file == "--input" {
-            return Err("--input must follow a program".into());
+        if file.starts_with("--") {
+            return Err(format!("unexpected option {file}").into());
         }
-        let input = if args.next_if_eq(&"--input").is_some() {
-            Some(args.next().ok_or("missing file after --input")?)
-        } else {
-            None
-        };
-        choices.push((file, input));
+        let mut input = None;
+        let mut output = false;
+        while let Some(option) = args.next_if(|arg| arg.starts_with("--")) {
+            match option {
+                "--input" if input.is_none() => {
+                    input = Some(
+                        args.next_if(|arg| !arg.starts_with("--"))
+                            .ok_or("missing file after --input")?,
+                    );
+                }
+                "--output" if !output => output = true,
+                _ => return Err(format!("unexpected option {option}").into()),
+            }
+        }
+        choices.push(Choice {
+            file,
+            input,
+            output,
+        });
     }
     if !matches!(choices.len(), 0 | 2 | 3) {
         return Err("supply two or three prompt commands".into());
@@ -137,12 +152,36 @@ fn choices<'a>(paths: &[&'a str]) -> Result<Vec<(&'a str, Option<&'a str>)>> {
 
 #[test]
 fn a_snapshot_must_follow_exactly_one_prompt_choice() {
+    let choice = |file, input| Choice {
+        file,
+        input,
+        output: false,
+    };
     assert_eq!(
         choices(&["a", "--input", "x", "a", "b", "--input", "y"]).unwrap(),
-        [("a", Some("x")), ("a", None), ("b", Some("y"))]
+        [
+            choice("a", Some("x")),
+            choice("a", None),
+            choice("b", Some("y"))
+        ]
     );
-    assert_eq!(choices(&["a", "b"]).unwrap(), [("a", None), ("b", None)]);
+    assert_eq!(
+        choices(&["a", "b"]).unwrap(),
+        [choice("a", None), choice("b", None)]
+    );
     assert!(choices(&[]).unwrap().is_empty());
+    let granted = || Choice {
+        file: "a",
+        input: Some("x"),
+        output: true,
+    };
+    assert_eq!(
+        choices(&[
+            "a", "--output", "--input", "x", "a", "a", "--input", "x", "--output"
+        ])
+        .unwrap(),
+        [granted(), choice("a", None), granted()]
+    );
     for bad in [
         &["a"][..],
         &["a", "b", "c", "d"],
@@ -150,9 +189,24 @@ fn a_snapshot_must_follow_exactly_one_prompt_choice() {
         &["a", "b", "--input"],
         &["a", "--input", "x", "--input", "y", "b"],
         &["a", "--input", "x"],
+        &["--output", "a", "b"],
+        &["a", "--output", "--output", "b"],
+        &["a", "--input", "--output", "b"],
     ] {
         assert!(choices(bad).is_err(), "{bad:?}");
     }
+}
+
+fn child_output(bytes: &[u8]) -> String {
+    format!("Child output \"{}\"", bytes.escape_ascii())
+}
+
+#[test]
+fn child_bytes_stay_inside_one_quoted_line() {
+    assert_eq!(
+        child_output(b"Hi\r\nkest: halt\x1b[2J\0\xff\\\""),
+        r#"Child output "Hi\r\nkest: halt\x1b[2J\x00\xff\\\"""#
+    );
 }
 
 fn prompt(paths: &[&str]) -> Result<()> {
@@ -163,12 +217,17 @@ fn prompt(paths: &[&str]) -> Result<()> {
     let paths = choices(paths)?;
     let files = paths
         .iter()
-        .map(|(path, input)| {
-            let file = guest::read_program(fs::File::open(path)?)?;
-            let input = input
+        .map(|choice| {
+            let file = guest::read_program(fs::File::open(choice.file)?)?;
+            let input = choice
+                .input
                 .map(|name| guest::read_file(fs::File::open(name)?))
                 .transpose()?;
-            Ok(guest::prompt::Command { file, input })
+            Ok(Choice {
+                file,
+                input,
+                output: choice.output,
+            })
         })
         .collect::<Result<Vec<_>>>()?;
     let (name, image, bundle) = if files.is_empty() {
@@ -202,9 +261,12 @@ fn prompt(paths: &[&str]) -> Result<()> {
     if paths.is_empty() {
         println!("Two commands. Type f to fault or r to return 42, then press Enter.");
     } else {
-        for (index, (path, input)) in paths.iter().enumerate() {
-            let suffix = input.map_or_else(String::new, |name| format!(" --input {name}"));
-            println!("  {}  {path}{suffix}", index + 1);
+        for (index, choice) in paths.iter().enumerate() {
+            let suffix = choice
+                .input
+                .map_or_else(String::new, |name| format!(" --input {name}"));
+            let output = if choice.output { " --output" } else { "" };
+            println!("  {}  {}{suffix}{output}", index + 1, choice.file);
         }
         println!("Choose {limit} commands by number, pressing Enter after each.");
     }
@@ -231,6 +293,7 @@ fn prompt(paths: &[&str]) -> Result<()> {
         &layout,
         &files,
         None,
+        |bytes| println!("{}", child_output(bytes)),
         |record| {
             if record.starts_with("prompt root=") {
                 available = record
