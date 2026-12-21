@@ -29,7 +29,7 @@ At `kest>`, type `2` and press Enter. The Rust program returns 55. Then type `1`
 
 The first boot downloads [Limine](tools/xtask/src/limine.rs). The runner verifies its checksum on every use. If it cannot find UEFI firmware, set `KEST_OVMF_CODE` and `KEST_OVMF_VARS` to the firmware image and its variable template.
 
-Run `cargo xtask test` for the full suite. The [testing guide](docs/testing.md) covers QEMU compatibility, individual scenarios and running your own programs. Run `cargo xtask` to list all commands.
+Run `cargo xtask test` for the kernel and runner, then [check the counters](docs/testing.md#compare-the-counters-with-wc). The [testing guide](docs/testing.md) covers QEMU compatibility, individual scenarios and running your own programs. Run `cargo xtask` to list all commands.
 
 ## How Kest works
 
