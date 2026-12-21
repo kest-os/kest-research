@@ -1,8 +1,9 @@
 //! Reconstruct KEX2 from the original file and walk both leaves, including
 //! all unused slots. Only fixtures have known final writable bytes.
 use super::{
-    CODE, CONSTANT, DATA, ENTRIES, EntryFrame, LINK, PAGE, Page, Result, Stop, USER, USER_ENTRY,
-    USER_FLAGS, program_event, register, table, table_into, user_events,
+    CODE, CONSTANT, DATA, ENTRIES, EntryFrame, LINK, PAGE, Page, RESUME, Result, Stop,
+    TIMER_VECTOR, USER, USER_ENTRY, USER_FLAGS, next_turn, program_event, register, supplied_turns,
+    table, table_into,
 };
 
 const PAGE_ENTRIES: usize = ENTRIES as usize;
@@ -129,58 +130,30 @@ impl<'a> File<'a> {
 
     pub fn trace(
         &self,
-        trace: &str,
+        mut trace: &str,
         roots: &[u64],
         expected: Option<Fixture>,
     ) -> Result<(Stop, EntryFrame)> {
-        let mut events = user_events(trace).peekable();
-        let mut start = 0;
+        let Some(fixture) = expected else {
+            return supplied_turns(trace, roots[0], self.code, 8);
+        };
         for (launch, &root) in roots.iter().enumerate() {
             let cancel = launch + 1 < roots.len();
-            let mut turns = 0;
-            let mut fresh = true;
-            loop {
-                let pos = events.next().ok_or("missing native stop")?;
-                let (before, rest) = trace.split_at(pos);
-                let event = &rest[..events.peek().copied().unwrap_or(trace.len()) - pos];
-                // A new entry dump may follow the interrupted state before
-                // the next interrupt, even under the very same root.
-                let event = match event.match_indices("\nRAX=").nth(1) {
-                    Some((end, _)) => &event[..end],
-                    None => event,
+            let mut saved = None;
+            for turn in 1..=8 {
+                let vector = if fixture.restart && turn == 1 {
+                    TIMER_VECTOR
+                } else {
+                    fixture.stop.vector()
                 };
-                if fresh && expected.is_some() {
-                    let entry = &before[start..];
-                    let entry = &entry[entry.rfind("\nRAX=").ok_or("missing native entry")?..];
-                    for (key, value) in [
-                        ("CPL", 3),
-                        ("CR3", root),
-                        ("RIP", USER_ENTRY),
-                        ("RSP", STACK),
-                        ("RAX", 0),
-                        ("RFL", USER_FLAGS),
-                    ] {
-                        if register(entry, key)? != value {
-                            return Err(format!("wrong native entry {key}").into());
-                        }
-                    }
-                }
-                fresh = false;
-                start = pos;
-                let header = event.lines().next().unwrap();
-                let vector = u32::try_from(register(header, "v")?)?;
-                if register(header, "i")? == 1 && vector != 0x80 && expected.is_none() {
-                    continue;
-                }
-                let (stop, frame) = program_event(before, event, root, vector, self.code)?;
-                turns += 1;
-                if expected.is_some() && frame.rsp != STACK {
+                let event = next_turn(&mut trace, root, vector)?;
+                check_entry(&event.entry, root, saved)?;
+                let (stop, frame) = program_event(event.header, event.dump, vector, self.code)?;
+                if frame.rsp != STACK {
                     return Err("unexpected native stack pointer".into());
                 }
-                if stop == Stop::Deadline
-                    && let Some(f) = expected
-                {
-                    let in_loop = if f.restart {
+                if stop == Stop::Deadline {
+                    let in_loop = if fixture.restart {
                         matches!(frame.rip, 0x1015 | 0x1017)
                     } else {
                         frame.rip == 0x1001
@@ -188,26 +161,94 @@ impl<'a> File<'a> {
                     if !in_loop {
                         return Err("timer outside expected loop".into());
                     }
-                }
-                if cancel {
-                    if stop != Stop::Deadline || register(event, "RAX")? != 1 {
-                        return Err("expected cancellation with dirty data".into());
+                    if cancel {
+                        if register(event.dump, "RAX")? != 1 {
+                            return Err("expected cancellation with dirty data".into());
+                        }
+                        break;
                     }
-                    break;
+                    if turn < 8 {
+                        saved = Some(event.dump);
+                        continue;
+                    }
                 }
-                if stop == Stop::Deadline && turns < 8 {
-                    continue;
-                }
-                if events.peek().is_some()
-                    || expected.is_some_and(|f| f.stop != stop || (f.restart && turns != 2))
-                {
+                if cancel || stop != fixture.stop || !trace.is_empty() {
                     return Err(
-                        format!("unexpected native outcome {stop:?} after {turns} turns").into(),
+                        format!("unexpected native outcome {stop:?} after {turn} turns").into(),
                     );
                 }
                 return Ok((stop, frame));
             }
         }
         Err("no native launch".into())
+    }
+}
+
+// QEMU pads two-character names and may set RF on interrupt return.
+fn check_entry(entry: &str, root: u64, saved: Option<&str>) -> Result<()> {
+    let entry = entry.replace(" =", "=");
+    let saved = saved.map(|s| s.replace(" =", "="));
+    for key in [
+        "CPL", "CR3", "RIP", "RSP", "RFL", "CS", "SS", "DS", "ES", "FS", "GS", "RAX", "RBX", "RCX",
+        "RDX", "RSI", "RDI", "RBP", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15",
+    ] {
+        let expected = if let Some(dump) = &saved {
+            register(dump, key)?
+        } else {
+            match key {
+                "CPL" => 3,
+                "CR3" => root,
+                "RIP" => USER_ENTRY,
+                "RSP" => STACK,
+                "RFL" => USER_FLAGS,
+                "CS" => 0x33,
+                "SS" | "DS" | "ES" | "FS" | "GS" => 0x2b,
+                _ => 0,
+            }
+        };
+        let actual = register(&entry, key)?;
+        if actual != expected && !(saved.is_some() && key == "RFL" && actual == expected | RESUME) {
+            return Err(format!("wrong native entry {key}").into());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn native_deadlines_require_an_exact_resume_at_every_turn() {
+    let program = File {
+        code: b"\x90\xeb\xfe",
+        constants: &[],
+        data: &[],
+        writable: 0,
+        stack: 1,
+    };
+    let expected = Fixture {
+        stop: Stop::Deadline,
+        writes: &[],
+        restart: false,
+    };
+    let check = |trace: &str| program.trace(trace, &[0x9000], Some(expected));
+    let entry = "\nRAX=0 RBX=0 RCX=0 RDX=0 RSI=0 RDI=0 RBP=0 RSP=3ff000\n\
+               R8 =0 R9 =0 R10=0 R11=0 R12=0 R13=0 R14=0 R15=0\n\
+               RIP=1000 RFL=202 CPL=3 CR3=9000\n\
+               CS =0033 SS =002b DS =002b ES =002b FS =002b GS =002b\n";
+    let saved = entry.replace("RIP=1000", "RIP=1001");
+    let tick = format!("Servicing hardware INT=0x20\n  1: v=20 e=0000 i=0 cpl=3 pc=1001{saved}");
+    let trace = |replacement: &str| {
+        format!(
+            "{entry}{tick}{}{replacement}{tick}",
+            format!("{saved}{tick}").repeat(6)
+        )
+    };
+    check(&trace(&saved)).unwrap();
+    for wrong in [
+        entry.to_owned(),
+        saved.replace("RBX=0", "RBX=1"),
+        saved.replace("RFL=202", "RFL=602"),
+        saved.replace("R15=0", "R15=1"),
+        String::new(),
+    ] {
+        assert!(check(&trace(&wrong)).is_err(), "accepted {wrong:?}");
     }
 }

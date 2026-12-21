@@ -303,6 +303,15 @@ fn code_return(code: &[u8], rip: u64, vector: u8) -> Result<u64> {
 /// For a supplied file there is no known answer, final stack pointer
 /// or loop address. Derive the stop from QEMU before reading the result.
 pub fn supplied_stop(trace: &str, root: u64, file: &[u8]) -> Result<(Stop, EntryFrame)> {
+    supplied_turns(trace, root, file.get(8..).ok_or("missing code")?, 1)
+}
+
+fn supplied_turns(
+    trace: &str,
+    root: u64,
+    code: &[u8],
+    mut turns: u8,
+) -> Result<(Stop, EntryFrame)> {
     let mut events = user_events(trace).peekable();
     while let Some(start) = events.next() {
         let (before, event) = trace.split_at(start);
@@ -314,28 +323,21 @@ pub fn supplied_stop(trace: &str, root: u64, file: &[u8]) -> Result<(Stop, Entry
         if software == 1 && vector != 0x80 {
             continue;
         }
+        let (header, dump) = delivery(before, event, root, vector)?;
+        let result = program_event(header, dump, vector, code)?;
+        if result.0 == Stop::Deadline && turns > 1 {
+            turns -= 1;
+            continue;
+        }
         if events.peek().is_some() {
             return Err("user execution after stop".into());
         }
-        return program_event(
-            before,
-            event,
-            root,
-            vector,
-            file.get(8..).ok_or("missing code")?,
-        );
+        return Ok(result);
     }
     Err("missing user stop".into())
 }
 
-fn program_event(
-    before: &str,
-    event: &str,
-    root: u64,
-    vector: u32,
-    code: &[u8],
-) -> Result<(Stop, EntryFrame)> {
-    let (header, dump) = delivery(before, event, root, vector)?;
+fn program_event(header: &str, dump: &str, vector: u32, code: &[u8]) -> Result<(Stop, EntryFrame)> {
     let rip = register(dump, "RIP")?;
     if register(header, "i")? != u64::from(vector == 0x80) || register(header, "pc")? != rip {
         return Err("unexpected user interrupt".into());

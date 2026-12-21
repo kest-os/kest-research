@@ -309,6 +309,7 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
         // A resumed turn can start anywhere on the code page. Interrupt
         // events include their own register dump regardless of the filter.
         let length = match guest.test {
+            _ if guest.purpose == Purpose::Native => 2 * crate::observe::PAGE,
             Some(Test::Check(
                 "program-survives-fault"
                 | "program-survives-forced-stop"
