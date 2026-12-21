@@ -60,7 +60,9 @@ Add `--input FILE` immediately after a program to grant that choice a [read-only
 
 With no files, `cargo xtask run prompt` runs the test image. Type `f` to see a fault, then `r` to return 42.
 
-Run [`user/test-lines.sh`](user/test-lines.sh) to compare a [Rust line counter](user/lines.rs) with `wc -l`. The script builds the counter once. In one boot the first command faults, then the same executable counts newlines in the [Rust sample](user/fibonacci.rs) and the [C sample](user/search/tree/t/a.c) using separate input grants. The C sample ends without a newline, so its final line contributes nothing. A second boot checks an exact block, an empty input and a denied read.
+Run [`user/test-lines.sh`](user/test-lines.sh) to compare the [line counter](user/lines.rs) with `wc -l`, or [`user/test-words.sh`](user/test-words.sh) to compare the [word counter](user/words.rs) with `LC_ALL=C wc -w`. Both use the same [input loop](user/count.rs). The word counter splits on space and bytes `0x09` through `0x0d`. The boundary test sets `POSIXLY_CORRECT=1` for `wc` so GNU versions agree on byte `0xa0`.
+
+Each script builds its counter once. After a fault in the same boot, the counter reads the [Rust sample](user/fibonacci.rs) and the [C sample](user/search/tree/t/a.c) through separate grants. The C sample ends without a newline, so its final word counts and its final line does not. A second boot checks a read boundary, an empty input and a denied read.
 
 Run `cargo xtask test guest program-service` to see one [user-mode client read from another program](docs/architecture.md#reading-from-a-service). Three boots use the same client and different 64-byte inputs. The client counts 17, 29 and 0 newline bytes. An unrelated program runs while the client waits.
 

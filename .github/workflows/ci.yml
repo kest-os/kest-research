@@ -67,6 +67,11 @@ jobs:
           rustfmt --edition=2024 --check user/lines.rs
           user/test-lines.sh
 
+      - name: Compare the word counter with wc -w after a fault
+        run: |
+          rustfmt --edition=2024 --check user/words.rs
+          user/test-words.sh
+
       - name: Record digests for both images and both examples
         id: digests
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
