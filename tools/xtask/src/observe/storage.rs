@@ -51,25 +51,51 @@ pub fn verify(
 
 /// Check every byte, including the part of the sector the client never sees.
 pub fn queue(page: &Page, base: u64, completed: Option<&[u8; 64]>) -> Result<()> {
+    let mut data = [0xa5; 512];
+    let completed = completed.map(|bytes| {
+        data[..64].copy_from_slice(bytes);
+        &data[..]
+    });
+    check_queue(page, base, 1, 512, completed)
+}
+
+pub fn project_queue(page: &Page, base: u64, input: &[u8], offset: usize) -> Result<()> {
+    let first = offset / 512;
+    let last = (input.len().min(offset + 64) - 1) / 512;
+    let length = (last - first + 1) * 512;
+    let mut data = [0xa5; 1024];
+    let sectors = &input[first * 512..input.len().min((last + 1) * 512)];
+    data[..sectors.len()].copy_from_slice(sectors);
+    check_queue(page, base, first as u64, length, Some(&data[..length]))
+}
+
+fn check_queue(
+    page: &Page,
+    base: u64,
+    sector: u64,
+    length: usize,
+    completed: Option<&[u8]>,
+) -> Result<()> {
     let mut expected = [0; super::PAGE];
-    for (start, address, fields) in [
-        (0, base + 256, [16, 0, 0, 0, 1, 0, 1, 0]),
-        (16, base + 512, [0, 2, 0, 0, 3, 0, 2, 0]),
-        (32, base + 1024, [1, 0, 0, 0, 2, 0, 0, 0]),
+    let status = 512 + length;
+    for (start, address, size, flags) in [
+        (0, base + 256, 16u32, [1, 0, 1, 0]),
+        (16, base + 512, length as u32, [3, 0, 2, 0]),
+        (32, base + status as u64, 1, [2, 0, 0, 0]),
     ] {
         expected[start..start + 8].copy_from_slice(&address.to_le_bytes());
-        expected[start + 8..start + 16].copy_from_slice(&fields);
+        expected[start + 8..start + 12].copy_from_slice(&size.to_le_bytes());
+        expected[start + 12..start + 16].copy_from_slice(&flags);
     }
     expected[128] = 1; // suppress interrupts
     expected[130] = 1; // one available chain, head zero
-    expected[264] = 1; // sector one
+    expected[264..272].copy_from_slice(&sector.to_le_bytes());
     if let Some(bytes) = completed {
-        expected[162] = 1; // used index
-        expected[168..172].copy_from_slice(&513u32.to_le_bytes());
-        expected[512..576].copy_from_slice(bytes);
-        expected[576..1024].fill(0xa5);
+        expected[162] = 1;
+        expected[168..172].copy_from_slice(&(length as u32 + 1).to_le_bytes());
+        expected[512..status].copy_from_slice(bytes);
     } else {
-        expected[1024] = 0xff;
+        expected[status] = 0xff;
     }
     if let Some(index) = page.iter().zip(expected).position(|(&a, b)| a != b) {
         return Err(format!("unexpected device frame byte at offset {index}").into());

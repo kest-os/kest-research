@@ -19,6 +19,7 @@ mod prompt;
 mod reject;
 #[cfg(feature = "selftest")]
 mod selftest;
+mod storage;
 
 use arch::serial;
 use fatal::Phase;

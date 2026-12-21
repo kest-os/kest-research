@@ -1,10 +1,9 @@
 //! One supervised read. The provider can request bytes and return them
-//! to its client. Only this code can submit or reset the device.
+//! to its client. The image alone can submit or reset the device.
 
-mod pci;
+use crate::storage::{Disk, Stage};
 
 use super::{Frames, Verdict, prepare, serial, service::CLIENT};
-use core::hint::spin_loop;
 use core::num::NonZeroU8;
 use core::ops::ControlFlow;
 use kest_kernel_core::dispatch::{Role, Wait};
@@ -38,49 +37,25 @@ fn transfer(
     frames: &mut Frames<'_>,
     submitted: impl FnOnce(&mut Frames<'_>),
 ) -> Result<[u64; 8], Reject> {
-    let device = pci::Device::open()?;
-    let Ok(mut frame) = frames.allocate() else {
-        if !device.reset().verified() {
-            return Err(Reject::BlockActive);
+    let mut disk = Disk::open(frames, virtio::Disk::new(1024)?)?;
+    let mut submitted = Some(submitted);
+    let result = disk.read(frames, 512, 64, |stage, queue, frames| match stage {
+        Stage::Ready => checkpoint(b"ready", queue, frames),
+        Stage::Submitted => {
+            submitted.take().unwrap()(frames);
+            Ok(())
         }
-        return Err(Reject::BlockSetup);
-    };
-    let base = frame.address();
-    frames.write(&mut frame, virtio::initial(base));
-    let queue = Submitted::new(frame);
-    let result = (|| {
-        if !frames.matches(queue.frame(), virtio::initial(base)) {
-            return Err(Reject::BlockSetup);
-        }
-        device.configure(&queue)?;
-        checkpoint(b"ready", &queue, frames)?;
-        device.submit()?;
-        submitted(frames);
-        let seen = frames.inspect(queue.frame(), |read| {
-            for _ in 0..1_000_000 {
-                if virtio::used_index(read(virtio::USED / 8)) != 0 {
-                    return true;
-                }
-                spin_loop();
-            }
-            false
-        });
-        if !seen || !device.running() {
-            return Err(Reject::BlockCompletion);
-        }
-        checkpoint(b"used", &queue, frames)
-    })();
-    // Every path after exposing the frame goes through the same reset.
-    // On failed proof the token is lost, so no subsequent release can run.
-    let frame = queue.retire(device.reset())?;
-    let result = result.and_then(|()| frames.inspect(&frame, |read| virtio::completion(read)));
-    frames.assert_program_inactive();
-    frames.release(frame);
+        Stage::Used => checkpoint(b"used", queue, frames),
+    });
+    disk.release(frames);
     let mut line = serial::record();
     line.bytes(b"kest: storage retired available=");
     line.decimal(frames.free().into());
     line.finish();
-    result
+    result.map(|bytes| {
+        let words: &[[u8; 8]; 8] = bytes.as_chunks().0.try_into().unwrap();
+        words.map(u64::from_le_bytes)
+    })
 }
 
 pub(super) fn run(frames: &mut Frames<'_>, interrupt: bool) -> Verdict {

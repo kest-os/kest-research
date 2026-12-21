@@ -52,10 +52,7 @@ const FIRMWARE: [(&str, &str); 3] = [
 pub enum Test<'a> {
     Check(&'a str),
     Fault(&'a str),
-    Storage {
-        disk: Option<&'a [u8]>,
-        interrupt: bool,
-    },
+    Storage { interrupt: bool },
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -78,6 +75,7 @@ pub struct Guest<'a> {
     pub clock: Clock,
     pub memory_mib: u32,
     pub test: Option<Test<'a>>,
+    pub disk: Option<&'a [u8]>,
 }
 
 impl Guest<'_> {
@@ -181,7 +179,7 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
     let selection = match guest.test {
         Some(Test::Check(name)) => Some(("check", name)),
         Some(Test::Fault(name)) => Some(("fault", name)),
-        Some(Test::Storage { interrupt, .. }) => Some((
+        Some(Test::Storage { interrupt }) => Some((
             "check",
             if interrupt {
                 "program-storage-interrupt"
@@ -256,13 +254,22 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
         ))
         .args(["-device", "virtio-blk-pci,drive=esp,bootindex=1"]);
     // The fixture is a different function from the firmware's disk.
-    // Only storage checks can name it and its backing is always read-only.
-    if let Some(Test::Storage {
-        disk: Some(bytes), ..
-    }) = guest.test
-    {
+    if let Some(bytes) = guest.disk {
         let path = directory.join("fixture.raw");
-        fs::write(&path, bytes)?;
+        if guest.purpose == Purpose::Project
+            && guest
+                .bundle
+                .is_some_and(|bundle| bundle.starts_with(b"KPD1"))
+        {
+            let mut file = File::create(&path)?;
+            file.write_all(bytes)?;
+            let padding = guest::project::disk_bytes(bytes.len()) - bytes.len();
+            file.write_all(&[0xa5; 512][..padding])?;
+        } else if matches!(guest.test, Some(Test::Storage { .. })) {
+            fs::write(&path, bytes)?;
+        } else {
+            return Err("unexpected disk attachment".into());
+        }
         qemu.arg("-drive")
             .arg(format!(
                 "if=none,id=fixture,format=raw,readonly=on,file={}",
@@ -687,6 +694,7 @@ pub fn debug(loader: &Path, kernel: &Path) -> Result<()> {
         clock: Clock::Host,
         memory_mib: MEMORY_MIB,
         test: None,
+        disk: None,
     };
     let stub = socket("gdb");
     let machine = start(&guest, |qemu| {

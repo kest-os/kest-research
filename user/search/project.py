@@ -1,6 +1,7 @@
 """Check one unmodified search command per boot against ordered Linux results."""
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -13,20 +14,36 @@ WINDOW = "kernel/src/memory/window.rs"
 
 def project(search, path, data, output, status, reads):
     path.write_bytes(data)
-    run = subprocess.check_output(
-        ["cargo", "xtask", "run", "project", search, path, "--output"], text=True
-    )
-    print(run, end="", flush=True)
-    lines = run.splitlines()
-    results = [line for line in lines if line.startswith("kest: output ")]
-    if (
-        len(results) != 1
-        or results[0].split(" hex=")[-1] != output.hex()
-        or f"kest: exit value={status}" not in lines
-        or not any(line.startswith(f"Verified {reads} reads from {len(data)} host bytes.")
-                   for line in lines)
-    ):
-        sys.exit(f"unexpected project result for {path.name}")
+    command = Path(search).read_bytes()
+    logs = Path("target/kest/guests/run-project")
+    previous = None
+    for flags, tag, peak in [([], b"KPR1", 20), (["--virtio"], b"KPD1", 21)]:
+        run = subprocess.check_output(
+            ["cargo", "xtask", "run", "project", search, path, "--output", *flags], text=True
+        )
+        print(run, end="", flush=True)
+        lines = run.splitlines()
+        results = [line for line in lines if line.startswith("kest: output ")]
+        expected = (
+            f"Verified {reads} reads from {len(data)} host bytes. "
+            f"Pool peak {peak} frames, final 8."
+        )
+        bundle = (logs / "esp/kest/bundle.bin").read_bytes()
+        requests = re.findall(
+            rb"kest: read id=(\d+) offset=(\d+) count=(\d+) ",
+            (logs / "serial.log").read_bytes(),
+        )
+        if (
+            len(results) != 1
+            or results[0].split(" hex=")[-1] != output.hex()
+            or f"kest: exit value={status}" not in lines
+            or not any(line.startswith(expected) for line in lines)
+            or not bundle.startswith(tag + len(data).to_bytes(4, "little") + b"KOUT" + command)
+            or len(requests) != reads
+            or (previous is not None and previous != (bundle[4:], requests))
+        ):
+            sys.exit(f"unexpected project result for {path.name} on {tag!r}")
+        previous = bundle[4:], requests
 
 
 def compare(search, root):

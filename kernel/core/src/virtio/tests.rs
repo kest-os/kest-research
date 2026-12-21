@@ -42,6 +42,7 @@ fn only_the_dedicated_modern_function_can_be_programmed() {
 
 #[test]
 fn a_short_disk_or_unsupported_queue_never_gets_a_buffer() {
+    let setup = |n, s, o, c| Disk::new(1024).unwrap().setup(n, s, o, c);
     assert_eq!(features(32, 1), Ok(()));
     assert_eq!(setup(1, 8, 0, 2), Ok(()));
     for (low, high, queues, size, notify) in [
@@ -84,19 +85,30 @@ fn one_split_chain_names_only_the_header_sector_and_status_in_its_own_frame() {
         expected[130] = 1;
         expected[264] = 1;
         expected[1024] = 255;
-        assert!(initial(address).flat_map(u64::to_le_bytes).eq(expected));
+        assert!(
+            Disk::new(1024)
+                .unwrap()
+                .read(512, 64)
+                .unwrap()
+                .initial(address)
+                .flat_map(u64::to_le_bytes)
+                .eq(expected)
+        );
     }
 }
 
 #[test]
 fn partial_stale_or_failed_completions_cannot_supply_a_reply() {
+    let plan = Disk::new(1024).unwrap().read(512, 64).unwrap();
     let mut frame = [0; 512];
     frame[20] = 1 << 16;
     frame[21] = 513;
     for i in 0..8 {
         frame[64 + i] = i as u64;
     }
-    assert_eq!(completion(|i| frame[i]), Ok([0, 1, 2, 3, 4, 5, 6, 7]));
+    let bytes = plan.completion(|i| frame[i]).unwrap();
+    let words: &[[u8; 8]; 8] = bytes.as_chunks().0.try_into().unwrap();
+    assert_eq!(words.map(u64::from_le_bytes), [0, 1, 2, 3, 4, 5, 6, 7]);
     for (i, value) in [
         (20, 0),
         (20, 2 << 16),
@@ -108,7 +120,7 @@ fn partial_stale_or_failed_completions_cannot_supply_a_reply() {
     ] {
         let mut wrong = frame;
         wrong[i] = value;
-        assert_eq!(completion(|n| wrong[n]), Err(Reject::BlockCompletion));
+        assert_eq!(plan.completion(|n| wrong[n]), Err(Reject::BlockCompletion));
     }
 }
 
@@ -145,4 +157,82 @@ fn an_uncertain_reset_keeps_the_exposed_frame_charged() {
         Reject::BlockActive
     );
     assert_eq!(pool.free(), 0);
+}
+
+#[test]
+fn project_reads_cover_only_the_needed_sectors_and_return_only_granted_bytes() {
+    for size in [0, 1, 63, 64, 511, 512, 513, 575, 1024, 32767, 32768] {
+        let disk = Disk::new(size).unwrap();
+        let capacity = ((size as u64).saturating_sub(1) / 512) + 1;
+        assert_eq!(disk.sectors(), capacity);
+        for n in [0, capacity - 1, capacity, capacity + 1, u64::MAX] {
+            assert_eq!(
+                disk.setup(1, 8, 0, n),
+                if n == capacity {
+                    Ok(())
+                } else {
+                    Err(Reject::BlockCapacity)
+                }
+            );
+        }
+        for offset in [
+            0,
+            1,
+            448,
+            449,
+            490,
+            511,
+            512,
+            513,
+            size.saturating_sub(1) as u64,
+            size as u64,
+            u64::MAX,
+        ] {
+            let count = (size as u64).saturating_sub(offset).min(64) as u8;
+            let plan = disk.read(offset, count);
+            if count == 0 {
+                assert!(plan.is_err());
+                continue;
+            }
+            assert!(disk.read(offset, count - 1).is_err());
+            assert!(disk.read(offset, count + 1).is_err());
+            let plan = plan.unwrap();
+            let mut page = [0; 4096];
+            for (dest, byte) in page
+                .iter_mut()
+                .zip(plan.initial(4096).flat_map(u64::to_le_bytes))
+            {
+                *dest = byte;
+            }
+            let start = offset as usize / 512 * 512;
+            let end = (offset as usize + usize::from(count)).next_multiple_of(512);
+            let length = end - start;
+            assert_eq!(page[264..272], (offset / 512).to_le_bytes());
+            assert_eq!(page[24..28], (length as u32).to_le_bytes());
+            assert_eq!(page[32..40], (4096 + 512 + length as u64).to_le_bytes());
+            let status = 512 + length;
+            assert_eq!(page[status], 255);
+            page[162] = 1;
+            page[168..172].copy_from_slice(&(length as u32 + 1).to_le_bytes());
+            page[status] = 0;
+            let pattern = |i: usize| (i % 241 + 1) as u8;
+            for (i, b) in page[512..status].iter_mut().enumerate() {
+                *b = pattern(start + i);
+            }
+            let complete = |page: &[u8; 4096]| {
+                plan.completion(|i| u64::from_le_bytes(page[i * 8..i * 8 + 8].try_into().unwrap()))
+            };
+            let mut expected = [0; 64];
+            for (i, b) in expected[..count as usize].iter_mut().enumerate() {
+                *b = pattern(offset as usize + i);
+            }
+            assert_eq!(complete(&page), Ok(expected));
+            for i in [162, 164, 169, status] {
+                let mut bad = page;
+                bad[i] ^= 1;
+                assert_eq!(complete(&bad), Err(Reject::BlockCompletion));
+            }
+        }
+    }
+    assert!(Disk::new(32769).is_err());
 }

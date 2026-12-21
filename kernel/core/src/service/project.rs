@@ -154,7 +154,7 @@ impl Port {
         Some((self.request.count.into(), words))
     }
 
-    /// The supervisor has stopped the provider and ended serial access.
+    /// The supervisor has stopped the provider and ended transport access.
     pub fn close(&mut self) {
         self.closed = true;
         if !matches!(self.state, State::Idle | State::Committed(_)) {

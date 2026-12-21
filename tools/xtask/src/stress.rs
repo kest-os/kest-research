@@ -524,10 +524,18 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         &["guest", "program-storage-17"],
         "unexpected device frame byte at offset 576",
     )?;
+    // The project object ends nine bytes into its last sector.
+    challenge(
+        "tools/xtask/src/qemu.rs",
+        "file.write_all(&[0xa5; 512][..padding])?;",
+        "file.write_all(&[0xa4; 512][..padding])?;",
+        &["guest", "project-virtio-short"],
+        "unexpected device frame byte at offset 521",
+    )?;
     // An uncertain reset after submission must stop the check before
     // any buffer can return to the pool, even after a valid completion.
     challenge(
-        "kernel/src/selftest/checks/storage.rs",
+        "kernel/src/storage.rs",
         "let frame = queue.retire(device.reset())?;",
         "let mut reset = device.reset(); reset.enabled = 1; let frame = queue.retire(reset)?;",
         &["guest", "program-storage-interrupt"],

@@ -163,8 +163,8 @@ pub(super) fn run(
         purpose: qemu::Purpose::Data,
         clock: scenario.expect.clock(),
         memory_mib: MEMORY_MIB,
+        disk: disk.as_deref(),
         test: Some(qemu::Test::Storage {
-            disk: disk.as_deref(),
             interrupt: matches!(case, Case::Interrupt),
         }),
     };

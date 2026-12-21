@@ -97,7 +97,7 @@ pub(super) struct Device {
 }
 
 impl Device {
-    pub(super) fn open() -> Result<Self, Reject> {
+    pub(super) fn open(disk: virtio::Disk) -> Result<Self, Reject> {
         let config = core::array::from_fn(|i| read((i * 4) as u8, Word));
         virtio::identify(&config)?;
         let command = (config[1] as u16 | MASK_INTX) & !MASTER;
@@ -110,7 +110,7 @@ impl Device {
         if !device.reset().verified() {
             return Err(Reject::BlockActive);
         }
-        if let Err(reason) = device.negotiate() {
+        if let Err(reason) = device.negotiate(disk) {
             if !device.reset().verified() {
                 return Err(Reject::BlockActive);
             }
@@ -143,7 +143,7 @@ impl Device {
         Ok(())
     }
 
-    fn negotiate(&self) -> Result<(), Reject> {
+    fn negotiate(&self, disk: virtio::Disk) -> Result<(), Reject> {
         self.checked(STATUS, ACKNOWLEDGE)?;
         self.checked(STATUS, ACKNOWLEDGE | DRIVER)?;
         self.set(SELECT_DEVICE, 0);
@@ -163,7 +163,7 @@ impl Device {
         if generation != self.get(GENERATION) || self.get(ENABLE) != 0 {
             return Err(Reject::BlockSetup);
         }
-        virtio::setup(
+        disk.setup(
             self.get(QUEUES) as u16,
             self.get(SIZE) as u16,
             self.get(NOTIFY_OFFSET) as u16,

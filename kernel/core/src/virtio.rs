@@ -1,4 +1,4 @@
-//! One read from sector 1 of the test device, with a split queue and
+//! One read at a time on the dedicated function, with a split queue and
 //! all device-visible storage in one frame. No user address is accepted.
 
 use crate::frames::Frame;
@@ -47,66 +47,113 @@ pub fn features(low: u32, high: u32) -> Result<(), Reject> {
     Ok(())
 }
 
-pub fn setup(queues: u16, size: u16, notify: u16, capacity: u64) -> Result<(), Reject> {
-    if queues != 1 || size != QUEUE_SIZE || notify != 0 {
-        return Err(Reject::BlockSetup);
+/// The object starts at sector zero. An empty object still needs a
+/// nonempty raw disk, but grants no access to the padding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Disk(usize);
+
+impl Disk {
+    pub fn new(bytes: usize) -> Result<Self, Reject> {
+        if bytes > crate::program::Project::LIMIT {
+            return Err(Reject::InputLength);
+        }
+        Ok(Self(bytes))
     }
-    if capacity != 2 {
-        return Err(Reject::BlockCapacity);
+
+    pub fn sectors(self) -> u64 {
+        self.0.div_ceil(SECTOR).max(1) as u64
     }
-    Ok(())
+
+    pub fn setup(self, queues: u16, size: u16, notify: u16, capacity: u64) -> Result<(), Reject> {
+        if queues != 1 || size != QUEUE_SIZE || notify != 0 {
+            return Err(Reject::BlockSetup);
+        }
+        if capacity != self.sectors() {
+            return Err(Reject::BlockCapacity);
+        }
+        Ok(())
+    }
+
+    /// Only a complete in-range request can reach the queue. Derive the
+    /// sector and DMA length here, independently of the provider.
+    pub fn read(self, offset: u64, count: u8) -> Result<Read, Reject> {
+        if offset >= self.0 as u64 || usize::from(count) != (self.0 - offset as usize).min(64) {
+            return Err(Reject::InputLength);
+        }
+        let skip = offset as usize % SECTOR;
+        let count = usize::from(count);
+        Ok(Read {
+            sector: offset / SECTOR as u64,
+            skip,
+            count,
+            length: (skip + count).next_multiple_of(SECTOR),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Read {
+    sector: u64,
+    skip: usize,
+    count: usize,
+    length: usize,
 }
 
 pub const AVAILABLE: usize = 128;
 pub const USED: usize = 160;
 const HEADER: usize = 256;
 const DATA: usize = 512;
-const STATUS: usize = 1024;
-const SECTOR: u64 = 512;
+const SECTOR: usize = 512;
 const _: () = {
     assert!(16 * QUEUE_SIZE as usize <= AVAILABLE);
     assert!(AVAILABLE + 6 + 2 * QUEUE_SIZE as usize <= USED);
     assert!(USED + 6 + 8 * QUEUE_SIZE as usize <= HEADER);
-    assert!(HEADER + 16 <= DATA && DATA + SECTOR as usize <= STATUS);
-    assert!(STATUS < ENTRIES * 8);
+    assert!(HEADER + 16 <= DATA && DATA + 2 * SECTOR < ENTRIES * 8);
 };
 
-/// Prepare the complete chain before the device can see a live queue.
-pub fn initial(base: u64) -> impl Iterator<Item = u64> {
-    const NEXT: u64 = 1 << 32;
-    const WRITE: u64 = 2 << 32;
-    (0..ENTRIES).map(move |word| match word * 8 {
-        0 => base + HEADER as u64,
-        8 => 16 | NEXT | (1 << 48),
-        16 => base + DATA as u64,
-        24 => SECTOR | WRITE | NEXT | (2 << 48),
-        32 => base + STATUS as u64,
-        40 => 1 | WRITE,
-        // No interrupt requested, one available chain starting at zero.
-        AVAILABLE => 1 | (1 << 16),
-        // VIRTIO_BLK_T_IN and reserved bytes are zero.
-        n if n == HEADER + 8 => 1,
-        STATUS => 0xff,
-        _ => 0,
-    })
+impl Read {
+    /// Prepare the complete chain before the device can see a live queue.
+    pub fn initial(self, base: u64) -> impl Iterator<Item = u64> {
+        const NEXT: u64 = 1 << 32;
+        const WRITE: u64 = 2 << 32;
+        (0..ENTRIES).map(move |word| match word * 8 {
+            0 => base + HEADER as u64,
+            8 => 16 | NEXT | (1 << 48),
+            16 => base + DATA as u64,
+            24 => self.length as u64 | WRITE | NEXT | (2 << 48),
+            32 => base + (DATA + self.length) as u64,
+            40 => 1 | WRITE,
+            // No interrupt requested, one available chain starting at zero.
+            AVAILABLE => 1 | (1 << 16),
+            // VIRTIO_BLK_T_IN and reserved bytes are zero.
+            n if n == HEADER + 8 => self.sector,
+            n if n == DATA + self.length => 0xff,
+            _ => 0,
+        })
+    }
+
+    /// Inspect only after reset. Check the entire completion before
+    /// extracting the selected bytes. Never forward sector padding.
+    pub fn completion(self, read: impl Fn(usize) -> u64) -> Result<[u8; 64], Reject> {
+        let used = read(USED / 8);
+        if used_index(used) != 1
+            || used >> 32 != 0
+            || read(USED / 8 + 1) as u32 != self.length as u32 + 1
+            || read((DATA + self.length) / 8) as u8 != 0
+        {
+            return Err(Reject::BlockCompletion);
+        }
+        let mut bytes = [0; 64];
+        for (i, byte) in bytes[..self.count].iter_mut().enumerate() {
+            let pos = DATA + self.skip + i;
+            *byte = read(pos / 8).to_le_bytes()[pos % 8];
+        }
+        Ok(bytes)
+    }
 }
 
 pub fn used_index(word: u64) -> u16 {
     (word >> 16) as u16
-}
-
-/// Read only after reset. The used element names descriptor 0 and
-/// covers one sector plus the success byte.
-pub fn completion(read: impl Fn(usize) -> u64) -> Result<[u64; 8], Reject> {
-    let used = read(USED / 8);
-    if used_index(used) != 1
-        || used >> 32 != 0
-        || read(USED / 8 + 1) as u32 != SECTOR as u32 + 1
-        || read(STATUS / 8) as u8 != 0
-    {
-        return Err(Reject::BlockCompletion);
-    }
-    Ok(core::array::from_fn(|i| read(DATA / 8 + i)))
 }
 
 pub const MASTER: u16 = 1 << 2;
