@@ -566,7 +566,8 @@ fn inspect_stack(root: u64, stack: &'static [u8], change: impl Fn(u64, &mut Page
         }
         change(address, &mut page);
         Ok(page)
-    })
+    })?;
+    Ok(())
 }
 
 #[test]

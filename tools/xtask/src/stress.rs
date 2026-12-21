@@ -508,6 +508,24 @@ fn exercise(copy: &Path, base: &Path, seed: u64) -> Result<()> {
         &["guest", "program-session-reverse"],
         "wrong command byte or reply",
     )?;
+    // Hold one frame only while waiting after the deadline. Leave its
+    // bytes, the serial records and the final pool bitmap unchanged.
+    let (path, source) = change(
+        "kernel/src/memory/window.rs",
+        "    /// Take one zeroed frame.",
+        "    pub(crate) fn hold(&mut self) -> Frame { self.pool.allocate(|_| {}).unwrap() }",
+    )?;
+    challenge(
+        "kernel/src/prompt.rs",
+        "let byte = match input(TIMEOUT) {",
+        r#"let held = (commands == 2).then(|| frames.hold());
+           let result = input(TIMEOUT);
+           if let Some(frame) = held { frames.release(frame); }
+           let byte = match result {"#,
+        &["guest", "program-session-recovery"],
+        "pool bitmap disagrees with live frames",
+    )?;
+    fs::write(path, source)?;
     // Advance the Fibonacci sequence by one term without changing the entry code.
     challenge(
         "user/fibonacci.rs",

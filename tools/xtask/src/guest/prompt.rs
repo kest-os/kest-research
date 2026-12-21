@@ -85,18 +85,23 @@ pub fn run(
         |monitor, dump, records| {
             inspected = records.len();
             verified = inspect(monitor, dump, records, false)
-                .map(|()| Verified {
-                    summaries: vec![
-                        if commands.borrow().len() < limit {
-                            "Verified input timeout and full reclamation."
-                        } else if limit == 2 {
-                            "Verified two commands in one boot. All private frames reclaimed."
-                        } else {
-                            "Verified three commands in one boot. All private frames reclaimed."
-                        }
-                        .into(),
-                    ],
-                    ..Verified::default()
+                .map(|()| {
+                    let mut summaries = Vec::new();
+                    if let Some(stops) = expected {
+                        summaries.extend(stops.iter().copied().map(super::summary));
+                    }
+                    let end = if commands.borrow().len() < limit {
+                        "Verified input timeout and full reclamation."
+                    } else if limit == 2 {
+                        "Verified two commands in one boot. All private frames reclaimed."
+                    } else {
+                        "Verified three commands in one boot. All private frames reclaimed."
+                    };
+                    summaries.push(end.into());
+                    Verified {
+                        summaries,
+                        ..Verified::default()
+                    }
                 })
                 .map_err(|e| e.to_string());
             Ok(())

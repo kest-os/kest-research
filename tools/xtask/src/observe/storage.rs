@@ -163,12 +163,7 @@ fn device_release_must_restore_the_right_bits_across_extent_boundaries() {
         tail: super::IMAGE + 2 * SIZE,
         sizes: [0; 3],
     };
-    let kernel = super::KernelMappings {
-        load: SIZE,
-        shared: 0,
-        claimed: [1, 2, 3, 4, 5, 6, 7, 8].map(|n| n * SIZE),
-        owned: Default::default(),
-    };
+    let charged = [1, 2, 3, 4, 5, 6, 7, 8].map(|n| n * SIZE);
     let mut usable = [true; 70];
     usable[0] = false;
     usable[66] = false;
@@ -176,7 +171,7 @@ fn device_release_must_restore_the_right_bits_across_extent_boundaries() {
     page[17..24].fill(255);
     page[24] = 1;
     page[32] = 7;
-    let check = |page| layout.released(&kernel, &usable, |_| Ok(page));
+    let check = |page| layout.check_pool(SIZE, &charged, &usable, |_| Ok(page));
     check(page).unwrap();
     for index in [16, 17, 23, 24, 31, 32, 39] {
         let mut wrong = page;
