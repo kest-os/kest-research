@@ -46,7 +46,7 @@ Keep documentation accurate and give each fact one home. Link to it or test that
 - Keep machine tests in `selftest`. Only [main.rs](kernel/src/main.rs) declares and calls it. Use a [check](kernel/src/selftest/checks.rs) when the test returns. Pair each [fault](kernel/src/selftest/faults.rs) with an [independent expectation](tools/xtask/src/observe.rs).
 - Add prompt scenarios to [prompt.rs](tools/xtask/src/guest/prompt.rs) and other boots with different bundles or machines to [guest.rs](tools/xtask/src/guest.rs). Update the runner's record definitions alongside the kernel.
 
-`cargo xtask test` runs the [static checks](tools/xtask/src/check.rs), host tests, QEMU scenarios and a reproducible build. Link checks cover relative Markdown links and headings. Use `cargo xtask test guest <text>` to filter scenarios.
+See the testing guide to [run the suite](docs/testing.md#run-the-suite) or [filter scenarios](docs/testing.md#inspect-a-scenario). Link checks cover relative Markdown links and headings.
 
 PRs run `cargo xtask test --against DIR`. Keep every base test, scenario and check by name. Renaming a test removes its old name. CI also tests the [review policy](.github/review.py) offline with `python3 -B .github/test_review.py`.
 
@@ -55,8 +55,7 @@ Scheduled and manual CI runs add `cargo xtask stress` and an independent build o
 ## Building and debugging
 
 - Both images use the [kernel profile](Cargo.toml). The [compiler](rust-toolchain.toml) and [loader](tools/xtask/src/limine.rs) are pinned. Change versions and digests together and cite their source. The [runner](tools/xtask/src/qemu.rs) defines the reference machine. QEMU and firmware come from the host.
-- `cargo xtask run` prints records and saves `serial.log` and `qemu.log` in `target/kest/guests/run/`. Test runs use a directory per scenario under `target/kest/guests/`.
-- Reproduce a fault with `cargo xtask run test-image <fault>`. Keep the image with its serial log. [Locate the saved instruction](docs/architecture.md#fatal-reports) with `cargo xtask locate LOG IMAGE`.
+- Save the [boot logs](docs/testing.md#diagnose-a-failed-boot) and matching image before retrying. Use them to [locate the saved instruction](docs/testing.md#locate-a-fatal-report).
 - Run `cargo xtask debug` and follow the printed GDB command in another terminal. Set `break kest_kernel::run` and enter `continue` to stop after the switch.
 
 ## Glossary
