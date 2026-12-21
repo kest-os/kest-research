@@ -62,6 +62,11 @@ jobs:
             *) exit 1 ;;
           esac
 
+      - name: Compare the line counter with wc -l after a fault
+        run: |
+          rustfmt --edition=2024 --check user/lines.rs
+          user/test-lines.sh
+
       - name: Record digests for both images and both examples
         id: digests
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

@@ -4,7 +4,7 @@
 
 Kest is an experimental x86-64 operating system written from scratch in Rust. Its [microkernel design](docs/design.md) centres on explicit authority, resource ownership and recovery from failure.
 
-The kernel boots on one [reference machine](docs/architecture.md#the-reference-machine) in QEMU. It takes ownership of physical memory and switches to its own stack and page tables. It can run one [selected program](docs/architecture.md#programs) in user mode, report its exit, fault or [forced stop](docs/architecture.md#forced-stops) and reclaim its memory before halting.
+The kernel boots on one [reference machine](docs/architecture.md#the-reference-machine) in QEMU. It takes ownership of physical memory and switches to its own stack and page tables. It can run a [single program](docs/architecture.md#programs) or a [command session](docs/architecture.md#interactive-prompt) in user mode. It reports each exit, fault or [forced stop](docs/architecture.md#forced-stops) and reclaims the program's memory.
 
 ## Quick start
 
@@ -57,6 +57,8 @@ cargo xtask run prompt target/kest/return-42.kex target/kest/fibonacci.kex
 Type `2` and press Enter to get 55, then `1` to get 42. You can supply two or three trusted KEX1 files totalling at most 4096 bytes. Each file adds one command to the session. You can repeat a choice. Each byte except a line ending counts as a command, including an unknown one. The prompt times out after 30 seconds without input.
 
 With no files, `cargo xtask run prompt` runs the test image. Type `f` to see a fault, then `r` to return 42.
+
+Run [`user/test-lines.sh`](user/test-lines.sh) to compare a [Rust line counter](user/lines.rs) with `wc -l`. In one boot the first command faults, then two copies of the counter run with different source files embedded in their code pages. Each counts newline bytes without file access. The [C sample](user/search/tree/t/a.c) ends without a newline, so its final line contributes nothing.
 
 Run `cargo xtask test guest program-service` to see one [user-mode client read from another program](docs/architecture.md#reading-from-a-service). Three boots use the same client and different 64-byte inputs. The client counts 17, 29 and 0 newline bytes. An unrelated program runs while the client waits.
 
