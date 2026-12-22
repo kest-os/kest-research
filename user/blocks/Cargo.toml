@@ -1,7 +1,7 @@
 [package]
 name = "kest-blocks"
 version = "0.0.0"
-description = "Block devices that need no hardware, and the test for all of them."
+description = "Drivers for block devices, a disk in memory and the tests for all of them."
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

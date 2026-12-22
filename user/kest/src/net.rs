@@ -33,7 +33,7 @@
 //! A provider implements [`Card`] and hands it to [`serve`]. The program
 //! `check-net` tests a provider against the router that QEMU simulates.
 
-use crate::map::{Lent, Mapping};
+use crate::map::{Lent, Mapping, Taken};
 use crate::object::{Channel, Memory, Message, Space, Token};
 use crate::{Error, PAGE, rights};
 
@@ -60,7 +60,7 @@ pub enum Failure {
     Lost = 5,
     /// The provider is gone, or never saw the request.
     Gone = 6,
-    /// No memory is attached to this provider.
+    /// No memory is attached to this provider, or it has been destroyed.
     NotAttached = 7,
 }
 
@@ -74,6 +74,12 @@ impl Failure {
         Self::Gone,
         Self::NotAttached,
     ];
+}
+
+impl From<Taken> for Failure {
+    fn from(_: Taken) -> Self {
+        Self::NotAttached
+    }
 }
 
 impl From<Error> for Failure {

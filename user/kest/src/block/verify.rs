@@ -234,10 +234,13 @@ fn hostile_memory(client: &Client<'_>, budget: &Budget) -> Outcome {
     short.destroy().map_err(|_| "no memory for the test")?;
     for request in [READ, WRITE] {
         let result = client.raw(request, 0, 1, 0);
-        ensure(result.is_err(), "memory that is gone was used")?;
         ensure(
             result != Err(Failure::Lost),
             "taking memory away ended the provider",
+        )?;
+        ensure(
+            result == Err(Failure::NotAttached),
+            "memory that is gone was used",
         )?;
     }
     client

@@ -49,7 +49,7 @@
 //! A provider implements [`Store`] and hands it to [`serve`]. The program
 //! `check-files` tests a provider against these promises.
 
-use crate::map::{Buffer, Lent, Mapping};
+use crate::map::{Buffer, Lent, Mapping, Taken};
 use crate::object::{Channel, Memory, Message, Space};
 use crate::{Error, PAGE, rights};
 
@@ -82,7 +82,8 @@ pub enum Failure {
     Lost = 6,
     /// The provider is gone, or never saw the request.
     Gone = 7,
-    /// This client has not attached memory to this provider.
+    /// This client has not attached memory to this provider, or has since
+    /// destroyed it.
     NotAttached = 8,
 }
 
@@ -97,6 +98,12 @@ impl Failure {
         Self::Gone,
         Self::NotAttached,
     ];
+}
+
+impl From<Taken> for Failure {
+    fn from(_: Taken) -> Self {
+        Self::NotAttached
+    }
 }
 
 impl From<Error> for Failure {

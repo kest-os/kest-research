@@ -1,0 +1,6 @@
+# Frames cross a VirtIO card in both directions, up to the router in QEMU.
+main check-net
+device virtio-network
+service net virtio-net 00:07.0
+expect net: every promise held
+code 0

@@ -1,8 +1,8 @@
 //! What the first program does for the main one.
 //!
 //! The only request is [`RESTART`]: end the service whose name is packed
-//! into the second word and start it again, exactly as if it had ended by
-//! itself. The answer is zero or an [`Error`], given before the new one runs.
+//! into the second word and start it again. The answer is zero or an
+//! [`Error`], and it comes once the new one has been started.
 
 use crate::object::Channel;
 use crate::{Error, Result};

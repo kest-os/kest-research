@@ -27,7 +27,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use kest::bundle::{self, INIT_BUNDLE};
 use kest::console::NAME;
 use kest::launch::Launch;
-use kest::object::{Budget, Channel, Machine, Memory, Message, Space};
+use kest::object::{Budget, Channel, Machine, Memory, Message, Space, Token};
 use kest::{Error, FOREVER, PAGE, Result, pci, rights, system};
 use log::Log;
 use reset::Resets;
@@ -84,6 +84,8 @@ struct Service {
     channel: Channel,
     budget: Option<Budget>,
     restarts: u32,
+    /// The main program, while it waits for the restart it asked for.
+    asked: Option<Token>,
 }
 
 struct System {
@@ -130,6 +132,10 @@ extern "C" fn start(space: u64, budget: u64, machine: u64, bundle: u64, pages: u
     let code = system.run(&Memory::from_raw(bundle));
     system.log.finish();
     system.machine.shutdown(code)
+}
+
+fn refuse(token: Token, error: Error) {
+    let _ = token.reply([error as u64, 0, 0, 0]);
 }
 
 impl System {
@@ -208,9 +214,14 @@ impl System {
                         let name = service.as_ref().and_then(|s| system::pack(s.name));
                         words[0] == system::RESTART && name == Some(words[1])
                     });
-                    let _ = token.reply([wanted.map_or(Error::Invalid as u64, |_| 0), 0, 0, 0]);
-                    if let Some(index) = wanted {
-                        self.end(index, &mut services, resets.as_ref(), pci.as_ref());
+                    let service = wanted.and_then(|index| services[index].as_mut());
+                    match (wanted, service) {
+                        (Some(index), Some(service)) if service.asked.is_none() => {
+                            service.asked = Some(token);
+                            self.end(index, &mut services, resets.as_ref(), pci.as_ref());
+                        }
+                        (Some(_), _) => refuse(token, Error::Occupied),
+                        _ => refuse(token, Error::Invalid),
                     }
                     continue;
                 }
@@ -295,6 +306,7 @@ impl System {
                 channel: self.budget.channel().ok()?,
                 budget: None,
                 restarts: 0,
+                asked: None,
             })
         })
     }
@@ -332,7 +344,8 @@ impl System {
         let Some(service) = &mut services[index] else {
             return;
         };
-        service.restarts += 1;
+        // Only a service that ends by itself is failing.
+        service.restarts += u32::from(service.asked.is_none());
         if service.restarts > RESTARTS {
             return self.give_up(index, services, "it keeps ending");
         }
@@ -341,6 +354,9 @@ impl System {
             Ok(budget) => {
                 if let Some(service) = &mut services[index] {
                     service.budget = budget;
+                    if let Some(token) = service.asked.take() {
+                        let _ = token.reply([0; 4]);
+                    }
                 }
                 self.log.line(format_args!("restarted {program}"));
             }
@@ -353,6 +369,9 @@ impl System {
         if let Some(service) = services[index].take() {
             self.log
                 .line(format_args!("gave up on {}: {reason}", service.program));
+            if let Some(token) = service.asked {
+                refuse(token, Error::Gone);
+            }
         }
     }
 

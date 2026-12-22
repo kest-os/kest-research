@@ -101,6 +101,12 @@ impl<'a> Buffer<'a> {
     }
 }
 
+/// The client no longer has the memory that it lent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Taken;
+
+pub type Copied = core::result::Result<(), Taken>;
+
 /// Memory that a client lent.
 ///
 /// The client may destroy it at any time. A server that mapped it would then
@@ -125,13 +131,15 @@ impl Lent {
     }
 
     /// Copy from this program's memory to the client's.
-    pub fn put(&self, offset: usize, source: &Memory, from: usize, bytes: usize) -> Result<()> {
-        self.memory.copy_from(offset, source, from, bytes)
+    pub fn put(&self, offset: usize, source: &Memory, from: usize, bytes: usize) -> Copied {
+        let result = self.memory.copy_from(offset, source, from, bytes);
+        result.map_err(|_| Taken)
     }
 
     /// Copy from the client's memory to this program's.
-    pub fn get(&self, offset: usize, target: &Memory, to: usize, bytes: usize) -> Result<()> {
-        target.copy_from(to, &self.memory, offset, bytes)
+    pub fn get(&self, offset: usize, target: &Memory, to: usize, bytes: usize) -> Copied {
+        let result = target.copy_from(to, &self.memory, offset, bytes);
+        result.map_err(|_| Taken)
     }
 }
 
