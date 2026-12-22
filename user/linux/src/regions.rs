@@ -43,8 +43,15 @@ pub trait Backing {
     /// Take zeroed pages.
     fn allocate(&mut self, pages: u64) -> Option<Self::Memory>;
     fn share(&mut self, memory: &Self::Memory) -> Option<Self::Memory>;
-    /// Copy whole pages to the start of `to`.
-    fn copy(&mut self, to: &Self::Memory, from: &Self::Memory, first: u64, pages: u64) -> bool;
+    /// Copy pages of `from`, starting with `first`, to the page `at` of `to`.
+    fn copy(
+        &mut self,
+        to: &Self::Memory,
+        at: u64,
+        from: &Self::Memory,
+        first: u64,
+        pages: u64,
+    ) -> bool;
     fn map(
         &mut self,
         memory: &Self::Memory,
@@ -162,6 +169,17 @@ impl<B: Backing, const N: usize> Regions<B, N> {
         }
         check(access)?;
         self.remove(start, bytes)?;
+        let index = self.after(start);
+        // Memory that nobody has touched is all the same.
+        if let Some(before) = index.checked_sub(1)
+            && let Some(before) = self.list.get_mut(before)
+            && before.end() == start
+            && before.access == access
+            && before.memory.is_none()
+        {
+            before.pages += pages;
+            return Ok(());
+        }
         let region = Region {
             start,
             pages,
@@ -169,7 +187,6 @@ impl<B: Backing, const N: usize> Regions<B, N> {
             memory: None,
             mapped: false,
         };
-        let index = self.after(start);
         self.list.insert(index, region).map_err(|_| Errno::NOMEM)
     }
 
@@ -329,6 +346,57 @@ impl<B: Backing, const N: usize> Regions<B, N> {
         Ok(target)
     }
 
+    /// Give a region without memory one piece together with the smaller ones
+    /// right before it. Programs let large values grow by single pages, and
+    /// each would otherwise stay a region of its own. A page is copied only
+    /// when its region at least doubles.
+    fn gather(&mut self, index: usize) -> usize {
+        let Some(region) = self.list.get(index) else {
+            return index;
+        };
+        let (mut start, mut pages, access) = (region.start, region.pages, region.access);
+        let mut first = index;
+        while let Some(before) = first.checked_sub(1).and_then(|at| self.list.get(at))
+            && before.end() == start
+            && before.access == access
+            && before.memory.is_some()
+            && before.pages <= pages
+            && before.pages + pages <= CHUNK
+        {
+            start = before.start;
+            pages += before.pages;
+            first -= 1;
+        }
+        if first == index {
+            return index;
+        }
+        let Some(memory) = self.backing.allocate(pages) else {
+            return index;
+        };
+        let mut at = 0;
+        for small in first..index {
+            // Nobody may write to it any more.
+            self.hide(small);
+            if let Some(region) = self.list.get(small)
+                && let Some((from, first)) = &region.memory
+            {
+                if !self.backing.copy(&memory, at, from, *first, region.pages) {
+                    return index;
+                }
+                at += region.pages;
+            }
+        }
+        for _ in first..index {
+            self.list.remove(first);
+        }
+        if let Some(region) = self.list.get_mut(first) {
+            region.start = start;
+            region.pages = pages;
+            region.memory = Some((memory, 0));
+        }
+        first
+    }
+
     /// Bring in the page at `address` for a program that wants `access`.
     ///
     /// Fails with `FAULT` if no region is there, with `ACCES` if it does
@@ -348,7 +416,10 @@ impl<B: Backing, const N: usize> Regions<B, N> {
             self.split(first)?;
             self.split(last)?;
         }
-        let index = self.after(address);
+        let mut index = self.after(address);
+        if self.list.get(index).is_some_and(|r| r.memory.is_none()) {
+            index = self.gather(index);
+        }
         let region = self.list.get_mut(index).ok_or(Errno::FAULT)?;
         if region.mapped {
             return Ok(());
@@ -370,7 +441,7 @@ impl<B: Backing, const N: usize> Regions<B, N> {
                 Err(Refusal::Conflict) if again => {
                     again = false;
                     let own = self.backing.allocate(pages).ok_or(Errno::NOMEM)?;
-                    if !self.backing.copy(&own, memory, *first, pages) {
+                    if !self.backing.copy(&own, 0, memory, *first, pages) {
                         return Err(Errno::NOMEM);
                     }
                     region.memory = Some((own, 0));
