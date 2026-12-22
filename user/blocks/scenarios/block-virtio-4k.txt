@@ -1,0 +1,7 @@
+# A device that needs a whole 4 KiB block cannot serve individual sectors.
+main check-block unsupported
+device virtio-disk 4k
+service block virtio-block 00:05.0
+expect virtio-block: logical block size 4096 is unsupported
+expect block: no provider
+code 0

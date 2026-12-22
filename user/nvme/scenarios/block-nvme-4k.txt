@@ -1,0 +1,7 @@
+# A device that needs a whole 4 KiB block cannot serve individual sectors.
+main check-block unsupported
+device nvme-disk 4k
+service block nvme 00:06.0
+expect nvme: namespace 1 does not consist of plain sectors of 512 bytes
+expect block: no provider
+code 0

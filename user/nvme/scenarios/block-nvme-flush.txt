@@ -1,0 +1,6 @@
+# Ordinary writes work, but the disk refuses to make them durable.
+main check-block flush-error
+device nvme-disk flush-error
+service block nvme 00:06.0
+expect block: flush failed as expected
+code 0

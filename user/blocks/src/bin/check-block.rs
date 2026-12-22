@@ -2,7 +2,9 @@
 #![no_std]
 #![no_main]
 
-use kest::block::{ATTACH, Block, Description, FLUSH, Failure, NAME, READ, Result, SECTOR, WRITE};
+use kest::block::{
+    ATTACH, Block, DESCRIBE, Description, FLUSH, Failure, NAME, READ, Result, SECTOR, WRITE,
+};
 use kest::object::{Budget, Channel, Memory, Space};
 use kest::testing::{Outcome, Random, crowd, ensure};
 use kest::{now, println, rights, startup, system};
@@ -20,6 +22,10 @@ fn main() -> u64 {
     let (Ok(first), Ok(second)) = (client(1), client(2)) else {
         return 1;
     };
+    if !startup::arguments().is_empty() {
+        check_device(first, startup::arguments());
+        return 0;
+    }
     let seed = now();
     match run(
         &service,
@@ -36,6 +42,42 @@ fn main() -> u64 {
             println!("block: {promise} (seed {seed})");
             1
         }
+    }
+}
+
+/// The scenario supplies the expected behaviour independently of the driver.
+fn check_device(service: Channel, case: &[u8]) {
+    if case == b"unsupported" {
+        assert_eq!(service.call([DESCRIBE, 0, 0, 0]), Err(kest::Error::Gone));
+        println!("block: no provider");
+        return;
+    }
+
+    let space = startup::space();
+    let memory = startup::budget().memory(1).unwrap();
+    let block = Block::new(service, &space, &memory).unwrap();
+    let disk = block.describe().unwrap();
+    assert!(!disk.volatile);
+    assert_eq!(disk.read_only, case == b"read-only");
+    let client = Client { block, memory };
+    client.fill(0, 1, 1);
+    match case {
+        b"read-only" => {
+            assert_eq!(client.raw(WRITE, 1, 1, 0), Err(Failure::ReadOnly));
+            assert!(client.holds(0, 1, 1));
+            client.raw(READ, 1, 1, 0).unwrap();
+            assert!(client.holds(0, 1, 0));
+            println!("block: read-only disk unchanged");
+        }
+        b"flush-error" => {
+            client.raw(WRITE, 1, 1, 0).unwrap();
+            assert_eq!(client.block.flush(), Err(Failure::Device));
+            client.fill(0, 1, 0);
+            client.raw(READ, 1, 1, 0).unwrap();
+            assert!(client.holds(0, 1, 1));
+            println!("block: flush failed as expected");
+        }
+        _ => panic!("unknown disk test"),
     }
 }
 

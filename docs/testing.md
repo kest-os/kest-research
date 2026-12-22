@@ -45,6 +45,8 @@ Filter by name with `cargo xtask test guest recovery`. The logs of the last run 
 - `checks` runs [a program](../user/check/src/bin/check.rs) that tests what only a real CPU can show: that forbidden actions fault, that memory taken away is gone on every CPU, that registers survive interruption and that time passes. It also prints how long common operations take. `one-cpu` runs the same checks on a machine with a single CPU.
 - `fault-*` scenarios boot the test image. It announces one [fatal report](architecture.md#fatal-reports) and then [causes it](../kernel/src/selftest/faults.rs) in the kernel.
 
+Disk scenarios can append `4k` or `flush-error` to `device virtio-disk` or `device nvme-disk`. The first requires 4 KiB transfers. The second lets writes succeed but fails flushes, so a driver that skips them cannot pass just because cached data is still readable. VirtIO also supports `read-only`.
+
 Pull requests run `cargo xtask test --against DIR`, which also requires every test, check and scenario of the base by name.
 
 ## Write a program

@@ -68,13 +68,10 @@ pub type Step = (String, String);
 /// Hardware beyond the reference machine, for the driver of that device.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Device {
-    /// An empty writable disk of 8 MiB behind VirtIO at `00:05.0`.
-    VirtioDisk,
-    /// In its place, one that keeps its contents from one run to the next in
-    /// `target/kest/disk.raw`. No test uses it.
-    KeptDisk,
-    /// An empty disk behind NVMe at `00:06.0`.
-    NvmeDisk,
+    /// A disk behind VirtIO at `00:05.0`.
+    VirtioDisk(Disk),
+    /// A disk behind NVMe at `00:06.0`.
+    NvmeDisk(Disk),
     /// A VirtIO entropy source at `00:04.0`.
     VirtioRandom,
     /// A VirtIO network card at `00:07.0`. QEMU itself is the other end: a
@@ -82,14 +79,30 @@ pub enum Device {
     VirtioNetwork,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Disk {
+    Fresh,
+    ReadOnly,
+    LargeSectors,
+    FlushError,
+    /// Only for manual boots. Scenarios always get an empty disk.
+    Kept,
+}
+
 /// What a machine has that someone uses by hand.
-pub const BY_HAND: [Device; 2] = [Device::VirtioRandom, Device::KeptDisk];
+pub const BY_HAND: [Device; 2] = [Device::VirtioRandom, Device::VirtioDisk(Disk::Kept)];
 
 impl Device {
     pub fn parse(name: &str) -> Option<Self> {
         Some(match name {
-            "virtio-disk" => Self::VirtioDisk,
-            "nvme-disk" => Self::NvmeDisk,
+            "virtio-disk" => Self::VirtioDisk(Disk::Fresh),
+            "nvme-disk" => Self::NvmeDisk(Disk::Fresh),
+            // QEMU does not advertise a read-only backend in the NVMe namespace.
+            "virtio-disk read-only" => Self::VirtioDisk(Disk::ReadOnly),
+            "virtio-disk 4k" => Self::VirtioDisk(Disk::LargeSectors),
+            "nvme-disk 4k" => Self::NvmeDisk(Disk::LargeSectors),
+            "virtio-disk flush-error" => Self::VirtioDisk(Disk::FlushError),
+            "nvme-disk flush-error" => Self::NvmeDisk(Disk::FlushError),
             "virtio-network" => Self::VirtioNetwork,
             "virtio-random" => Self::VirtioRandom,
             _ => return None,
@@ -100,25 +113,37 @@ impl Device {
         // Every file store must manage with this.
         const DISK_BYTES: u64 = 8 << 20;
         const VIRTIO: &str = "virtio-blk-pci,addr=05.0,disable-legacy=on";
-        let mut disk = |name: &str, device: &str| -> Result<()> {
+        let mut disk = |name: &str, device: &str, kind: Disk| -> Result<()> {
             let mut path = directory.join(format!("{name}.raw"));
-            if self == Self::KeptDisk {
+            if kind == Disk::Kept {
                 path = env::current_dir()?.join(OUTPUT).join("disk.raw");
             }
-            if self != Self::KeptDisk || !path.try_exists()? {
+            if kind != Disk::Kept || !path.try_exists()? {
                 File::create(&path)?.set_len(DISK_BYTES)?;
             }
             let path = option(&path)?;
+            let file = match kind {
+                Disk::ReadOnly => format!("file={path},readonly=on"),
+                Disk::FlushError => format!(
+                    "file.driver=blkdebug,file.image.driver=file,file.image.filename={path},\
+                     file.inject-error.0.event=flush_to_disk,file.inject-error.0.iotype=flush"
+                ),
+                _ => format!("file={path}"),
+            };
+            let size = if kind == Disk::LargeSectors {
+                ",logical_block_size=4096,physical_block_size=4096"
+            } else {
+                ""
+            };
             qemu.arg("-drive")
-                .arg(format!("if=none,id={name},format=raw,file={path}"))
+                .arg(format!("if=none,id={name},format=raw,{file}"))
                 .arg("-device")
-                .arg(format!("{device},drive={name}"));
+                .arg(format!("{device},drive={name}{size}"));
             Ok(())
         };
         match self {
-            Self::VirtioDisk => disk("virtio", VIRTIO),
-            Self::KeptDisk => disk("virtio", VIRTIO),
-            Self::NvmeDisk => disk("nvme", "nvme,addr=06.0,serial=kest"),
+            Self::VirtioDisk(kind) => disk("virtio", VIRTIO, kind),
+            Self::NvmeDisk(kind) => disk("nvme", "nvme,addr=06.0,serial=kest", kind),
             Self::VirtioRandom => {
                 qemu.args(["-device", "virtio-rng-pci,addr=04.0,disable-legacy=on"]);
                 Ok(())
