@@ -170,7 +170,7 @@ impl<B: Backing, const N: usize> Regions<B, N> {
         if start < FIRST {
             return Err(Errno::PERM);
         }
-        check(access)?;
+        let access = check(access)?;
         self.remove(start, bytes)?;
         let index = self.after(start);
         // Memory that nobody has touched is all the same.
@@ -197,7 +197,7 @@ impl<B: Backing, const N: usize> Regions<B, N> {
 
     /// Reserve zeroed memory wherever there is room. High addresses first.
     pub fn reserve(&mut self, bytes: u64, access: u8) -> Result<u64> {
-        check(access)?;
+        let access = check(access)?;
         let start = self.gap(bytes)?;
         self.place(start, bytes, access)?;
         Ok(start)
@@ -261,7 +261,7 @@ impl<B: Backing, const N: usize> Regions<B, N> {
             return Ok(());
         }
         let (end, _) = range(start, bytes)?;
-        check(access)?;
+        let access = check(access)?;
         if !self.covered(start, end) {
             return Err(Errno::NOMEM);
         }
@@ -499,14 +499,17 @@ impl<B: Backing, const N: usize> Regions<B, N> {
     }
 }
 
-/// Memory is never writable and executable at the same time.
-fn check(access: u8) -> Result<()> {
+/// What a program gets that asks for `access`. Memory is never writable and
+/// executable at the same time, and either also makes it readable.
+fn check(access: u8) -> Result<u8> {
     if access & !(READ | WRITE | EXECUTE) != 0 {
         Err(Errno::INVAL)
     } else if access & WRITE != 0 && access & EXECUTE != 0 {
         Err(Errno::ACCES)
+    } else if access != 0 {
+        Ok(access | READ)
     } else {
-        Ok(())
+        Ok(0)
     }
 }
 
