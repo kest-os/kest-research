@@ -902,6 +902,8 @@ impl Process<'_> {
     }
 
     /// Map a file. Kest has no memory that follows a file, so this copies.
+    /// Linux leaves open whether a private mapping shows later changes. Here
+    /// it never does, and keeps its contents if the file shrinks.
     pub fn map_file(
         &mut self,
         file: u64,
