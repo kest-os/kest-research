@@ -71,6 +71,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kest-linux"
+version = "0.0.0"
+dependencies = [
+ "kest",
+]
+
+[[package]]
 name = "kest-net"
 version = "0.0.0"
 dependencies = [
@@ -104,6 +111,10 @@ version = "0.0.0"
 dependencies = [
  "kest",
 ]
+
+[[package]]
+name = "linux-programs"
+version = "0.0.0"
 
 [[package]]
 name = "xtask"

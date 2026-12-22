@@ -82,6 +82,7 @@ Scheduled and manual CI runs add `cargo xtask stress` and an independent build o
 | budget | A share of frames and objects that everything is charged to | quota, cgroup |
 | space | An address space and its handles | |
 | program | What runs in a space | |
+| foreign | Of a space or its calls: answered by the supervisor instead of the kernel | |
 | supervisor | The channel that hears about a program's end and faults | |
 | frame | 4 KiB of physical memory | physical page, page frame |
 | page | 4 KiB of virtual address space | |

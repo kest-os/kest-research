@@ -74,6 +74,12 @@ Pull requests run `cargo xtask test --against DIR`, which also requires every te
 
 Neither the kernel nor the runner changes. The [runtime library](../user/kest/src/lib.rs) wraps every kernel object. The [`lines` program](../user/demos/src/bin/lines.rs) shows how to use a granted file and the [console driver](../user/console/src/main.rs) how to serve clients.
 
+## Run a Linux program
+
+`linux` holds ordinary Rust programs that the runner builds for Linux and puts into the bundle. Run `cargo xtask run` and type `with bundle,random linux hello-linux`. `with` names what the shell passes on. After `linux -v` the server reports every call that it does not know.
+
+A program named `check-*` also runs on the host during `cargo xtask test host`. What it expects of Kest must therefore be true of Linux. Extend [check-linux](../linux/src/bin/check-linux.rs) when you add a call, and see it pass on the host first.
+
 ## Write a driver or service
 
 1. Pick a [contract](architecture.md#contracts) and implement its trait: `Disk` for block, `Card` for net or `Store` for files. The contract's `serve` function answers clients and has checked every request before your code sees it.

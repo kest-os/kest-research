@@ -51,6 +51,16 @@ Any CPU may run any thread. One that leaves threads waiting wakes an idle CPU, w
 
 A space can be created as foreign. Its threads cannot call the kernel. When one executes `syscall`, it stops, and its supervisor receives a message with the call's number and first arguments. The answer sets the result and lets the thread go on. Together with [registers](../abi/src/registers.rs) and memory that it maps into the space, a supervisor can stand in for another system's kernel. That needs no privilege. The kernel knows nothing about the other system, and a mistake in the supervisor harms only the programs it runs.
 
+### Linux programs
+
+[`linux`](../user/linux/src/main.rs) runs executables built for Linux on x86-64 that need no shared libraries. It is an ordinary program that gets a console, the bundle and the [random service](#contracts). It never passes these on, so a Linux program can only reach what a [call](../user/linux/src/calls.rs) allows.
+
+- **Memory** is taken when a program first touches it, 256 KiB at a time. The [table of regions](../user/linux/src/regions.rs) is the truth and the kernel's mappings are a cache of it. No page is ever writable and executable.
+- **Threads** are kernel threads. The server answers one call at a time, which makes sleeping on a value and waking others safe without further locks.
+- **Signals** reach a thread at its next call or fault. A thread that only computes cannot be interrupted.
+
+It does not provide files, networks, a second process or the date. Such calls fail as they would on a Linux kernel built without them.
+
 ## Core and the image
 
 [Core](../kernel/core/src/kernel.rs) is a state machine in safe code. The image reports what happened on a CPU, asks what to do next and does it.

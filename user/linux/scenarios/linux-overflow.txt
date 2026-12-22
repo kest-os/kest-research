@@ -1,0 +1,9 @@
+# The kernel reports the fault, the server finds a handler for it, and the
+# program explains itself on a second stack.
+main linux hello-linux overflow
+device virtio-random
+service random virtio-random 00:04.0
+expect has overflowed its stack
+expect fatal runtime error: stack overflow
+expect linux: ended by signal 6
+code 134

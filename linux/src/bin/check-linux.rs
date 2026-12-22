@@ -1,0 +1,252 @@
+//! Checks what Rust's standard library needs from Linux.
+//!
+//! It is an ordinary Linux program. The suite also runs it on the host, so
+//! it describes what Linux does and not what Kest makes of it. The exit code
+//! is the number of failures.
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Barrier, Condvar, Mutex, RwLock, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+type Check = fn();
+
+const CHECKS: &[(&str, Check)] = &[
+    ("arguments-arrive", arguments_arrive),
+    ("memory-grows-and-shrinks", memory_grows_and_shrinks),
+    ("large-memory-costs-nothing-until-used", large_memory),
+    ("numbers-are-random", numbers_are_random),
+    ("threads-share-memory", threads_share_memory),
+    ("threads-wait-for-each-other", threads_wait_for_each_other),
+    ("messages-arrive-in-order", messages_arrive_in_order),
+    ("waiting-can-time-out", waiting_can_time_out),
+    ("many-threads-come-and-go", many_threads_come_and_go),
+    ("sleep-lasts-as-long-as-asked", sleep_lasts),
+    ("each-thread-has-its-own-values", own_values),
+    ("a-panic-can-be-caught", a_panic_can_be_caught),
+    ("floating-point-survives-switching", floating_point_survives),
+];
+
+fn main() {
+    // The panics below are part of a check.
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut failed = 0;
+    for (name, check) in CHECKS {
+        match catch_unwind(check) {
+            Ok(()) => println!("check {name} ok"),
+            Err(reason) => {
+                let text = reason.downcast_ref::<String>().cloned();
+                let text = text.or_else(|| reason.downcast_ref::<&str>().map(|s| s.to_string()));
+                println!("check {name} failed: {}", text.unwrap_or_default());
+                failed += 1;
+            }
+        }
+    }
+    println!("linux: passed={} failed={failed}", CHECKS.len() - failed);
+    std::process::exit(failed as i32);
+}
+
+fn arguments_arrive() {
+    let arguments: Vec<String> = std::env::args().collect();
+    assert_eq!(arguments.len(), 1);
+    assert!(arguments[0].ends_with("check-linux"));
+    assert!(std::env::var_os("HOME").is_some());
+    assert!(std::env::var_os("MISSING").is_none());
+}
+
+fn memory_grows_and_shrinks() {
+    let mut numbers = Vec::new();
+    for number in 0..1_000_000_u64 {
+        numbers.push(number);
+    }
+    assert_eq!(numbers.iter().sum::<u64>(), 499_999_500_000);
+    numbers.truncate(10);
+    numbers.shrink_to_fit();
+    assert_eq!(numbers, (0..10).collect::<Vec<_>>());
+    let mut boxes: Vec<Option<Box<[u8]>>> = Vec::new();
+    for round in 0..2000_usize {
+        boxes.push(Some(vec![round as u8; round * 7 % 5000].into()));
+        if round % 3 == 0 {
+            boxes[round / 2] = None;
+        }
+    }
+    for (round, part) in boxes.iter().enumerate() {
+        let same = |part: &[u8]| part.iter().all(|&byte| byte == round as u8);
+        assert!(part.as_deref().is_none_or(same));
+    }
+}
+
+fn large_memory() {
+    const BYTES: usize = 8 << 30;
+    let mut large = vec![0_u8; BYTES];
+    for at in (0..BYTES).step_by(BYTES / 8) {
+        large[at] += 1;
+    }
+    assert_eq!(large[BYTES / 2], 1);
+    assert_eq!(large[BYTES - 1], 0);
+}
+
+fn numbers_are_random() {
+    let seen: HashSet<u64> = (0..100)
+        .map(|_| {
+            thread::spawn(|| RandomState::new().hash_one(1))
+                .join()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(seen.len(), 100);
+}
+
+fn threads_share_memory() {
+    let total = Arc::new(Mutex::new(0_u64));
+    let table = Arc::new(RwLock::new(HashMap::new()));
+    let count = Arc::new(AtomicU64::new(0));
+    let threads: Vec<_> = (0..8)
+        .map(|index| {
+            let (total, table, count) = (total.clone(), table.clone(), count.clone());
+            thread::spawn(move || {
+                for step in 0..5000 {
+                    *total.lock().unwrap() += step;
+                    count.fetch_add(1, Ordering::Relaxed);
+                    if step % 1000 == 0 {
+                        table.write().unwrap().insert((index, step), step);
+                    }
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    assert_eq!(*total.lock().unwrap(), 8 * 12_497_500);
+    assert_eq!(count.load(Ordering::Relaxed), 40_000);
+    assert_eq!(table.read().unwrap().len(), 40);
+}
+
+fn threads_wait_for_each_other() {
+    let barrier = Arc::new(Barrier::new(6));
+    let turn = Arc::new((Mutex::new(0), Condvar::new()));
+    let threads: Vec<_> = (0..6)
+        .map(|index| {
+            let (barrier, turn) = (barrier.clone(), turn.clone());
+            thread::spawn(move || {
+                for round in 0..50 {
+                    barrier.wait();
+                    let (number, changed) = &*turn;
+                    let mine = round * 6 + index;
+                    let mut number = changed
+                        .wait_while(number.lock().unwrap(), |number| *number != mine)
+                        .unwrap();
+                    *number += 1;
+                    changed.notify_all();
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    assert_eq!(*turn.0.lock().unwrap(), 300);
+}
+
+fn messages_arrive_in_order() {
+    let (send, receive) = mpsc::sync_channel(4);
+    let sender = thread::spawn(move || (0..5000).for_each(|n| send.send(n).unwrap()));
+    assert!(receive.iter().eq(0..5000));
+    sender.join().unwrap();
+}
+
+fn waiting_can_time_out() {
+    let never = (Mutex::new(()), Condvar::new());
+    let start = Instant::now();
+    let limit = Duration::from_millis(20);
+    let (_guard, result) = never
+        .1
+        .wait_timeout_while(never.0.lock().unwrap(), limit, |()| true)
+        .unwrap();
+    assert!(result.timed_out() && start.elapsed() >= limit);
+}
+
+fn many_threads_come_and_go() {
+    for round in 0..300_u64 {
+        let result = thread::spawn(move || round * 2).join().unwrap();
+        assert_eq!(result, round * 2);
+    }
+}
+
+fn sleep_lasts() {
+    for wait in [0, 1, 1000, 30_000] {
+        let wait = Duration::from_micros(wait);
+        let start = Instant::now();
+        thread::sleep(wait);
+        assert!(start.elapsed() >= wait, "{wait:?}");
+    }
+}
+
+fn own_values() {
+    static DROPPED: AtomicU64 = AtomicU64::new(0);
+    struct Mine(u64);
+    impl Drop for Mine {
+        fn drop(&mut self) {
+            DROPPED.fetch_add(self.0, Ordering::Relaxed);
+        }
+    }
+    thread_local!(static MINE: std::cell::RefCell<Mine> = const { std::cell::RefCell::new(Mine(0)) });
+    let threads: Vec<_> = (1..=4)
+        .map(|index| {
+            thread::spawn(move || {
+                for _ in 0..100 {
+                    MINE.with_borrow_mut(|mine| mine.0 += index);
+                    thread::yield_now();
+                }
+                MINE.with_borrow(|mine| assert_eq!(mine.0, index * 100));
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    assert_eq!(DROPPED.load(Ordering::Relaxed), 1000);
+}
+
+fn a_panic_can_be_caught() {
+    let mut value = 0;
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        value = 1;
+        if value == 1 {
+            panic!("on purpose");
+        }
+        value = 2;
+    }));
+    assert_eq!(value, 1);
+    assert_eq!(
+        result.unwrap_err().downcast_ref::<&str>(),
+        Some(&"on purpose")
+    );
+    let ended = thread::spawn(|| panic!("in a thread")).join();
+    assert!(ended.is_err());
+}
+
+fn floating_point_survives() {
+    let threads: Vec<_> = (1..=6)
+        .map(|index| {
+            thread::spawn(move || {
+                let mut sum = 0.0_f64;
+                for step in 1..=200_000 {
+                    sum += f64::from(index) / f64::from(step);
+                    if step % 5000 == 0 {
+                        thread::sleep(Duration::from_micros(50));
+                    }
+                }
+                sum / f64::from(index)
+            })
+        })
+        .collect();
+    for thread in threads {
+        let sum = thread.join().unwrap();
+        assert!((sum - 12.783_290_310_429).abs() < 1e-6, "{sum}");
+    }
+}

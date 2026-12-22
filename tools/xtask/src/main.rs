@@ -26,6 +26,8 @@ use std::process::{Command, ExitCode};
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 const TARGET: &str = "x86_64-unknown-none";
+/// Its programs need no shared libraries, so each is a single file.
+const LINUX_TARGET: &str = "x86_64-unknown-linux-musl";
 const HELP: &str = "\
 Usage: cargo xtask <command>
 
