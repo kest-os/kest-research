@@ -461,8 +461,9 @@ impl Server<'_> {
         let process = self.tables.processes.current;
         for (index, thread) in self.tables.threads.iter_mut().enumerate() {
             if Some(index) != except
-                && let Some(Thread { handle, .. }) = thread.take_if(|t| t.process == process)
+                && let Some(Thread { handle, wait, .. }) = thread.take_if(|t| t.process == process)
             {
+                self.tables.files.changed |= wait.pipe().is_some();
                 // It may be running. No message from it arrives after this.
                 let _ = handle.destroy();
             }

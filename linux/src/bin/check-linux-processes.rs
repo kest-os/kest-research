@@ -8,6 +8,7 @@
 
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
+use std::mem::ManuallyDrop;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::panic::catch_unwind;
@@ -51,6 +52,7 @@ const CHECKS: &[(&str, fn())] = &[
     ("small writes stay whole", whole_writes),
     ("a poll watches pipes", polled_pipes),
     ("a signal does not cut a pipe short", interrupted_pipe),
+    ("a pipe stays open while it is used", closed_while_used),
     ("a signal does not end a wait", interrupted_wait),
     ("a signal stays with its program", held_signal),
     ("programs do not wake each other", separate_sleepers),
@@ -84,6 +86,8 @@ fn main() {
 }
 
 const PIPE_BYTES: usize = 1 << 16;
+/// What `poll` says of a pipe that nobody reads.
+const BROKEN: i16 = 8;
 /// Small enough that writes are never mixed with others. It does not divide
 /// the size of a pipe.
 const RECORD: usize = 3000;
@@ -111,6 +115,7 @@ unsafe extern "C" {
     fn pthread_kill(thread: usize, number: i32) -> i32;
     fn pthread_sigmask(how: i32, set: *const [u64; 16], old: *mut [u64; 16]) -> i32;
     fn syscall(number: i64, ...) -> i64;
+    fn close(file: i32) -> i32;
     fn poll(list: *mut Watch, count: u64, time: i32) -> i32;
 }
 
@@ -291,6 +296,15 @@ fn play(role: &str, arguments: &[String]) -> ! {
             io::stdin().read_to_end(&mut text).unwrap();
             let sum: u64 = text.iter().map(|&byte| u64::from(byte)).sum();
             say(format!("{} {sum}", text.len()));
+        }
+        "close-pipes" => {
+            let reading = begin(|| read_borrowed(0));
+            say("ready\n".into());
+            for file in [0, 1] {
+                // SAFETY: The program does not use them again.
+                assert_eq!(unsafe { close(file) }, 0);
+            }
+            reading.join().unwrap().unwrap();
         }
         "parent" => say(format!("{}", parent())),
         "wait" => {
@@ -886,7 +900,6 @@ fn look_at(file: &impl AsRawFd, wanted: i16, time: i32) -> (i32, i16) {
 fn polled_pipes() {
     const READABLE: i16 = 1;
     const WRITABLE: i16 = 4;
-    const BROKEN: i16 = 8;
     const ENDED: i16 = 0x10;
     let (mut reader, mut writer) = io::pipe().unwrap();
     assert_eq!(look_at(&reader, READABLE, 5), (0, 0));
@@ -928,6 +941,75 @@ fn interrupted_pipe() {
     let write = move || writer.write(&pattern(2 * PIPE_BYTES)).unwrap();
     assert_eq!(interrupted(write, || {}), PIPE_BYTES);
     drop(reader);
+}
+
+/// A descriptor that another thread closes.
+fn borrowed(file: i32) -> ManuallyDrop<File> {
+    // SAFETY: No other file gets this number while the test uses it.
+    ManuallyDrop::new(unsafe { File::from_raw_fd(file) })
+}
+
+fn read_borrowed(file: i32) -> io::Result<Vec<u8>> {
+    let mut text = vec![0; 8];
+    let count = borrowed(file).read(&mut text)?;
+    text.truncate(count);
+    Ok(text)
+}
+
+/// Start a thread that waits in `work` when this returns.
+fn begin<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> thread::JoinHandle<T> {
+    let (tell, told) = std::sync::mpsc::channel();
+    let worker = thread::spawn(move || {
+        tell.send(()).unwrap();
+        work()
+    });
+    told.recv().unwrap();
+    thread::sleep(Duration::from_millis(50));
+    worker
+}
+
+fn closed_while_used() {
+    const LIMIT: i32 = 5000;
+    let (reader, mut writer) = io::pipe().unwrap();
+    let file = reader.as_raw_fd();
+    let reading = begin(move || read_borrowed(file));
+    drop(reader);
+    assert_eq!(look_at(&writer, 0, 0), (0, 0));
+    writer.write_all(b"late").unwrap();
+    assert_eq!(reading.join().unwrap().unwrap(), b"late");
+    let error = writer.write(b"x").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+
+    let (mut reader, writer) = io::pipe().unwrap();
+    let file = writer.as_raw_fd();
+    let writing = begin(move || borrowed(file).write(&pattern(2 * PIPE_BYTES)));
+    drop(writer);
+    let mut text = Vec::new();
+    reader.read_to_end(&mut text).unwrap();
+    assert!(text == pattern(2 * PIPE_BYTES), "{}", text.len());
+    assert_eq!(writing.join().unwrap().unwrap(), text.len());
+
+    // It closes when a signal ends the call.
+    let (reader, writer) = io::pipe().unwrap();
+    let file = reader.as_raw_fd();
+    let watching = thread::spawn(move || look_at(&writer, 0, LIMIT));
+    let closing = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(25));
+        drop(reader);
+    });
+    let read = interrupted(move || read_borrowed(file), || {});
+    assert!(read.is_err(), "the call began again");
+    closing.join().unwrap();
+    assert_eq!(watching.join().unwrap(), (1, BROKEN));
+
+    // And when the program ends, even if that closes no other pipe.
+    let mut child = start("close-pipes");
+    let writer = child.stdin.take().unwrap();
+    assert_eq!(first_line(&mut child), "ready");
+    let watching = begin(move || look_at(&writer, 0, LIMIT));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(watching.join().unwrap(), (1, BROKEN));
 }
 
 fn interrupted_wait() {

@@ -4,7 +4,7 @@ use crate::calls::only;
 use crate::files::{CLOSE_LATER, IMPATIENT, Open};
 use crate::machine::STAGING;
 use crate::process::Origin;
-use crate::server::{Server, Wait};
+use crate::server::{Server, Thread, Wait};
 use core::ops::ControlFlow;
 use kest::object::Memory;
 use kest::{FOREVER, PAGE};
@@ -25,7 +25,7 @@ pub enum Side {
     Write,
 }
 
-/// It lasts as long as one of its sides is open.
+/// It lasts as long as one of its sides is open or used.
 pub struct Pipe {
     pub memory: Memory,
     pub ring: Ring,
@@ -64,6 +64,13 @@ impl Server<'_> {
         Ok(0)
     }
 
+    /// Whether this side of a pipe is open. A call that waits for the pipe
+    /// goes on even if its descriptor is closed meanwhile.
+    fn has_side(&self, slot: usize, side: Side) -> bool {
+        let used = |thread: &Thread| thread.wait.pipe() == Some((slot, side));
+        self.tables.files.has_side(slot, side) || self.tables.threads.iter().flatten().any(used)
+    }
+
     /// Read what there is. Returns nothing if the thread has to wait.
     pub fn read_pipe(&mut self, slot: usize, buffer: u64, bytes: u64) -> Result<Option<u64>> {
         let mut done = 0;
@@ -91,7 +98,7 @@ impl Server<'_> {
                 Err(_) => break,
             }
         }
-        let ended = !self.tables.files.has_side(slot, Side::Write);
+        let ended = !self.has_side(slot, Side::Write);
         Ok((done > 0 || bytes == 0 || ended).then_some(done))
     }
 
@@ -141,7 +148,7 @@ impl Server<'_> {
     ) -> Result<ControlFlow<u64, u64>> {
         let length = self.length(text)?;
         while done < length {
-            if !self.tables.files.has_side(slot, Side::Read) {
+            if !self.has_side(slot, Side::Read) {
                 let number = self.thread(index).ok_or(Errno::SRCH)?.number;
                 let _ = self.send_to_thread(index, number, signal::PIPE);
                 return if done == 0 {
@@ -197,7 +204,8 @@ impl Server<'_> {
     }
 
     /// Let those who wait for a pipe or watch one try again if any changed.
-    /// Who has waited longest comes first.
+    /// Who has waited longest comes first. Then forget the pipes that nobody
+    /// uses any more.
     pub fn pass_pipes_on(&mut self) {
         while core::mem::take(&mut self.tables.files.changed) {
             let mut last = 0;
@@ -212,6 +220,14 @@ impl Server<'_> {
                     let process = thread.process;
                     self.within(process, |server| server.try_again(index));
                 }
+            }
+        }
+        for slot in 0..PIPES {
+            if self.tables.files.pipes[slot].is_some()
+                && !self.has_side(slot, Side::Read)
+                && !self.has_side(slot, Side::Write)
+            {
+                self.tables.files.pipes[slot] = None;
             }
         }
     }
@@ -260,7 +276,7 @@ impl Server<'_> {
                 if !ring.is_empty() {
                     found |= READABLE;
                 }
-                if !self.tables.files.has_side(slot, Side::Write) {
+                if !self.has_side(slot, Side::Write) {
                     found |= ENDED;
                 }
             }
@@ -268,7 +284,7 @@ impl Server<'_> {
                 if ring.takes(pipe::WHOLE, true) {
                     found |= WRITABLE;
                 }
-                if !self.tables.files.has_side(slot, Side::Read) {
+                if !self.has_side(slot, Side::Read) {
                     found |= BROKEN;
                 }
             }

@@ -202,7 +202,7 @@ impl Descriptors {
         }
     }
 
-    /// Whether anyone has this side of a pipe open.
+    /// Whether anyone has a descriptor for this side of a pipe.
     pub fn has_side(&self, slot: usize, side: Side) -> bool {
         let mut all = self.descriptions.iter().flatten();
         all.any(|description| description.open == Open::Pipe(slot, side))
@@ -295,12 +295,9 @@ impl Descriptors {
         if let Some(Descriptor { slot, .. }) = self.descriptors[self.current][file as usize].take()
             && last
             && let Some(description) = self.descriptions[usize::from(slot)].take()
-            && let Open::Pipe(pipe, _) = description.open
+            && let Open::Pipe(..) = description.open
         {
             self.changed = true;
-            if !self.has_side(pipe, Side::Read) && !self.has_side(pipe, Side::Write) {
-                self.pipes[pipe] = None;
-            }
         }
         Ok(0)
     }

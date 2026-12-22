@@ -2,7 +2,7 @@
 
 use crate::files::{Descriptors, Lock};
 use crate::input::{ARRIVED, Input};
-use crate::pipes::Text;
+use crate::pipes::{Side, Text};
 use crate::process::{End, FIRST, Processes};
 use kest::files::Files;
 use kest::map::Buffer;
@@ -101,6 +101,17 @@ pub enum Wait {
         list: u64,
         count: usize,
     },
+}
+
+impl Wait {
+    /// The side of a pipe that a call uses while it waits.
+    pub fn pipe(&self) -> Option<(usize, Side)> {
+        match *self {
+            Self::Read { pipe, .. } => Some((pipe, Side::Read)),
+            Self::Write { pipe, .. } => Some((pipe, Side::Write)),
+            _ => None,
+        }
+    }
 }
 
 pub struct Thread {
@@ -351,9 +362,11 @@ impl<'a> Server<'a> {
         let Some(thread) = self.thread(index) else {
             return;
         };
-        thread.wait = Wait::Nothing;
+        let wait = core::mem::replace(&mut thread.wait, Wait::Nothing);
         thread.deadline = FOREVER;
         let process = thread.process;
+        // This may have been the last use of its side.
+        self.tables.files.changed |= wait.pipe().is_some();
         let value = self.within(process, |server| {
             server.deliver(index, Some(encode(result)), again)
         });
