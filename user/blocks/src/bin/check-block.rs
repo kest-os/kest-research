@@ -2,9 +2,9 @@
 #![no_std]
 #![no_main]
 
-use kest::block::{Block, Description, FLUSH, Failure, NAME, READ, Result, SECTOR, WRITE};
+use kest::block::{ATTACH, Block, Description, FLUSH, Failure, NAME, READ, Result, SECTOR, WRITE};
 use kest::object::{Budget, Channel, Memory, Space};
-use kest::testing::{Outcome, Random, ensure};
+use kest::testing::{Outcome, Random, crowd, ensure};
 use kest::{now, println, rights, startup, system};
 
 kest::main!(main);
@@ -21,7 +21,13 @@ fn main() -> u64 {
         return 1;
     };
     let seed = now();
-    match run([first, second], &startup::space(), &startup::budget(), seed) {
+    match run(
+        &service,
+        [first, second],
+        &startup::space(),
+        &startup::budget(),
+        seed,
+    ) {
         Ok(()) => {
             println!("block: every promise held");
             0
@@ -83,7 +89,13 @@ impl Client<'_> {
 
 /// Overwrite the first sectors and report the first promise that did not
 /// hold. The clients have different badges.
-fn run(clients: [Channel; 2], space: &Space, budget: &Budget, seed: u64) -> Outcome {
+fn run(
+    service: &Channel,
+    clients: [Channel; 2],
+    space: &Space,
+    budget: &Budget,
+    seed: u64,
+) -> Outcome {
     // A request before any memory is attached has nowhere to go.
     for request in [READ, FLUSH] {
         let early = clients[0].call([request, 0, 1, 0]);
@@ -197,6 +209,12 @@ fn run(clients: [Channel; 2], space: &Space, budget: &Budget, seed: u64) -> Outc
         .attach(&clients[1].memory)
         .map_err(|_| "attaching again failed")?;
     everything(&clients[1], &versions[..sectors])?;
+
+    // Whoever attached before still reads after others were refused.
+    crowd(service, &memory, 2, ATTACH, Failure::Busy as u64)?;
+    for client in &clients {
+        everything(client, &versions[..sectors])?;
+    }
 
     // What was flushed must still be there for the next provider.
     if disk.volatile {

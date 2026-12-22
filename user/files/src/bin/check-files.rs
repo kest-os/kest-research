@@ -16,7 +16,7 @@ use kest::files::{
 use kest::launch::Launch;
 use kest::map::Mapping;
 use kest::object::{Budget, Channel, Memory, Message, Space, sleep};
-use kest::testing::{Outcome, Random, ensure};
+use kest::testing::{Outcome, Random, crowd, ensure};
 use kest::{block, bundle, now, println, rights, startup, thread};
 
 kest::main!(main);
@@ -90,6 +90,8 @@ struct Running {
     service: Channel,
     /// The same store, for another client.
     other: Channel,
+    /// Makes handles for more clients.
+    any: Channel,
 }
 
 struct Tester<'a> {
@@ -157,6 +159,12 @@ fn run(seed: u64) -> Outcome {
     tester.refusals(&files)?;
     tester.listing(&files)?;
     tester.strangers(&files, &store.other)?;
+    let busy = Failure::Busy as u64;
+    crowd(&store.any, &tester.memory, 2, ATTACH, busy)?;
+    ensure(
+        files.list(None) == Err(Failure::NotFound),
+        "a crowd took the place of a client",
+    )?;
     drop(files);
 
     for crash in 0..CRASHES {
@@ -236,6 +244,9 @@ impl<'a> Tester<'a> {
         Ok(Running {
             budget,
             other: service.client(2).map_err(failed)?,
+            any: service
+                .duplicate(rights::CALL | rights::DUPLICATE)
+                .map_err(failed)?,
             service: service.client(1).map_err(failed)?,
         })
     }
