@@ -1,6 +1,6 @@
 //! A Linux program: its threads and what they wait for.
 
-use crate::files::Descriptors;
+use crate::files::{Descriptors, Lock};
 use crate::input::{ARRIVED, Input};
 use crate::machine::Kernel;
 use kest::files::Files;
@@ -79,6 +79,11 @@ pub enum Wait {
         buffer: u64,
         length: usize,
     },
+    /// Until others give up their locks on this open file.
+    Lock {
+        file: u64,
+        wanted: Option<Lock>,
+    },
     /// Descriptors to look at again when something changes.
     Poll {
         list: u64,
@@ -94,7 +99,7 @@ pub struct Thread {
     pub wait: Wait,
     pub deadline: u64,
     /// Who waits longest is woken first.
-    order: u64,
+    pub order: u64,
     /// Cleared when the thread ends, for those who wait for that.
     pub clear: u64,
     pub mask: u64,

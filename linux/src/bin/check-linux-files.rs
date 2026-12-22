@@ -4,7 +4,7 @@
 //! suite also runs it on the host, like `check-linux`.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -29,6 +29,9 @@ const CHECKS: &[(&str, Check)] = &[
     ("a-short-write-ends-there", short_writes),
     ("a-descriptor-tells-about-its-file", facts_by_descriptor),
     ("a-mapped-file-keeps-its-contents", mapped),
+    ("a-shared-mapping-follows-its-file", shared_mapping),
+    ("a-lock-keeps-others-out", locks),
+    ("waiting-for-a-lock-ends", waiting_for_locks),
     ("descriptors-can-share-a-position", shared_position),
     ("large-files-work", large_files),
     ("a-thread-can-write-while-another-reads", threads),
@@ -396,6 +399,83 @@ fn mapped() -> io::Result<()> {
     }
     drop(file);
     fs::remove_file("mapped")
+}
+
+/// A system that cannot do this must refuse.
+fn shared_mapping() -> io::Result<()> {
+    fs::write("shared", "old")?;
+    let file = File::open("shared")?;
+    // SAFETY: Nobody else uses the memory.
+    unsafe {
+        let start = mmap(0, 4096, 1, 1, file.as_raw_fd(), 0);
+        if start as isize != -1 {
+            fs::write("shared", "new")?;
+            let at = std::ptr::with_exposed_provenance::<[u8; 3]>(start);
+            assert_eq!(&at.read_volatile(), b"new");
+            assert_eq!(munmap(start, 4096), 0);
+        }
+    }
+    drop(file);
+    fs::remove_file("shared")
+}
+
+fn locks() -> io::Result<()> {
+    let refused = |result| matches!(result, Err(TryLockError::WouldBlock));
+    fs::write("locked", "")?;
+    fs::write("free", "")?;
+    let (first, second) = (File::open("locked")?, File::open("locked")?);
+    first.lock()?;
+    assert!(refused(second.try_lock()));
+    assert!(refused(second.try_lock_shared()));
+    let free = File::open("free")?;
+    free.try_lock().expect("another file");
+    // A copy of the descriptor has the same lock.
+    let copy = first.try_clone()?;
+    copy.try_lock().expect("the same lock");
+    drop(first);
+    assert!(refused(second.try_lock()), "the copy still has it");
+    copy.try_lock_shared().expect("a weaker lock");
+    second.try_lock_shared().expect("both only share it");
+    assert!(refused(copy.try_lock()));
+    drop(copy);
+    second.try_lock().expect("nobody else is left");
+    second.unlock()?;
+    File::open("locked")?.try_lock().expect("it was given back");
+    drop((second, free));
+    fs::remove_file("free")?;
+    fs::remove_file("locked")
+}
+
+fn waiting_for_locks() -> io::Result<()> {
+    const THREADS: usize = 4;
+    const ROUNDS: usize = 25;
+    fs::write("count", "0")?;
+    std::thread::scope(|scope| {
+        for thread in 0..THREADS {
+            scope.spawn(move || {
+                for _ in 0..ROUNDS {
+                    let mut file = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open("count")
+                        .unwrap();
+                    file.lock().unwrap();
+                    let mut text = String::new();
+                    file.read_to_string(&mut text).unwrap();
+                    std::thread::yield_now();
+                    let next = text.parse::<usize>().unwrap() + 1;
+                    file.write_all_at(next.to_string().as_bytes(), 0).unwrap();
+                    if thread % 2 == 0 {
+                        // Otherwise closing the file gives it back.
+                        file.unlock().unwrap();
+                    }
+                }
+            });
+        }
+    });
+    let expected = (THREADS * ROUNDS).to_string();
+    assert_eq!(fs::read_to_string("count")?, expected);
+    fs::remove_file("count")
 }
 
 fn shared_position() -> io::Result<()> {

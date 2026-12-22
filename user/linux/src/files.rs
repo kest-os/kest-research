@@ -1,9 +1,9 @@
 //! Open files, and the calls that work with them.
 
-use crate::process::Process;
+use crate::process::{Process, Wait};
 use core::ops::ControlFlow;
 use kest::files::{Failure, Files, Name};
-use kest::{PAGE, bundle};
+use kest::{FOREVER, PAGE, bundle};
 use kest_linux::losses::Losses;
 use kest_linux::path::{self, Directory, LONGEST, Place};
 use kest_linux::record::{self, Facts, Kind};
@@ -67,6 +67,14 @@ struct Description {
     users: u32,
     /// The losses that its users have heard about.
     losses: u64,
+    lock: Option<Lock>,
+}
+
+/// Keeps others who open the same file from having a lock that conflicts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Lock {
+    Shared,
+    Exclusive,
 }
 
 /// The open files of a program.
@@ -74,6 +82,8 @@ pub struct Descriptors {
     descriptors: [Option<u8>; DESCRIPTORS],
     descriptions: [Option<Description>; OPEN],
     losses: Losses,
+    /// Someone gave up a lock, so those who wait can try again.
+    unlocked: bool,
 }
 
 impl Descriptors {
@@ -90,11 +100,13 @@ impl Descriptors {
             flags: READ_WRITE,
             users: 3,
             losses: 0,
+            lock: None,
         });
         Self {
             descriptors,
             descriptions,
             losses: Losses::NONE,
+            unlocked: false,
         }
     };
 
@@ -129,6 +141,7 @@ impl Descriptors {
             flags,
             users: 1,
             losses: self.losses.known(),
+            lock: None,
         });
         self.descriptors[index] = Some(slot as u8);
         Ok(index as u64)
@@ -138,6 +151,8 @@ impl Descriptors {
         let description = self.get(file)?;
         description.users -= 1;
         let last = description.users == 0;
+        let locked = description.lock.is_some();
+        self.unlocked |= last && locked;
         if let Some(slot) = self.descriptors[file as usize].take()
             && last
         {
@@ -170,6 +185,30 @@ impl Descriptors {
             self.descriptors[target as usize] = self.descriptors[file as usize];
         }
         Ok(target)
+    }
+
+    /// Change the lock of an open file, or try to. Whoever asks for another
+    /// lock first gives up the one it has, even if it then has to wait.
+    fn lock(&mut self, file: u64, wanted: Option<Lock>) -> Result<bool> {
+        let description = self.get(file)?;
+        if description.lock == wanted {
+            return Ok(true);
+        }
+        let gives_up = description.lock.take().is_some();
+        let open = description.open;
+        self.unlocked |= gives_up;
+        let conflict = |other: &Description| match (wanted, other.lock) {
+            (None, _) | (_, None) | (Some(Lock::Shared), Some(Lock::Shared)) => false,
+            _ => match (open, other.open) {
+                (Open::File { file, .. }, Open::File { file: other, .. }) => file == other,
+                (one, other) => one == other,
+            },
+        };
+        if self.descriptions.iter().flatten().any(conflict) {
+            return Ok(false);
+        }
+        self.get(file)?.lock = wanted;
+        Ok(true)
     }
 
     /// All open files of the file service.
@@ -755,6 +794,58 @@ impl Process<'_> {
         }
     }
 
+    /// Returns nothing if the thread waits for others to give up their lock.
+    pub fn lock(&mut self, index: usize, file: u64, request: u64) -> Result<Option<u64>> {
+        const SHARED: u64 = 1;
+        const EXCLUSIVE: u64 = 2;
+        const DO_NOT_WAIT: u64 = 4;
+        const NONE: u64 = 8;
+        let wanted = match request & !DO_NOT_WAIT {
+            SHARED => Some(Lock::Shared),
+            EXCLUSIVE => Some(Lock::Exclusive),
+            NONE => None,
+            _ => return Err(Errno::INVAL),
+        };
+        if self.tables.files.lock(file, wanted)? {
+            return Ok(Some(0));
+        }
+        if request & DO_NOT_WAIT != 0 {
+            return Err(Errno::AGAIN);
+        }
+        self.wait(index, Wait::Lock { file, wanted }, FOREVER);
+        Ok(None)
+    }
+
+    /// Let those who wait for a lock try again if someone gave one up. Who
+    /// has waited longest comes first.
+    pub fn pass_locks_on(&mut self) {
+        while core::mem::take(&mut self.tables.files.unlocked) {
+            let mut last = 0;
+            while let Some((index, order, file, wanted)) = self.next_for_lock(last) {
+                last = order;
+                match self.tables.files.lock(file, wanted) {
+                    Ok(false) => {}
+                    result => self.finish(index, result.map(|_| 0)),
+                }
+            }
+        }
+    }
+
+    fn next_for_lock(&self, after: u64) -> Option<(usize, u64, u64, Option<Lock>)> {
+        let threads = self.tables.threads.iter().enumerate();
+        threads
+            .filter_map(|(index, thread)| {
+                let thread = thread.as_ref()?;
+                match thread.wait {
+                    Wait::Lock { file, wanted } if thread.order > after => {
+                        Some((index, thread.order, file, wanted))
+                    }
+                    _ => None,
+                }
+            })
+            .min_by_key(|(_, order, ..)| *order)
+    }
+
     /// Whether reads of this file wait until there is something.
     pub fn is_patient(&mut self, file: u64) -> Result<bool> {
         Ok(self.tables.files.get(file)?.flags & IMPATIENT == 0)
@@ -781,12 +872,12 @@ impl Process<'_> {
         regions.protect(start, bytes, access)
     }
 
-    /// Whether [`Process::map_file`] can stand in for what is asked.
+    /// Whether [`Process::map_file`] can stand in for what is asked. Only
+    /// files that never change can be shared.
     pub fn can_map(&mut self, file: u64, shared: bool, access: u8) -> Result<()> {
         match self.tables.files.kind(file)? {
-            Open::File { .. } | Open::Program(..) if !shared || access & regions::WRITE == 0 => {
-                Ok(())
-            }
+            Open::File { .. } if !shared => Ok(()),
+            Open::Program(..) if !shared || access & regions::WRITE == 0 => Ok(()),
             _ => Err(Errno::NODEV),
         }
     }

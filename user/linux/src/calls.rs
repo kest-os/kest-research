@@ -23,6 +23,7 @@ impl Process<'_> {
             Ok(Some(value)) => self.finish(index, Ok(value)),
             Err(error) => self.finish(index, Err(error)),
         }
+        self.pass_locks_on();
     }
 
     /// The fourth to the sixth argument.
@@ -181,8 +182,9 @@ impl Process<'_> {
             number::FSYNC | number::FDATASYNC => self.sync(a)?,
             // It cannot fail.
             number::SYNC => self.sync_all().unwrap_or(0),
-            // Nobody else could hold the lock, and files have no permissions.
-            number::FLOCK | number::FCHMOD => self.tables.files.kind(a).map(|_| 0)?,
+            number::FLOCK => return self.lock(index, a, b),
+            // Files have no permissions.
+            number::FCHMOD => self.tables.files.kind(a).map(|_| 0)?,
             number::CHMOD => {
                 let path = self.path(CURRENT, a)?;
                 self.facts_at(&path).map(|_| 0)?
