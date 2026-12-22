@@ -162,12 +162,13 @@ impl Device {
 pub enum End {
     /// The kernel wrote a final record and its CPUs are halted.
     Halted,
-    /// The kernel wrote a final record but a CPU kept running.
+    /// The kernel wrote a final record but a CPU kept running. Says where
+    /// each CPU was.
     Running(String),
     /// QEMU exited on its own, as it does when the guest resets.
     Exited,
-    /// Nothing further arrived before the deadline.
-    TimedOut,
+    /// No final record arrived before the deadline. Says where each CPU was.
+    TimedOut(String),
     /// The runner lost access to the machine state or serial stream.
     Failed(String),
 }
@@ -410,7 +411,16 @@ pub fn boot(
         let remaining = DEADLINE.saturating_sub(started.elapsed());
         match machine.serial.recv_timeout(remaining) {
             Ok(chunk) => bytes.extend(chunk),
-            Err(RecvTimeoutError::Timeout) => break Ok(End::TimedOut),
+            Err(RecvTimeoutError::Timeout) => {
+                let cpus = Monitor::connect(&control)
+                    .map_err(Into::into)
+                    .and_then(|mut monitor| keep_registers(&mut monitor, &machine.directory))
+                    .map_or_else(
+                        |error| format!("no registers: {error}"),
+                        |dump| whereabouts(&dump),
+                    );
+                break Ok(End::TimedOut(cpus));
+            }
             Err(RecvTimeoutError::Disconnected) => break Ok(End::Exited),
         }
         text = after_firmware(&bytes);
@@ -471,7 +481,6 @@ fn confirm_halt(
 ) -> Result<End> {
     let started = Instant::now();
     let child = &mut machine.child;
-    let registers = machine.directory.join("registers.json");
     let mut running = String::new();
     let mut monitor = match Monitor::connect(control) {
         Ok(monitor) => monitor,
@@ -480,25 +489,21 @@ fn confirm_halt(
         Err(error) => return Err(format!("cannot reach the emulator's monitor: {error}").into()),
     };
     while started.elapsed() < HALT_DEADLINE {
-        match monitor.registers() {
+        match keep_registers(&mut monitor, &machine.directory) {
             Ok(dump) => {
-                // The text before the first number belongs to no CPU.
-                let each: Vec<&str> = dump.split("CPU#").skip(1).collect();
+                let each = split(&dump);
                 if each.len() != all {
                     return Err(format!("the emulator listed {} CPUs", each.len()).into());
                 }
-                running.clear();
-                for (index, cpu) in each.iter().take(used).enumerate() {
-                    if crate::observe::register(cpu, "HLT")? != 1 {
-                        let at = crate::observe::register(cpu, "RIP")?;
-                        running += &format!(" CPU {index} at {at:#x}");
-                    }
+                let mut halted = true;
+                for cpu in each.iter().take(used) {
+                    halted &= is_halted(cpu)?;
                 }
-                fs::write(&registers, each.concat())?;
-                if running.is_empty() {
+                if halted {
                     inspect(&mut monitor, &each)?;
                     return Ok(End::Halted);
                 }
+                running = whereabouts(&dump);
                 thread::sleep(Duration::from_millis(10));
             }
             Err(_) if child.try_wait()?.is_some() => return Ok(End::Exited),
@@ -506,6 +511,37 @@ fn confirm_halt(
         }
     }
     Ok(End::Running(running))
+}
+
+/// Read the registers of every CPU and leave a copy beside the logs.
+fn keep_registers(monitor: &mut Monitor, directory: &Path) -> Result<String> {
+    let dump = monitor.registers()?;
+    fs::write(directory.join("registers.json"), &dump)?;
+    Ok(dump)
+}
+
+/// The registers of each CPU. The text before the first belongs to none.
+fn split(dump: &str) -> Vec<&str> {
+    dump.split("CPU#").skip(1).collect()
+}
+
+fn is_halted(cpu: &str) -> Result<bool> {
+    Ok(crate::observe::register(cpu, "HLT")? == 1)
+}
+
+/// What each CPU did and where, for whoever reads the failure.
+fn whereabouts(dump: &str) -> String {
+    let place = |cpu: &str| -> Result<String> {
+        let state = if is_halted(cpu)? { "waited" } else { "ran" };
+        // Firmware and loaders also run in 32-bit mode.
+        let [long, short] = ["RIP", "EIP"].map(|key| crate::observe::register(cpu, key));
+        Ok(format!("{state} at {:#x}", long.or(short)?))
+    };
+    let cpus = split(dump).into_iter().enumerate().map(|(index, cpu)| {
+        let place = place(cpu).unwrap_or_else(|_| "is unknown".to_owned());
+        format!("CPU {index} {place}")
+    });
+    cpus.collect::<Vec<_>>().join(", ")
 }
 
 /// Minimal client for QMP (QEMU Machine Protocol): one JSON object per line.
@@ -673,6 +709,16 @@ mod tests {
         let bytes = b"\x1b[2J\xffBdsDxe\r\nkest: boot\r\nhi\r\n";
         assert_eq!(after_firmware(bytes), "kest: boot\nhi\n");
         assert_eq!(after_firmware(b"BdsDxe: starting"), "");
+    }
+
+    #[test]
+    fn a_failure_names_where_every_cpu_was() {
+        let dump = r#"{"return": "\r\nCPU#0\r\nRIP=ffffffff8000c090 RFL=2\r\nHLT=0\r\n
+            CPU#1\r\nRIP=000000000000fff0 RFL=2\r\nHLT=1\r\n
+            CPU#2\r\nEIP=00008000 EFL=2\r\nHLT=0\r\nCPU#3\r\nnonsense"}"#;
+        let expected = "CPU 0 ran at 0xffffffff8000c090, CPU 1 waited at 0xfff0, \
+                        CPU 2 ran at 0x8000, CPU 3 is unknown";
+        assert_eq!(whereabouts(dump), expected);
     }
 
     #[test]

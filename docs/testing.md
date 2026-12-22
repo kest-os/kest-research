@@ -108,7 +108,7 @@ Outside its own directory the change touches at most `Cargo.lock`. To have `carg
 
 ## Diagnose a failed boot
 
-A failing scenario prints the console text and the emulator's own messages. Save `serial.log` and the matching image from `target/kest` before you retry.
+A failing scenario prints the console text and the emulator's own messages. If the boot did not end, it also prints where each CPU was. An address from `0xffffffff80000000` up is in the image, and any other is in the firmware, the loader or a program. Save `serial.log`, `registers.json` and the matching image from `target/kest` before you retry.
 
 ### Locate a fatal report
 
