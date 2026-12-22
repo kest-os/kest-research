@@ -144,6 +144,24 @@ impl Descriptors {
         Ok(self.get(file)?.open)
     }
 
+    /// The same if it was opened for reading.
+    pub fn readable(&mut self, file: u64) -> Result<Open> {
+        let description = self.get(file)?;
+        if description.flags & ACCESS == WRITE_ONLY {
+            return Err(Errno::BADF);
+        }
+        Ok(description.open)
+    }
+
+    /// The same if it was opened for writing.
+    pub fn writable(&mut self, file: u64) -> Result<Open> {
+        let description = self.get(file)?;
+        if description.flags & ACCESS == 0 {
+            return Err(Errno::BADF);
+        }
+        Ok(description.open)
+    }
+
     fn free(&self, first: u64) -> Result<usize> {
         (usize::try_from(first).unwrap_or(DESCRIPTORS)..DESCRIPTORS)
             .find(|&index| self.descriptors[index].is_none())
@@ -541,10 +559,8 @@ impl Process<'_> {
         buffer: u64,
         bytes: u64,
     ) -> Result<u64> {
+        self.tables.files.readable(file)?;
         let description = *self.tables.files.get(file)?;
-        if description.flags & ACCESS == WRITE_ONLY {
-            return Err(Errno::BADF);
-        }
         let start = position.unwrap_or(description.position);
         let bytes = bytes.min(MOST);
         let done = self.fetch(description.open, start, buffer, bytes)?;
@@ -563,19 +579,19 @@ impl Process<'_> {
             let count = match open {
                 Open::File { file, .. } => {
                     let count = self.ask(|files| files.read(file, at, wanted))?;
-                    self.unstage(to, count).map(|()| count)
+                    self.unstage_some(to, count)
                 }
                 Open::Program(content, _) => {
                     let from = usize::try_from(at).unwrap_or(usize::MAX);
                     let rest = content.get(from..).unwrap_or(&[]);
                     let part = &rest[..rest.len().min(wanted)];
-                    self.store(to, part).map(|()| part.len())
+                    self.store_some(to, part)
                 }
                 Open::Random => {
                     let mut part = [0; 256];
                     let part = &mut part[..wanted.min(256)];
                     self.random(part)?;
-                    self.store(to, part).map(|()| part.len())
+                    self.store_some(to, part)
                 }
                 Open::Null => Ok(0),
                 Open::Root | Open::Programs | Open::Devices => return Err(Errno::ISDIR),
@@ -600,10 +616,8 @@ impl Process<'_> {
         buffer: u64,
         bytes: u64,
     ) -> Result<u64> {
+        self.tables.files.writable(file)?;
         let description = *self.tables.files.get(file)?;
-        if description.flags & ACCESS == 0 {
-            return Err(Errno::BADF);
-        }
         let bytes = bytes.min(MOST);
         let file_number = match description.open {
             Open::File { file, .. } => file,
@@ -621,11 +635,12 @@ impl Process<'_> {
         while done < bytes {
             let count = (bytes - done).min(STAGING as u64) as usize;
             let from = buffer.checked_add(done).ok_or(Errno::FAULT)?;
-            let result = self
-                .stage(from, count)
-                .and_then(|()| self.change(|files| files.write(file_number, start + done, count)));
+            let result = self.stage_some(from, count).and_then(|count| {
+                self.change(|files| files.write(file_number, start + done, count))?;
+                Ok(count)
+            });
             match result {
-                Ok(()) => done += count as u64,
+                Ok(count) => done += count as u64,
                 Err(error) if done == 0 => return Err(error),
                 Err(_) => break,
             }
@@ -898,7 +913,9 @@ impl Process<'_> {
         let open = self.tables.files.kind(file)?;
         let regions = &mut self.tables.regions;
         regions.protect(start, bytes, READ | WRITE)?;
-        let there = self.size(open)?.saturating_sub(offset).min(bytes);
+        // Pages are mapped as a whole.
+        let room = bytes.next_multiple_of(PAGE);
+        let there = self.size(open)?.saturating_sub(offset).min(room);
         if self.fetch(open, offset, start, there)? != there {
             return Err(Errno::NOMEM);
         }
@@ -910,10 +927,9 @@ impl Process<'_> {
     /// Whether [`Process::map_file`] can stand in for what is asked. A copy
     /// cannot be shared.
     pub fn can_map(&mut self, file: u64, shared: bool) -> Result<()> {
-        const WRITES_ONLY: u64 = 1;
         let description = self.tables.files.get(file)?;
         match description.open {
-            _ if description.flags & ACCESS == WRITES_ONLY => Err(Errno::ACCES),
+            _ if description.flags & ACCESS == WRITE_ONLY => Err(Errno::ACCES),
             Open::File { .. } | Open::Program(..) if !shared => Ok(()),
             _ => Err(Errno::NODEV),
         }

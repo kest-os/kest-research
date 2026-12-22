@@ -30,6 +30,8 @@ const CHECKS: &[(&str, Check)] = &[
     ("a-path-is-not-an-open-file", path_only),
     ("unknown-options-change-nothing", unknown_options),
     ("a-short-write-ends-there", short_writes),
+    ("a-hole-in-memory-ends-a-transfer", holes),
+    ("a-terminal-is-opened-for-a-purpose", terminal_access),
     ("a-descriptor-tells-about-its-file", facts_by_descriptor),
     ("a-mapped-file-keeps-its-contents", mapped),
     ("a-shared-mapping-follows-its-file", shared_mapping),
@@ -449,6 +451,55 @@ fn short_writes() -> io::Result<()> {
     fs::remove_file("vectors")
 }
 
+fn holes() -> io::Result<()> {
+    const PAGE: usize = 4096;
+    const READ: i64 = 0;
+    const WRITE: i64 = 1;
+    const NO_ACCESS: Option<i32> = Some(14);
+    fs::write("holes", [107; 2 * PAGE])?;
+    let mut source = File::open("holes")?;
+    let mut target = File::create("filled")?;
+    // SAFETY: Nobody else uses the memory, whose second page is gone.
+    let (read, written, refused, error) = unsafe {
+        let start = mmap(0, 2 * PAGE, 3, 0x22, -1, 0);
+        assert_eq!(munmap(start + PAGE, PAGE), 0);
+        let read = syscall(READ, source.as_raw_fd(), start, 2 * PAGE);
+        let written = syscall(WRITE, target.as_raw_fd(), start, 2 * PAGE);
+        assert_eq!(munmap(start, PAGE), 0);
+        let fixed = mmap(0, PAGE, 1, 0x22, -1, 0);
+        let refused = syscall(READ, source.as_raw_fd(), fixed, PAGE);
+        let error = io::Error::last_os_error().raw_os_error();
+        assert_eq!(munmap(fixed, PAGE), 0);
+        (read, written, refused, error)
+    };
+    let page = PAGE as i64;
+    assert_eq!((read, written), (page, page), "what comes before the hole");
+    assert_eq!(source.stream_position()?, PAGE as u64);
+    assert_eq!(target.stream_position()?, PAGE as u64);
+    assert_eq!((refused, error), (-1, NO_ACCESS), "memory to read only");
+    drop((source, target));
+    assert!(fs::read("filled")? == [107; PAGE]);
+    fs::remove_file("filled")?;
+    fs::remove_file("holes")
+}
+
+fn terminal_access() -> io::Result<()> {
+    const DO_NOT_WAIT: i32 = 0x800;
+    const NOT_OPEN_FOR_THAT: Option<i32> = Some(9);
+    let mut options = OpenOptions::new();
+    options.custom_flags(DO_NOT_WAIT);
+    // Linux may run this without a terminal.
+    if let Ok(mut terminal) = options.clone().write(true).open("/dev/tty") {
+        let error = terminal.read(&mut [0; 8]).unwrap_err();
+        assert_eq!(error.raw_os_error(), NOT_OPEN_FOR_THAT);
+    }
+    if let Ok(mut terminal) = options.read(true).open("/dev/tty") {
+        let error = terminal.write(b"no").unwrap_err();
+        assert_eq!(error.raw_os_error(), NOT_OPEN_FOR_THAT);
+    }
+    Ok(())
+}
+
 fn facts_by_descriptor() -> io::Result<()> {
     const NEWFSTATAT: i64 = 262;
     const EMPTY_PATH: i32 = 0x1000;
@@ -489,6 +540,12 @@ fn mapped() -> io::Result<()> {
         madvise(start, 2 * PAGE, NOT_NEEDED);
         assert_eq!(last.read_volatile(), 107);
         assert_eq!(munmap(start, 2 * PAGE), 0);
+
+        // Pages are mapped as a whole.
+        let start = mmap(0, 1, 1, 2, file.as_raw_fd(), 0);
+        let last = std::ptr::with_exposed_provenance::<u8>(start + PAGE - 1);
+        assert_eq!(last.read_volatile(), 107);
+        assert_eq!(munmap(start, 1), 0);
 
         // Forgetting a change brings the file back, or is refused.
         let start = mmap(0, 2 * PAGE, 3, 2, file.as_raw_fd(), 0);

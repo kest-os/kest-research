@@ -363,7 +363,7 @@ impl Process<'_> {
     }
 
     fn write(&mut self, file: u64, address: u64, bytes: u64) -> Result<u64> {
-        if self.tables.files.kind(file)? != Open::Terminal {
+        if self.tables.files.writable(file)? != Open::Terminal {
             return self.write_file(file, None, address, bytes);
         }
         let console = Own::new(Console::new(Channel::from_raw(startup::require(NAME))));
@@ -373,19 +373,19 @@ impl Process<'_> {
             let mut chunk = [0; 32 * CHUNK];
             let count = (bytes - done).min(chunk.len() as u64);
             let chunk = &mut chunk[..count as usize];
-            match self.load(address.saturating_add(done), chunk) {
+            let count = match self.load_some(address.saturating_add(done), chunk) {
                 Err(error) if done == 0 => return Err(error),
                 Err(_) => break,
-                Ok(()) => {}
-            }
-            console.write(chunk).map_err(|_| Errno::IO)?;
-            done += count;
+                Ok(count) => count,
+            };
+            console.write(&chunk[..count]).map_err(|_| Errno::IO)?;
+            done += count as u64;
         }
         Ok(done)
     }
 
     fn read(&mut self, index: usize, file: u64, buffer: u64, bytes: u64) -> Result<Option<u64>> {
-        if self.tables.files.kind(file)? != Open::Terminal {
+        if self.tables.files.readable(file)? != Open::Terminal {
             return self.read_file(file, None, buffer, bytes).map(Some);
         }
         let length = bytes.min(MOST) as usize;

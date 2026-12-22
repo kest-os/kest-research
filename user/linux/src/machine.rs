@@ -73,35 +73,73 @@ impl Backing for Kernel {
 
 impl Process<'_> {
     /// Copy up to [`STAGING`] bytes from the other program to the staging
-    /// memory.
-    pub fn stage(&mut self, address: u64, bytes: usize) -> Result<()> {
-        let mut done = 0;
-        while done < bytes {
-            let at = address.checked_add(done as u64).ok_or(Errno::FAULT)?;
-            let piece = self.tables.regions.piece(at, bytes - done, READ)?;
-            let staging = &self.staging.memory;
-            staging
-                .copy_from(done, piece.memory, piece.offset, piece.length)
-                .map_err(|_| Errno::FAULT)?;
-            done += piece.length;
-        }
-        Ok(())
+    /// memory. Returns how many come before the first that cannot be read,
+    /// or an error if there are none.
+    pub fn stage_some(&mut self, address: u64, bytes: usize) -> Result<usize> {
+        self.transfer(address, bytes, READ)
     }
 
     /// Copy the other way.
-    pub fn unstage(&mut self, address: u64, bytes: usize) -> Result<()> {
+    pub fn unstage_some(&mut self, address: u64, bytes: usize) -> Result<usize> {
+        self.transfer(address, bytes, WRITE)
+    }
+
+    fn transfer(&mut self, address: u64, bytes: usize, access: u8) -> Result<usize> {
         let mut done = 0;
         while done < bytes {
-            let at = address.checked_add(done as u64).ok_or(Errno::FAULT)?;
-            let piece = self.tables.regions.piece(at, bytes - done, WRITE)?;
-            let staging = &self.staging.memory;
-            piece
-                .memory
-                .copy_from(piece.offset, staging, done, piece.length)
-                .map_err(|_| Errno::FAULT)?;
-            done += piece.length;
+            match self.transfer_piece(address, done, bytes - done, access) {
+                Ok(count) => done += count,
+                // It makes no difference to a call why it cannot use memory.
+                Err(Errno::ACCES) if done == 0 => return Err(Errno::FAULT),
+                Err(error) if done == 0 => return Err(error),
+                Err(_) => break,
+            }
         }
-        Ok(())
+        Ok(done)
+    }
+
+    fn transfer_piece(
+        &mut self,
+        address: u64,
+        done: usize,
+        bytes: usize,
+        access: u8,
+    ) -> Result<usize> {
+        let at = address.checked_add(done as u64).ok_or(Errno::FAULT)?;
+        let piece = self.tables.regions.piece(at, bytes, access)?;
+        let staging = &self.staging.memory;
+        let result = if access == WRITE {
+            let (to, from) = (piece.offset, done);
+            piece.memory.copy_from(to, staging, from, piece.length)
+        } else {
+            staging.copy_from(done, piece.memory, piece.offset, piece.length)
+        };
+        result.map_err(|_| Errno::FAULT)?;
+        Ok(piece.length)
+    }
+
+    fn stage(&mut self, address: u64, bytes: usize) -> Result<()> {
+        whole(self.stage_some(address, bytes)?, bytes)
+    }
+
+    fn unstage(&mut self, address: u64, bytes: usize) -> Result<()> {
+        whole(self.unstage_some(address, bytes)?, bytes)
+    }
+
+    /// Like [`Process::load`], but stops where [`Process::stage_some`] does.
+    pub fn load_some(&mut self, address: u64, bytes: &mut [u8]) -> Result<usize> {
+        let most = bytes.len().min(STAGING);
+        let count = self.stage_some(address, most)?;
+        self.staging.mapping.copy_out(0, &mut bytes[..count]);
+        Ok(count)
+    }
+
+    /// Like [`Process::store`], but stops where [`Process::unstage_some`]
+    /// does.
+    pub fn store_some(&mut self, address: u64, bytes: &[u8]) -> Result<usize> {
+        let bytes = &bytes[..bytes.len().min(STAGING)];
+        self.staging.mapping.copy_in(0, bytes);
+        self.unstage_some(address, bytes.len())
     }
 
     pub fn load(&mut self, address: u64, bytes: &mut [u8]) -> Result<()> {
@@ -132,5 +170,13 @@ impl Process<'_> {
             self.staging.mapping.write(index * 8, word);
         }
         self.unstage(address, words.len() * 8)
+    }
+}
+
+fn whole(done: usize, bytes: usize) -> Result<()> {
+    if done == bytes {
+        Ok(())
+    } else {
+        Err(Errno::FAULT)
     }
 }
