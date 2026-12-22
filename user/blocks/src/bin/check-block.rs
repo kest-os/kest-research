@@ -1,4 +1,6 @@
-//! Tests whichever block provider it was started with.
+//! Tests whichever block provider it was started with. The first argument is
+//! the number of sectors that its disk has, or a special case of the disk.
+//! The second is the seed that a failed test printed, to repeat it.
 #![no_std]
 #![no_main]
 
@@ -6,78 +8,79 @@ use kest::block::{
     ATTACH, Block, DESCRIBE, Description, FLUSH, Failure, NAME, READ, Result, SECTOR, WRITE,
 };
 use kest::object::{Budget, Channel, Memory, Space};
-use kest::testing::{Outcome, Random, crowd, ensure};
+use kest::testing::{Broken, Outcome, Random, Report, crowd, ensure};
 use kest::{now, println, rights, startup, system};
 
 kest::main!(main);
 
-/// Sectors the test uses, if the disk has that many.
-const SECTORS: usize = 256;
+/// The test uses this many sectors at the start of the disk, on both sides
+/// of its middle and at its end.
+const WINDOW: usize = 64;
+const WINDOWS: usize = 4;
 const PAGES: u64 = 8;
 const ROUNDS: usize = 600;
 
+const READY: &str = "the test can run";
+const UNATTACHED: &str = "a client without memory is refused";
+const DESCRIBED: &str = "the description fits the disk";
+const TAKEN: &str = "a client that takes its memory away harms only itself";
+const CONTENTS: &str = "a read returns the last write and nothing else";
+const RULES: &str = "a request that breaks a rule changes nothing";
+const REPLACED: &str = "attaching again replaces the memory of one client";
+const CROWD: &str = "there is room for 32 clients";
+const FLUSHED: &str = "flushed sectors survive the provider";
+const READ_ONLY: &str = "a read-only disk is never written";
+const FAILED_FLUSH: &str = "a flush that fails is not hidden";
+
 fn main() -> u64 {
+    let arguments = core::str::from_utf8(startup::arguments()).unwrap_or("");
+    let mut arguments = arguments.split_whitespace();
+    let case = arguments.next().unwrap_or("");
     let service = startup::channel(NAME);
-    let client = |badge| service.badged(rights::CALL, badge);
-    let (Ok(first), Ok(second)) = (client(1), client(2)) else {
-        return 1;
-    };
-    if !startup::arguments().is_empty() {
-        check_device(first, startup::arguments());
+    if case == "unsupported" {
+        let answer = service.call([DESCRIBE, 0, 0, 0]);
+        assert_eq!(answer, Err(kest::Error::Gone));
+        println!("block: no provider");
         return 0;
     }
-    let seed = now();
-    match run(
-        &service,
-        [first, second],
-        &startup::space(),
-        &startup::budget(),
-        seed,
-    ) {
+    let seed = arguments.next().and_then(|word| word.parse().ok());
+    let seed = seed.unwrap_or_else(now) | 1;
+    let mut report = Report::new("block", seed);
+    let result = match case.parse() {
+        Ok(sectors) => run(&service, sectors, seed, &mut report),
+        Err(_) => special(&service, case, &mut report),
+    };
+    match result {
         Ok(()) => {
-            println!("block: every promise held");
+            report.finish();
             0
         }
-        Err(promise) => {
-            println!("block: {promise} (seed {seed})");
-            1
-        }
+        Err(Broken) => 1,
     }
 }
 
-/// The scenario supplies the expected behaviour independently of the driver.
-fn check_device(service: Channel, case: &[u8]) {
-    if case == b"unsupported" {
-        assert_eq!(service.call([DESCRIBE, 0, 0, 0]), Err(kest::Error::Gone));
-        println!("block: no provider");
-        return;
-    }
-
+/// Disks that refuse a part of what others do.
+fn special(service: &Channel, case: &str, report: &mut Report) -> core::result::Result<(), Broken> {
     let space = startup::space();
-    let memory = startup::budget().memory(1).unwrap();
-    let block = Block::new(service, &space, &memory).unwrap();
-    let disk = block.describe().unwrap();
-    assert!(!disk.volatile);
-    assert_eq!(disk.read_only, case == b"read-only");
-    let client = Client { block, memory };
-    client.fill(0, 1, 1);
+    let budget = startup::budget();
+    let client = report.still(READY, Client::new(service, 1, &space, &budget))?;
+    let disk = client.block.describe().map_err(|_| "no description");
+    let disk = report.still(DESCRIBED, disk)?;
     match case {
-        b"read-only" => {
-            assert_eq!(client.raw(WRITE, 1, 1, 0), Err(Failure::ReadOnly));
-            assert!(client.holds(0, 1, 1));
-            client.raw(READ, 1, 1, 0).unwrap();
-            assert!(client.holds(0, 1, 0));
-            println!("block: read-only disk unchanged");
+        "read-only" => {
+            let fits = ensure(disk.read_only, "it does not say that it is read-only");
+            report.holds(DESCRIBED, fits)?;
+            report.holds(READ_ONLY, client.cannot_write())
         }
-        b"flush-error" => {
-            client.raw(WRITE, 1, 1, 0).unwrap();
-            assert_eq!(client.block.flush(), Err(Failure::Device));
-            client.fill(0, 1, 0);
-            client.raw(READ, 1, 1, 0).unwrap();
-            assert!(client.holds(0, 1, 1));
-            println!("block: flush failed as expected");
+        "flush-error" => {
+            let fits = ensure(
+                !disk.read_only && !disk.volatile,
+                "it loses or refuses writes",
+            );
+            report.holds(DESCRIBED, fits)?;
+            report.holds(FAILED_FLUSH, client.cannot_flush())
         }
-        _ => panic!("unknown disk test"),
+        _ => report.still(READY, Err("the first argument must describe the disk")),
     }
 }
 
@@ -99,7 +102,34 @@ struct Client<'a> {
     memory: Memory,
 }
 
-impl Client<'_> {
+impl<'a> Client<'a> {
+    fn new(service: &Channel, badge: u64, space: &'a Space, budget: &Budget) -> Outcome<Self> {
+        let service = service.badged(rights::CALL, badge);
+        let service = service.map_err(|_| "no handle")?;
+        let memory = budget.memory(PAGES).map_err(|_| "no memory for the test")?;
+        let block = Block::new(service, space, &memory).map_err(|_| "attaching memory failed")?;
+        Ok(Self { block, memory })
+    }
+
+    fn cannot_write(&self) -> Outcome {
+        self.fill(0, 1, 1);
+        let refused = self.raw(WRITE, 1, 1, 0) == Err(Failure::ReadOnly);
+        ensure(refused, "a write was not refused")?;
+        ensure(self.holds(0, 1, 1), "a refused write changed the memory")?;
+        self.raw(READ, 1, 1, 0).map_err(|_| "a read failed")?;
+        ensure(self.holds(0, 1, 0), "a refused write changed the disk")
+    }
+
+    fn cannot_flush(&self) -> Outcome {
+        self.fill(0, 1, 1);
+        self.raw(WRITE, 1, 1, 0).map_err(|_| "a write failed")?;
+        let failed = self.block.flush() == Err(Failure::Device);
+        ensure(failed, "nobody was told")?;
+        self.fill(0, 1, 0);
+        self.raw(READ, 1, 1, 0).map_err(|_| "a read failed")?;
+        ensure(self.holds(0, 1, 1), "the write is gone")
+    }
+
     fn fill(&self, offset: usize, sector: usize, version: u32) {
         for byte in 0..SECTOR {
             let value = pattern(sector, version, byte);
@@ -129,159 +159,208 @@ impl Client<'_> {
     }
 }
 
-/// Overwrite the first sectors and report the first promise that did not
-/// hold. The clients have different badges.
+/// Overwrite a part of the disk and test each promise.
 fn run(
     service: &Channel,
-    clients: [Channel; 2],
-    space: &Space,
-    budget: &Budget,
+    expected: u64,
     seed: u64,
-) -> Outcome {
-    // A request before any memory is attached has nowhere to go.
-    for request in [READ, FLUSH] {
-        let early = clients[0].call([request, 0, 1, 0]);
-        ensure(
-            matches!(early, Ok([status, ..]) if status == Failure::NotAttached as u64),
-            "a client without memory was served",
-        )?;
-    }
-    let mut attached = [const { None }; 2];
-    for (slot, service) in attached.iter_mut().zip(clients) {
-        let memory = budget.memory(PAGES).map_err(|_| "no memory for the test")?;
-        let block = Block::new(service, space, &memory).map_err(|_| "attaching memory failed")?;
-        *slot = Some(Client { block, memory });
-    }
-    let [Some(first), Some(second)] = attached else {
-        return Err("attaching memory failed");
-    };
+    report: &mut Report,
+) -> core::result::Result<(), Broken> {
+    let (space, budget) = (startup::space(), startup::budget());
+    report.holds(UNATTACHED, unattached(service))?;
+    let first = report.still(READY, Client::new(service, 1, &space, &budget))?;
+    let second = report.still(READY, Client::new(service, 2, &space, &budget))?;
     let clients = [first, second];
-    let disk = clients[0].block.describe().map_err(|_| "no description")?;
-    ensure(
-        clients[1].block.describe() == Ok(disk),
-        "two clients see different disks",
-    )?;
-    ensure(disk.sectors >= 8, "the disk is too small to test")?;
-    ensure(!disk.read_only, "the disk cannot be written")?;
-    let sectors = usize::try_from(disk.sectors).map_or(SECTORS, |s| s.min(SECTORS));
+    let disk = report.holds(DESCRIBED, described(&clients, expected))?;
+    report.holds(TAKEN, hostile_memory(&clients[1], &budget))?;
 
-    hostile_memory(&clients[1], budget)?;
+    let mut model = Model {
+        versions: [[0; WINDOW]; WINDOWS],
+        disk,
+        random: Random(seed),
+    };
+    report.holds(CONTENTS, model.requests(&clients))?;
+    report.holds(RULES, refusals(&clients[0], &model))?;
+    report.holds(REPLACED, attach_again(&clients, &model, &budget))?;
+    report.holds(CROWD, full(service, &clients, &model))?;
+    if !disk.volatile {
+        report.holds(FLUSHED, model.restarts(&clients))?;
+    }
+    Ok(())
+}
 
-    // Start from known contents, in the largest pieces that fit.
-    let mut versions = [1_u32; SECTORS];
-    let most = clients[0].block.capacity() / SECTOR;
-    for start in (0..sectors).step_by(most) {
-        let count = most.min(sectors - start);
-        for index in 0..count {
-            clients[0].fill(index * SECTOR, start + index, 1);
+/// A request before any memory is attached has nowhere to go.
+fn unattached(service: &Channel) -> Outcome {
+    let client = service.badged(rights::CALL, 1).map_err(|_| "no handle")?;
+    for request in [READ, WRITE, FLUSH] {
+        let early = client.call([request, 0, 1, 0]);
+        let refused = matches!(early, Ok([status, ..]) if status == Failure::NotAttached as u64);
+        ensure(refused, "it was served")?;
+    }
+    Ok(())
+}
+
+fn described(clients: &[Client<'_>; 2], sectors: u64) -> Outcome<Description> {
+    let disk = clients[0].block.describe().map_err(|_| "no answer")?;
+    let other = clients[1].block.describe();
+    ensure(other == Ok(disk), "two clients see different disks")?;
+    ensure(disk.sectors == sectors, "it has another number of sectors")?;
+    ensure(!disk.read_only, "it cannot be written")?;
+    let enough = sectors >= (WINDOW * WINDOWS) as u64;
+    ensure(enough, "it is too small for this test")?;
+    Ok(disk)
+}
+
+/// How often the test has written each sector that it uses.
+struct Model {
+    versions: [[u32; WINDOW]; WINDOWS],
+    disk: Description,
+    random: Random,
+}
+
+impl Model {
+    /// Where a window is on the disk.
+    fn start(&self, window: usize) -> usize {
+        let sectors = self.disk.sectors as usize;
+        match window {
+            0 => 0,
+            1 => sectors / 2 - WINDOW,
+            2 => sectors / 2,
+            _ => sectors - WINDOW,
         }
-        clients[0]
-            .raw(WRITE, start as u64, count as u64, 0)
-            .map_err(|_| "a write failed")?;
     }
 
-    let mut random = Random(seed | 1);
-    for _ in 0..ROUNDS {
-        let client = &clients[random.below(2)];
-        let start = random.below(sectors);
-        let count = 1 + random.below(most.min(sectors - start));
-        let place = random.below(most - count + 1);
-        let offset = place * SECTOR;
-        if random.below(100) < 45 {
-            for index in 0..count {
-                versions[start + index] += 1;
-                let version = versions[start + index];
-                client.fill(offset + index * SECTOR, start + index, version);
+    fn write(
+        &mut self,
+        client: &Client<'_>,
+        window: usize,
+        at: usize,
+        count: usize,
+        offset: usize,
+    ) -> Outcome {
+        let start = self.start(window) + at;
+        for index in 0..count {
+            let version = &mut self.versions[window][at + index];
+            *version += 1;
+            client.fill(offset + index * SECTOR, start + index, *version);
+        }
+        client
+            .raw(WRITE, start as u64, count as u64, offset as u64)
+            .map_err(|_| "a write failed")
+    }
+
+    fn read(
+        &self,
+        client: &Client<'_>,
+        window: usize,
+        at: usize,
+        count: usize,
+        offset: usize,
+    ) -> Outcome {
+        let start = self.start(window) + at;
+        client
+            .raw(READ, start as u64, count as u64, offset as u64)
+            .map_err(|_| "a read failed")?;
+        for index in 0..count {
+            let version = self.versions[window][at + index];
+            ensure(
+                client.holds(offset + index * SECTOR, start + index, version),
+                "a sector has another value",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn everything(&self, client: &Client<'_>) -> Outcome {
+        for window in 0..WINDOWS {
+            for at in 0..WINDOW {
+                self.read(client, window, at, 1, 0)?;
             }
-            client
-                .raw(WRITE, start as u64, count as u64, offset as u64)
-                .map_err(|_| "a write failed")?;
-        } else {
-            // The bytes around the target must stay as they are.
-            let marker = random.number();
-            for word in (0..client.block.capacity()).step_by(8) {
-                client.block.memory.write(word, marker);
+        }
+        Ok(())
+    }
+
+    /// Random requests of both clients.
+    fn requests(&mut self, clients: &[Client<'_>; 2]) -> Outcome {
+        // Start from known contents, in the largest pieces that fit.
+        let most = (clients[0].block.capacity() / SECTOR).min(WINDOW);
+        for window in 0..WINDOWS {
+            for at in (0..WINDOW).step_by(most) {
+                self.write(&clients[0], window, at, most.min(WINDOW - at), 0)?;
             }
-            client
-                .raw(READ, start as u64, count as u64, offset as u64)
-                .map_err(|_| "a read failed")?;
-            for index in 0..count {
-                let sector = start + index;
-                ensure(
-                    client.holds(offset + index * SECTOR, sector, versions[sector]),
-                    "a read did not return the last write",
-                )?;
-            }
-            let end = offset + count * SECTOR;
-            for word in (0..client.block.capacity()).step_by(8) {
-                if !(offset..end).contains(&word) {
-                    ensure(
-                        client.block.memory.read::<u64>(word) == marker,
-                        "a read wrote outside its place",
-                    )?;
+        }
+        for _ in 0..ROUNDS {
+            let client = &clients[self.random.below(2)];
+            let window = self.random.below(WINDOWS);
+            let at = self.random.below(WINDOW);
+            let count = 1 + self.random.below(most.min(WINDOW - at));
+            let place = self.random.below(most - count + 1);
+            let offset = place * SECTOR;
+            if self.random.below(100) < 45 {
+                self.write(client, window, at, count, offset)?;
+            } else {
+                // The bytes around the target must stay as they are.
+                let marker = self.random.number();
+                let words = (0..client.block.capacity()).step_by(8);
+                for word in words.clone() {
+                    client.block.memory.write(word, marker);
+                }
+                self.read(client, window, at, count, offset)?;
+                let target = offset..offset + count * SECTOR;
+                for word in words.filter(|word| !target.contains(word)) {
+                    let same = client.block.memory.read::<u64>(word) == marker;
+                    ensure(same, "a read wrote outside its place")?;
                 }
             }
+            if self.random.below(40) == 0 {
+                client.block.flush().map_err(|_| "a flush failed")?;
+            }
         }
-        if random.below(40) == 0 {
-            client.block.flush().map_err(|_| "a flush failed")?;
-        }
+        self.everything(&clients[0])
     }
 
-    refusals(&clients[0], disk, &versions)?;
+    /// What was flushed must still be there for the next provider.
+    fn restarts(&mut self, clients: &[Client<'_>; 2]) -> Outcome {
+        let system = startup::channel(system::NAME);
+        for round in 0..3 {
+            for window in 0..WINDOWS {
+                for at in (round..WINDOW).step_by(7) {
+                    self.write(&clients[0], window, at, 1, 0)?;
+                }
+            }
+            clients[0].block.flush().map_err(|_| "a flush failed")?;
+            system::restart(&system, NAME).map_err(|_| "it could not be restarted")?;
+            for client in clients {
+                client.attach_again()?;
+            }
+            let same = clients[0].block.describe() == Ok(self.disk);
+            ensure(same, "the next provider describes another disk")?;
+            self.everything(&clients[round % 2])?;
+        }
+        Ok(())
+    }
+}
 
-    // Attaching again replaces the memory of this client only.
+/// Attaching again replaces the memory of this client only.
+fn attach_again(clients: &[Client<'_>; 2], model: &Model, budget: &Budget) -> Outcome {
+    let failed = |_| "attaching again failed";
     let memory = budget.memory(1).map_err(|_| "no memory for the test")?;
-    clients[1]
-        .block
-        .attach(&memory)
-        .map_err(|_| "attaching again failed")?;
-    ensure(
-        clients[1].raw(READ, 0, 9, 0) == Err(Failure::Invalid),
-        "the old memory is still attached",
-    )?;
-    clients[0]
-        .raw(READ, 0, 1, 0)
-        .map_err(|_| "another client lost its memory")?;
-    ensure(
-        clients[0].holds(0, 0, versions[0]),
-        "another client lost its memory",
-    )?;
+    clients[1].block.attach(&memory).map_err(failed)?;
+    let old = clients[1].raw(READ, 0, 9, 0) != Err(Failure::Invalid);
+    ensure(!old, "the old memory is still attached")?;
+    model.read(&clients[0], 0, 0, 1, 0)?;
     clients[1]
         .block
         .attach(&clients[1].memory)
-        .map_err(|_| "attaching again failed")?;
-    everything(&clients[1], &versions[..sectors])?;
+        .map_err(failed)?;
+    model.everything(&clients[1])
+}
 
-    // Whoever attached before still reads after others were refused.
-    crowd(service, &memory, 2, ATTACH, Failure::Busy as u64)?;
-    for client in &clients {
-        everything(client, &versions[..sectors])?;
-    }
-
-    // What was flushed must still be there for the next provider.
-    if disk.volatile {
-        return Ok(());
-    }
-    let system = startup::channel(system::NAME);
-    for round in 0..3 {
-        for sector in (round..sectors).step_by(7) {
-            versions[sector] += 1;
-            clients[0].fill(0, sector, versions[sector]);
-            clients[0]
-                .raw(WRITE, sector as u64, 1, 0)
-                .map_err(|_| "a write failed")?;
-        }
-        clients[0].block.flush().map_err(|_| "a flush failed")?;
-        system::restart(&system, NAME).map_err(|_| "the provider could not be restarted")?;
-        for client in &clients {
-            client.attach_again()?;
-        }
-        ensure(
-            clients[0].block.describe() == Ok(disk),
-            "the next provider describes another disk",
-        )?;
-        everything(&clients[round % 2], &versions[..sectors])
-            .map_err(|_| "flushed sectors did not survive a restart")?;
+/// Whoever attached before still reads after others were refused.
+fn full(service: &Channel, clients: &[Client<'_>; 2], model: &Model) -> Outcome {
+    crowd(service, &clients[0].memory, 2, ATTACH, Failure::Busy as u64)?;
+    for client in clients {
+        model.everything(client)?;
     }
     Ok(())
 }
@@ -313,8 +392,8 @@ fn hostile_memory(client: &Client<'_>, budget: &Budget) -> Outcome {
 }
 
 /// Requests that break a rule, and proof that they changed nothing.
-fn refusals(client: &Client<'_>, disk: Description, versions: &[u32]) -> Outcome {
-    let end = disk.sectors;
+fn refusals(client: &Client<'_>, model: &Model) -> Outcome {
+    let end = model.disk.sectors;
     let room = (client.block.capacity() / SECTOR) as u64;
     let bytes = client.block.capacity() as u64;
     // This is what a refused write must not store.
@@ -339,29 +418,7 @@ fn refusals(client: &Client<'_>, disk: Description, versions: &[u32]) -> Outcome
         }
     }
     ensure(client.holds(0, 7777, 7777), "a refused read changed memory")?;
-    ensure(
-        client.raw(999, 0, 1, 0).is_err(),
-        "an unknown request was accepted",
-    )?;
-    client
-        .raw(READ, 0, 1, 0)
-        .map_err(|_| "a refusal broke later reads")?;
-    ensure(
-        client.holds(0, 0, versions[0]),
-        "a refused write changed a sector",
-    )?;
-    // The very last sector is usable.
-    client
-        .raw(READ, end - 1, 1, 0)
-        .map_err(|_| "the last sector cannot be read")
-}
-
-fn everything(client: &Client<'_>, versions: &[u32]) -> Outcome {
-    for (sector, &version) in versions.iter().enumerate() {
-        client
-            .raw(READ, sector as u64, 1, 0)
-            .map_err(|_| "a read failed")?;
-        ensure(client.holds(0, sector, version), "a sector lost its value")?;
-    }
-    Ok(())
+    let unknown = client.raw(999, 0, 1, 0);
+    ensure(unknown.is_err(), "an unknown request was accepted")?;
+    model.everything(client)
 }

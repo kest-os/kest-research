@@ -94,13 +94,13 @@ Extend [check-linux](../linux/src/bin/check-linux.rs), [check-linux-files](../li
 
    ```text
    # The reference provider keeps every promise of the block service.
-   main check-block
+   main check-block 2048
    service block ramdisk - 2048
-   expect block: every promise held
+   expect checks passed=
    code 0
    ```
 
-4. Run it with `cargo xtask test guest NAME`. If the crate has a library, `cargo xtask test host` also runs its tests on the host. A test that uses random requests prints a seed when it fails. Add the seed to the arguments of `check-files` to repeat them.
+4. Run it with `cargo xtask test guest NAME`. If the crate has a library, `cargo xtask test host` also runs its tests on the host. A test that uses random requests prints a seed when it fails. Add the seed to the arguments of `check-files` or `check-block` to repeat them.
 
 Compare your provider with each promise in the contract as well, because the test [may not catch every broken one](architecture.md#known-gaps).
 

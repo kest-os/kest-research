@@ -1,7 +1,7 @@
 # Clients do not notice when a request takes several commands, as it does on
 # a controller with a small limit.
-main check-block
+main check-block 16384
 device nvme-disk
 service block nvme 00:06.0 3
-expect block: every promise held
+expect checks passed=
 code 0

@@ -1,6 +1,6 @@
 # An NVMe disk keeps every promise of the block service.
-main check-block
+main check-block 16384
 device nvme-disk
 service block nvme 00:06.0
-expect block: every promise held
+expect checks passed=
 code 0

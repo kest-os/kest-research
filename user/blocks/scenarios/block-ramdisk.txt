@@ -1,5 +1,5 @@
 # The reference provider keeps every promise of the block service.
-main check-block
+main check-block 2048
 service block ramdisk - 2048
-expect block: every promise held
+expect checks passed=
 code 0

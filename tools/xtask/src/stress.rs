@@ -354,6 +354,86 @@ const BROKEN: &[Broken] = &[
         scenario: "files-treefs-virtio",
         promise: "files: a file holds what was written last",
     },
+    Broken {
+        mistake: Mistake {
+            what: "report half of a disk",
+            file: "user/blocks/src/bin/ramdisk.rs",
+            from: "            sectors: self.sectors,",
+            to: "            sectors: self.sectors / 2,",
+        },
+        scenario: "block-ramdisk",
+        promise: "block: the description fits the disk",
+    },
+    Broken {
+        mistake: Mistake {
+            what: "store the wrong part of a client's memory",
+            file: "user/blocks/src/bin/ramdisk.rs",
+            from: "memory.get(transfer.offset, &self.contents, at, bytes)",
+            to: "memory.get(0, &self.contents, at, bytes)",
+        },
+        scenario: "block-ramdisk",
+        promise: "block: a read returns the last write and nothing else",
+    },
+    Broken {
+        mistake: Mistake {
+            what: "fold the second half of a disk onto the first",
+            file: "user/kest/src/block.rs",
+            from: "    Ok(Transfer {\n        sector,",
+            to: "    Ok(Transfer {\n        sector: sector % (disk.sectors / 2),",
+        },
+        scenario: "block-ramdisk",
+        promise: "block: a read returns the last write and nothing else",
+    },
+    Broken {
+        mistake: Mistake {
+            what: "accept a sector behind the last",
+            file: "user/kest/src/block.rs",
+            from: "if last > disk.sectors {",
+            to: "if last > disk.sectors + 1 {",
+        },
+        scenario: "block-ramdisk",
+        promise: "block: a request that breaks a rule changes nothing",
+    },
+    Broken {
+        mistake: Mistake {
+            what: "write to a read-only disk",
+            file: "user/kest/src/block.rs",
+            from: "if request == WRITE && disk.read_only {",
+            to: "if false {",
+        },
+        scenario: "block-virtio-read-only",
+        promise: "block: a read-only disk is never written",
+    },
+    Broken {
+        mistake: Mistake {
+            what: "claim that a disk kept what it did not",
+            file: "user/blocks/src/bin/virtio-block.rs",
+            from: "        self.request(MAKE_STABLE, 0, 0)",
+            to: "        let _ = self.request(MAKE_STABLE, 0, 0);\n        Ok(())",
+        },
+        scenario: "block-virtio-flush",
+        promise: "block: a flush that fails is not hidden",
+    },
+    Broken {
+        mistake: Mistake {
+            what: "give a new client the place of another",
+            file: "user/kest/src/clients.rs",
+            from: ".or_else(free).ok_or(Refusal::Full)?;",
+            to: ".or_else(free).unwrap_or(0);",
+        },
+        scenario: "block-ramdisk",
+        promise: "block: there is room for 32 clients",
+    },
+    Broken {
+        mistake: Mistake {
+            what: "mix up the memory of two clients",
+            file: "user/kest/src/clients.rs",
+            from: "if *owner == badge);",
+            to: "if *owner == badge || true);",
+        },
+        scenario: "block-ramdisk",
+        promise: "block: a read returns the last write and nothing else",
+    },
 ];
 
 pub fn run() -> Result<()> {

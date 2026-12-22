@@ -1,6 +1,6 @@
 # A disk behind VirtIO keeps every promise of the block service.
-main check-block
+main check-block 16384
 device virtio-disk
 service block virtio-block 00:05.0
-expect block: every promise held
+expect checks passed=
 code 0
