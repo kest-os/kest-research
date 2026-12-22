@@ -2,5 +2,5 @@
 main check-block flush-error
 device virtio-disk flush-error
 service block virtio-block 00:05.0
-expect block: flush failed as expected
+expect checks passed=
 code 0

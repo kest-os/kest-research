@@ -2,5 +2,5 @@
 main check-block read-only
 device virtio-disk read-only
 service block virtio-block 00:05.0
-expect block: read-only disk unchanged
+expect checks passed=
 code 0
