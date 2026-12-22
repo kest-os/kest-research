@@ -34,9 +34,10 @@ impl Backing for Kernel {
         memory.duplicate(rights::ALL).ok()
     }
 
-    fn copy(&mut self, to: &Memory, from: &Memory, first: u64, pages: u64) -> bool {
+    fn copy(&mut self, to: &Memory, at: u64, from: &Memory, first: u64, pages: u64) -> bool {
         let bytes = |pages: u64| (pages * kest::PAGE) as usize;
-        to.copy_from(0, from, bytes(first), bytes(pages)).is_ok()
+        to.copy_from(bytes(at), from, bytes(first), bytes(pages))
+            .is_ok()
     }
 
     fn map(

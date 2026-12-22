@@ -19,7 +19,7 @@ const VECTORS: u64 = 1024;
 impl Process<'_> {
     pub fn serve(&mut self, index: usize, number: u64, arguments: [u64; 3]) {
         match self.call(index, number, arguments) {
-            Ok(None) => {}
+            Ok(None) => self.interrupt_if_signalled(index),
             Ok(Some(value)) => self.finish(index, Ok(value)),
             Err(error) => self.finish(index, Err(error)),
         }
@@ -52,7 +52,13 @@ impl Process<'_> {
                 for vector in 0..vectors(c)? {
                     let [start, bytes] = self.load_words(b + vector * 16)?;
                     match self.write(a, start, bytes) {
-                        Ok(count) => written += count,
+                        Ok(count) => {
+                            written += count;
+                            if count < bytes {
+                                // What follows must not take its place.
+                                break;
+                            }
+                        }
                         Err(error) if written == 0 => return Err(error),
                         Err(_) => break,
                     }

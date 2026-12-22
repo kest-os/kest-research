@@ -6,6 +6,8 @@ const SECOND: u64 = 1_000_000_000;
 
 const REALTIME: u64 = 0;
 const PROCESS_CPU: u64 = 2;
+/// Kest only knows how long the whole program ran.
+const THREAD_CPU: u64 = 3;
 /// The last of the others, which all count from the start of the machine.
 const BOOT: u64 = 7;
 
@@ -19,7 +21,7 @@ pub enum Clock {
 /// zero when the machine does.
 pub fn named(clock: u64) -> Result<Clock> {
     match clock {
-        PROCESS_CPU => Ok(Clock::Cpu),
+        PROCESS_CPU | THREAD_CPU => Ok(Clock::Cpu),
         REALTIME..=BOOT => Ok(Clock::SinceBoot),
         _ => Err(Errno::INVAL),
     }

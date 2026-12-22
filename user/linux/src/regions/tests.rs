@@ -27,9 +27,9 @@ impl Backing for Machine {
         Some(memory.clone())
     }
 
-    fn copy(&mut self, to: &Pages, from: &Pages, first: u64, pages: u64) -> bool {
+    fn copy(&mut self, to: &Pages, at: u64, from: &Pages, first: u64, pages: u64) -> bool {
         let bytes = from.borrow()[first as usize..][..pages as usize].to_vec();
-        to.borrow_mut()[..pages as usize].copy_from_slice(&bytes);
+        to.borrow_mut()[at as usize..][..pages as usize].copy_from_slice(&bytes);
         true
     }
 
@@ -163,6 +163,28 @@ fn running_out_of_memory_is_reported_and_heals() {
     assert_eq!(access(&mut regions, start, None), Ok(1));
     regions.backing.limit = None;
     assert_eq!(access(&mut regions, other, None), Ok(0));
+}
+
+#[test]
+fn growing_by_single_pages_does_not_use_up_the_table() {
+    const PAGES: u64 = 5000;
+    let mut regions = Small::new(Machine::default());
+    let start = 1 << 30;
+    let value = |page: u64| (page % 251) as u8;
+    regions.place(start, PAGE, READ | WRITE).unwrap();
+    for page in 0..PAGES {
+        if page > 0 {
+            let bytes = page * PAGE;
+            let result = regions.resize(start, bytes, bytes + PAGE, false);
+            assert_eq!(result, Ok(start));
+        }
+        let old = access(&mut regions, start + page * PAGE, Some(value(page)));
+        assert_eq!(old, Ok(0));
+    }
+    for page in 0..PAGES {
+        let found = access(&mut regions, start + page * PAGE, None);
+        assert_eq!(found, Ok(value(page)));
+    }
 }
 
 #[test]

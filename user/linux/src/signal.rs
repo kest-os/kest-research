@@ -21,6 +21,7 @@ const DEFAULT: u64 = 0;
 const IGNORE: u64 = 1;
 
 const ON_STACK: u64 = 0x0800_0000;
+const RESTART: u64 = 0x1000_0000;
 const DO_NOT_MASK: u64 = 0x4000_0000;
 const ONCE: u64 = 0x8000_0000;
 
@@ -57,6 +58,11 @@ impl Action {
             IGNORE => Effect::Nothing,
             _ => Effect::Handle,
         }
+    }
+
+    /// Whether a call that this signal ends early is made again.
+    pub fn restarts(&self) -> bool {
+        self.0[1] & RESTART != 0
     }
 
     pub fn is_once(&self) -> bool {

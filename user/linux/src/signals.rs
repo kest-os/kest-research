@@ -4,8 +4,8 @@
 //! One that only computes learns about it with its next call.
 
 use crate::clock;
-use crate::process::{Process, Wait};
-use kest::{now, registers as at};
+use crate::process::{FIRST_THREAD, Process, Wait};
+use kest::{FOREVER, now, registers as at};
 use kest_linux::signal::{self, Action, BLOCKABLE, Cause, Effect, Registers, Stack};
 use kest_linux::{Errno, Result};
 
@@ -26,6 +26,52 @@ impl Process<'_> {
             }
         }
         None
+    }
+
+    /// Handle every signal that waits for a stopped thread. If it is in a
+    /// call, `result` is what the call leaves. Returns the value that the
+    /// thread goes on with, or nothing if the program has ended.
+    ///
+    /// If the call may be made `again`, that happens unless a handler runs
+    /// that does not want it.
+    pub fn deliver(&mut self, index: usize, result: Option<u64>, mut again: bool) -> Option<u64> {
+        let mut value = result;
+        while let Some((number, code)) = self.pending(index) {
+            let action = self.actions[usize::from(number)];
+            if action.effect(number) == Effect::Nothing {
+                continue;
+            }
+            if again && action.restarts() {
+                value = self.step_back(index).or(value);
+            }
+            again = false;
+            let cause = Cause {
+                number,
+                code,
+                detail: FIRST_THREAD,
+                vector: 0,
+                error: 0,
+            };
+            if !self.handle(index, &cause, value) {
+                return None;
+            }
+            // The handler starts with zero, and gets the value back later.
+            value = value.map(|_| 0);
+        }
+        if again {
+            value = self.step_back(index).or(value);
+        }
+        Some(value.unwrap_or(0))
+    }
+
+    /// Put a thread back in front of its call. Returns the call's number,
+    /// which belongs in RAX again.
+    fn step_back(&mut self, index: usize) -> Option<u64> {
+        const CALL_BYTES: u64 = 2;
+        let mut registers = self.registers(index).ok()?;
+        registers[at::RIP] = registers[at::RIP].checked_sub(CALL_BYTES)?;
+        self.set_registers(index, &registers).ok()?;
+        Some(registers[at::RAX])
     }
 
     /// Do what the program asked for when this signal arrives. If the thread
@@ -136,9 +182,26 @@ impl Process<'_> {
         Ok(0)
     }
 
+    /// A thread that starts to wait may have a signal already. It could not
+    /// be told while it ran.
+    pub fn interrupt_if_signalled(&mut self, index: usize) {
+        let shared = self.pending;
+        if self.thread(index).is_some_and(|thread| {
+            thread.is_waiting() && (thread.pending | shared) & !thread.mask != 0
+        }) {
+            self.interrupt(index);
+        }
+    }
+
     /// End the wait of a thread early.
     fn interrupt(&mut self, index: usize) {
         let mut result = Err(Errno::INTR);
+        // Making a call again would start a limited wait from its beginning.
+        let again = self.thread(index).is_some_and(|thread| match thread.wait {
+            Wait::Input { .. } => true,
+            Wait::Futex { .. } => thread.deadline == FOREVER,
+            _ => false,
+        });
         if let Some(thread) = self.thread(index)
             && let Wait::Time { left } = thread.wait
             && left != 0
@@ -148,7 +211,7 @@ impl Process<'_> {
                 result = Err(error);
             }
         }
-        self.finish(index, result);
+        self.leave_call(index, result, again);
     }
 
     pub fn set_action(&mut self, [number, new, old]: [u64; 3], bytes: u64) -> Result<u64> {
@@ -166,6 +229,13 @@ impl Process<'_> {
             self.store_words(old, &before.0)?;
         }
         self.actions[usize::from(number)] = after;
+        if after.effect(number) == Effect::Nothing {
+            let others = !signal::bit(number);
+            self.pending &= others;
+            for thread in self.tables.threads.iter_mut().flatten() {
+                thread.pending &= others;
+            }
+        }
         Ok(0)
     }
 

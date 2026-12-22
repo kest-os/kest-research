@@ -356,27 +356,19 @@ impl<'a> Process<'a> {
 
     /// Finish the call of a thread. It may have to handle a signal first.
     pub fn finish(&mut self, index: usize, result: Result<u64>) {
+        self.leave_call(index, result, false);
+    }
+
+    /// Finish a call, or make it `again` once signals have been handled.
+    pub fn leave_call(&mut self, index: usize, result: Result<u64>, again: bool) {
         let Some(thread) = self.thread(index) else {
             return;
         };
         thread.wait = Wait::Nothing;
         thread.deadline = FOREVER;
-        let mut value = encode(result);
-        while let Some((number, code)) = self.pending(index) {
-            let cause = Cause {
-                number,
-                code,
-                detail: FIRST_THREAD,
-                vector: 0,
-                error: 0,
-            };
-            if !self.handle(index, &cause, Some(value)) {
-                return;
-            }
-            // The handler starts with zero, and gets the value back later.
-            value = 0;
-        }
-        if let Some(token) = self.thread(index).and_then(|thread| thread.token.take()) {
+        if let Some(value) = self.deliver(index, Some(encode(result)), again)
+            && let Some(token) = self.thread(index).and_then(|thread| thread.token.take())
+        {
             let _ = token.resume(value);
         }
     }
@@ -439,8 +431,11 @@ impl<'a> Process<'a> {
         }
     }
 
+    /// Let a thread go on after a fault.
     fn retry(&mut self, index: usize) {
-        if let Some(token) = self.thread(index).and_then(|thread| thread.token.take()) {
+        if self.deliver(index, None, false).is_some()
+            && let Some(token) = self.thread(index).and_then(|thread| thread.token.take())
+        {
             let _ = token.retry();
         }
     }
