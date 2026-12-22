@@ -23,14 +23,14 @@ The [simulated machine](../kernel/core/src/kernel/tests/machine.rs) runs the ker
 - [random.rs](../kernel/core/src/kernel/tests/random.rs) lets programs on up to five CPUs make any call with likely and unlikely arguments. It follows every message from its sender to its outcome and checks that a refused call changed nothing.
 - [audit.rs](../kernel/core/src/kernel/tests/audit.rs) runs after every event. It recomputes each count, list, charge and page-table entry from the objects themselves and compares.
 
-A failure prints the seed of its world. Replay it, or explore further, with these variables.
+A failure prints the seed of its world. Set `KEST_SEED` to start with that world, and `KEST_EVENTS` to explore further.
 
 ```sh
-KEST_SEED=1234 KEST_EVENTS=1 cargo test -p kest-kernel-core random
+KEST_SEED=1234 cargo test -p kest-kernel-core random
 KEST_SEED=5000 KEST_EVENTS=1000000 cargo test -p kest-kernel-core random
 ```
 
-The simulator cannot show what only a CPU does. It handles whole events, so it does not model the kernel's lock, weakly ordered memory, the entry code or real devices.
+The simulator cannot show what only a CPU does. It handles whole events and its clock stands still during each, so it does not model the kernel's lock, how long an event takes, weakly ordered memory, the entry code or real devices.
 
 ## Prove that the tests notice
 
@@ -46,8 +46,6 @@ Filter by name with `cargo xtask test guest recovery`. The logs of the last run 
 - `fault-*` scenarios boot the test image. It announces one [fatal report](architecture.md#fatal-reports) and then [causes it](../kernel/src/selftest/faults.rs) in the kernel.
 
 Disk scenarios can append `4k` or `flush-error` to `device virtio-disk` or `device nvme-disk`. The first requires 4 KiB transfers. The second lets writes succeed but fails flushes, so a driver that skips them cannot pass just because cached data is still readable. VirtIO also supports `read-only`.
-
-Pull requests run `cargo xtask test --against DIR`, which also requires every test, check and scenario of the base by name.
 
 ## Write a program
 
@@ -74,13 +72,13 @@ Pull requests run `cargo xtask test --against DIR`, which also requires every te
 
 2. Run `cargo xtask run` and type `count 5`, or run it in place of the shell with `cargo xtask run count`.
 
-Neither the kernel nor the runner changes. The [runtime library](../user/kest/src/lib.rs) wraps every kernel object. The [`lines` program](../user/demos/src/bin/lines.rs) shows how to use a granted file and the [console driver](../user/console/src/main.rs) how to serve clients.
+Neither the kernel nor the runner changes. The bundle holds at most [48 files](../abi/src/bundle.rs). The [runtime library](../user/kest/src/lib.rs) wraps every kernel object. The [`lines` program](../user/demos/src/bin/lines.rs) shows how to use a granted file and the [console driver](../user/console/src/main.rs) how to serve clients.
 
 ## Run a Linux program
 
 `linux` holds ordinary Rust programs that the runner builds for Linux and puts into the bundle. Run `cargo xtask run` and type `with bundle,random linux hello-linux`. `with` names what the shell passes on. After `linux -v` the server reports every call that it does not know.
 
-A program named `check-*` also runs on the host during `cargo xtask test host`. What it expects of Kest must therefore be true of Linux. Give each case a unique name within its program. The full suite requires the same cases on Linux and Kest, and `--against` keeps each by program and name.
+A program named `check-*` also runs on the host during `cargo xtask test host`. What it expects of Kest must therefore be true of Linux. Give each case a unique name within its program. The full suite requires the same cases on Linux and Kest.
 
 Extend [check-linux](../linux/src/bin/check-linux.rs), [check-linux-files](../linux/src/bin/check-linux-files.rs), [check-linux-processes](../linux/src/bin/check-linux-processes.rs) or [check-linux-fork](../linux/src/bin/check-linux-fork.rs) when you add a call, and see it pass on the host first.
 
@@ -104,9 +102,9 @@ Extend [check-linux](../linux/src/bin/check-linux.rs), [check-linux-files](../li
 
 4. Run it with `cargo xtask test guest NAME`. If the crate has a library, `cargo xtask test host` also runs its tests on the host.
 
-To have `cargo xtask run` start the service too, add its line to [services.txt](../user/init/services.txt).
+Compare your provider with each promise in the contract as well, because the test [does not catch every broken one](architecture.md#known-gaps).
 
-This never changes the kernel, the runner or another component. A device that the runner cannot attach yet is a change to the reference machine, so ask first. If anything else seems to be needed, the contract is missing something. Raise that instead of working around it.
+Outside its own directory the change touches at most `Cargo.lock`. To have `cargo xtask run` start the service too, change [services.txt](../user/init/services.txt). That machine has a VirtIO disk and a device for random numbers. A device that the runner cannot attach yet is a change to the reference machine, so ask first. If anything else seems to be needed, the contract is missing something. Raise that instead of working around it.
 
 ## Diagnose a failed boot
 
