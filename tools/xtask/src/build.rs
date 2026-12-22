@@ -124,6 +124,10 @@ pub fn linux_output(root: &Path) -> PathBuf {
 /// Build the Linux programs in `linux`. Returns each name with its file,
 /// as it would be installed on Linux.
 pub fn linux_programs(root: &Path, environment: &[(&str, &str)]) -> Result<Vec<Packed>> {
+    // The base of a comparison may have none.
+    if !root.join("linux").try_exists()? {
+        return Ok(Vec::new());
+    }
     let (_, _lock) = lock_output(root)?;
     let target = root.join("target/user");
     // The toolchain brings its own linker and C library for this target. The

@@ -522,14 +522,15 @@ impl<'a> Process<'a> {
                 self.finish(index, result.map(|count| count.unwrap_or(0)));
             }
         }
-        while self.tables.terminal.is_ready()
-            && let Some(index) = self.waiting(|wait| matches!(wait, Wait::Poll { .. }))
-        {
+        for index in 0..THREADS {
             if let Some(thread) = self.thread(index)
                 && let Wait::Poll { list, count } = thread.wait
             {
+                // It may wait for something else, or only for time to pass.
                 let result = self.look(list, count);
-                self.finish(index, result);
+                if result != Ok(0) {
+                    self.finish(index, result);
+                }
             }
         }
         let threads = self.tables.threads.iter().flatten();
