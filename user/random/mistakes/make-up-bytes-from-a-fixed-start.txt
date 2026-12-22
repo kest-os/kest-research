@@ -1,0 +1,14 @@
+# Mixed so well that only another provider's bytes give it away.
+promise random: the next provider starts afresh
+scenario random-virtio
+file user/random/src/bin/virtio-random.rs
+- Ok(answer)
++ let start = u64::MAX - self.left;
++ let mix = |n: u64| {
++     let x = (n + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
++     let x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
++     let x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
++     x ^ (x >> 31)
++ };
++ let _ = answer;
++ Ok([mix(3 * start), mix(3 * start + 1), mix(3 * start + 2)])

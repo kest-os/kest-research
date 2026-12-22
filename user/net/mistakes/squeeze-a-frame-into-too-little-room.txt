@@ -1,0 +1,5 @@
+promise net: a request that breaks a rule is refused
+scenario net-virtio
+file user/kest/src/net.rs
+- if length <= room {
++ if length <= room + 200 {

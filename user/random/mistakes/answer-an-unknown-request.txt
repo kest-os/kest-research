@@ -1,0 +1,5 @@
+promise random: an unknown request is refused
+scenario random-virtio
+file user/kest/src/random.rs
+- let answer = if words[0] == FILL {
++ let answer = if words[0] != 0 {

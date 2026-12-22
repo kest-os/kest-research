@@ -13,7 +13,7 @@ pub fn ensure(condition: bool, promise: &'static str) -> Outcome {
 /// Tells the runner which promises of a contract hold, each by its name.
 pub struct Report {
     contract: &'static str,
-    /// Repeats the test.
+    /// Repeats the test, unless it is zero because nothing is left to chance.
     seed: u64,
     held: u64,
 }
@@ -34,7 +34,11 @@ impl Report {
     pub fn still<T>(&self, promise: &str, outcome: Outcome<T>) -> core::result::Result<T, Broken> {
         outcome.map_err(|reason| {
             let Self { contract, seed, .. } = self;
-            crate::println!("check {contract}: {promise}: {reason} (seed {seed})");
+            if *seed == 0 {
+                crate::println!("check {contract}: {promise}: {reason}");
+            } else {
+                crate::println!("check {contract}: {promise}: {reason} (seed {seed})");
+            }
             Broken
         })
     }

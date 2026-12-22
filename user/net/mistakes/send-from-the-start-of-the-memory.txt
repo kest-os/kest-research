@@ -1,0 +1,5 @@
+promise net: frames arrive whole and in order
+scenario net-virtio
+file user/net/src/bin/virtio-net.rs
+- memory.get(offset, &self.sending.buffer.memory, to, length)?;
++ memory.get(offset - offset, &self.sending.buffer.memory, to, length)?;
