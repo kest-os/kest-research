@@ -1,8 +1,9 @@
 [workspace]
-members = ["kernel", "kernel/core", "tools/xtask"]
+members = ["abi", "kernel", "kernel/core", "tools/xtask", "user/*"]
 # Plain `cargo build` and `cargo test` cover the crates that run on the host.
-# The kernel image only builds for its bare-metal target, through `cargo xtask`.
-default-members = ["kernel/core", "tools/xtask"]
+# The kernel image and user programs only build for the bare-metal target,
+# through `cargo xtask`.
+default-members = ["abi", "kernel/core", "tools/xtask"]
 resolver = "3"
 
 [workspace.package]
@@ -24,3 +25,13 @@ inherits = "release"
 panic = "abort"
 overflow-checks = true
 debug = true
+
+# User programs. They unwind nothing, so a panic ends the program.
+[profile.user]
+inherits = "release"
+panic = "abort"
+debug = true
+
+# The simulated machine is audited after every event. Optimise it a little.
+[profile.test]
+opt-level = 1

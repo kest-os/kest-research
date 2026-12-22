@@ -8,8 +8,8 @@
 
 use crate::fits_span;
 use crate::inventory::{ByteSpan, LiveSpans, MAX_MAP_ENTRIES, MapEntry, PAGE_SIZE};
+use crate::layout::{HIGH_HALF, IMAGE};
 use crate::machine::Cpu;
-use crate::paging::{HIGH_HALF, IMAGE, MAX_BUNDLE_BYTES};
 use crate::reject::Reject;
 use core::ops::Range;
 
@@ -18,6 +18,8 @@ const FOUR_LEVEL_PAGING: u64 = 0;
 /// The revision of the module response that describes files the way
 /// [`handoff`] reads them.
 const MODULE_RESPONSE_REVISION: u64 = 2;
+/// The largest bundle the kernel accepts.
+pub const MAX_BUNDLE_BYTES: u64 = 256 << 20;
 /// The first two words of every request identifier.
 const REQUEST_MAGIC: [u64; 2] = [0xc7b1_dd30_df4c_8b88, 0x0a82_e883_a194_f07b];
 
@@ -116,11 +118,10 @@ pub struct Machine {
 }
 
 /// Where the loader put its copy of the bundle: an address inside its
-/// direct map and a length bounded by the selected purpose.
+/// direct map and its length.
 pub struct Module {
     pub address: u64,
-    pub length: usize,
-    pub purpose: Purpose,
+    pub length: u64,
 }
 
 /// Everything the kernel keeps from the loader, as plain values.
@@ -135,46 +136,6 @@ pub struct Handoff {
     pub physical_bits: u8,
 }
 
-/// Only the loader may opt into execution.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Purpose {
-    Data,
-    Program,
-    Project,
-    Session,
-    Native,
-    Result,
-}
-
-/// Stop at the first mismatch. A short string must never cause an extra read.
-fn purpose(string: u64, base: u64, mut byte: impl FnMut(u64) -> u8) -> Result<Purpose, Reject> {
-    let mut read = |index: usize| {
-        let address = string.checked_add(index as u64).ok_or(Reject::Address)?;
-        if !(base..IMAGE).contains(&address) {
-            return Err(Reject::Address);
-        }
-        Ok(byte(address))
-    };
-    let (kind, tag, start): (_, &[u8], _) = match read(0)? {
-        0 => return Ok(Purpose::Data),
-        b'p' if read(1)? == b'r' && read(2)? == b'o' => match read(3)? {
-            b'g' => (Purpose::Program, b"ram\0", 4),
-            b'j' => (Purpose::Project, b"ect\0", 4),
-            _ => return Err(Reject::ModuleString),
-        },
-        b'r' => (Purpose::Result, b"esult\0", 1),
-        b'n' => (Purpose::Native, b"ative\0", 1),
-        b's' => (Purpose::Session, b"ession\0", 1),
-        _ => return Err(Reject::ModuleString),
-    };
-    for (i, &expected) in tag.iter().enumerate() {
-        if read(start + i)? != expected {
-            return Err(Reject::ModuleString);
-        }
-    }
-    Ok(kind)
-}
-
 /// Judge the loader's handoff and copy its memory map into `entries`.
 ///
 /// `read(address, count)` must return `count` words of loader memory,
@@ -182,13 +143,11 @@ fn purpose(string: u64, base: u64, mut byte: impl FnMut(u64) -> u8) -> Result<Pu
 /// aligned run in the upper half below the linked image, and only after
 /// everything that led to that address was accepted. The first call reads
 /// the direct map's own response. Every later call stays at or above the
-/// direct map's base. `byte` reads the module string one byte at a time
-/// inside the same bounds, without assuming alignment.
+/// direct map's base.
 pub fn handoff(
     machine: &Machine,
     responses: &Responses,
     mut read: impl FnMut(u64, usize) -> [u64; 3],
-    byte: impl FnMut(u64) -> u8,
     entries: &mut [MapEntry; MAX_MAP_ENTRIES],
 ) -> Result<Handoff, Reject> {
     // Nothing else in the block means anything until the loader has
@@ -238,27 +197,15 @@ pub fn handoff(
     if version != 0 {
         return Err(Reject::Modules);
     }
-    if !(1..=crate::paging::native::BUNDLE_LIMIT as u64).contains(&size) {
+    if !(1..=MAX_BUNDLE_BYTES).contains(&size) {
         return Err(Reject::ModuleSize);
     }
     if !fits_span(address, size, PAGE_SIZE, base..IMAGE) {
         return Err(Reject::Address);
     }
-    // The file's fourth word is the path. Its fifth points to the string.
-    let [string, ..] = words(file + 32, 1, base)?;
-    let purpose = purpose(string, base, byte)?;
-    let limit = match purpose {
-        Purpose::Session => MAX_BUNDLE_BYTES as u64,
-        Purpose::Native | Purpose::Result => crate::paging::native::BUNDLE_LIMIT as u64,
-        _ => PAGE_SIZE,
-    };
-    if size > limit {
-        return Err(Reject::ModuleSize);
-    }
     let module = Module {
         address,
-        length: size as usize,
-        purpose,
+        length: size,
     };
 
     let [version, physical, linked] =

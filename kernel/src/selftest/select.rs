@@ -1,8 +1,8 @@
-//! Which isolated check or fault the host asked for.
+//! Which fault the host asked for.
 //!
 //! The host passes the name through QEMU's firmware configuration device
-//! under `opt/kest/check` or `opt/kest/fault`, so selecting a test changes
-//! neither the image nor the bundle nor the loader's configuration.
+//! under `opt/kest/fault`, so selecting one changes neither the image nor
+//! the bundle nor the loader's configuration.
 
 use core::arch::asm;
 use core::array::from_fn;
@@ -36,13 +36,8 @@ fn read() -> u8 {
     byte
 }
 
-pub(super) enum Test<'a> {
-    Check(&'a [u8]),
-    Fault(&'a [u8]),
-}
-
-/// Copy the requested test name into `buffer`, if the host supplied one.
-pub(super) fn requested(buffer: &mut [u8; MAX_NAME]) -> Option<Test<'_>> {
+/// Copy the requested fault name into `buffer`, if the host supplied one.
+pub(super) fn requested(buffer: &mut [u8; MAX_NAME]) -> Option<&[u8]> {
     select(SIGNATURE);
     if from_fn::<u8, 4, _>(|_| read()) != *b"QEMU" {
         return None;
@@ -57,18 +52,16 @@ pub(super) fn requested(buffer: &mut [u8; MAX_NAME]) -> Option<Test<'_>> {
         let Some(end) = name.iter().position(|&b| b == 0) else {
             continue;
         };
-        let test = match &name[..end] {
-            b"opt/kest/check" => Test::Check,
-            b"opt/kest/fault" => Test::Fault,
-            _ => continue,
-        };
-        // An overlong name is cut short and then matches no test.
+        if &name[..end] != b"opt/kest/fault" {
+            continue;
+        }
+        // An overlong name is cut short and then matches no fault.
         let length = (size as usize).min(MAX_NAME);
         select(key);
         for byte in &mut buffer[..length] {
             *byte = read();
         }
-        return Some(test(&buffer[..length]));
+        return Some(&buffer[..length]);
     }
     None
 }

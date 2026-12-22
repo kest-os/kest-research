@@ -11,4 +11,4 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-kest-kernel-core = { path = "../../kernel/core" }
+kest-abi = { path = "../../abi" }

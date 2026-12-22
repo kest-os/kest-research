@@ -17,21 +17,26 @@ pub const GDT_ENTRIES: usize = 7;
 pub const TASK_STATE_BYTES: usize = 104;
 /// Architectural x86 exception vectors (0..31). Kest handles all of them.
 pub const VECTORS: usize = 32;
-/// The primary interrupt controller routes the interval timer to this gate.
+/// Each CPU's own timer.
 pub const TIMER_VECTOR: u32 = 0x20;
-/// Software interrupts available to programs. Only exit is final.
-pub const EXIT_VECTOR: u32 = 0x80;
-pub const APPEND_VECTOR: u32 = 0x81;
-pub const SESSION_VECTOR: u32 = 0x82;
-pub const IDT_ENTRIES: usize = SESSION_VECTOR as usize + 1;
+/// Another CPU wants this one in the kernel.
+pub const WAKE_VECTOR: u32 = 0x21;
+/// Interrupt line zero. The other lines follow.
+pub const LINE_VECTOR: u32 = 0x30;
+/// The interrupt controller withdrew an interrupt it had announced.
+pub const SPURIOUS_VECTOR: u32 = 0x4f;
+pub const IDT_ENTRIES: usize = SPURIOUS_VECTOR as usize + 1;
+/// Marks a context saved by `syscall`. No interrupt uses it.
+pub const CALL_VECTOR: u32 = 0x100;
 
 pub const NMI: u32 = 2;
+pub const BREAKPOINT: u32 = 3;
 pub const DOUBLE_FAULT: u32 = 8;
 pub const PAGE_FAULT: u32 = 14;
 pub const MACHINE_CHECK: u32 = 18;
 
-/// One bit per synchronous fault or trap a program can cause on the
-/// reference machine (Intel SDM, volume 3A, table 7-1). A bad TSS belongs
+/// One bit per synchronous fault or trap a program can cause
+/// (Intel SDM, volume 3A, table 7-1). A bad TSS belongs
 /// to the kernel. Interrupts, aborts and unsupported vectors stay fatal.
 pub const PROGRAM_FAULTS: u32 = {
     let mut mask = 0;
@@ -105,20 +110,17 @@ pub fn descriptor_table(task_state: u64) -> [u64; GDT_ENTRIES] {
 }
 
 /// The gate for `vector`: enter `handler` in the kernel's code segment with
-/// interrupts masked. Double faults and non-maskable interrupts get their
-/// own stacks. Other gates use the interrupted stack at kernel privilege
-/// and RSP0 on entry from user mode.
+/// interrupts masked. Double faults, non-maskable interrupts and machine
+/// checks get their own stacks. Other gates use the interrupted stack at
+/// kernel privilege and the thread's context frame on entry from user mode.
+/// Only the breakpoint gate accepts a software interrupt from a program.
 pub fn interrupt_gate(vector: u32, handler: u64) -> [u64; 2] {
     let stack = match vector {
         DOUBLE_FAULT => DOUBLE_FAULT_STACK,
-        NMI => NMI_STACK,
+        NMI | MACHINE_CHECK => NMI_STACK,
         _ => 0,
     };
-    let privilege = if matches!(vector, EXIT_VECTOR | APPEND_VECTOR | SESSION_VECTOR) {
-        RING_THREE
-    } else {
-        0
-    };
+    let privilege = if vector == BREAKPOINT { RING_THREE } else { 0 };
     let offset_low = handler & 0xffff;
     let offset_middle = (handler & 0xffff_0000) << 32;
     [
@@ -131,6 +133,11 @@ pub fn interrupt_gate(vector: u32, handler: u64) -> [u64; 2] {
             | offset_middle,
         handler >> 32,
     ]
+}
+
+/// The value of the STAR register, which gives `syscall` its selectors.
+pub fn system_call_selectors() -> u64 {
+    u64::from(KERNEL_CODE) << 32 | u64::from(USER_DATA - 8) << 48
 }
 
 /// Whether the CPU saves a meaningful instruction pointer for `vector`.
@@ -191,11 +198,12 @@ mod tests {
                 let decoded = (low & 0xffff) | (low >> 48 << 16) | (high << 32);
                 assert_eq!(decoded, handler);
                 assert_eq!(low >> 16 & 0xffff, u64::from(KERNEL_CODE));
-                assert_eq!(low >> 40 & 0xff, 0x8e, "present ring-0 interrupt gate");
+                let kind = if vector == 3 { 0xee } else { 0x8e };
+                assert_eq!(low >> 40 & 0xff, kind, "present interrupt gate");
                 let stack = low >> 32 & 0xff;
                 let expected = match vector {
                     8 => 1,
-                    2 => 2,
+                    2 | 18 => 2,
                     _ => 0,
                 };
                 assert_eq!(stack, expected, "vector {vector}");
@@ -204,45 +212,27 @@ mod tests {
     }
 
     #[test]
-    fn the_timer_uses_a_privileged_interrupt_gate_on_the_entry_stack() {
-        assert_eq!(TIMER_VECTOR, 0x20);
-        assert_eq!(
-            interrupt_gate(TIMER_VECTOR, 0xffff_ffff_8000_1234),
-            [0x8000_8e00_0008_1234, 0xffff_ffff]
-        );
-    }
-
-    #[test]
-    fn the_session_gate_also_requires_the_kernel_entry_stack() {
-        assert_eq!(IDT_ENTRIES, 131);
-        assert_eq!(interrupt_gate(0x82, 0x1234), [0xee00_0008_1234, 0]);
-    }
-
-    #[test]
-    fn only_exit_and_append_accept_user_requests() {
-        assert_eq!(IDT_ENTRIES, 131);
-        assert_eq!(APPEND_VECTOR, 0x81);
-        for vector in 0..256 {
+    fn only_the_breakpoint_gate_accepts_a_software_interrupt() {
+        for vector in 0..IDT_ENTRIES as u32 {
             let [low, _] = interrupt_gate(vector, 0);
-            let user = matches!(vector, 0x80..=0x82);
-            assert_eq!(low >> 45 & 3, if user { 3 } else { 0 }, "vector {vector}");
+            let expected = if vector == 3 { 3 } else { 0 };
+            assert_eq!(low >> 45 & 3, expected, "vector {vector}");
         }
     }
 
     #[test]
-    fn only_the_exit_gate_accepts_a_user_interrupt() {
-        // All three requests must use the kernel code selector
-        // and RSP0. Every other vector stays privileged.
-        assert_eq!(EXIT_VECTOR, 0x80);
-        for vector in 0..256 {
-            let [low, high] = interrupt_gate(vector, 0xffff_ffff_8000_1234);
-            if matches!(vector, 0x80..=0x82) {
-                // Kernel code, RSP0, present ring-3 interrupt gate.
-                assert_eq!([low, high], [0x8000_ee00_0008_1234, 0xffff_ffff]);
-            } else {
-                assert_eq!(low >> 45 & 3, 0, "vector {vector}");
-            }
-        }
+    fn the_call_instruction_loads_the_selectors_the_table_defines() {
+        // SYSCALL adds 8 for the stack selector. SYSRET adds 16 for code
+        // and 8 for the stack, and forces ring three.
+        let star = system_call_selectors();
+        let (kernel, user) = (star >> 32 & 0xffff, star >> 48);
+        assert_eq!(star as u32, 0);
+        assert_eq!(
+            (kernel, kernel + 8),
+            (KERNEL_CODE.into(), KERNEL_DATA.into())
+        );
+        assert_eq!((user + 16) | 3, USER_CODE.into());
+        assert_eq!((user + 8) | 3, USER_DATA.into());
     }
 
     #[test]

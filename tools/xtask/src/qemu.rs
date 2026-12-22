@@ -1,13 +1,12 @@
 //! Booting an image on the reference machine.
 //!
-//! The reference machine is QEMU's `q35` board with one emulated CPU,
-//! 256 MiB of RAM, UEFI firmware and a serial port. This file is its
+//! The reference machine is QEMU's `q35` board with one emulated CPU, 256
+//! MiB of RAM, UEFI firmware and a serial port. This file is its
 //! definition. Every boot starts from a fresh run directory: a new copy of
 //! the firmware variables and a boot partition that QEMU synthesises from
 //! plain files. Nothing a previous run left behind can influence the next.
 
-use crate::{Result, guest};
-pub use kest_kernel_core::limine::Purpose;
+use crate::{Result, limine};
 use std::env;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -21,12 +20,10 @@ use std::time::{Duration, Instant};
 
 pub const MEMORY_MIB: u32 = 256;
 const QEMU: &str = "qemu-system-x86_64";
-/// How long the kernel has to write its final record.
-const DEADLINE: Duration = Duration::from_secs(60);
+/// How long a scripted session may take.
+const DEADLINE: Duration = Duration::from_secs(40);
 /// How long the CPU has to stop after the final record.
 const HALT_DEADLINE: Duration = Duration::from_secs(2);
-/// Every record starts with this prefix on a line of its own.
-const PREFIX: &str = "kest: ";
 
 /// Where supported Linux distributions install OVMF (UEFI firmware) and its
 /// variable template.
@@ -48,45 +45,22 @@ const FIRMWARE: [(&str, &str); 3] = [
     ),
 ];
 
-/// The test image can run one check in isolation or trigger one fault.
-pub enum Test<'a> {
-    Check(&'a str),
-    Fault(&'a str),
-    Storage { interrupt: bool },
-}
-
-#[derive(Debug, Eq, PartialEq)]
-pub enum Clock {
-    Host,
-    Instructions,
-}
-
 /// One boot of one image.
 pub struct Guest<'a> {
     /// Names the run directory under `target/kest/guests`.
     pub name: &'a str,
-    /// The verified UEFI loader, from [`crate::limine::loader`].
-    pub loader: &'a Path,
     pub kernel: &'a Path,
     /// The bundle, or `None` to boot without a module.
     pub bundle: Option<&'a [u8]>,
-    /// The loader selects whether and how to run this bundle.
-    pub purpose: Purpose,
-    pub clock: Clock,
     pub memory_mib: u32,
-    pub test: Option<Test<'a>>,
-    pub disk: Option<&'a [u8]>,
+    /// A fault for the test image to trigger.
+    pub fault: Option<&'a str>,
+    /// Run on the host's CPU instead of an emulated one.
+    pub accelerated: bool,
 }
 
-impl Guest<'_> {
-    fn directory(&self) -> PathBuf {
-        Path::new("target/kest/guests").join(self.name)
-    }
-
-    pub fn trace(&self) -> PathBuf {
-        self.directory().join("program.log")
-    }
-}
+/// Something to wait for on the console, and what to type then.
+pub type Step = (&'static str, &'static str);
 
 /// How a boot ended.
 #[derive(Debug, Eq, PartialEq)]
@@ -97,44 +71,20 @@ pub enum End {
     Running,
     /// QEMU exited on its own, as it does when the guest resets.
     Exited,
-    /// No final record arrived before the deadline.
+    /// Nothing further arrived before the deadline.
     TimedOut,
     /// The runner lost access to the machine state or serial stream.
     Failed(String),
 }
 
-fn boot_end(end: Result<End>, serial: std::io::Result<()>) -> End {
-    match (end, serial) {
-        (Err(error), _) => End::Failed(error.to_string()),
-        (_, Err(error)) => End::Failed(error.to_string()),
-        (Ok(end), Ok(())) => end,
-    }
-}
-
-#[test]
-fn a_serial_error_fails_the_boot_without_hiding_an_inspection_error() {
-    let serial = || Err(std::io::Error::other("serial failed"));
-    assert_eq!(
-        boot_end(Ok(End::Halted), serial()),
-        End::Failed("serial failed".into())
-    );
-    assert_eq!(
-        boot_end(Err("inspection failed".into()), serial()),
-        End::Failed("inspection failed".into())
-    );
-}
-
 pub struct Outcome {
-    /// Every record in order, without the `kest: ` prefix.
-    pub records: Vec<String>,
+    /// Everything that appeared on the serial port after the firmware.
+    pub text: String,
     pub end: End,
+    /// How many steps of the script were reached.
+    pub steps: usize,
     /// Holds `serial.log` and `qemu.log` for this run.
     pub directory: PathBuf,
-}
-
-/// A record after which the kernel does nothing but halt.
-pub fn is_final(record: &str) -> bool {
-    record == "halt" || record.starts_with("reject ") || record.starts_with("fatal ")
 }
 
 /// The version line of the installed emulator.
@@ -169,39 +119,30 @@ fn option(path: &Path) -> Result<String> {
     Ok(text.replace(',', ",,"))
 }
 
+/// Names end up in paths and QEMU options.
+pub fn is_name(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 /// Lay out a fresh run directory and return it with the command that boots
-/// it.
+/// it. The caller connects the serial port.
 fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
-    // Both names end up in a path or a QEMU option.
-    if !guest::is_name(guest.name) {
+    if !is_name(guest.name) || guest.fault.is_some_and(|name| !is_name(name)) {
         return Err(format!("`{}` is not a scenario name", guest.name).into());
     }
-    let selection = match guest.test {
-        Some(Test::Check(name)) => Some(("check", name)),
-        Some(Test::Fault(name)) => Some(("fault", name)),
-        Some(Test::Storage { interrupt }) => Some((
-            "check",
-            if interrupt {
-                "program-storage-interrupt"
-            } else {
-                "program-storage"
-            },
-        )),
-        None => None,
-    };
-    if let Some((kind, name)) = selection
-        && !guest::is_name(name)
-    {
-        return Err(format!("`{name}` is not a {kind} name").into());
-    }
-    let directory = env::current_dir()?.join(guest.directory());
+    let directory = env::current_dir()?
+        .join("target/kest/guests")
+        .join(guest.name);
     if directory.try_exists()? {
         fs::remove_dir_all(&directory)?;
     }
     let partition = directory.join("esp");
     fs::create_dir_all(partition.join("EFI/BOOT"))?;
     fs::create_dir_all(partition.join("kest"))?;
-    fs::copy(guest.loader, partition.join("EFI/BOOT/BOOTX64.EFI"))?;
+    fs::copy(limine::loader()?, partition.join("EFI/BOOT/BOOTX64.EFI"))?;
     fs::copy(guest.kernel, partition.join("kest/kernel.elf"))?;
 
     let config = fs::read_to_string("boot/limine.conf")?;
@@ -209,21 +150,13 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
     if config.lines().filter(names_module).count() != 1 {
         return Err("boot/limine.conf must name exactly one module".into());
     }
-    let mut config: Vec<&str> = match guest.bundle {
+    let config: Vec<&str> = match guest.bundle {
         Some(bundle) => {
             fs::write(partition.join("kest/bundle.bin"), bundle)?;
             config.lines().collect()
         }
         None => config.lines().filter(|line| !names_module(line)).collect(),
     };
-    match guest.purpose {
-        Purpose::Data => (),
-        Purpose::Result => config.push("    module_string: result"),
-        Purpose::Native => config.push("    module_string: native"),
-        Purpose::Program => config.push("    module_string: program"),
-        Purpose::Project => config.push("    module_string: project"),
-        Purpose::Session => config.push("    module_string: session"),
-    }
     fs::write(
         partition.join("EFI/BOOT/limine.conf"),
         config.join("\n") + "\n",
@@ -234,125 +167,42 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
     fs::copy(template, &variables)?;
 
     let mut qemu = Command::new(QEMU);
-    qemu.args(["-machine", "q35,accel=tcg", "-cpu", "Nehalem-v1,+nx"])
-        .args(["-smp", "1", "-m", &format!("{}M", guest.memory_mib)])
-        .args(["-nodefaults", "-no-user-config", "-no-reboot"])
-        .args(["-display", "none", "-nic", "none", "-monitor", "none"])
-        .args(["-serial", "stdio"])
-        .arg("-drive")
-        .arg(format!(
-            "if=pflash,unit=0,format=raw,readonly=on,file={}",
-            option(&code)?
-        ))
-        .arg("-drive")
-        .arg(format!(
-            "if=pflash,unit=1,format=raw,file={}",
-            option(&variables)?
-        ))
-        .arg("-drive")
-        .arg(format!(
-            "if=none,id=esp,format=raw,readonly=on,file=fat:{}",
-            option(&partition)?
-        ))
-        .args(["-device", "virtio-blk-pci,drive=esp,bootindex=1"]);
-    // The fixture is a different function from the firmware's disk.
-    if let Some(bytes) = guest.disk {
-        let path = directory.join("fixture.raw");
-        if guest.purpose == Purpose::Project
-            && guest
-                .bundle
-                .is_some_and(|bundle| bundle.starts_with(b"KPD1"))
-        {
-            let mut file = File::create(&path)?;
-            file.write_all(bytes)?;
-            let padding = guest::project::disk_bytes(bytes.len()) - bytes.len();
-            file.write_all(&[0xa5; 512][..padding])?;
-        } else if matches!(guest.test, Some(Test::Storage { .. })) {
-            fs::write(&path, bytes)?;
-        } else {
-            return Err("unexpected disk attachment".into());
-        }
-        qemu.arg("-drive")
-            .arg(format!(
-                "if=none,id=fixture,format=raw,readonly=on,file={}",
-                option(&path)?
-            ))
-            .args([
-                "-device",
-                concat!(
-                    "virtio-blk-pci,drive=fixture,id=storage,addr=05.0,disable-legacy=on,",
-                    "vectors=0,num-queues=1,queue-size=8,rombar=0"
-                ),
-            ]);
-    }
-    if guest.clock == Clock::Instructions {
-        // Charge 16 ns per instruction. Descheduling QEMU or draining a
-        // trace must not consume a program's turn.
-        qemu.args(["-icount", "shift=4"]);
-    }
-    if guest.purpose == Purpose::Project {
-        // Observe return registers at gate continuations without tracing
-        // every iteration of the supplied command's inner loop.
-        qemu.args(["-d", "int,cpu", "-dfilter"])
-            .arg(guest::project::filter(guest.bundle.unwrap()))
-            .arg("-D")
-            .arg(guest.trace());
-    } else if guest.name == guest::SUPPLIED
-        || guest.name == guest::native::SUPPLIED
-        || guest.purpose == Purpose::Session
-    {
-        // A supplied loop can revisit its entry millions of times. Each
-        // interrupt already includes the registers at the point of delivery.
-        qemu.args(["-d", "int", "-D"]).arg(guest.trace());
-    } else if matches!(
-        guest.purpose,
-        Purpose::Program | Purpose::Native | Purpose::Result
-    ) || matches!(guest.test, Some(Test::Check(_) | Test::Storage { .. }))
-    {
-        // A resumed turn can start anywhere on the code page. Interrupt
-        // events include their own register dump regardless of the filter.
-        let length = match guest.test {
-            _ if guest.purpose == Purpose::Result => crate::observe::PAGE,
-            _ if guest.purpose == Purpose::Native => 2 * crate::observe::PAGE,
-            Some(Test::Check(
-                "program-survives-fault"
-                | "program-survives-forced-stop"
-                | "program-output-deadline"
-                | "program-output-limit"
-                | "program-switch"
-                | "program-prompt"
-                | "program-search"
-                | "program-service"
-                | "program-service-recovery"
-                | "program-service-workloads",
-            )) => crate::observe::PAGE,
-            Some(Test::Storage { .. }) => crate::observe::PAGE,
-            _ => 1,
-        };
-        // A CPU dump precedes execution. For multi-turn traces we also
-        // need QEMU's notice that a block stopped before it started.
-        let log = if length == 1 {
-            "int,cpu"
-        } else {
-            "int,cpu,exec"
-        };
-        qemu.args(["-d", log, "-dfilter"])
-            .arg(format!("{:#x}+{length}", crate::observe::USER_ENTRY))
-            .arg("-D")
-            .arg(guest.trace());
-    }
-    if let Some((kind, name)) = selection {
+    qemu.args(if guest.accelerated {
+        ["-machine", "q35,accel=kvm", "-cpu", "host"]
+    } else {
+        ["-machine", "q35,accel=tcg", "-cpu", "Nehalem-v1,+nx"]
+    })
+    .args(["-smp", "1", "-m", &format!("{}M", guest.memory_mib)])
+    .args(["-nodefaults", "-no-user-config", "-no-reboot"])
+    .args(["-display", "none", "-nic", "none", "-monitor", "none"])
+    .arg("-drive")
+    .arg(format!(
+        "if=pflash,unit=0,format=raw,readonly=on,file={}",
+        option(&code)?
+    ))
+    .arg("-drive")
+    .arg(format!(
+        "if=pflash,unit=1,format=raw,file={}",
+        option(&variables)?
+    ))
+    .arg("-drive")
+    .arg(format!(
+        "if=none,id=esp,format=raw,readonly=on,file=fat:{}",
+        option(&partition)?
+    ))
+    .args(["-device", "virtio-blk-pci,drive=esp,bootindex=1"]);
+    if let Some(name) = guest.fault {
         qemu.arg("-fw_cfg")
-            .arg(format!("name=opt/kest/{kind},string={name}"));
+            .arg(format!("name=opt/kest/fault,string={name}"));
     }
     Ok((directory, qemu))
 }
 
-/// A started machine and the records arriving from its serial port.
-/// Dropping it stops the emulator.
+/// A started machine and what arrives from its serial port. Dropping it
+/// stops the emulator.
 struct Machine {
     child: Child,
-    records: mpsc::Receiver<String>,
+    serial: mpsc::Receiver<Vec<u8>>,
     reader: Option<thread::JoinHandle<std::io::Result<()>>>,
     directory: PathBuf,
 }
@@ -378,30 +228,31 @@ fn start(guest: &Guest<'_>, configure: impl FnOnce(&mut Command) -> Result<()>) 
     // Everything that can fail comes before the spawn, so that an error
     // never leaves an emulator running.
     let emulator_log = File::create(directory.join("qemu.log"))?;
-    let serial_log = File::create(directory.join("serial.log"))?;
+    let mut log = File::create(directory.join("serial.log"))?;
     let mut child = qemu
-        .stdin(
-            if matches!(guest.purpose, Purpose::Session | Purpose::Project)
-                || matches!(
-                    guest.test,
-                    Some(Test::Check("program-prompt") | Test::Storage { .. })
-                )
-            {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            },
-        )
+        .args(["-serial", "stdio"])
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(emulator_log)
         .spawn()
         .map_err(|error| format!("cannot start {QEMU}: {error}"))?;
-    let serial = child.stdout.take().expect("stdout is piped");
-    let (sender, records) = mpsc::channel();
-    let reader = thread::spawn(move || read_records(serial, serial_log, sender));
+    let mut stream = child.stdout.take().expect("stdout is piped");
+    let (sender, serial) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut buffer = [0; 4096];
+        loop {
+            let count = stream.read(&mut buffer)?;
+            if count == 0 {
+                return Ok(());
+            }
+            log.write_all(&buffer[..count])?;
+            // The receiver may already have stopped listening.
+            let _ = sender.send(buffer[..count].to_vec());
+        }
+    });
     Ok(Machine {
         child,
-        records,
+        serial,
         reader: Some(reader),
         directory,
     })
@@ -415,40 +266,31 @@ fn socket(kind: &str) -> PathBuf {
     env::temp_dir().join(format!("kest-{}-{sequence}.{kind}", std::process::id()))
 }
 
-/// Boot `guest` and follow it until its final record, its exit or the
-/// deadline. `echo` receives every record as it arrives. Once QEMU starts,
-/// failures belong to the outcome so the caller keeps the records and logs.
+/// Drop what the firmware and the loader wrote before the kernel started.
+fn after_firmware(bytes: &[u8]) -> String {
+    const START: &[u8] = b"kest: boot";
+    let start = bytes
+        .windows(START.len())
+        .position(|window| window == START);
+    String::from_utf8_lossy(&bytes[start.unwrap_or(bytes.len())..]).replace('\r', "")
+}
+
+/// Whether the kernel has written a complete final record.
+pub fn is_final(text: &str) -> bool {
+    text.split_inclusive('\n').any(|line| {
+        line.ends_with('\n')
+            && line.strip_prefix("kest: ").is_some_and(|record| {
+                record == "halt\n" || record.starts_with("reject ") || record.starts_with("fatal ")
+            })
+    })
+}
+
+/// Boot `guest` and play `script` against its console until its final
+/// record, its exit or the deadline. `inspect` sees the halted machine.
 pub fn boot(
     guest: &Guest<'_>,
-    mut echo: impl FnMut(&str),
-    inspect: impl FnOnce(&mut Monitor, &str, &[String]) -> Result<()>,
-) -> Result<Outcome> {
-    boot_with_input(
-        guest,
-        |record, _, _| {
-            echo(record);
-            Ok(None)
-        },
-        inspect,
-    )
-}
-
-pub fn boot_with_input(
-    guest: &Guest<'_>,
-    mut respond: impl FnMut(&str, &[String], &Path) -> Result<Option<u8>>,
-    inspect: impl FnOnce(&mut Monitor, &str, &[String]) -> Result<()>,
-) -> Result<Outcome> {
-    boot_with_bytes(
-        guest,
-        |line, records, path| Ok(respond(line, records, path)?.map(|byte| [byte])),
-        inspect,
-    )
-}
-
-pub fn boot_with_bytes<B: AsRef<[u8]>>(
-    guest: &Guest<'_>,
-    mut respond: impl FnMut(&str, &[String], &Path) -> Result<Option<B>>,
-    inspect: impl FnOnce(&mut Monitor, &str, &[String]) -> Result<()>,
+    script: &[Step],
+    inspect: impl FnOnce(&mut Monitor, &str, &str) -> Result<()>,
 ) -> Result<Outcome> {
     let control = socket("qmp");
     let mut machine = start(guest, |qemu| {
@@ -456,45 +298,43 @@ pub fn boot_with_bytes<B: AsRef<[u8]>>(
             .arg(format!("unix:{},server=on,wait=off", option(&control)?));
         Ok(())
     })?;
-
-    let deadline = if guest.purpose == Purpose::Session {
-        DEADLINE + Duration::from_secs(90)
-    } else if machine.child.stdin.is_some() {
-        DEADLINE + Duration::from_secs(60)
-    } else {
-        DEADLINE
-    };
     let started = Instant::now();
-    let mut records = Vec::new();
+    let mut bytes = Vec::new();
+    let mut text = String::new();
+    let mut steps = 0;
+    // Where the search for the next expected text begins.
+    let mut seen = 0;
     let end = loop {
-        let remaining = deadline.saturating_sub(started.elapsed());
-        match machine.records.recv_timeout(remaining) {
-            Ok(record) => {
-                let last = is_final(&record);
-                records.push(record);
-                let response = respond(records.last().unwrap(), &records, &control);
-                if let Err(error) = response.and_then(|bytes| {
-                    if let Some(bytes) = bytes {
-                        machine
-                            .child
-                            .stdin
-                            .as_mut()
-                            .ok_or("no serial input")?
-                            .write_all(bytes.as_ref())?;
-                    }
-                    Ok(())
-                }) {
-                    break Err(error);
-                }
-                if last {
-                    break confirm_halt(&mut machine.child, &control, |monitor, dump| {
-                        fs::write(machine.directory.join("registers.json"), dump)?;
-                        inspect(monitor, dump, &records)
-                    });
-                }
-            }
+        let remaining = DEADLINE.saturating_sub(started.elapsed());
+        match machine.serial.recv_timeout(remaining) {
+            Ok(chunk) => bytes.extend(chunk),
             Err(RecvTimeoutError::Timeout) => break Ok(End::TimedOut),
             Err(RecvTimeoutError::Disconnected) => break Ok(End::Exited),
+        }
+        text = after_firmware(&bytes);
+        let mut failed = None;
+        while let Some((expected, typed)) = script.get(steps)
+            && let Some(at) = text.get(seen..).and_then(|new| new.find(expected))
+        {
+            seen += at + expected.len();
+            steps += 1;
+            let input = machine.child.stdin.as_mut().expect("stdin is piped");
+            if let Err(error) = input
+                .write_all(typed.as_bytes())
+                .and_then(|()| input.flush())
+            {
+                failed = Some(error);
+                break;
+            }
+        }
+        if let Some(error) = failed {
+            break Err(error.into());
+        }
+        if is_final(&text) {
+            break confirm_halt(&mut machine.child, &control, |monitor, dump| {
+                fs::write(machine.directory.join("registers.json"), dump)?;
+                inspect(monitor, dump, &text)
+            });
         }
     };
     let _ = machine.child.kill();
@@ -504,48 +344,21 @@ pub fn boot_with_bytes<B: AsRef<[u8]>>(
         reader.join().expect("the serial reader does not panic")
     });
     // Anything the kernel wrote after its final record is kept as evidence.
-    for record in machine.records.try_iter() {
-        let _ = respond(&record, &records, &control);
-        records.push(record);
+    bytes.extend(machine.serial.try_iter().flatten());
+    if bytes.len() > text.len() {
+        text = after_firmware(&bytes);
     }
+    let end = match (end, serial) {
+        (Err(error), _) => End::Failed(error.to_string()),
+        (_, Err(error)) => End::Failed(error.to_string()),
+        (Ok(end), Ok(())) => end,
+    };
     Ok(Outcome {
-        records,
-        end: boot_end(end, serial),
+        text,
+        end,
+        steps,
         directory: machine.directory.clone(),
     })
-}
-
-/// Copy the serial stream to `log` and forward each record.
-fn read_records(
-    mut serial: impl Read,
-    mut log: File,
-    records: mpsc::Sender<String>,
-) -> std::io::Result<()> {
-    // Firmware output can be one very long line of terminal control codes.
-    const LONGEST_LINE: usize = 4096;
-    let mut line = Vec::new();
-    let mut buffer = [0; 4096];
-    loop {
-        let read = serial.read(&mut buffer)?;
-        if read == 0 {
-            return Ok(());
-        }
-        log.write_all(&buffer[..read])?;
-        for &byte in &buffer[..read] {
-            if byte != b'\n' {
-                if line.len() < LONGEST_LINE {
-                    line.push(byte);
-                }
-                continue;
-            }
-            let text = String::from_utf8_lossy(&line);
-            if let Some(record) = text.trim_end_matches('\r').strip_prefix(PREFIX) {
-                // The receiver may already have stopped listening.
-                let _ = records.send(record.to_owned());
-            }
-            line.clear();
-        }
-    }
 }
 
 /// Ask the emulator, not the kernel, whether the CPU has stopped.
@@ -580,46 +393,8 @@ pub struct Monitor {
     stream: BufReader<UnixStream>,
 }
 
-#[cfg(test)]
-fn monitor_with_reply(reply: &str) -> (Monitor, UnixStream) {
-    let (stream, mut peer) = UnixStream::pair().unwrap();
-    peer.write_all(reply.as_bytes()).unwrap();
-    peer.shutdown(std::net::Shutdown::Write).unwrap();
-    let monitor = Monitor {
-        stream: BufReader::new(stream),
-    };
-    (monitor, peer)
-}
-
-#[test]
-fn a_monitor_error_keeps_the_reply_on_one_line() {
-    let reply = r#"{"error":{"class":"GenericError","desc":"device stopped"}}"#;
-    let (mut monitor, _peer) = monitor_with_reply(&format!("{reply}\r\n"));
-    assert_eq!(
-        monitor.storage().unwrap_err().to_string(),
-        format!("QEMU x-query-virtio-status failed: {reply}")
-    );
-}
-
-#[test]
-fn a_lost_monitor_names_the_unanswered_virtio_query() {
-    for (reply, command) in [
-        ("", "x-query-virtio-status"),
-        ("{\"return\":{}}\n", "x-query-virtio-queue-status"),
-    ] {
-        let (mut monitor, mut peer) = monitor_with_reply(reply);
-        let error = monitor.storage().unwrap_err().to_string();
-        drop(monitor);
-        let mut sent = String::new();
-        peer.read_to_string(&mut sent).unwrap();
-        let last = sent.lines().last().unwrap();
-        assert!(last.contains(&format!(r#""execute":"{command}""#)));
-        assert!(error.contains(command), "{error}");
-    }
-}
-
 impl Monitor {
-    pub fn connect(path: &Path) -> std::io::Result<Self> {
+    fn connect(path: &Path) -> std::io::Result<Self> {
         let stream = UnixStream::connect(path)?;
         stream.set_read_timeout(Some(HALT_DEADLINE))?;
         let mut monitor = Self {
@@ -649,27 +424,7 @@ impl Monitor {
         }
     }
 
-    /// Start after the firmware and the live memory inspection. Some
-    /// QEMU builds expose the PIT only through general port I/O events.
-    pub fn trace_io(&mut self) -> Result<()> {
-        self.execute(r#"{"execute":"trace-event-set-state","arguments":{"name":"memory_region_ops_*","enable":true}}"#)?;
-        Ok(())
-    }
-
-    pub fn storage(&mut self) -> Result<(String, String)> {
-        let path = "/machine/peripheral/storage/virtio-backend";
-        let mut query = |command: &str, extra: &str| {
-            self.execute(&format!(
-                r#"{{"execute":"{command}","arguments":{{"path":"{path}"{extra}}}}}"#
-            ))
-            .map_err(|error| format!("QEMU {command} failed: {error}"))
-        };
-        let device = query("x-query-virtio-status", "")?;
-        let queue = query("x-query-virtio-queue-status", r#","queue":0"#)?;
-        Ok((device, queue))
-    }
-
-    pub fn registers(&mut self) -> std::io::Result<String> {
+    fn registers(&mut self) -> std::io::Result<String> {
         // QMP reports a halted CPU as "running". The human monitor's register
         // dump is what exposes the HLT=1 flag.
         self.execute(
@@ -677,33 +432,67 @@ impl Monitor {
         )
     }
 
-    /// Only the validated scenario name and the numeric address vary in
-    /// this relative path. QEMU inherits the runner's working directory.
+    /// Read one page of physical memory. Only the validated scenario name
+    /// and the numeric address vary in this relative path. QEMU inherits the
+    /// runner's working directory.
     pub fn page(&mut self, name: &str, address: u64) -> Result<[u8; crate::observe::PAGE]> {
         let path = format!("target/kest/guests/{name}/{address:x}.bin");
         let size = crate::observe::PAGE;
         self.execute(&format!(
             r#"{{"execute":"pmemsave","arguments":{{"val":{address},"size":{size},"filename":"{path}"}}}}"#
         ))?;
-        fs::read(path)?
+        let bytes = fs::read(&path)?;
+        fs::remove_file(path)?;
+        bytes
             .try_into()
             .map_err(|_| "incomplete physical memory read".into())
     }
 }
 
-/// Boot the kernel paused, with a debugger stub, and print its records
-/// until the machine is stopped.
-pub fn debug(loader: &Path, kernel: &Path) -> Result<()> {
+/// Boot with the terminal as the console, until the kernel halts.
+pub fn interact(guest: &Guest<'_>) -> Result<()> {
+    let (directory, mut qemu) = prepare(guest)?;
+    let log = directory.join("serial.log");
+    // Without signals, Ctrl-C reaches the program that runs inside.
+    qemu.arg("-chardev")
+        .arg(format!(
+            "stdio,id=console,signal=off,logfile={}",
+            option(&log)?
+        ))
+        .args(["-serial", "chardev:console"]);
+    let mut child = qemu
+        .spawn()
+        .map_err(|error| format!("cannot start {QEMU}: {error}"))?;
+    let halted = loop {
+        if child.try_wait()?.is_some() {
+            break false;
+        }
+        let text = after_firmware(&fs::read(&log).unwrap_or_default());
+        if is_final(&text) {
+            break true;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    // SIGTERM lets QEMU restore the terminal.
+    let _ = Command::new("kill").arg(child.id().to_string()).status();
+    child.wait()?;
+    if halted {
+        Ok(())
+    } else {
+        Err(format!("the machine stopped on its own. Log: {}", log.display()).into())
+    }
+}
+
+/// Boot paused, with a debugger stub, and print the console until the
+/// machine is stopped.
+pub fn debug(kernel: &Path, bundle: &[u8]) -> Result<()> {
     let guest = Guest {
         name: "debug",
-        loader,
         kernel,
-        bundle: Some(&fs::read("boot/bundle.txt")?),
-        purpose: Purpose::Data,
-        clock: Clock::Host,
+        bundle: Some(bundle),
         memory_mib: MEMORY_MIB,
-        test: None,
-        disk: None,
+        fault: None,
+        accelerated: false,
     };
     let stub = socket("gdb");
     let machine = start(&guest, |qemu| {
@@ -722,11 +511,57 @@ pub fn debug(loader: &Path, kernel: &Path) -> Result<()> {
         kernel.display(),
         stub.display()
     );
-    println!("Records appear below. Press Ctrl-C to stop the machine.\n");
-    for record in &machine.records {
-        println!("{PREFIX}{record}");
+    println!("The console appears below. Press Ctrl-C to stop the machine.\n");
+    for chunk in &machine.serial {
+        std::io::stdout().write_all(&chunk)?;
+        std::io::stdout().flush()?;
     }
     let _ = fs::remove_file(&stub);
     println!("\nThe machine stopped.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_complete_record_from_the_kernel_is_final() {
+        for text in [
+            "kest: halt\n",
+            "a\nkest: reject map\n",
+            "kest: fatal x\nmore",
+        ] {
+            assert!(is_final(text), "{text:?}");
+        }
+        for text in [
+            "",
+            "kest: halt",
+            "kest: halted\n",
+            " kest: halt\n",
+            "type kest: halt\n",
+            "kest: boot\n",
+        ] {
+            assert!(!is_final(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_console_text_begins_with_the_kernel() {
+        let bytes = b"\x1b[2J\xffBdsDxe\r\nkest: boot\r\nhi\r\n";
+        assert_eq!(after_firmware(bytes), "kest: boot\nhi\n");
+        assert_eq!(after_firmware(b"BdsDxe: starting"), "");
+    }
+
+    #[test]
+    fn a_monitor_error_is_not_mistaken_for_an_answer() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(b"{\"event\":\"STOP\"}\n{\"error\":{\"desc\":\"no\"}}\n")
+            .unwrap();
+        let mut monitor = Monitor {
+            stream: BufReader::new(stream),
+        };
+        let error = monitor.registers().unwrap_err().to_string();
+        assert_eq!(error, r#"{"error":{"desc":"no"}}"#);
+    }
 }

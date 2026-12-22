@@ -36,9 +36,6 @@ jobs:
       - name: Test the Codex review policy
         run: python3 -B .github/test_review.py
 
-      - name: Check project snapshots for search
-        run: python3 -B user/search/test_pack.py
-
       # The merge commit's first parent is the precise baseline for this run.
       - name: Prepare the base checkout
         if: github.event_name == 'pull_request'
@@ -65,20 +62,14 @@ jobs:
             *) exit 1 ;;
           esac
 
-      - name: Check formatting and compare both counters with wc after a fault
-        run: user/test-counters.sh
-
-      - name: Search source snapshots at the regular prompt
-        run: user/test-search.sh
-
-      - name: Record digests for both images and both examples
+      - name: Record digests for both images and the bundle
         id: digests
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |
+          cargo xtask build
           {
             echo 'images<<EOF'
-            sha256sum target/kest/kernel.elf target/kest/test-image.elf \
-              target/kest/return-42.kex target/kest/fibonacci.kex
+            sha256sum target/kest/kernel.elf target/kest/test-image.elf target/kest/bundle.bin
             echo 'EOF'
           } >> "$GITHUB_OUTPUT"
 
@@ -102,10 +93,11 @@ jobs:
     steps:
       - *checkout
       - *setup
-      - name: Run the suite and compare both images and both examples
+      - name: Run the suite and compare both images and the bundle
         env:
           IMAGES: ${{ needs.test.outputs.images }}
         run: |
           cargo xtask test
+          cargo xtask build
           printf '%s\n' "$IMAGES" | sha256sum --check --strict
       - *logs

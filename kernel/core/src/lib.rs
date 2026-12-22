@@ -13,23 +13,22 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+extern crate std;
+
 use core::ops::Range;
 
-mod bitmap;
-pub mod checksum;
+pub mod context;
 pub mod descriptors;
-pub mod dispatch;
 pub mod frames;
+pub mod hardware;
 pub mod inventory;
+pub mod kernel;
+pub mod layout;
 pub mod limine;
 pub mod machine;
-pub mod output;
-pub mod paging;
-pub mod program;
-pub mod prompt;
 pub mod reject;
-pub mod service;
-pub mod virtio;
+pub mod tables;
 
 /// Whether `start` is aligned and `[start, start + size)` lies in `bounds`.
 /// An empty span may start at the exclusive end. Zero alignment never fits.

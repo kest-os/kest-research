@@ -16,17 +16,21 @@ Kest aims to be a general-purpose alternative to Linux on personal computers, se
 
 ## What belongs in the kernel
 
-Keep only the mechanisms needed to enforce these guarantees in the privileged kernel. It must control entry into and return from privileged code, scheduling, memory mappings, interrupts, device access to memory, grants and resource limits. It must be able to stop a workload without cooperation from that workload or its services.
+Keep only the mechanisms needed to enforce these guarantees in the privileged kernel. It must control entry into and return from privileged code, scheduling, memory mappings, interrupts, device access to memory, grants and resource limits. It must be able to stop a workload without cooperation from that workload or its services. The [kernel's objects](architecture.md#objects) are the complete list of what it provides.
 
-Keep policy in user space. Isolate services in separate address spaces so a failure can be contained and the service restarted. The [division between core and the image](architecture.md#decide-then-act) separates decisions from machine access within the privileged kernel.
+Keep policy in user space. Isolate services in separate address spaces so a failure can be contained and the service restarted. The [division between core and the image](architecture.md#core-and-the-image) separates decisions from machine access within the privileged kernel.
 
 Before moving work into the kernel, ask what only the kernel can enforce and what damage a failure could cause. A performance argument needs a repeatable measurement of the affected workload.
 
 ## Independent change
 
-A developer or coding agent should be able to understand and replace one component without learning the rest of Kest. Adding a [command](testing.md#write-a-rust-command) that uses existing grants should leave the kernel and runner unchanged. Replacing a driver behind an existing service should leave its clients unchanged.
+A developer or coding agent should be able to understand and replace one component without learning the rest of Kest. Adding a [program](testing.md#write-a-program) must leave the kernel and runner unchanged. Replacing a driver behind an existing service should leave its clients unchanged.
 
-Define a component by what its callers can observe. Include limits, errors, cancellation and any work that can outlive a caller. Keep implementation choices private. For example, the [frame pool](../kernel/core/src/frames.rs) owns the decision to claim and clear a frame. A [search](../kernel/core/src/bitmap.rs) can suggest a position but cannot grant ownership.
+Define a component by what its callers can observe. Include limits, errors, cancellation and any work that can outlive a caller. Keep implementation choices private.
+
+Two kinds of code follow from this. The **core** is the kernel, the contracts between components and their tests. It stays small, and every change to it needs a reason that no other component could serve. The **edges** are drivers, filesystems, compatibility layers and tuned routines. An edge is accepted because it meets its contract, passes the contract's tests and holds the measured performance. It can be generated, replaced or deleted without asking anyone else.
+
+The kernel must never learn about a particular program. If a workload seems to need a special case, the objects are wrong or the work belongs in a program.
 
 When a change crosses several boundaries, use the smallest workload that explains why. Look for missing behaviour shared by callers before adding a new interface. Count the changes required outside the component, especially in privileged code and shared test infrastructure.
 
@@ -34,9 +38,9 @@ When a change crosses several boundaries, use the smallest workload that explain
 
 Keep the evidence independent of the implementation under test. A simple model can check a decision. A reference program can supply expected output and errors. Machine observations can establish which resources remain in use. Reduce failures to cases that another implementation can replay.
 
-For an optimisation, fix the workload, baseline and acceptable costs before generating candidates. Apply the same checks to handwritten and generated code. Cover common inputs, worst cases and failures. Report memory and code size alongside timings. A [faster search on the host](frame-search.md#time-and-code-size) alone cannot establish that an application runs faster.
+For an optimisation, fix the workload, baseline and acceptable costs before generating candidates. Apply the same checks to handwritten and generated code. Cover common inputs, worst cases and failures. Report memory and code size alongside timings. A faster routine on the host alone cannot establish that an application runs faster.
 
-Keep the existing implementation when the evidence is inconclusive. Reject a faster candidate if it weakens any [guarantee at the boundary](#three-questions-at-every-boundary).
+Judge a candidate by its weighted result over the whole workload, with a separate bound on the worst case. One slightly slower case is no reason to refuse a large gain. Keep the existing implementation when the evidence is inconclusive. Reject a faster candidate if it weakens any [guarantee at the boundary](#three-questions-at-every-boundary).
 
 ## Grants and workloads
 
@@ -60,15 +64,17 @@ Choose application compatibility and device support independently. A ported tool
 
 Keep Linux interfaces inside compatibility components. Distinguish a source port from an unmodified binary. Compare results, diagnostics and exit status on the same inputs, including denied access and partial results. If a guest runs several applications, promise only the controls Kest can enforce independently of the guest.
 
-Judge a driver by the behaviour of the service it supplies, including recovery after an interrupted operation. Repeat the checks after an upstream update. A correct read can still leave a device using a buffer. Report which hardware and firmware were tested separately from [emulated results](architecture.md#reading-a-sector).
+Judge a driver by the behaviour of the service it supplies, including recovery after an interrupted operation. Repeat the checks after an upstream update. A correct read can still leave a device using a buffer. Report which hardware and firmware were tested separately from [emulated results](architecture.md#the-reference-machine).
 
 Prefer isolated drivers where the hardware permits it. Before reassigning a device, establish which devices share access or reset together, end outstanding access to memory and retire old interrupt routes. Refuse reassignment if it could affect another owner.
 
 ## What is trusted
 
-Kest runs alone on one emulated CPU. It trusts the build environment, QEMU, firmware, loader and boot files. The kernel checks the handoff for mistakes and incompatible inputs. It relies on the loader to provide readable, initialised memory for the responses it follows.
+Kest runs alone on one CPU. It trusts the build environment, QEMU, firmware, loader and boot files. The kernel checks the handoff for mistakes and incompatible inputs. It relies on the loader to provide readable, initialised memory for the responses it follows.
 
-A malicious host or boot chain, hostile devices, physical tampering, side channels and protection of secrets are outside this model. Do not rely on the emulator for isolation. Only boot images you built yourself.
+Programs are not trusted: nothing they do may break the kernel or a program they hold no handle to. A program that holds the machine handle, or a device that can transfer memory by itself, is trusted fully, because nothing yet confines what a device writes.
+
+A malicious host or boot chain, hostile devices, physical tampering, side channels and protection of secrets are outside this model. The kernel is young and has had no independent security review. Only boot images you built yourself.
 
 ## Memory
 
@@ -91,6 +97,6 @@ The following rules apply regardless of how the pool chooses a frame. A physical
 
 Under the kernel's own page tables, every mapping has a specific purpose.
 
-- No frame may be writable through one mapping and executable through another.
-- Leave guards and free frames unmapped. A permanent mapping of all physical memory would provide another path to the kernel's own code.
-- Mapping a frame must never require another allocation. The [window](architecture.md#the-window) lets the pool clear a frame without calling back into itself.
+- No memory may be writable and executable at the same time, whichever programs map it.
+- Leave guards unmapped and the image out of the [direct map](architecture.md#address-spaces). A second mapping would provide another path to the kernel's own code.
+- The direct map lets the kernel reach every managed frame, so an error in the kernel can damage any program. In return no CPU has to wait for another to reach memory. Only the [hardware interface](../kernel/core/src/hardware.rs) may use it, and only for frames that core names.

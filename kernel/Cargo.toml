@@ -13,6 +13,7 @@ publish.workspace = true
 selftest = []
 
 [dependencies]
+kest-abi = { path = "../abi" }
 kest-kernel-core = { path = "core" }
 
 [[bin]]

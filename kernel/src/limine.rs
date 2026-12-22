@@ -61,9 +61,5 @@ pub(crate) unsafe fn handoff(
         }
         words
     };
-    // SAFETY: Core checks each byte of the loader's module string against
-    // the direct map bounds and stops at the terminator. The caller keeps
-    // the response and its string mapped and unchanged.
-    let byte = |address: u64| unsafe { read_volatile(without_provenance(address as usize)) };
-    limine::handoff(&machine, &responses, read, byte, entries)
+    limine::handoff(&machine, &responses, read, entries)
 }

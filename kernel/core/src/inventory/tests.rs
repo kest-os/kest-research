@@ -5,8 +5,9 @@
 extern crate std;
 
 use super::{
-    ByteSpan, Error, Extent, Inventory, LOADER_RECLAIMABLE, LiveSpans, MAX_EXTENTS,
-    MAX_MAP_ENTRIES, MapEntry, PAGE_SIZE, RAM_BYTES, USABLE, calculate,
+    ByteSpan, Error, Extent, Inventory, KERNEL_AND_MODULES, LOADER_RECLAIMABLE, LiveSpans,
+    MAX_EXTENTS, MAX_MAP_ENTRIES, MapEntry, PAGE_SIZE, RAM_LIMIT, USABLE, calculate, carve,
+    is_device,
 };
 use std::vec::Vec;
 
@@ -14,7 +15,7 @@ use std::vec::Vec;
 /// firmware tables and everything else that is not RAM.
 const OTHER: u64 = u64::MAX;
 /// A physical address width that is wide enough not to matter.
-const WIDTH: u8 = 36;
+const WIDTH: u8 = 40;
 const RAM_KINDS: [u64; 2] = [USABLE, LOADER_RECLAIMABLE];
 
 const fn span(base: u64, length: u64) -> ByteSpan {
@@ -110,14 +111,14 @@ fn ram_must_be_whole_pages_inside_the_supported_size() {
         for ragged in [entry(1, PAGE_SIZE, kind), entry(0, PAGE_SIZE - 1, kind)] {
             assert_eq!(refuse(WIDTH, &[ragged], LIVE), Error::EntryAlignment(0));
         }
-        let last_frame = RAM_BYTES / PAGE_SIZE - 1;
+        let last_frame = RAM_LIMIT / PAGE_SIZE - 1;
         let past_the_end = [frames(last_frame, last_frame + 2, kind)];
         assert_eq!(refuse(WIDTH, &past_the_end, LIVE), Error::OutsideRam(0));
 
         // RAM may end exactly at the limit, and other kinds may lie above it.
         let at_the_end = [
             frames(last_frame, last_frame + 1, kind),
-            entry(RAM_BYTES, 17, OTHER),
+            entry(RAM_LIMIT, 17, OTHER),
         ];
         let (_, _, reserved) = accept(&at_the_end);
         let counted = if kind == USABLE { 0 } else { 1 };
@@ -131,7 +132,7 @@ fn live_spans_must_be_page_aligned_and_inside_ram() {
     for bad in [
         span(0, 0),
         span(1, PAGE_SIZE),
-        span(RAM_BYTES - PAGE_SIZE, PAGE_SIZE + 1),
+        span(RAM_LIMIT - PAGE_SIZE, PAGE_SIZE + 1),
         span(PAGE_SIZE, u64::MAX),
     ] {
         let kernel = LiveSpans {
@@ -179,7 +180,7 @@ fn neighbouring_usable_entries_merge_and_frame_zero_is_dropped() {
         frames(kernel, kernel + 2, 6),
         entry(LIVE.kernel.base + 1, 7, OTHER),
         frames(kernel + 2, kernel + 3, USABLE),
-        entry(RAM_BYTES + 1, 9, OTHER),
+        entry(RAM_LIMIT + 1, 9, OTHER),
     ];
     let (extents, frames_found, reserved) = accept(&map);
     assert_eq!(
@@ -285,7 +286,7 @@ fn extents_are_exactly_the_runs_of_usable_frames() {
 #[test]
 fn a_mixed_map_matches_classifying_every_frame_of_ram() {
     let module = LIVE.module.base / PAGE_SIZE;
-    let last = RAM_BYTES / PAGE_SIZE - 1;
+    let last = RAM_LIMIT / PAGE_SIZE - 1;
     let map = [
         frames(0, 5, USABLE),
         frames(5, 8, LOADER_RECLAIMABLE),
@@ -298,7 +299,8 @@ fn a_mixed_map_matches_classifying_every_frame_of_ram() {
 
     let mut actual = extents.iter().flat_map(|run| run.first..run.end);
     let (mut expected_frames, mut expected_reserved) = (0, 0);
-    for frame in 0..RAM_BYTES / PAGE_SIZE {
+    // Everything interesting lies at either end.
+    for frame in (0..1 << 16).chain(last - 100..=last) {
         let start = frame * PAGE_SIZE;
         let touches = |s: ByteSpan| start < s.base + s.length && s.base < start + PAGE_SIZE;
         let of_kind = |kind| map.iter().any(|r| r.kind == kind && touches(r.span));
@@ -355,4 +357,32 @@ fn the_largest_accepted_map_fills_the_output_exactly() {
         let first = 2 * i as u64 + 1;
         assert_eq!(actual, extent(first, first + 1));
     }
+}
+
+#[test]
+fn a_carved_run_comes_from_the_end_of_the_largest_extent() {
+    let extent = |first, end| Extent { first, end };
+    let mut extents = [extent(1, 9), extent(20, 60), extent(70, 80)];
+    assert_eq!(carve(&mut extents, 39), Some(21));
+    assert_eq!(extents, [extent(1, 9), extent(20, 21), extent(70, 80)]);
+    assert_eq!(carve(&mut extents, 10), None, "an extent must keep a frame");
+    assert_eq!(carve(&mut extents, 9), Some(71));
+    assert_eq!(carve(&mut [], 0), None);
+}
+
+#[test]
+fn a_device_range_touches_no_ram() {
+    let map = [
+        frames(1, 10, USABLE),
+        frames(10, 12, LOADER_RECLAIMABLE),
+        frames(12, 20, KERNEL_AND_MODULES),
+        frames(30, 40, OTHER),
+    ];
+    for first in 0..50 {
+        for count in 1..10 {
+            let expected = first >= 20;
+            assert_eq!(is_device(&map, first, count), expected, "{first} {count}");
+        }
+    }
+    assert!(!is_device(&map, u64::MAX, 2) && !is_device(&map, u64::MAX / PAGE_SIZE + 1, 1));
 }

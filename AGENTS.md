@@ -15,8 +15,11 @@ Read the [design](docs/design.md) for the principles Kest must uphold and the [a
 
 ## Making a change
 
-- Put kernel decisions and validation in [core](kernel/core) as pure functions. The [image](kernel/src) handles machine access, including address arithmetic, bounds checks and readback. Keep `unsafe` out of core and the [runner](tools/xtask).
+- The kernel knows [objects](docs/architecture.md#objects), never particular programs. A new program, service or driver must not change the kernel or the runner. If it seems to need that, stop and raise it.
+- Put kernel decisions and validation in [core](kernel/core). It reaches the machine only through the [hardware interface](kernel/core/src/hardware.rs), which the [image](kernel/src) implements. Keep `unsafe` out of core, [abi](abi) and the [runner](tools/xtask).
+- Keep the kernel under 10,000 lines without its tests. Going past that needs the maintainer's approval.
 - Keep unsafe blocks small. Explain each with a `SAFETY:` comment and document what callers of unsafe functions must guarantee.
+- Check everything a call needs before the first change, so a refused call leaves no trace.
 - Validate loader and machine inputs before use. Give unsupported inputs a [named rejection](kernel/core/src/reject.rs). Use memory only when its ownership and mapping are clear.
 - Test every new or changed behaviour. Reproduce defects first and watch each new test fail on a broken implementation. Never weaken a check to get a pass.
 - Run `cargo xtask test` before every commit. Agents must run it themselves and report the result.
@@ -32,7 +35,7 @@ Open a PR against `main` explaining what changed and why. Justify changes to uns
 
 ## Review guidelines
 
-- Trace machine access through the [switch](docs/architecture.md#boot). Check ownership, mapping lifetimes, rejections and failure paths.
+- For each kernel change, ask what a hostile program could do with it on another CPU at the same time. Check ownership, charges, stale names and what happens when an object ends half way.
 - Check expected results independently. Flag any weaker invariant, missing test, stale result or failure accepted for the wrong reason.
 - Inspect changes to the runner and workflows before trusting their results.
 
@@ -42,11 +45,9 @@ Keep documentation accurate and give each fact one home. Link to it or test that
 
 ## Testing
 
-- Test decisions on the host against a simple independent model.
-- Keep machine tests in `selftest`. Only [main.rs](kernel/src/main.rs) declares and calls it. Use a [check](kernel/src/selftest/checks.rs) when the test returns. Pair each [fault](kernel/src/selftest/faults.rs) with an [independent expectation](tools/xtask/src/observe.rs).
-- Add prompt scenarios to [prompt.rs](tools/xtask/src/guest/prompt.rs) and other boots with different bundles or machines to [guest.rs](tools/xtask/src/guest.rs). Update the runner's record definitions alongside the kernel.
-
-See the testing guide to [run the suite](docs/testing.md#run-the-suite) or [filter scenarios](docs/testing.md#inspect-a-scenario). Link checks cover relative Markdown links and headings.
+- Cover kernel decisions in the [simulator](docs/testing.md#simulate-the-kernel). Extend the audit when you add state, and the random programs when you add a call. For every new rule add the [mistake](tools/xtask/src/stress.rs) that would break it.
+- Test what only a real CPU shows with a [check](user/check/src/bin/check.rs), and faults in the kernel itself with a [fault](kernel/src/selftest/faults.rs).
+- Test programs at the console with a [scenario](tools/xtask/src/scenario.rs).
 
 PRs run `cargo xtask test --against DIR`. Keep every base test, scenario and check by name. Renaming a test removes its old name. CI also tests the [review policy](.github/review.py) offline with `python3 -B .github/test_review.py`.
 
@@ -54,9 +55,9 @@ Scheduled and manual CI runs add `cargo xtask stress` and an independent build o
 
 ## Building and debugging
 
-- Both images use the [kernel profile](Cargo.toml). The [compiler](rust-toolchain.toml) and [loader](tools/xtask/src/limine.rs) are pinned. Change versions and digests together and cite their source. The [runner](tools/xtask/src/qemu.rs) defines the reference machine. QEMU and firmware come from the host.
+- The [compiler](rust-toolchain.toml) and [loader](tools/xtask/src/limine.rs) are pinned. Change versions and digests together and cite their source. The [runner](tools/xtask/src/qemu.rs) defines the reference machine. QEMU and firmware come from the host.
+- User programs use their own profile, [linker script](user/program.ld) and target directory. Build them through the runner.
 - Save the [boot logs](docs/testing.md#diagnose-a-failed-boot) and matching image before retrying. Use them to [locate the saved instruction](docs/testing.md#locate-a-fatal-report).
-- Run `cargo xtask debug` and follow the printed GDB command in another terminal. Set `break kest_kernel::run` and enter `continue` to stop after the switch.
 
 ## Glossary
 
@@ -65,7 +66,7 @@ Scheduled and manual CI runs add `cargo xtask stress` and an independent build o
 | core | Safe kernel decisions in `kest-kernel-core` | |
 | image | The linked kernel | kernel binary |
 | test image | The image with `selftest` enabled | self-test, selftests, test kernel |
-| check | A test that returns a verdict in the test image | |
+| check | A promise tested by a program on the running kernel | |
 | fault | A test that must produce a specific fatal report | |
 | scenario | One boot judged by the runner | |
 | runner | `cargo xtask` | harness |
@@ -73,17 +74,23 @@ Scheduled and manual CI runs add `cargo xtask stress` and an independent build o
 | reference machine | The supported emulated machine | machine profile, boot profile, reference guest |
 | loader | Limine | bootloader, boot loader |
 | handoff | Everything the loader passes to the kernel | |
-| bundle | The file loaded with the kernel and its read-only copy | boot module, initrd |
-| module | The loader's copy of the bundle | |
+| bundle | The file loaded with the kernel, holding every program | boot module, initrd |
+| module | The loader's name for the bundle | |
+| object | Something a handle names: a budget, space, thread, channel, memory or device | |
+| handle | A space's name for one object, with rights and a badge | file descriptor |
+| budget | A share of frames and objects that everything is charged to | quota, cgroup |
+| space | An address space and its handles | |
+| program | What runs in a space | |
+| supervisor | The channel that hears about a program's end and faults | |
 | frame | 4 KiB of physical memory | physical page, page frame |
 | page | 4 KiB of virtual address space | |
 | extent | Consecutive usable frames | |
 | inventory | Extents derived from the loader's memory map | |
-| pool | Tracks free frames and handles allocation and release | allocator, free list |
-| root table | The top-level page table addressed by CR3 | root page table, PML4 |
-| switch | Transfer to the kernel's stack and root table | |
-| direct map | The loader's mapping of RAM before the switch | HHDM |
-| window | Temporary mapping used to clear a frame | |
+| pool | Tracks which frames are free | allocator, free list |
+| root | The top-level page table addressed by CR3 | root page table, PML4 |
+| switch | Transfer to the kernel's stack and root | |
+| direct map | The kernel's mapping of the frames it manages | HHDM |
+| quiesce | Make every CPU leave user page tables and forget them | shootdown |
 | tail | Fixed layout at the end of the image | |
 | guard | Unmapped page beside a stack | |
 | record | Serial line starting with `kest: ` | log line, log message |

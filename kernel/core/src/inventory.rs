@@ -7,8 +7,8 @@
 //! result nor grants access to any frame.
 
 pub const PAGE_SIZE: u64 = 4096;
-/// The reference machine has 256 MiB of RAM. The kernel accepts no more.
-pub const RAM_BYTES: u64 = 256 << 20;
+/// The kernel accepts RAM up to this physical address.
+pub const RAM_LIMIT: u64 = 64 << 30;
 /// The largest memory map the kernel accepts.
 pub const MAX_MAP_ENTRIES: usize = 256;
 /// A usable entry contributes at most one extent: nothing is ever cut out
@@ -20,6 +20,8 @@ pub const USABLE: u64 = 0;
 /// The entry kind for RAM that holds the loader's stack and page tables.
 /// The kernel tracks it as RAM but never allocates it.
 pub const LOADER_RECLAIMABLE: u64 = 5;
+/// The entry kind for the kernel image and the module.
+pub const KERNEL_AND_MODULES: u64 = 6;
 
 /// A range of physical bytes.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -91,7 +93,7 @@ pub enum Error {
     EntryOrder(usize),
     /// An entry of RAM is not aligned to whole frames.
     EntryAlignment(usize),
-    /// An entry of RAM extends past [`RAM_BYTES`].
+    /// An entry of RAM extends past [`RAM_LIMIT`].
     OutsideRam(usize),
     /// The entry overlaps an earlier one, and at least one of them is RAM.
     EntryOverlap(usize),
@@ -110,7 +112,7 @@ impl ByteSpan {
     /// hold at least one byte and lie inside RAM. A partly used last frame
     /// counts as a whole frame.
     fn live_frames(self) -> Option<Extent> {
-        let end = self.end_below(RAM_BYTES)?;
+        let end = self.end_below(RAM_LIMIT)?;
         (self.length != 0 && self.base.is_multiple_of(PAGE_SIZE)).then_some(Extent {
             first: self.base / PAGE_SIZE,
             end: end.div_ceil(PAGE_SIZE),
@@ -165,7 +167,7 @@ fn validate(entries: &[MapEntry], address_limit: u64, live: LiveSpans) -> Result
             if !span.base.is_multiple_of(PAGE_SIZE) || !span.length.is_multiple_of(PAGE_SIZE) {
                 return Err(Error::EntryAlignment(index));
             }
-            if end > RAM_BYTES {
+            if end > RAM_LIMIT {
                 return Err(Error::OutsideRam(index));
             }
             // RAM may overlap nothing that came before it.
@@ -267,6 +269,36 @@ pub fn calculate<'a>(
         frames,
         reserved: tracked - frames,
     })
+}
+
+/// Take `count` consecutive frames from the end of the largest extent.
+/// Returns the first of them, or `None` if no extent has a frame to spare.
+pub fn carve(extents: &mut [Extent], count: u64) -> Option<u64> {
+    let largest = extents.iter_mut().max_by_key(|extent| extent.len())?;
+    if largest.len() <= count {
+        return None;
+    }
+    largest.end -= count;
+    Some(largest.end)
+}
+
+/// Whether a physical range holds no RAM, so that a driver may own it.
+pub fn is_device(entries: &[MapEntry], first: u64, count: u64) -> bool {
+    let (Some(start), Some(end)) = (
+        first.checked_mul(PAGE_SIZE),
+        first
+            .checked_add(count)
+            .and_then(|e| e.checked_mul(PAGE_SIZE)),
+    ) else {
+        return false;
+    };
+    // The page at address zero is never described as RAM on every machine.
+    first != 0
+        && !entries.iter().any(|entry| {
+            let ram = is_ram(entry.kind) || entry.kind == KERNEL_AND_MODULES;
+            let last = entry.span.base.saturating_add(entry.span.length);
+            ram && entry.span.base < end && start < last
+        })
 }
 
 #[cfg(test)]

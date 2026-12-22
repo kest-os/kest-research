@@ -35,7 +35,7 @@ SECTIONS
     ASSERT(SIZEOF(.note.gnu.build-id) == 24, "expected eight build ID bytes")
     .rodata : {
         KEEP(*(.rodata.kest.vectors))
-        ASSERT(. - KEST_VECTORS == 32 * 8, "expected 32 exception vectors")
+        ASSERT(. - KEST_VECTORS == 80 * 8, "expected 80 interrupt vectors")
         *(.rodata .rodata.*)
     } :rodata
     .got : { *(.got .got.*) } :rodata
@@ -50,31 +50,26 @@ SECTIONS
     .bss (NOLOAD) : {
         *(.bss .bss.*) *(COMMON)
 
-        /* The tail has a fixed order. `paging::tail` in
+        /* The tail has a fixed order. `layout::tail` in
            kest-kernel-core describes the same layout, and the kernel checks
            at boot that the two agree. The loader maps every page. The
            kernel's own page tables leave the guards unmapped. */
         . = ALIGN(4096);
-        KEST_STATE = .;
-        KEEP(*(.kest.state))
-        ASSERT(. == KEST_STATE + 4096, "kernel memory state must fill one page")
-        KEST_WINDOW_TABLE = .;        . += 4096;
+        KEST_TAIL = .;
                                       . += 4096;        /* guard */
         KEST_BOOT_STACK = .;          . += 16 * 4096;
                                       . += 2 * 4096;    /* guards */
         KEST_DOUBLE_FAULT_STACK = .;  . += 4 * 4096;
                                       . += 2 * 4096;    /* guards */
         KEST_NMI_STACK = .;           . += 4 * 4096;
-                                      . += 2 * 4096;    /* guards */
-        KEST_ENTRY_STACK = .;         . += 4 * 4096;
-                                      . += 4096;        /* guard */
+                                      . += 3 * 4096;    /* guards */
     } :data
 
     KEST_IMAGE_END = .;
 
     ASSERT(_start == ADDR(.text), "entry must start the text segment")
     ASSERT(SIZEOF(.limine_requests) > 0, "missing Limine requests")
-    ASSERT(KEST_IMAGE_END == KEST_STATE + 38 * 4096, "the tail must be 38 pages")
+    ASSERT(KEST_IMAGE_END == KEST_TAIL + 32 * 4096, "the tail must be 32 pages")
     ASSERT(KEST_IMAGE_END - KEST_IMAGE_START <= 0x200000, "kernel exceeds one page table")
     /DISCARD/ : { *(.comment .note.GNU-stack) }
 }

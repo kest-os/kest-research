@@ -3,17 +3,17 @@
 
 use crate::{Result, TARGET, cargo, execute, rules};
 use std::fs;
-use std::process::Command;
 
 /// A named check. It prints nothing unless it fails.
 pub type Step = (&'static str, fn() -> Result<()>);
 
-pub const STEPS: [Step; 7] = [
+pub const STEPS: [Step; 8] = [
     ("no third-party crates", dependencies),
     ("formatting", formatting),
     ("lints for host crates", host_lints),
     ("lints for the kernel", || kernel_lints(false)),
     ("lints for the test image", || kernel_lints(true)),
+    ("lints for user programs", user_lints),
     ("documentation builds without warnings", documentation),
     ("repository rules", rules::check),
 ];
@@ -45,22 +45,27 @@ fn dependencies() -> Result<()> {
 }
 
 fn formatting() -> Result<()> {
-    execute(cargo().args(["fmt", "--all", "--check"]))?;
-    execute(Command::new("rustfmt").args(["--edition=2024", "--check", "user/fibonacci.rs"]))
+    execute(cargo().args(["fmt", "--all", "--check"]))
 }
 
 fn host_lints() -> Result<()> {
-    execute(cargo().args([
-        "clippy",
-        "--quiet",
-        "--package",
-        "kest-kernel-core",
-        "--package",
+    execute(cargo().args(["clippy", "--quiet", "--all-targets", "--", "-Dwarnings"]))
+}
+
+fn user_lints() -> Result<()> {
+    // Test targets would need the standard library.
+    let mut clippy = cargo();
+    clippy.args(["clippy", "--quiet", "--workspace", "--lib", "--bins"]);
+    clippy.args(["--exclude", "kest-kernel"]);
+    clippy.args([
+        "--exclude",
         "xtask",
-        "--all-targets",
-        "--",
-        "-Dwarnings",
-    ]))
+        "--target",
+        TARGET,
+        "--profile",
+        "user",
+    ]);
+    execute(clippy.args(["--target-dir", "target/user", "--", "-Dwarnings"]))
 }
 
 fn kernel_lints(test_image: bool) -> Result<()> {
@@ -86,7 +91,7 @@ fn documentation() -> Result<()> {
         ]);
         doc
     };
-    execute(doc().args(["--package", "kest-kernel-core", "--package", "xtask"]))?;
+    execute(&mut doc())?;
     execute(doc().args(["--package", "kest-kernel", "--target", TARGET]))?;
     execute(
         doc()
