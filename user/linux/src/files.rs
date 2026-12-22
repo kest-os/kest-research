@@ -1,5 +1,6 @@
 //! Open files, and the calls that work with them.
 
+use crate::calls::only;
 use crate::process::{Process, Wait};
 use core::ops::ControlFlow;
 use kest::files::{Failure, Files, Name};
@@ -7,7 +8,7 @@ use kest::{FOREVER, PAGE, bundle};
 use kest_linux::losses::Losses;
 use kest_linux::path::{self, Directory, LONGEST, Place};
 use kest_linux::record::{self, Facts, Kind};
-use kest_linux::regions::{self, READ, WRITE};
+use kest_linux::regions::{READ, WRITE};
 use kest_linux::{Errno, Result};
 
 use crate::machine::STAGING;
@@ -34,6 +35,22 @@ const WHOLLY: u64 = 0x10_0000;
 const CURRENT: u32 = -100_i32 as u32;
 const DIRECTORY: u64 = 0x1_0000;
 const NAMELESS: u64 = 0x40_0000;
+/// Those above, and some that change nothing here. They are about terminals,
+/// large files, links, times and starting other programs.
+const KNOWN: u64 = ACCESS
+    | CREATE
+    | ONLY_NEW
+    | EMPTY
+    | APPEND
+    | IMPATIENT
+    | LASTING
+    | WHOLLY
+    | DIRECTORY
+    | 0x100
+    | 0x8000
+    | 0x2_0000
+    | 0x4_0000
+    | 0x8_0000;
 
 /// Numbers that tell files apart start here for each kind.
 const PROGRAMS: u64 = 0x100;
@@ -409,7 +426,8 @@ impl Process<'_> {
         if flags & NAMELESS != 0 {
             return Err(Errno::OPNOTSUPP);
         }
-        if flags & CREATE != 0 && flags & DIRECTORY != 0 {
+        only(flags, KNOWN)?;
+        if flags & CREATE != 0 && flags & DIRECTORY != 0 || flags & ACCESS == ACCESS {
             return Err(Errno::INVAL);
         }
         // Find out that there is no room before anything changes.
@@ -430,7 +448,7 @@ impl Process<'_> {
         };
         match open {
             Open::Root | Open::Programs | Open::Devices if writes => return Err(Errno::ISDIR),
-            Open::Program(..) if flags & ACCESS != 0 => return Err(Errno::ACCES),
+            Open::Program(..) if flags & (ACCESS | EMPTY) != 0 => return Err(Errno::ACCES),
             Open::Root | Open::Programs | Open::Devices => {}
             _ if flags & DIRECTORY != 0 => return Err(Errno::NOTDIR),
             Open::File { file, .. } if flags & EMPTY != 0 => {
@@ -887,12 +905,14 @@ impl Process<'_> {
         regions.protect(start, bytes, access)
     }
 
-    /// Whether [`Process::map_file`] can stand in for what is asked. Only
-    /// files that never change can be shared.
-    pub fn can_map(&mut self, file: u64, shared: bool, access: u8) -> Result<()> {
-        match self.tables.files.kind(file)? {
-            Open::File { .. } if !shared => Ok(()),
-            Open::Program(..) if !shared || access & regions::WRITE == 0 => Ok(()),
+    /// Whether [`Process::map_file`] can stand in for what is asked. A copy
+    /// cannot be shared.
+    pub fn can_map(&mut self, file: u64, shared: bool) -> Result<()> {
+        const WRITES_ONLY: u64 = 1;
+        let description = self.tables.files.get(file)?;
+        match description.open {
+            _ if description.flags & ACCESS == WRITES_ONLY => Err(Errno::ACCES),
+            Open::File { .. } | Open::Program(..) if !shared => Ok(()),
             _ => Err(Errno::NODEV),
         }
     }
@@ -913,6 +933,11 @@ impl Process<'_> {
             GET_STATUS => Ok(description.flags),
             SET_STATUS => {
                 const FREE: u64 = APPEND | IMPATIENT;
+                /// Other flags that Linux would change.
+                const MISSING: u64 = 0x2000 | 0x4000;
+                if argument & MISSING != 0 {
+                    return Err(Errno::INVAL);
+                }
                 description.flags = description.flags & !FREE | argument & FREE;
                 Ok(0)
             }

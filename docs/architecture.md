@@ -60,7 +60,7 @@ A space can be created as foreign. Its threads cannot call the kernel. When one 
 - **Signals** reach a thread at its next call or fault. A thread that only computes cannot be interrupted.
 - **Files** in `/` are those of the [file service](#contracts), so what a program syncs survives whatever ends afterwards. `/bin` shows the bundle. If the store is replaced, open files fail with an I/O error. If that lost changes, the next `fsync` of every open file [says so](../user/linux/src/losses.rs).
 
-It does not provide directories, networks, a second process or the date. Removing or replacing an open file is refused. Such calls fail as they would on a Linux kernel built without them.
+It does not provide directories, networks, a second process or the date. Removing or replacing an open file is refused. Such calls fail as they would on a Linux kernel built without them. A call refuses options that it does not know, because ignoring one could lose data. Every program is `root`, so changing a file's permissions succeeds and has no effect.
 
 ## Core and the image
 

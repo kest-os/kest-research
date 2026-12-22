@@ -27,10 +27,13 @@ const CHECKS: &[(&str, Check)] = &[
     ("a-slash-does-not-name-a-file", slashes),
     ("nothing-leads-through-a-file", through_files),
     ("odd-ways-to-open", odd_opens),
+    ("a-path-is-not-an-open-file", path_only),
+    ("unknown-options-change-nothing", unknown_options),
     ("a-short-write-ends-there", short_writes),
     ("a-descriptor-tells-about-its-file", facts_by_descriptor),
     ("a-mapped-file-keeps-its-contents", mapped),
     ("a-shared-mapping-follows-its-file", shared_mapping),
+    ("a-mapping-grows-with-its-file", growing_mapping),
     ("a-lock-keeps-others-out", locks),
     ("waiting-for-a-lock-ends", waiting_for_locks),
     ("a-lock-stays-with-its-file", closed_while_waiting),
@@ -312,6 +315,89 @@ fn through_files() -> io::Result<()> {
     fs::remove_file("other")
 }
 
+/// Opening only the path ignores every request to change the file. A system
+/// may refuse to do it.
+fn path_only() -> io::Result<()> {
+    const OPEN: i64 = 2;
+    // The standard library drops the first of these flags.
+    const FLAGS: i64 = 0x20_0000 | 0x200 | 2;
+    fs::write("path", "kept")?;
+    // SAFETY: The name ends with a zero, and nobody else has the descriptor.
+    let file = unsafe { syscall(OPEN, c"path".as_ptr(), FLAGS, 0) };
+    if file != -1 {
+        // SAFETY: As above.
+        let mut file = unsafe { File::from_raw_fd(file as i32) };
+        assert!(file.write_all(b"lost").is_err());
+    }
+    assert_eq!(fs::read("path")?, b"kept");
+    fs::remove_file("path")
+}
+
+fn unknown_options() -> io::Result<()> {
+    const HERE: i64 = -100;
+    const UNKNOWN: i64 = 0x4000_0000;
+    const READ: i64 = 1;
+    const PRIVATE: i64 = 2;
+    const NEW_USERS: i64 = 0x1000_0000;
+    const THREAD: i64 = 0x1_0f00;
+    fs::write("options", "kept")?;
+    let file = File::open("options")?;
+    let writer = OpenOptions::new().append(true).open("options")?;
+    let (reads, writes) = (i64::from(file.as_raw_fd()), i64::from(writer.as_raw_fd()));
+    let name = c"options".as_ptr().expose_provenance() as i64;
+    let mut facts = [0_u64; 32];
+    let facts = facts.as_mut_ptr().expose_provenance() as i64;
+    for (what, number, arguments, error) in [
+        ("dup3", 292, [reads, 50, UNKNOWN, 0, 0, 0], 22),
+        ("unlinkat", 263, [HERE, name, UNKNOWN, 0, 0, 0], 22),
+        ("fstatat", 262, [HERE, name, facts, UNKNOWN, 0, 0], 22),
+        ("statx", 332, [HERE, name, UNKNOWN, 0xfff, facts, 0], 22),
+        ("faccessat2", 439, [HERE, name, 0, UNKNOWN, 0, 0], 22),
+        ("access", 21, [name, 8, 0, 0, 0, 0], 22),
+        ("mmap, no kind", 9, [0, 4096, READ, 0, reads, 0], 22),
+        ("mmap, offset", 9, [0, 4096, READ, PRIVATE, reads, 1], 22),
+        ("mmap, writer", 9, [0, 4096, READ, PRIVATE, writes, 0], 13),
+        ("clone", 56, [THREAD | NEW_USERS, 0, 0, 0, 0, 0], 22),
+    ] {
+        let [a, b, c, d, e, f] = arguments;
+        // SAFETY: Every call has to fail. The memory is there in any case.
+        let result = unsafe { syscall(number, a, b, c, d, e, f) };
+        let found = io::Error::last_os_error().raw_os_error();
+        assert_eq!((result, found), (-1, Some(error)), "{what}");
+    }
+    drop((file, writer));
+    assert_eq!(fs::read("options")?, b"kept");
+    fs::remove_file("options")
+}
+
+/// A system that cannot do this must refuse.
+fn growing_mapping() -> io::Result<()> {
+    const PAGE: usize = 4096;
+    const MREMAP: i64 = 25;
+    const MAY_MOVE: i64 = 1;
+    const ADVICE: i32 = 1234;
+    fs::write("growing", [107; 2 * PAGE])?;
+    let file = File::open("growing")?;
+    // SAFETY: Nobody else uses the memory.
+    unsafe {
+        let start = mmap(0, PAGE, 1, 2, file.as_raw_fd(), 0);
+        assert!(start as isize > 0);
+        assert_eq!(madvise(start, PAGE, ADVICE), -1, "nobody knows this advice");
+        let (page, start) = (PAGE as i64, start as i64);
+        let grown = syscall(MREMAP, start, page, 2 * page, MAY_MOVE, 0, 0);
+        if grown == -1 {
+            assert_eq!(munmap(start as usize, PAGE), 0);
+        } else {
+            let last = grown as usize + 2 * PAGE - 1;
+            let last = std::ptr::with_exposed_provenance::<u8>(last);
+            assert_eq!(last.read_volatile(), 107);
+            assert_eq!(munmap(grown as usize, 2 * PAGE), 0);
+        }
+    }
+    drop(file);
+    fs::remove_file("growing")
+}
+
 fn odd_opens() -> io::Result<()> {
     const DIRECTORY: i32 = 0x1_0000;
     const SYNC: i32 = 0x10_1000;
@@ -334,9 +420,9 @@ fn odd_opens() -> io::Result<()> {
 unsafe extern "C" {
     fn fcntl(file: i32, command: i32, ...) -> i32;
     fn flock(file: i32, request: i32) -> i32;
+    fn syscall(number: i64, ...) -> i64;
     fn getrlimit(kind: i32, limits: *mut [u64; 2]) -> i32;
     fn setrlimit(kind: i32, limits: *const [u64; 2]) -> i32;
-    fn syscall(number: i64, ...) -> i64;
     fn writev(file: i32, vectors: *const [usize; 2], count: i32) -> isize;
     fn mmap(at: usize, bytes: usize, access: i32, flags: i32, file: i32, offset: i64) -> usize;
     fn munmap(at: usize, bytes: usize) -> i32;

@@ -200,6 +200,8 @@ fn what_must_be_kept_is_not_forgotten() {
     for (start, pages) in [(BASE, 3), (BASE, 2), (KEPT, 1), (KEPT, 2)] {
         assert_eq!(regions.forget(start, pages * PAGE), Err(Errno::INVAL));
     }
+    let grown = regions.resize(KEPT, PAGE, 2 * PAGE, true);
+    assert_eq!(grown, Err(Errno::INVAL), "the rest is in the file");
     // Refusing changed nothing, and the neighbours can be forgotten.
     for (page, left) in [(0, 0), (1, 7), (2, 0)] {
         let start = BASE + page * PAGE;

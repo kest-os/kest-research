@@ -94,8 +94,15 @@ impl Process<'_> {
             }
             number::CLOSE => self.close(a)?,
             number::DUP => self.duplicate(a, 0)?,
-            number::DUP3 if a == b => return Err(Errno::INVAL),
-            number::DUP2 | number::DUP3 => self.replace(a, b)?,
+            number::DUP2 => self.replace(a, b)?,
+            number::DUP3 => {
+                const CLOSE_LATER: u64 = 0x8_0000;
+                only(c, CLOSE_LATER)?;
+                if a == b {
+                    return Err(Errno::INVAL);
+                }
+                self.replace(a, b)?
+            }
             number::LSEEK => self.seek(a, b, c)?,
             number::PREAD64 => {
                 let position = self.more(index)?[0];
@@ -130,6 +137,11 @@ impl Process<'_> {
                 self.may(&path, b)?
             }
             number::FACCESSAT | number::FACCESSAT2 => {
+                /// Ask for the effective user, and do not follow links.
+                const KNOWN: u64 = 0x200 | 0x100;
+                if number == number::FACCESSAT2 {
+                    only(self.more(index)?[0], KNOWN)?;
+                }
                 let path = self.path(a, b)?;
                 self.may(&path, c)?
             }
@@ -157,6 +169,7 @@ impl Process<'_> {
             }
             number::UNLINKAT => {
                 const DIRECTORY: u64 = 0x200;
+                only(c, DIRECTORY)?;
                 let path = self.path(a, b)?;
                 if c & DIRECTORY != 0 {
                     return Err(Errno::PERM);
@@ -206,8 +219,12 @@ impl Process<'_> {
             }
             number::MADVISE => {
                 const FORGET: u64 = 4;
-                if c == FORGET {
-                    self.tables.regions.forget(a, b)?;
+                match c {
+                    FORGET => self.tables.regions.forget(a, b)?,
+                    // How memory will be used, and what to do with it when
+                    // the program forks or crashes, which it cannot survive.
+                    0..=3 | 8 | 10..=17 | 20 | 21 => {}
+                    _ => return Err(Errno::INVAL),
                 }
                 0
             }
@@ -234,7 +251,10 @@ impl Process<'_> {
             number::NANOSLEEP => return self.sleep(index, a, false, b),
             number::CLOCK_NANOSLEEP => {
                 const ABSOLUTE: u64 = 1;
-                clock::named(a)?;
+                only(b, ABSOLUTE)?;
+                if clock::named(a)? == Clock::Cpu {
+                    return Err(Errno::OPNOTSUPP);
+                }
                 let left = self.more(index)?[0];
                 return self.sleep(index, c, b & ABSOLUTE != 0, left);
             }
@@ -461,13 +481,20 @@ impl Process<'_> {
 
     fn map(&mut self, index: usize, [address, bytes, access]: [u64; 3]) -> Result<u64> {
         const SHARED: u64 = 1;
+        const PRIVATE: u64 = 2;
         const FIXED: u64 = 0x10;
         const ANONYMOUS: u64 = 0x20;
         const KEEP: u64 = 0x10_0000;
+        /// Hints about swapping, when to fetch and what is a stack.
+        const HINTS: u64 = 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x1_0000 | 0x2_0000;
         let access = protection(access)?;
         let [flags, file, offset] = self.more(index)?;
+        only(flags, SHARED | PRIVATE | FIXED | ANONYMOUS | KEEP | HINTS)?;
+        if !matches!(flags & (SHARED | PRIVATE), SHARED | PRIVATE) || !offset.is_multiple_of(PAGE) {
+            return Err(Errno::INVAL);
+        }
         if flags & ANONYMOUS == 0 {
-            self.can_map(file, flags & SHARED != 0, access)?;
+            self.can_map(file, flags & SHARED != 0)?;
         }
         let regions = &mut self.tables.regions;
         let free = regions.is_free(address, bytes);
@@ -493,6 +520,9 @@ impl Process<'_> {
     /// empty and `flags` allow that.
     fn facts_by(&mut self, base: u64, path: u64, flags: u64) -> Result<Facts> {
         const EMPTY: u64 = 0x1000;
+        /// Do not follow links or mount anything, and how fresh facts are.
+        const KNOWN: u64 = 0x100 | 0x800 | 0x2000 | 0x4000;
+        only(flags, EMPTY | KNOWN)?;
         let path = if path == 0 && flags & EMPTY != 0 {
             None
         } else {
@@ -507,6 +537,8 @@ impl Process<'_> {
     /// Whether a program may use a file in this way.
     fn may(&mut self, path: &Path, wanted: u64) -> Result<u64> {
         const WRITE: u64 = 2;
+        const ALL: u64 = 7;
+        only(wanted, ALL)?;
         let facts = self.facts_at(path)?;
         if wanted & WRITE != 0 && !facts.writable {
             return Err(Errno::ACCES);
@@ -561,9 +593,15 @@ impl Process<'_> {
         const TELL_PARENT: u64 = 0x10_0000;
         const CLEAR: u64 = 0x20_0000;
         const TELL_CHILD: u64 = 0x100_0000;
+        /// The signal for the end of a process, and two without effect here.
+        const IGNORED: u64 = 0xff | 0x4_0000 | 0x40_0000;
         if flags & THREAD != THREAD {
             return Err(Errno::NOSYS);
         }
+        only(
+            flags,
+            THREAD | POINTER | TELL_PARENT | CLEAR | TELL_CHILD | IGNORED,
+        )?;
         let mut registers = self.registers(index)?;
         let (child, pointer) = (registers[at::R10], registers[at::R8]);
         registers[at::RAX] = 0;
@@ -681,6 +719,16 @@ impl Process<'_> {
             self.store_words(old, &[limit, u64::MAX])?;
         }
         Ok(0)
+    }
+}
+
+/// Refuse options that this program does not know. Ignoring them could do
+/// something else than what was asked for.
+pub fn only(flags: u64, known: u64) -> Result<()> {
+    if flags & !known == 0 {
+        Ok(())
+    } else {
+        Err(Errno::INVAL)
     }
 }
 

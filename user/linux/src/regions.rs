@@ -302,11 +302,9 @@ impl<B: Backing, const N: usize> Regions<B, N> {
         if !self.covered(start, end) {
             return Err(Errno::NOMEM);
         }
-        let first = self.after(start);
-        // The region before may reach into the range.
-        let mut index = first.saturating_sub(1);
+        let mut index = self.after(start);
         while let Some(region) = self.list.get(index).filter(|r| r.start < end) {
-            if region.kept && region.start + region.pages * PAGE > start {
+            if region.kept {
                 return Err(Errno::INVAL);
             }
             index += 1;
@@ -342,7 +340,12 @@ impl<B: Backing, const N: usize> Regions<B, N> {
             return Ok(start);
         }
         let last = self.list.get(self.after(old_end - 1));
-        let access = last.ok_or(Errno::FAULT)?.access;
+        let last = last.ok_or(Errno::FAULT)?;
+        if last.kept {
+            // The rest would have to come from the file.
+            return Err(Errno::INVAL);
+        }
+        let access = last.access;
         let more = (new_pages - old_pages) * PAGE;
         if self.is_free(old_end, more) {
             self.place(old_end, more, access)?;
