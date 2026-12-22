@@ -85,11 +85,13 @@ pub fn run(
     mut restart: impl FnMut() -> bool,
 ) -> Outcome {
     // A request before any memory is attached has nowhere to go.
-    let early = clients[0].call([READ, 0, 1, 0]);
-    ensure(
-        matches!(early, Ok([status, ..]) if status == Failure::NotAttached as u64),
-        "a client without memory was served",
-    )?;
+    for request in [READ, FLUSH] {
+        let early = clients[0].call([request, 0, 1, 0]);
+        ensure(
+            matches!(early, Ok([status, ..]) if status == Failure::NotAttached as u64),
+            "a client without memory was served",
+        )?;
+    }
     let mut attached = [const { None }; 2];
     for (slot, service) in attached.iter_mut().zip(clients) {
         let memory = budget.memory(PAGES).map_err(|_| "no memory for the test")?;

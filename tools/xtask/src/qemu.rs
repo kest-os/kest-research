@@ -89,7 +89,8 @@ impl Device {
     }
 
     fn attach(self, qemu: &mut Command, directory: &Path) -> Result<()> {
-        const DISK_BYTES: u64 = 1 << 20;
+        // Every file store must manage with this.
+        const DISK_BYTES: u64 = 8 << 20;
         let mut disk = |name: &str, device: &str| -> Result<()> {
             let path = directory.join(format!("{name}.raw"));
             File::create(&path)?.set_len(DISK_BYTES)?;
