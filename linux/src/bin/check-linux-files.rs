@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::panic::catch_unwind;
 
 type Check = fn() -> io::Result<()>;
@@ -24,6 +24,8 @@ const CHECKS: &[(&str, Check)] = &[
     ("a-refused-open-changes-nothing", too_many_open),
     ("a-reader-keeps-its-file", readers_keep_files),
     ("a-slash-does-not-name-a-file", slashes),
+    ("nothing-leads-through-a-file", through_files),
+    ("odd-ways-to-open", odd_opens),
     ("a-short-write-ends-there", short_writes),
     ("a-descriptor-tells-about-its-file", facts_by_descriptor),
     ("a-mapped-file-keeps-its-contents", mapped),
@@ -285,7 +287,47 @@ fn slashes() -> io::Result<()> {
     fs::remove_file("keep")
 }
 
+fn through_files() -> io::Result<()> {
+    fs::write("notes", "")?;
+    fs::write("other", "kept")?;
+    let kind = |result: io::Result<()>| result.unwrap_err().kind();
+    for (path, expected) in [
+        ("notes/../other", ErrorKind::NotADirectory),
+        ("notes/./../other", ErrorKind::NotADirectory),
+        ("none/../other", ErrorKind::NotFound),
+        ("/dev/null/../null", ErrorKind::NotADirectory),
+        ("/dev/none/../null", ErrorKind::NotFound),
+    ] {
+        assert_eq!(kind(fs::remove_file(path)), expected, "{path}");
+        assert_eq!(kind(fs::metadata(path).map(drop)), expected, "{path}");
+    }
+    assert!(fs::exists("/dev/../dev/null")?);
+    assert_eq!(fs::read("./other")?, b"kept");
+    fs::remove_file("notes")?;
+    fs::remove_file("other")
+}
+
+fn odd_opens() -> io::Result<()> {
+    const DIRECTORY: i32 = 0x1_0000;
+    const SYNC: i32 = 0x10_1000;
+    const GET_STATUS: i32 = 3;
+    let mut options = OpenOptions::new();
+    options.write(true).create(true);
+    let refused = options.clone().custom_flags(DIRECTORY).open("odd");
+    assert_eq!(refused.unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert!(!fs::exists("odd")?);
+    let mut file = options.custom_flags(SYNC).open("odd")?;
+    // SAFETY: It only asks for flags.
+    let flags = unsafe { fcntl(file.as_raw_fd(), GET_STATUS) };
+    assert_eq!(flags & SYNC, SYNC, "writes last at once");
+    file.write_all(b"text")?;
+    drop(file);
+    assert_eq!(fs::read("odd")?, b"text");
+    fs::remove_file("odd")
+}
+
 unsafe extern "C" {
+    fn fcntl(file: i32, command: i32, ...) -> i32;
     fn getrlimit(kind: i32, limits: *mut [u64; 2]) -> i32;
     fn setrlimit(kind: i32, limits: *const [u64; 2]) -> i32;
     fn syscall(number: i64, ...) -> i64;

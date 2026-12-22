@@ -5,7 +5,7 @@ use core::ops::ControlFlow;
 use kest::files::{Failure, Files, Name};
 use kest::{PAGE, bundle};
 use kest_linux::losses::Losses;
-use kest_linux::path::{self, LONGEST, Place};
+use kest_linux::path::{self, Directory, LONGEST, Place};
 use kest_linux::record::{self, Facts, Kind};
 use kest_linux::regions::{self, READ, WRITE};
 use kest_linux::{Errno, Result};
@@ -26,6 +26,10 @@ const ONLY_NEW: u64 = 0x80;
 const EMPTY: u64 = 0x200;
 const APPEND: u64 = 0x400;
 const IMPATIENT: u64 = 0x800;
+/// What was written lasts when the call returns.
+const LASTING: u64 = 0x1000;
+/// Facts about the file, such as its times, last as well.
+const WHOLLY: u64 = 0x10_0000;
 /// The directory of the program, which is always the root.
 const CURRENT: u32 = -100_i32 as u32;
 const DIRECTORY: u64 = 0x1_0000;
@@ -329,22 +333,31 @@ impl Process<'_> {
     /// What is at a place now.
     fn visit(&mut self, place: Place<'_>) -> Result<Open> {
         match place {
-            Place::Root => Ok(Open::Root),
-            Place::Programs => Ok(Open::Programs),
-            Place::Devices => Ok(Open::Devices),
-            Place::File(name) => self.find(name),
-            Place::Below(name) => self.find(name).and(Err(Errno::NOTDIR)),
-            Place::Program(name) => self.program(name),
-            Place::Device(b"null") => Ok(Open::Null),
-            Place::Device(b"random" | b"urandom") => Ok(Open::Random),
-            Place::Device(b"tty") => Ok(Open::Terminal),
-            Place::Device(_) | Place::Nowhere => Err(Errno::NOENT),
+            Place::Directory(Directory::Root) => Ok(Open::Root),
+            Place::Directory(Directory::Programs) => Ok(Open::Programs),
+            Place::Directory(Directory::Devices) => Ok(Open::Devices),
+            Place::Entry(Directory::Root, name) => self.find(name),
+            Place::Entry(Directory::Programs, name) => self.program(name),
+            Place::Entry(Directory::Devices, name) => match name {
+                b"null" => Ok(Open::Null),
+                b"random" | b"urandom" => Ok(Open::Random),
+                b"tty" => Ok(Open::Terminal),
+                _ => Err(Errno::NOENT),
+            },
+            Place::Below(directory, name) => {
+                let entry = self.visit(Place::Entry(directory, name));
+                entry.and(Err(Errno::NOTDIR))
+            }
+            Place::Nowhere => Err(Errno::NOENT),
         }
     }
 
     pub fn open(&mut self, path: &Path, flags: u64) -> Result<u64> {
         if flags & NAMELESS != 0 {
             return Err(Errno::OPNOTSUPP);
+        }
+        if flags & CREATE != 0 && flags & DIRECTORY != 0 {
+            return Err(Errno::INVAL);
         }
         // Find out that there is no room before anything changes.
         self.tables.files.room()?;
@@ -354,10 +367,10 @@ impl Process<'_> {
             (Ok(_), _) if flags & CREATE != 0 && flags & ONLY_NEW != 0 => {
                 return Err(Errno::EXIST);
             }
-            (Err(Errno::NOENT), Place::File(name)) if flags & CREATE != 0 => {
+            (Err(Errno::NOENT), Place::Entry(Directory::Root, name)) if flags & CREATE != 0 => {
                 self.create_file(name)?
             }
-            (Err(Errno::NOENT), Place::Program(_) | Place::Device(_)) if flags & CREATE != 0 => {
+            (Err(Errno::NOENT), Place::Entry(..)) if flags & CREATE != 0 => {
                 return Err(Errno::ACCES);
             }
             (found, _) => found?,
@@ -372,7 +385,7 @@ impl Process<'_> {
             }
             _ => {}
         }
-        let flags = flags & (ACCESS | APPEND | IMPATIENT);
+        let flags = flags & (ACCESS | APPEND | IMPATIENT | LASTING | WHOLLY);
         self.tables.files.add(open, flags)
     }
 
@@ -547,6 +560,9 @@ impl Process<'_> {
         if position.is_none() {
             self.tables.files.get(file)?.position = start + done;
         }
+        if description.flags & LASTING != 0 && done > 0 {
+            self.sync(file)?;
+        }
         Ok(done)
     }
 
@@ -592,8 +608,8 @@ impl Process<'_> {
 
     pub fn rename(&mut self, from: &Path, to: &Path) -> Result<u64> {
         let target = match to.place() {
-            Place::File(name) => Name::new(name).ok_or(Errno::NAMETOOLONG)?,
-            Place::Below(_) => return Err(Errno::NOTDIR),
+            Place::Entry(Directory::Root, name) => Name::new(name).ok_or(Errno::NAMETOOLONG)?,
+            Place::Below(..) => return Err(Errno::NOTDIR),
             _ => return Err(Errno::ACCES),
         };
         let replaced = match self.visit(to.place()) {

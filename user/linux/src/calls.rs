@@ -7,7 +7,7 @@ use kest::console::{CHUNK, Console, NAME};
 use kest::object::Channel;
 use kest::startup::{self, Own};
 use kest::{FOREVER, PAGE, now, println, random, registers as at};
-use kest_linux::path::Place;
+use kest_linux::path::{Directory, Place};
 use kest_linux::record::Facts;
 use kest_linux::regions::{self, READ, WRITE};
 use kest_linux::{Errno, Result, number};
@@ -165,7 +165,7 @@ impl Process<'_> {
             // The directories are what they are.
             number::MKDIR | number::MKDIRAT | number::RMDIR => return Err(Errno::PERM),
             number::CHDIR => match self.path(CURRENT, a)?.place() {
-                Place::Root => 0,
+                Place::Directory(Directory::Root) => 0,
                 _ => return Err(Errno::ACCES),
             },
             number::READLINK => {
