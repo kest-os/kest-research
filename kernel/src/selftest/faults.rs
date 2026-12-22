@@ -9,16 +9,15 @@
 //! cannot pass for one that is protected.
 
 use crate::arch::{image, serial};
+use crate::boot::Prepared;
 use crate::fatal::{self, Exception};
-use crate::memory::Frames;
 use core::arch::naked_asm;
-use core::iter::repeat_n;
 use core::ops::Range;
 use core::panic::Location;
 use core::ptr::read_volatile;
-use kest_kernel_core::descriptors::{GDT_ENTRIES, USER_CODE, USER_DATA};
-use kest_kernel_core::frames::Frame;
-use kest_kernel_core::paging::{BUNDLE, ENTRIES, WINDOW};
+use kest_kernel_core::descriptors::GDT_ENTRIES;
+use kest_kernel_core::inventory::PAGE_SIZE;
+use kest_kernel_core::layout::DIRECT_MAP;
 
 /// What a fault does. Addresses are functions because the linker, not the
 /// compiler, knows them.
@@ -29,20 +28,18 @@ pub(super) enum Fault {
     GeneralProtection,
     /// Overflow the boot stack, which no ordinary handler can report.
     StackOverflow,
-    /// Enter from user mode with no usable user stack.
-    UserEntry,
     /// Read an address that must not be mapped.
-    Read(fn() -> u64),
+    Read(fn(&Prepared) -> u64),
     /// Write to an address that must be mapped read-only.
-    Write(fn() -> u64),
+    Write(fn(&Prepared) -> u64),
     /// Jump to writable data.
     ExecuteData,
     /// Read the byte just below a stack, which must be an unmapped guard.
     GuardBelow(fn() -> Range<u64>),
     /// Read the byte just above a stack, which must be an unmapped guard.
     GuardAbove(fn() -> Range<u64>),
-    /// Read the window after the last access to a newly allocated frame.
-    WindowAfterUse(fn(&mut Frames<'_>, &mut Frame)),
+    /// Jump to a frame through the direct map.
+    ExecuteDirectMap,
 }
 
 pub(super) const FAULTS: &[(&str, Fault)] = &[
@@ -51,11 +48,22 @@ pub(super) const FAULTS: &[(&str, Fault)] = &[
     ("breakpoint", Fault::Breakpoint),
     ("general-protection", Fault::GeneralProtection),
     ("stack-overflow", Fault::StackOverflow),
-    ("user-entry", Fault::UserEntry),
-    ("read-unmapped", Fault::Read(|| UNMAPPED)),
-    ("write-to-code", Fault::Write(image::start)),
-    ("write-to-constants", Fault::Write(image::rodata_start)),
-    ("write-to-bundle", Fault::Write(|| BUNDLE)),
+    ("read-unmapped", Fault::Read(|_| UNMAPPED)),
+    // Each has a mapping under its linked address only.
+    (
+        "read-image-twice",
+        Fault::Read(|prepared| DIRECT_MAP + prepared.image),
+    ),
+    ("read-frame-zero", Fault::Read(|_| DIRECT_MAP)),
+    ("write-to-code", Fault::Write(|_| image::start())),
+    (
+        "write-to-constants",
+        Fault::Write(|_| image::rodata_start()),
+    ),
+    (
+        "write-to-bundle",
+        Fault::Write(|prepared| DIRECT_MAP + prepared.bundle.address()),
+    ),
     ("execute-data", Fault::ExecuteData),
     (
         "guard-below-boot-stack",
@@ -75,26 +83,7 @@ pub(super) const FAULTS: &[(&str, Fault)] = &[
     ),
     ("guard-below-nmi-stack", Fault::GuardBelow(image::nmi_stack)),
     ("guard-above-nmi-stack", Fault::GuardAbove(image::nmi_stack)),
-    (
-        "guard-below-entry-stack",
-        Fault::GuardBelow(image::entry_stack),
-    ),
-    (
-        "guard-above-entry-stack",
-        Fault::GuardAbove(image::entry_stack),
-    ),
-    ("window-after-use", Fault::WindowAfterUse(|_, _| {})),
-    (
-        "window-after-write",
-        Fault::WindowAfterUse(|frames, frame| frames.write(frame, repeat_n(1, ENTRIES))),
-    ),
-    (
-        "window-after-read",
-        Fault::WindowAfterUse(|frames, frame| {
-            // Mismatch at the first word must still close the window.
-            assert!(!frames.matches(frame, repeat_n(1, ENTRIES)));
-        }),
-    ),
+    ("execute-direct-map", Fault::ExecuteDirectMap),
 ];
 
 const BREAKPOINT: u32 = 3;
@@ -107,7 +96,6 @@ const PAGE_FAULT: u32 = 14;
 // is not present.
 const PRESENT: u32 = 1 << 0;
 const WRITE: u32 = 1 << 1;
-const USER: u32 = 1 << 2;
 const FETCH: u32 = 1 << 4;
 
 /// A valid (canonical) lower-half address; the kernel maps nothing there.
@@ -121,7 +109,7 @@ static mut LANDING: [u8; 2] = [0x0f, 0x0b];
 
 impl Fault {
     /// Announce the expected report under `name`, then cause it.
-    pub(super) fn trigger(&self, name: &str, frames: &mut Frames<'_>) -> ! {
+    pub(super) fn trigger(&self, name: &str, prepared: &Prepared) -> ! {
         match *self {
             Self::Panic => announce_and_panic(name),
             Self::InvalidOpcode => {
@@ -158,15 +146,9 @@ impl Fault {
                 // stack and faults. That stack is never used again.
                 unsafe { overflow_stack(image::boot_stack().start) }
             }
-            Self::UserEntry => {
-                expect(name, page_fault(UNMAPPED, USER | FETCH, UNMAPPED));
-                // SAFETY: The kernel's root is active and maps no lower-half
-                // pages. The very first fetch faults before any user code runs.
-                unsafe { fetch_without_stack(UNMAPPED) }
-            }
-            Self::Read(address) => forbidden_read(name, address()),
+            Self::Read(address) => forbidden_read(name, address(prepared)),
             Self::Write(address) => {
-                let address = address();
+                let address = address(prepared);
                 control_read(address);
                 expect(
                     name,
@@ -193,14 +175,14 @@ impl Fault {
                 control_read(end - 1);
                 forbidden_read(name, end)
             }
-            Self::WindowAfterUse(access) => {
-                let Ok(mut frame) = frames.allocate() else {
-                    panic!("no free frame for the window test");
-                };
-                access(frames, &mut frame);
-                frames.release(frame);
-                // No intervening mapping can hide a stale translation.
-                forbidden_read(name, WINDOW)
+            Self::ExecuteDirectMap => {
+                let first = prepared.extents.first().expect("free memory exists");
+                let target = DIRECT_MAP + first.first * PAGE_SIZE;
+                control_read(target);
+                expect(name, page_fault(target, PRESENT | FETCH, target));
+                // SAFETY: The direct map is not executable, so the fetch
+                // faults.
+                unsafe { jump(target) }
             }
         }
     }
@@ -256,7 +238,7 @@ fn announce_and_panic(name: &str) -> ! {
 /// The permitted access: read one byte that must be mapped.
 fn control_read(address: u64) {
     // SAFETY: Every caller passes an address the kernel address space maps
-    // readable: an image page, the bundle page or the inside edge of a stack.
+    // readable: a page of the image, the bundle or a managed frame.
     let _ = unsafe { read_volatile(core::ptr::without_provenance::<u8>(address as usize)) };
 }
 
@@ -321,23 +303,6 @@ unsafe extern "C" fn jump(_address: u64) -> ! {
 #[unsafe(naked)]
 unsafe extern "C" fn load_segment(_selector: u64) -> ! {
     trigger!("mov ds, di", "ud2")
-}
-
-/// # Safety
-/// The kernel's segments and task state must be loaded. The address must
-/// be canonical and unmapped, and the entry stack must be available.
-#[unsafe(naked)]
-unsafe extern "C" fn fetch_without_stack(_address: u64) -> ! {
-    trigger!(
-        "push {data}",
-        "push 0", // Unusable user RSP.
-        "push 2", // Only the fixed RFLAGS bit. Interrupts stay masked.
-        "push {code}",
-        "push rdi",
-        "iretq",
-        data = const USER_DATA,
-        code = const USER_CODE,
-    )
 }
 
 /// # Safety

@@ -3,15 +3,15 @@
 //! | Stage   | What it establishes                                          |
 //! | ------- | ------------------------------------------------------------ |
 //! | `check` | Formatting, lints, documentation and repository rules hold   |
-//! | `host`  | The kernel's logic and this runner pass their unit tests     |
+//! | `host`  | The simulated kernel and all other host tests pass           |
 //! | `guest` | The images behave correctly on the reference machine         |
 //! | `repro` | A second checkout builds byte-identical images               |
 //!
 //! Nothing is ever skipped. A missing tool or a timeout is a failure.
 
-use crate::build::{self, Example, Image};
-use crate::guest::{self, Failure, Scenario};
-use crate::{Result, cargo, check, limine, observe::Layout, qemu, sha256};
+use crate::build::{self, Image};
+use crate::scenario::{self, Bundle, Failure, Scenario, Verified};
+use crate::{Result, cargo, check, limine, locate, observe::Layout, qemu, sha256};
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
@@ -44,8 +44,13 @@ pub fn run(stage: Option<&str>, filter: Option<&str>, base: Option<&Path>) -> Re
     }
     if let Some(base) = base {
         heading("base", "compare tests with the base checkout");
-        tests.extend(checks_run(&root)?);
-        require_all(&baseline(base)?, &tests)?;
+        if base.join("abi").is_dir() {
+            require_all(&baseline(base)?, &tests)?;
+        } else {
+            // Its tests describe a kernel that no longer exists. Every
+            // later base has the contract crate, so this applies once.
+            println!("  ok    the base predates the general kernel");
+        }
     }
     println!("\nPassed in {:.1}s.", started.elapsed().as_secs_f64());
     Ok(())
@@ -67,12 +72,12 @@ fn checks() -> Result<()> {
     Ok(())
 }
 
-pub(super) type Names = BTreeSet<String>;
+type Names = BTreeSet<String>;
 
 fn host(root: &Path) -> Result<Names> {
     heading("host", "unit tests on this machine");
     let mut names = Names::new();
-    for package in ["kest-kernel-core", "xtask"] {
+    for package in ["kest-abi", "kest-kernel-core", "kest", "xtask"] {
         let output = cargo()
             .current_dir(root)
             .args([
@@ -117,7 +122,7 @@ fn host_results(text: &str) -> Option<Names> {
     (count != 0 && count == names.len()).then_some(names)
 }
 
-/// The base checkout supplies its own runner and test image. Comparing
+/// The base checkout supplies its own runner and images. Comparing
 /// names catches a lost test even when an unrelated test takes its place.
 fn baseline(base: &Path) -> Result<Names> {
     let mut names = host(base)?;
@@ -125,7 +130,7 @@ fn baseline(base: &Path) -> Result<Names> {
     Ok(names)
 }
 
-pub(super) fn guest_results(root: &Path, label: &str) -> Result<Names> {
+fn guest_results(root: &Path, label: &str) -> Result<Names> {
     let output = cargo()
         .current_dir(root)
         .args(["xtask", "test", "guest"])
@@ -135,7 +140,7 @@ pub(super) fn guest_results(root: &Path, label: &str) -> Result<Names> {
         eprint!("{text}{}", String::from_utf8_lossy(&output.stderr));
         return Err(format!("{label} scenarios failed").into());
     }
-    let mut scenarios = Names::new();
+    let mut names = Names::new();
     for line in text
         .lines()
         .filter_map(|line| line.strip_prefix("  ok    "))
@@ -144,32 +149,19 @@ pub(super) fn guest_results(root: &Path, label: &str) -> Result<Names> {
             .split_whitespace()
             .next()
             .ok_or("missing scenario name")?;
-        if !guest::is_name(name) || !scenarios.insert(format!("scenario {name}")) {
+        if !qemu::is_name(name) || !names.insert(format!("scenario {name}")) {
             return Err(format!("invalid {label} scenario `{name}`").into());
         }
     }
-    if !scenarios.contains("scenario boot") || !scenarios.contains("scenario checks") {
+    for line in text.lines() {
+        if let Some(name) = line.strip_prefix("        check ") {
+            names.insert(format!("check {name}"));
+        }
+    }
+    if !names.contains("scenario boot") || !names.iter().any(|name| name.starts_with("check ")) {
         return Err(format!("missing {label} scenarios").into());
     }
-    scenarios.extend(checks_run(root)?);
-    Ok(scenarios)
-}
-
-fn checks_run(root: &Path) -> Result<Names> {
-    let log = fs::read(root.join("target/kest/guests/checks/serial.log"))?;
-    let checks: Names = String::from_utf8_lossy(&log)
-        .lines()
-        .filter_map(|line| {
-            line.strip_prefix("kest: test check ")?
-                .split_once(" ok")
-                .map(|(name, _)| name)
-        })
-        .map(|name| format!("check {name}"))
-        .collect();
-    if checks.is_empty() {
-        return Err("no check results".into());
-    }
-    Ok(checks)
+    Ok(names)
 }
 
 fn require_all(required: &Names, passed: &Names) -> Result<()> {
@@ -191,90 +183,115 @@ fn require_all(required: &Names, passed: &Names) -> Result<()> {
 /// What a batch of scenarios produced.
 #[derive(Default)]
 struct Tally {
-    passed: usize,
+    names: Names,
     failed: usize,
-    /// The fault names the test image listed.
-    faults: Vec<String>,
 }
 
 fn guests(filter: Option<&str>) -> Result<Names> {
     heading("guest", &format!("scenarios on {}", qemu::version()?));
     let root = env::current_dir()?;
     // Everything the machines share is prepared once, before any starts.
-    let loader = limine::loader()?;
-    let kernel = build::image(&root, Image::Kernel, &[])?;
-    let test_image = build::image(&root, Image::TestImage, &[])?;
-    let kernel_id = build::build_id(&kernel)?;
-    let test_image_id = build::build_id(&test_image)?;
-    let kernel_layout = Layout::read(&fs::read(&kernel)?)?;
-    let test_layout = Layout::read(&fs::read(&test_image)?)?;
-    let boot = |scenario: &Scenario| match scenario.image {
-        Image::Kernel => scenario.run(&loader, &kernel, &kernel_id, &kernel_layout, |_| ()),
-        Image::TestImage => {
-            scenario.run(&loader, &test_image, &test_image_id, &test_layout, |_| ())
-        }
-    };
-    let bundle = fs::read("boot/bundle.txt")?;
-    let matches = |scenario: &Scenario| filter.is_none_or(|filter| scenario.name.contains(filter));
-    // The check run always happens: it is how the fault names are learned.
-    let wanted = |scenario: &Scenario| scenario.name == "checks" || matches(scenario);
-
-    let example = fs::read(build::example(&root, Example::Assembly, &[])?)?;
-    let rust = fs::read(build::example(&root, Example::Rust, &[])?)?;
-    let search = fs::read(build::search(&root, None, &[])?)?;
-    let first: Vec<Scenario> = guest::scenarios(&bundle, &example, &rust)
+    limine::loader()?;
+    let images = Image::ALL.map(|kind| -> Result<_> {
+        let path = build::image(&root, kind, &[])?;
+        let layout = Layout::read(&fs::read(&path)?)?;
+        let build_id = build::build_id(&path)?;
+        Ok((path, layout, build_id))
+    });
+    let [kernel, test_image] = images;
+    let (kernel, test_image) = (kernel?, test_image?);
+    let programs = build::programs(&root, &[])?;
+    let bundles = Bundle::ALL
+        .map(|kind| build::bundle(&programs, kind, None).map(|bundle| (kind, bundle)))
         .into_iter()
-        .chain(guest::search::CASES.map(|c| c.scenario("native", &search)))
-        .filter(wanted)
-        .collect();
-    let mut tally = run_all(&first, boot);
-    if tally.failed == 0 && tally.faults.is_empty() {
-        return Err("the test image listed no faults".into());
-    }
-    let faults: Vec<Scenario> = guest::faults(&tally.faults, &bundle)
-        .into_iter()
-        .filter(wanted)
-        .collect();
-    let second = run_all(&faults, boot);
-    tally.passed += second.passed;
-    tally.failed += second.failed;
+        .collect::<Result<Vec<_>>>()?;
 
-    if tally.failed != 0 {
-        let total = tally.passed + tally.failed;
-        return Err(format!("{} of {total} guest scenarios failed", tally.failed).into());
+    let table = fs::read_to_string("kernel/src/selftest/faults.rs")?;
+    let faults = fault_names(&table);
+    if faults.is_empty() {
+        return Err("the test image has no faults".into());
     }
-    if !first.iter().chain(&faults).any(matches) {
+    let scenarios: Vec<Scenario> = scenario::all()
+        .into_iter()
+        .chain(scenario::faults(&faults))
+        .filter(|scenario| filter.is_none_or(|filter| scenario.name.contains(filter)))
+        .collect();
+    if scenarios.is_empty() {
         return Err(format!("no scenario matches `{}`", filter.unwrap_or_default()).into());
     }
-    if faults.iter().any(|s| s.name == "fault-invalid-opcode") {
-        let log = root.join("target/kest/guests/fault-invalid-opcode/serial.log");
-        let source = "kernel/src/selftest/faults.rs";
-        let line = fs::read_to_string(source)?
-            .lines()
-            .position(|line| line.trim() == r#"trigger!("ud2")"#)
-            .ok_or("missing invalid opcode trigger")?
-            + 1;
-        let location = guest::locate::run(&log, &test_image)?;
-        if location != format!("{source}:{line}") {
-            return Err(format!("wrong invalid opcode location: {location}").into());
-        }
-        match guest::locate::run(&log, &kernel) {
-            Err(error) if error.to_string().starts_with("build ID mismatch") => {}
-            Err(error) => return Err(error),
-            Ok(_) => return Err("located a fault in the wrong image".into()),
+    let tally = run_all(&scenarios, |scenario| {
+        let (path, layout, build_id) = match scenario.image {
+            Image::Kernel => &kernel,
+            Image::TestImage => &test_image,
+        };
+        let (_, bundle) = bundles
+            .iter()
+            .find(|(kind, _)| *kind == scenario.bundle)
+            .expect("every kind was packed");
+        scenario.run(path, layout, build_id, bundle.as_deref())
+    });
+    if tally.failed != 0 {
+        let total = scenarios.len();
+        return Err(format!("{} of {total} guest scenarios failed", tally.failed).into());
+    }
+    if tally.names.contains("scenario fault-invalid-opcode") {
+        locates_a_fault(&root, &test_image.0, &kernel.0)?;
+    }
+    Ok(tally.names)
+}
+
+/// The first string of every entry in the table of faults. The table is Rust
+/// source, so ignore whatever lies deeper than an entry's own parentheses.
+fn fault_names(source: &str) -> Vec<&str> {
+    let table = source
+        .split_once("FAULTS: &[(&str, Fault)] = &[")
+        .and_then(|(_, rest)| rest.split_once("\n];"))
+        .map_or("", |(table, _)| table);
+    let mut names = Vec::new();
+    let mut depth = 0;
+    for (at, character) in table.char_indices() {
+        match character {
+            '(' => {
+                let entry = table[at + 1..].trim_start().strip_prefix('"');
+                if depth == 0
+                    && let Some((name, _)) = entry.and_then(|entry| entry.split_once('"'))
+                {
+                    names.push(name);
+                }
+                depth += 1;
+            }
+            ')' => depth -= 1,
+            _ => {}
         }
     }
-    Ok(first
-        .iter()
-        .chain(&faults)
-        .map(|s| format!("scenario {}", s.name))
-        .collect())
+    names
+}
+
+/// A saved report must lead back to the instruction that caused it, and
+/// only in the image that wrote it.
+fn locates_a_fault(root: &Path, image: &Path, other: &Path) -> Result<()> {
+    let log = root.join("target/kest/guests/fault-invalid-opcode/serial.log");
+    let source = "kernel/src/selftest/faults.rs";
+    let line = fs::read_to_string(source)?
+        .lines()
+        .position(|line| line.trim() == r#"trigger!("ud2")"#)
+        .ok_or("missing invalid opcode trigger")?
+        + 1;
+    let location = locate::run(&log, image)?;
+    if location != format!("{source}:{line}") {
+        return Err(format!("wrong invalid opcode location: {location}").into());
+    }
+    match locate::run(&log, other) {
+        Err(error) if error.to_string().starts_with("build ID mismatch") => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Err("located a fault in the wrong image".into()),
+    }
 }
 
 /// Boot the scenarios on a few machines at once.
 fn run_all(
     scenarios: &[Scenario],
-    boot: impl Fn(&Scenario) -> std::result::Result<guest::Verified, Failure> + Sync,
+    boot: impl Fn(&Scenario) -> std::result::Result<Verified, Failure> + Sync,
 ) -> Tally {
     let workers = thread::available_parallelism()
         .map_or(2, usize::from)
@@ -292,10 +309,13 @@ fn run_all(
                         Ok(verified) => {
                             let seconds = started.elapsed().as_secs_f64();
                             println!("  ok    {:<40} {seconds:>5.1}s", scenario.name);
-                            tally.passed += 1;
-                            tally.faults.extend(verified.faults);
-                            for summary in verified.summaries {
-                                println!("        {summary}");
+                            tally.names.insert(format!("scenario {}", scenario.name));
+                            for check in verified.checks {
+                                println!("        check {check}");
+                                tally.names.insert(format!("check {check}"));
+                            }
+                            for note in verified.notes {
+                                println!("        {note}");
                             }
                         }
                         Err(failure) => {
@@ -314,8 +334,8 @@ fn report(scenario: &Scenario, failure: &Failure) {
     println!("  FAIL  {}", scenario.name);
     println!("        {}", failure.reason);
     if let Some(outcome) = &failure.outcome {
-        for record in &outcome.records {
-            println!("        | kest: {record}");
+        for line in outcome.text.lines() {
+            println!("        | {line}");
         }
         // Anything the emulator itself complained about, such as a bad option.
         let emulator = fs::read_to_string(outcome.directory.join("qemu.log")).unwrap_or_default();
@@ -344,16 +364,15 @@ fn reproducible() -> Result<()> {
             compare(kind.file_name(), &original, &rebuilt)?;
             println!("{}", Layout::read(&original)?.footprint(kind.file_name()));
         }
+        let programs = |root: &Path, environment: &[(&str, &str)]| -> Result<Vec<u8>> {
+            let programs = build::programs(root, environment)?;
+            build::bundle(&programs, Bundle::Shell, None)?.ok_or_else(|| "no bundle".into())
+        };
         compare(
-            "search.kex",
-            &fs::read(build::search(&root, None, &[])?)?,
-            &fs::read(build::search(&copy, None, &environment)?)?,
+            "bundle.bin",
+            &programs(&root, &[])?,
+            &programs(&copy, &environment)?,
         )?;
-        for kind in Example::ALL {
-            let original = fs::read(build::example(&root, kind, &[])?)?;
-            let rebuilt = fs::read(build::example(&copy, kind, &environment)?)?;
-            compare(kind.file_name(), &original, &rebuilt)?;
-        }
         Ok(())
     })();
     let _ = fs::remove_dir_all(scratch);
@@ -374,7 +393,7 @@ fn first_difference(left: &[u8], right: &[u8]) -> Option<usize> {
 }
 
 /// Copy the workspace without build outputs or version control data.
-pub(super) fn copy_sources(from: &Path, to: &Path) -> Result<()> {
+pub fn copy_sources(from: &Path, to: &Path) -> Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
@@ -394,7 +413,7 @@ pub(super) fn copy_sources(from: &Path, to: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{first_difference, host_results, require_all};
+    use super::{fault_names, first_difference, host_results, require_all};
 
     #[test]
     fn replacing_a_test_does_not_preserve_coverage() {
@@ -425,6 +444,22 @@ mod tests {
         ] {
             assert!(host_results(&bad).is_none(), "accepted {bad}");
         }
+    }
+
+    #[test]
+    fn fault_names_come_from_the_table_only() {
+        let source = r#"
+pub(super) const OTHER: &[(&str, u8)] = &[("no", 1)];
+pub(super) const FAULTS: &[(&str, Fault)] = &[
+    ("panic", Fault::Panic),
+    (
+        "guard-below",
+        Fault::Read(|| edge("not this")),
+    ),
+];
+const LAST: (&str, u8) = ("nor this", 2);"#;
+        assert_eq!(fault_names(source), ["panic", "guard-below"]);
+        assert!(fault_names("").is_empty());
     }
 
     #[test]

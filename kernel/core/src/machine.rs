@@ -8,12 +8,15 @@
 /// Control register CR0: paging, supervisor write protection, extension
 /// type (hardwired 1) and protected mode.
 const CR0: u64 = 1 << 31 | 1 << 16 | 1 << 4 | 1;
-/// No floating-point state belongs to the program. Task switched (TS)
-/// traps x87 and MMX use. Monitor coprocessor (MP) includes WAIT.
-pub const USER_CR0: u64 = CR0 | 1 << 3 | 1 << 1;
+/// Programs may use floating-point and vector registers. Monitor
+/// coprocessor (MP) keeps WAIT consistent with the task-switched flag,
+/// which stays clear.
+pub const RUNNING_CR0: u64 = CR0 | 1 << 1;
 /// Control register CR4: physical address extension (PAE) only. That means
 /// four-level paging, no global pages and no PCID (address-space tags).
 const CR4: u64 = 1 << 5;
+/// Adds SSE state saving (OSFXSR) and SSE exceptions (OSXMMEXCPT).
+pub const RUNNING_CR4: u64 = CR4 | 1 << 9 | 1 << 10;
 /// Extended Feature Enable Register (EFER): no-execute, long mode active
 /// and long mode enabled.
 const EFER: u64 = 1 << 11 | 1 << 10 | 1 << 8;
@@ -98,8 +101,9 @@ mod tests {
     }
 
     #[test]
-    fn user_mode_traps_use_of_floating_point_state() {
-        assert_eq!(super::USER_CR0 ^ READY.cr0, 0b1010, "set only TS and MP");
+    fn programs_run_with_vector_state_and_nothing_else_enabled() {
+        assert_eq!(super::RUNNING_CR0 ^ READY.cr0, 1 << 1);
+        assert_eq!(super::RUNNING_CR4 ^ READY.cr4, 0b11 << 9);
     }
 
     #[test]

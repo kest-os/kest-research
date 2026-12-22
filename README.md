@@ -4,40 +4,49 @@
 
 Kest is an experimental x86-64 operating system written from scratch in Rust. It aims to be a general-purpose alternative to Linux. Its [microkernel design](docs/design.md) keeps authority, resource ownership and recovery explicit so applications, services and drivers can evolve independently.
 
-Kest runs [trusted programs](docs/design.md#what-is-trusted) in user mode on one [reference machine](docs/architecture.md#the-reference-machine) in QEMU. When a program exits, faults or runs out of time, Kest reports what happened and reclaims its memory before the next launch.
+The kernel knows six kinds of objects and nothing about any particular program. The shell, the serial driver and the program that starts them are ordinary programs. When one crashes or runs away, Kest stops it, takes back everything it held and carries on.
 
 ## Quick start
 
-Use x86-64 Linux with Git and [rustup](https://rustup.rs). Install the packages for your distribution with [QEMU 7.2 or newer](docs/testing.md#run-the-suite).
+Use x86-64 Linux with Git and [rustup](https://rustup.rs). Install the packages for your distribution with QEMU 7.2 or newer.
 
 | Distribution | Packages |
 | --- | --- |
 | Debian, Ubuntu | `gcc binutils qemu-system-x86 ovmf curl tar xz-utils` |
 | Fedora, Arch | `gcc binutils qemu-system-x86 edk2-ovmf curl tar xz` |
 
-Build the [assembly](user/return-42.s) and [Rust](user/fibonacci.rs) examples and run them in one boot.
-
 ```sh
 git clone https://github.com/kest-os/kest
 cd kest
 rustup toolchain install
-cargo xtask build
-cargo xtask run prompt target/kest/return-42.kex target/kest/fibonacci.kex
+cargo xtask run
 ```
 
-At `kest>`, type `2` and press Enter. The Rust program returns 55. Then type `1` and press Enter. The assembly program returns 42. The runner verifies both commands and reports that Kest reclaimed all private frames. The [prompt](docs/architecture.md#interactive-prompt) times out after 30 seconds without input.
+Your terminal becomes the console. Try these at the prompt.
 
-The first boot downloads [Limine](tools/xtask/src/limine.rs). The runner verifies its checksum on every use. If it cannot find UEFI firmware, set `KEST_OVMF_CODE` and `KEST_OVMF_VARS` to the firmware image and its variable template.
+| Type | What happens |
+| --- | --- |
+| `hello` | A program prints a line and ends. |
+| `crash` | A program reads memory it was never given. Only that program ends. |
+| `spin`, then Ctrl-C | A program that never yields is stopped anyway. |
+| `spin`, then Ctrl-\ and Ctrl-C | The console driver itself ends. Another one takes over, and Ctrl-C still works. |
+| `greedy` | A program takes all the memory it can get. Its budget runs out and nobody else notices. |
+| `lines < sample` | A program counts the lines, words and bytes of the one file it was handed. |
+| `exit` | The machine stops and reports that every frame and object was given back. |
 
-Run `cargo xtask test` for the kernel and runner, then [check the counters](docs/testing.md#compare-the-counters-with-wc). The [testing guide](docs/testing.md) covers QEMU compatibility, individual scenarios and [writing a Rust command](docs/testing.md#write-a-rust-command). Run `cargo xtask` to list all commands.
+Add `--kvm` to run on your own CPU instead of an emulated one. The first boot downloads [Limine](tools/xtask/src/limine.rs) and verifies its checksum on every use. If the runner cannot find UEFI firmware, set `KEST_OVMF_CODE` and `KEST_OVMF_VARS` to the firmware image and its variable template.
 
-## How Kest works
+Run `cargo xtask test` for the whole suite and `cargo xtask` for all commands. The [testing guide](docs/testing.md) shows how to [write a program](docs/testing.md#write-a-program).
 
-Kest has three crates and no third-party dependencies in Cargo.
+## How it fits together
 
-- [Core](kernel/core) validates the loader's handoff, tracks frame ownership and plans mappings. It forbids `unsafe`.
-- The [kernel image](kernel/src) applies those decisions on the machine and checks the result.
-- The [runner](tools/xtask) builds [both images](docs/architecture.md#what-each-image-runs) and independently inspects registers, page tables and memory in QEMU.
+Kest has no third-party dependencies in Cargo.
+
+- [abi](abi) is the contract between the kernel and programs.
+- [kernel/core](kernel/core) makes every kernel decision in safe code. It runs on the host against a [simulated machine](kernel/core/src/kernel/tests.rs) with several CPUs.
+- [kernel](kernel/src) carries those decisions out on the real machine.
+- [user](user) holds the [runtime library](user/kest/src/lib.rs), the [first program](user/init/src/main.rs), the [console driver](user/console/src/main.rs), the [shell](user/shell/src/main.rs) and the programs it can start.
+- [tools/xtask](tools/xtask) builds everything, boots it in QEMU and checks the result.
 
 Read the [architecture](docs/architecture.md) to follow a boot or the [engineering guide](AGENTS.md) to build, test and debug.
 

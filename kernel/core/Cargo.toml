@@ -1,11 +1,14 @@
 [package]
 name = "kest-kernel-core"
 version = "0.0.0"
-description = "Portable kernel logic for Kest: pure calculations with host tests and no unsafe code."
+description = "Every decision the Kest kernel makes, as safe code that also runs in a host simulator."
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+[dependencies]
+kest-abi = { path = "../../abi" }
 
 [lints]
 workspace = true

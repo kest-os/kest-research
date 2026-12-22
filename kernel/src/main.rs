@@ -1,30 +1,28 @@
 //! The Kest kernel image.
 //!
 //! Boot has two stages. [`enter`] runs on the loader's stack and page
-//! tables: it takes ownership of memory and builds the kernel's own address
-//! space. [`run`] continues on the kernel's stack and page tables, checks
-//! them from the inside and runs any selected program before halting.
+//! tables and prepares the kernel's own. [`run`] continues on those, starts
+//! the first program and then alternates between asking core what to do and
+//! telling it what happened.
 //!
 //! Decisions are made in `kest-kernel-core`, which has no `unsafe` code and
-//! is tested on the host. This crate carries them out on the machine.
+//! runs on the host as well. This crate carries them out on the machine.
 #![no_std]
 #![no_main]
 
 mod arch;
+mod boot;
 mod fatal;
 mod limine;
-mod memory;
-mod project;
-mod prompt;
+mod machine;
 mod reject;
 #[cfg(feature = "selftest")]
 mod selftest;
-mod storage;
 
 use arch::serial;
 use fatal::Phase;
-use kest_kernel_core::paging::{transition::EntryState, user};
-use kest_kernel_core::program::{FRAME_LIMIT, Outcome, Program, Refusal, Reservation};
+use kest_abi::bundle;
+use kest_kernel_core::kernel::{Kernel, Next};
 use kest_kernel_core::reject::Reject;
 
 /// First Rust code, entered from `_start` on the loader's stack and page
@@ -33,161 +31,98 @@ use kest_kernel_core::reject::Reject;
 /// # Safety
 /// Only `_start` may call this, once, with the flags, stack pointer and
 /// root table it captured at entry from a Limine-compatible loader.
-unsafe extern "C" fn enter(flags: u64, rsp: u64, root: u64) -> ! {
+unsafe extern "C" fn enter(flags: u64, _rsp: u64, root: u64) -> ! {
     serial::init();
     // SAFETY: First entry on the only CPU at CPL 0 (kernel privilege), with
     // interrupts masked by `_start`. The loaded image stays mapped.
-    unsafe { arch::install_exceptions() };
+    unsafe { arch::install_traps() };
     serial::line(b"\r\nkest: boot");
     fatal::enter(Phase::Handoff);
-    // SAFETY: Entered directly from the loader on the sole CPU. Its direct
-    // map still covers usable RAM, and it has relinquished those frames.
-    let memory = match unsafe { memory::bootstrap(flags, EntryState { rsp, root }) } {
-        Ok(memory) => memory,
+    // SAFETY: Entered directly from the loader on the sole CPU. Its mapping
+    // still covers usable RAM, and it has relinquished those frames.
+    let prepared = match unsafe { boot::prepare(flags, root) } {
+        Ok(prepared) => prepared,
         Err(reason) => reject::report(reason),
     };
-    let root = memory.root();
-    // SAFETY: Bootstrap returned only after checking the complete address
-    // space, both mappings of every live image page and the CPU state. No
+    let root = prepared.root.address();
+    // SAFETY: Both roots map every page of the image to the same frames. No
     // borrow from the loader and no value on its stack crosses the switch.
-    unsafe { arch::switch(memory, root) }
+    unsafe { arch::switch(root, prepared) }
 }
 
 /// The second stage, on the kernel's own stack and page tables.
 ///
 /// # Safety
-/// Only [`arch::switch`] may call this, once, with the memory state from
-/// bootstrap and the root table it has just installed.
-unsafe extern "C" fn run(memory: &'static mut memory::Memory, root: u64) -> ! {
+/// Only [`arch::switch`] may call this, once, with the root it installed.
+unsafe extern "C" fn run(root: u64, prepared: &'static mut boot::Prepared) -> ! {
     fatal::enter(Phase::Ready);
     arch::assert_switched(root);
-    let summary = memory.summary();
-    // SAFETY: `switch` installed this root table immediately before the call.
-    let mut frames = unsafe { memory.activate(root) };
-    // Prove that the pool works under the new root table before reporting.
-    let Ok(frame) = frames.allocate() else {
-        panic!("no free frame after boot");
+    prepared.assert_image_excluded();
+    arch::enable_vectors();
+    // SAFETY: The descriptor tables are installed and every check of the
+    // CPU state is done.
+    unsafe { arch::enable_calls() };
+    #[cfg(feature = "selftest")]
+    selftest::run(prepared);
+    let Some(clock) = arch::apic::start() else {
+        reject::report(Reject::Machine);
     };
-    frames.release(frame);
-
     let mut line = serial::record();
-    line.bytes(b"kest: bundle bytes=");
-    line.decimal(summary.bundle_bytes as u64);
-    line.bytes(b" crc32=");
-    line.hex(&summary.bundle_crc32.to_be_bytes());
-    line.finish();
-    let mut line = serial::record();
-    line.bytes(b"kest: memory managed=");
-    line.decimal(summary.managed);
-    line.bytes(b" allocated=");
-    line.decimal(frames.allocated().into());
+    line.bytes(b"kest: memory frames=");
+    line.decimal(prepared.managed);
     line.bytes(b" reserved=");
-    line.decimal(summary.reserved);
+    line.decimal(prepared.reserved);
     line.bytes(b" extents=");
-    line.decimal(summary.extents as u64);
+    line.decimal(prepared.extents.len() as u64);
+    line.bytes(b" objects=");
+    line.decimal(prepared.object_count as u64);
     line.finish();
 
-    match summary.launch {
-        memory::Launch::Result(job) => frames.run_result(job),
-        memory::Launch::Native(file) => {
-            #[cfg(feature = "selftest")]
-            selftest::cancel_native(&mut frames, file);
-            frames.run_native(file, false);
-        }
-        memory::Launch::Program(program) => {
-            #[cfg(feature = "selftest")]
-            selftest::stop_loop(&mut frames);
-            let _ = run_program(&mut frames, program, FRAME_LIMIT, memory::Frames::prepare);
-        }
-        memory::Launch::Project(project) => project::run(&mut frames, project),
-        memory::Launch::Session(files) => prompt::run(&mut frames, files),
-        memory::Launch::Data => {
-            #[cfg(feature = "selftest")]
-            selftest::run(&mut frames, summary.bundle_bytes);
-        }
+    let pages = prepared.bundle_pages;
+    let Some(init) = bundle::init(&prepared.header(), pages) else {
+        reject::report(Reject::Bundle);
+    };
+    // SAFETY: The prepared root is active and complete, and this is the
+    // first and only use of its storage and of the machine.
+    let mut kernel = unsafe {
+        let (pool, slots) = prepared.storage();
+        let machine = machine::Machine::new(prepared.root, prepared.map, clock);
+        Kernel::new(machine, slots, pool, prepared.root)
+    };
+    if kernel.start(init, prepared.bundle, pages).is_err() {
+        reject::report(Reject::Memory);
     }
+    let mut line = serial::record();
+    line.bytes(b"kest: start bundle=");
+    line.decimal(pages);
+    line.finish();
 
+    let code = loop {
+        let event = match kernel.next(0) {
+            Next::Run {
+                context,
+                root,
+                deadline,
+            } => {
+                // SAFETY: Core just chose this thread for this CPU.
+                unsafe { arch::run(&mut kernel.hardware, context, root, deadline) }
+            }
+            Next::Idle { deadline } => arch::idle(&mut kernel.hardware, deadline),
+            Next::Stop { code } => break code,
+        };
+        kernel.event(0, event);
+    };
+    // Whatever drove the serial port is about to end.
+    serial::init();
+    let (frames, objects) = kernel.finish();
+    let mut line = serial::record();
+    line.bytes(b"\r\nkest: stop code=");
+    line.decimal(code);
+    line.bytes(b" held frames=");
+    line.decimal(frames);
+    line.bytes(b" objects=");
+    line.decimal(objects);
+    line.finish();
     serial::line(b"kest: halt");
     arch::halt()
-}
-
-fn run_program<'a>(
-    frames: &mut memory::Frames<'a>,
-    program: Program,
-    limit: u32,
-    prepare: impl FnOnce(&mut memory::Frames<'a>, Reservation) -> Result<memory::Prepared, Reject>,
-) -> Result<Outcome, Refusal> {
-    let available = frames.free();
-    let reservation = frames.reserve(program, limit);
-    let claimed = available - frames.free();
-    assert!(reservation.is_ok() || claimed == 0);
-    let mut line = serial::record();
-    line.bytes(b"kest: program bytes=");
-    line.decimal(program.code().len() as u64);
-    line.bytes(b" required=");
-    line.decimal(user::CLAIM_COUNT as u64);
-    line.bytes(b" limit=");
-    line.decimal(limit.into());
-    line.bytes(b" available=");
-    line.decimal(available.into());
-    line.bytes(b" claimed=");
-    line.decimal(claimed.into());
-    if let Err(reason) = reservation {
-        line.bytes(b" reason=");
-        line.bytes(reason.name().as_bytes());
-    }
-    line.finish();
-
-    let reservation = reservation?;
-    let prepared = match prepare(frames, reservation) {
-        Ok(prepared) => prepared,
-        Err(reason) => {
-            assert!(frames.free() == available);
-            reject::report(reason);
-        }
-    };
-    let mut line = serial::record();
-    line.bytes(b"kest: prepared root=");
-    line.hex(&prepared.root().to_be_bytes());
-    line.finish();
-    let (outcome, reclaimed) = prepared.run(frames);
-    assert!(frames.free() == available);
-    report_outcome(outcome, reclaimed, frames.free());
-    Ok(outcome)
-}
-
-fn report_output(root: u64, bytes: &[u8]) {
-    // A program must never be able to inject a serial record.
-    let mut line = serial::record();
-    line.bytes(b"kest: output root=");
-    line.hex(&root.to_be_bytes());
-    line.bytes(b" hex=");
-    line.hex(bytes);
-    line.finish();
-}
-
-fn report_outcome(outcome: Outcome, reclaimed: u32, available: u32) {
-    let mut line = serial::record();
-    match outcome {
-        Outcome::Exit(value) => {
-            line.bytes(b"kest: exit value=");
-            line.decimal(value.into());
-        }
-        Outcome::Deadline => line.bytes(b"kest: stopped reason=deadline"),
-        Outcome::Fault(vector) => {
-            line.bytes(b"kest: program fault vector=");
-            line.decimal(vector.into());
-        }
-    }
-    line.finish();
-    report_release(reclaimed, available);
-}
-
-fn report_release(reclaimed: u32, available: u32) {
-    let mut line = serial::record();
-    line.bytes(b"kest: reclaimed frames=");
-    line.decimal(reclaimed.into());
-    line.bytes(b" available=");
-    line.decimal(available.into());
-    line.finish();
 }

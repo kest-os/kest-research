@@ -22,20 +22,8 @@ pub enum Reject {
     MissingModule,
     /// The loader passed something other than exactly one module.
     Modules,
-    /// The module is empty or exceeds its total or non-input allowance.
+    /// The module is empty or too large.
     ModuleSize,
-    /// The loader supplied an unknown purpose for the module.
-    ModuleString,
-    /// The program header is incomplete.
-    ProgramHeader,
-    /// The program uses an unknown format or version.
-    ProgramFormat,
-    /// The declared code is empty or too large for the bundle.
-    ProgramSize,
-    /// The declared length does not account for all the bytes after the header.
-    ProgramLength,
-    /// A command input exceeds its backing or launch limit.
-    InputLength,
     /// The loader did not place the image where it was linked.
     Executable,
     /// The memory map is missing or unreadable.
@@ -47,15 +35,10 @@ pub enum Reject {
     Inventory(inventory::Error),
     /// The kernel address space could not be built, or failed a check.
     AddressSpace,
-    /// A program's private frames did not match the plan on readback.
-    ProgramSpace,
-    /// The dedicated read-only function failed a check.
-    BlockMissing,
-    BlockLayout,
-    BlockCapacity,
-    BlockSetup,
-    BlockCompletion,
-    BlockActive,
+    /// No run of free frames is long enough for the kernel's own tables.
+    Memory,
+    /// The bundle does not start with a valid first program.
+    Bundle,
 }
 
 impl Reject {
@@ -72,12 +55,6 @@ impl Reject {
             Self::MissingModule => "missing-module",
             Self::Modules => "modules",
             Self::ModuleSize => "module-size",
-            Self::ModuleString => "module-string",
-            Self::ProgramHeader => "program-header",
-            Self::ProgramFormat => "program-format",
-            Self::ProgramSize => "program-size",
-            Self::ProgramLength => "program-length",
-            Self::InputLength => "input-length",
             Self::Executable => "executable",
             Self::Map | Self::Inventory(Error::EmptyMap) => "map",
             Self::MapCapacity(_) | Self::Inventory(Error::EntryCapacity { .. }) => "map-capacity",
@@ -93,13 +70,8 @@ impl Reject {
             Self::Inventory(Error::EntryOverlap(_)) => "map-overlap",
             Self::Inventory(Error::LiveConflict(_)) => "live-conflict",
             Self::AddressSpace => "address-space",
-            Self::ProgramSpace => "program-space",
-            Self::BlockMissing => "block-missing",
-            Self::BlockLayout => "block-layout",
-            Self::BlockCapacity => "block-capacity",
-            Self::BlockSetup => "block-setup",
-            Self::BlockCompletion => "block-completion",
-            Self::BlockActive => "block-active",
+            Self::Memory => "memory",
+            Self::Bundle => "bundle",
         }
     }
 
@@ -145,7 +117,7 @@ mod tests {
     use super::Reject;
     use crate::inventory::Error;
 
-    const ALL: [Reject; 41] = [
+    const ALL: [Reject; 30] = [
         Reject::Revision,
         Reject::Machine,
         Reject::PhysicalWidth,
@@ -155,24 +127,13 @@ mod tests {
         Reject::MissingModule,
         Reject::Modules,
         Reject::ModuleSize,
-        Reject::ModuleString,
-        Reject::ProgramHeader,
-        Reject::ProgramFormat,
-        Reject::ProgramSize,
-        Reject::ProgramLength,
-        Reject::InputLength,
         Reject::Executable,
         Reject::Map,
         Reject::MapCapacity(300),
         Reject::MapEntry(7),
         Reject::AddressSpace,
-        Reject::ProgramSpace,
-        Reject::BlockMissing,
-        Reject::BlockLayout,
-        Reject::BlockCapacity,
-        Reject::BlockSetup,
-        Reject::BlockCompletion,
-        Reject::BlockActive,
+        Reject::Memory,
+        Reject::Bundle,
         Reject::Inventory(Error::PhysicalWidth(9)),
         Reject::Inventory(Error::EmptyMap),
         Reject::Inventory(Error::EntryCapacity {

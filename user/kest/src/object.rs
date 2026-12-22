@@ -1,0 +1,368 @@
+//! Kernel objects by handle.
+
+use crate::sys::{Results, call};
+use crate::{Result, rights};
+use kest_abi::{Call, Error, Kind, Message as Delivered};
+
+macro_rules! objects {
+    ($($(#[$doc:meta])* $name:ident,)*) => {$(
+        $(#[$doc])*
+        ///
+        /// Dropping it closes the handle.
+        #[derive(Debug)]
+        pub struct $name(u64);
+
+        impl $name {
+            /// Take over a handle value. Using a value of another kind only
+            /// makes every call fail.
+            pub const fn from_raw(value: u64) -> Self {
+                Self(value)
+            }
+
+            pub fn raw(&self) -> u64 {
+                self.0
+            }
+
+            /// Give up the wrapper and keep the handle open.
+            pub fn into_raw(self) -> u64 {
+                let value = self.0;
+                core::mem::forget(self);
+                value
+            }
+
+            /// Another handle to the same object with some of the rights.
+            pub fn duplicate(&self, rights: u64) -> Result<Self> {
+                self.badged(rights, 0)
+            }
+
+            /// Like `duplicate`, with a badge that receivers will see.
+            pub fn badged(&self, rights: u64, badge: u64) -> Result<Self> {
+                Ok(Self(call(Call::Duplicate, [self.0, rights, badge, 0, 0, 0])?.rdi))
+            }
+        }
+
+        impl Drop for $name {
+            fn drop(&mut self) {
+                let _ = call(Call::Close, [self.0, 0, 0, 0, 0, 0]);
+            }
+        }
+    )*};
+}
+
+objects! {
+    /// A share of frames and objects that other objects are charged to.
+    Budget,
+    /// An address space and its handles.
+    Space,
+    /// A running thread.
+    Thread,
+    /// Where calls and signals arrive.
+    Channel,
+    /// Pages that can be mapped into several spaces.
+    Memory,
+    /// A range of I/O ports.
+    Ports,
+    /// One interrupt line.
+    Interrupt,
+    /// Authority over devices.
+    Machine,
+}
+
+/// What a budget allows and how much of it is used.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Usage {
+    pub frame_limit: u64,
+    pub frames: u64,
+    pub object_limit: u64,
+    pub objects: u64,
+    /// Nanoseconds.
+    pub cpu_time: u64,
+}
+
+fn inspect(handle: u64, kind: Kind) -> Result<Results> {
+    let results = call(Call::Inspect, [handle, 0, 0, 0, 0, 0])?;
+    if results.rdi == kind as u64 {
+        Ok(results)
+    } else {
+        Err(Error::WrongKind)
+    }
+}
+
+impl Budget {
+    pub fn create(&self, frames: u64, objects: u64) -> Result<Budget> {
+        let results = call(Call::BudgetCreate, [self.0, frames, objects, 0, 0, 0])?;
+        Ok(Budget(results.rdi))
+    }
+
+    pub fn memory(&self, pages: u64) -> Result<Memory> {
+        Ok(Memory(
+            call(Call::MemoryCreate, [self.0, pages, 0, 0, 0, 0])?.rdi,
+        ))
+    }
+
+    pub fn channel(&self) -> Result<Channel> {
+        Ok(Channel(
+            call(Call::ChannelCreate, [self.0, 0, 0, 0, 0, 0])?.rdi,
+        ))
+    }
+
+    /// Make an address space whose exits and faults go to `supervisor`.
+    pub fn space(&self, supervisor: Option<&Channel>) -> Result<Space> {
+        let supervisor = supervisor.map_or(0, Channel::raw);
+        let results = call(Call::SpaceCreate, [self.0, supervisor, 0, 0, 0, 0])?;
+        Ok(Space(results.rdi))
+    }
+
+    pub fn usage(&self) -> Result<Usage> {
+        let results = inspect(self.0, Kind::Budget)?;
+        Ok(Usage {
+            frame_limit: results.rsi,
+            frames: results.rdx,
+            object_limit: results.r10,
+            objects: results.r8,
+            cpu_time: results.r9,
+        })
+    }
+
+    /// Stop everything that this budget pays for and take back all of it.
+    pub fn destroy(self) -> Result<()> {
+        call(Call::Destroy, [self.0, 0, 0, 0, 0, 0]).map(|_| ())
+    }
+}
+
+impl Memory {
+    pub fn pages(&self) -> Result<u64> {
+        Ok(inspect(self.0, Kind::Memory)?.rsi)
+    }
+}
+
+impl Space {
+    /// Map `pages` of `memory` from page `offset` at `address`.
+    pub fn map(
+        &self,
+        memory: &Memory,
+        address: u64,
+        offset: u64,
+        pages: u64,
+        access: u64,
+    ) -> Result<()> {
+        let arguments = [self.0, memory.0, address, offset, pages, access];
+        call(Call::Map, arguments).map(|_| ())
+    }
+
+    /// Remove the mapping that starts at `address`.
+    ///
+    /// # Safety
+    /// If this is the calling program's own space, nothing may still refer
+    /// to the mapping.
+    pub unsafe fn unmap(&self, address: u64) -> Result<()> {
+        call(Call::Unmap, [self.0, address, 0, 0, 0, 0]).map(|_| ())
+    }
+
+    /// Move a handle into this space. Returns its value there.
+    pub fn grant(&self, handle: u64) -> Result<u64> {
+        Ok(call(Call::Grant, [self.0, handle, 0, 0, 0, 0])?.rdi)
+    }
+
+    /// Start a thread.
+    ///
+    /// # Safety
+    /// If this is the calling program's own space, `entry` must be a
+    /// function that never returns and `stack` the end of unused memory.
+    pub unsafe fn start(&self, entry: u64, stack: u64, argument: u64) -> Result<Thread> {
+        let results = call(Call::ThreadCreate, [self.0, entry, stack, argument, 0, 0])?;
+        Ok(Thread(results.rdi))
+    }
+}
+
+impl Thread {
+    pub fn destroy(self) -> Result<()> {
+        call(Call::Destroy, [self.0, 0, 0, 0, 0, 0]).map(|_| ())
+    }
+}
+
+/// A handle in flight, of any kind.
+#[derive(Debug)]
+pub struct Carried(u64);
+
+impl Carried {
+    fn from_raw(value: u64) -> Option<Self> {
+        (value != 0).then_some(Self(value))
+    }
+
+    pub fn into_raw(self) -> u64 {
+        let value = self.0;
+        core::mem::forget(self);
+        value
+    }
+}
+
+impl Drop for Carried {
+    fn drop(&mut self) {
+        let _ = call(Call::Close, [self.0, 0, 0, 0, 0, 0]);
+    }
+}
+
+/// The right to answer one call. Dropping it leaves the caller waiting.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Token(u64);
+
+impl Token {
+    pub fn raw(&self) -> u64 {
+        self.0
+    }
+
+    pub fn reply(self, words: [u64; 4]) -> Result<()> {
+        let [a, b, c, d] = words;
+        call(Call::Reply, [self.0, 0, a, b, c, d]).map(|_| ())
+    }
+
+    /// Answer with a handle, which leaves this program.
+    pub fn reply_with(self, handle: u64, words: [u64; 4]) -> Result<()> {
+        let [a, b, c, d] = words;
+        call(Call::Reply, [self.0, handle, a, b, c, d]).map(|_| ())
+    }
+
+    /// Let a faulted thread try its instruction again.
+    pub fn retry(self) -> Result<()> {
+        self.reply([1, 0, 0, 0])
+    }
+}
+
+/// What a channel delivered.
+#[derive(Debug)]
+pub enum Message {
+    Call {
+        badge: u64,
+        words: [u64; 4],
+        handle: Option<Carried>,
+        token: Token,
+    },
+    /// Every bit that was set since the last receive.
+    Signal(u64),
+    /// A supervised thread ended.
+    Exit { badge: u64, code: u64 },
+    /// A supervised thread faulted. It waits for an answer. Destroying its
+    /// budget is one.
+    Fault {
+        badge: u64,
+        vector: u64,
+        address: u64,
+        instruction: u64,
+        error: u64,
+        token: Token,
+    },
+}
+
+impl Channel {
+    /// Send four words and wait for the answer.
+    pub fn call(&self, words: [u64; 4]) -> Result<[u64; 4]> {
+        Ok(self.exchange(0, words)?.0)
+    }
+
+    /// Send a handle along. It leaves this program if the call is taken.
+    pub fn call_with(&self, handle: u64, words: [u64; 4]) -> Result<([u64; 4], Option<Carried>)> {
+        self.exchange(handle, words)
+    }
+
+    fn exchange(&self, handle: u64, words: [u64; 4]) -> Result<([u64; 4], Option<Carried>)> {
+        let [a, b, c, d] = words;
+        let r = call(Call::Call, [self.0, handle, a, b, c, d])?;
+        Ok(([r.rdx, r.r10, r.r8, r.r9], Carried::from_raw(r.rsi)))
+    }
+
+    /// Wait for a message until `deadline`, or [`crate::FOREVER`].
+    pub fn receive(&self, deadline: u64) -> Result<Message> {
+        let r = call(Call::Receive, [self.0, deadline, 0, 0, 0, 0])?;
+        Ok(match Delivered::from_raw(r.r13) {
+            Some(Delivered::Call) => Message::Call {
+                badge: r.rdi,
+                words: [r.rdx, r.r10, r.r8, r.r9],
+                handle: Carried::from_raw(r.rsi),
+                token: Token(r.r12),
+            },
+            Some(Delivered::Signal) => Message::Signal(r.rdx),
+            Some(Delivered::Exit) => Message::Exit {
+                badge: r.rdi,
+                code: r.rdx,
+            },
+            Some(Delivered::Fault) => Message::Fault {
+                badge: r.rdi,
+                vector: r.rdx,
+                address: r.r10,
+                instruction: r.r8,
+                error: r.r9,
+                token: Token(r.r12),
+            },
+            None => return Err(Error::UnknownCall),
+        })
+    }
+
+    pub fn signal(&self, bits: u64) -> Result<()> {
+        call(Call::Signal, [self.0, bits, 0, 0, 0, 0]).map(|_| ())
+    }
+
+    /// A handle that can only call, for a client.
+    pub fn client(&self, badge: u64) -> Result<Channel> {
+        self.badged(rights::CALL | rights::DUPLICATE, badge)
+    }
+}
+
+/// Wait without using the CPU.
+pub fn sleep(channel: &Channel, nanoseconds: u64) {
+    let deadline = crate::now().saturating_add(nanoseconds);
+    while crate::now() < deadline {
+        let _ = channel.receive(deadline);
+    }
+}
+
+impl Machine {
+    pub fn ports(&self, base: u16, count: u32) -> Result<Ports> {
+        let results = call(
+            Call::PortsCreate,
+            [self.0, base.into(), count.into(), 0, 0, 0],
+        )?;
+        Ok(Ports(results.rdi))
+    }
+
+    /// Deliver an interrupt line as signal bits.
+    pub fn interrupt(&self, line: u32, channel: &Channel, bits: u64) -> Result<Interrupt> {
+        let results = call(
+            Call::InterruptCreate,
+            [self.0, line.into(), channel.0, bits, 0, 0],
+        )?;
+        Ok(Interrupt(results.rdi))
+    }
+
+    /// Device registers as memory.
+    pub fn device_memory(&self, physical: u64, pages: u64) -> Result<Memory> {
+        let results = call(Call::DeviceMemoryCreate, [self.0, physical, pages, 0, 0, 0])?;
+        Ok(Memory(results.rdi))
+    }
+
+    pub fn shutdown(&self, code: u64) -> ! {
+        let _ = call(Call::Shutdown, [self.0, code, 0, 0, 0, 0]);
+        crate::exit(code)
+    }
+}
+
+impl Ports {
+    pub fn read(&self, offset: u16) -> Result<u8> {
+        Ok(call(Call::PortRead, [self.0, offset.into(), 1, 0, 0, 0])?.rdi as u8)
+    }
+
+    pub fn write(&self, offset: u16, value: u8) -> Result<()> {
+        call(
+            Call::PortWrite,
+            [self.0, offset.into(), 1, value.into(), 0, 0],
+        )
+        .map(|_| ())
+    }
+}
+
+impl Interrupt {
+    /// Allow the next interrupt from this line.
+    pub fn acknowledge(&self) -> Result<()> {
+        call(Call::InterruptAcknowledge, [self.0, 0, 0, 0, 0, 0]).map(|_| ())
+    }
+}

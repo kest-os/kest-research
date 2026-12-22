@@ -1,0 +1,375 @@
+//! The kernel as a state machine.
+//!
+//! The image reports what happened on a CPU with [`Kernel::event`] and asks
+//! what to do next with [`Kernel::next`]. One event runs at a time across
+//! all CPUs. Everything a program can cause goes through these two calls,
+//! so the host tests can drive the same code with simulated CPUs.
+//!
+//! | Module | Decides |
+//! | --- | --- |
+//! | `slots` | Which object a name refers to |
+//! | `budgets` | Who pays, and what ends together |
+//! | `spaces` | What a program can reach |
+//! | `channels` | Who hears a message and who may answer |
+//! | `schedule` | Which thread runs |
+//! | `calls` | What each call checks before it acts |
+
+mod budgets;
+mod calls;
+mod channels;
+mod schedule;
+mod slots;
+mod spaces;
+mod start;
+#[cfg(test)]
+mod tests;
+
+use crate::context;
+use crate::frames::{Frame, Pool};
+use crate::hardware::Hardware;
+use kest_abi::{Kind, Message};
+use slots::{Index, List, NONE, Node, Ref, Role, Slots};
+pub use slots::{MAX_SLOTS, Slot};
+
+/// CPUs the kernel can track.
+pub const CPUS: usize = 32;
+/// Interrupt lines a program can claim.
+pub const LINES: usize = 24;
+/// How long one budget runs before the next one gets its turn.
+pub const SLICE: u64 = 5_000_000;
+
+/// Frames and objects taken from a parent. Children take from this budget
+/// in turn, so a charge that fits never fails for lack of memory.
+pub struct Budget {
+    frame_limit: u64,
+    frames: u64,
+    object_limit: u64,
+    objects: u64,
+    cpu_time: u64,
+    /// Every slot charged here.
+    owned: List,
+    runnable: List,
+}
+
+/// An address space and the handles valid in it.
+pub struct Space {
+    root: Frame,
+    /// Page tables, including the root.
+    tables: u64,
+    handles: List,
+    mappings: List,
+    threads: List,
+    /// Threads waiting for an answer from this space.
+    owed: List,
+    supervisor: Ref,
+    supervisor_badge: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum State {
+    Ready,
+    Running(usize),
+    Receiving(Index),
+    Sending(Index),
+    /// Waiting for an answer from a space.
+    Awaiting(Index),
+}
+
+/// A message its sender holds until it is delivered.
+#[derive(Clone, Copy)]
+struct Outgoing {
+    kind: Message,
+    badge: u64,
+    handle: u64,
+    words: [u64; 4],
+}
+
+pub struct Thread {
+    space: Index,
+    context: Frame,
+    state: State,
+    outgoing: Outgoing,
+    /// When a receive gives up. Only meaningful while on the timer list.
+    deadline: u64,
+    timed: bool,
+}
+
+/// Callers and signals on one side, receivers on the other. At most one
+/// side ever waits.
+#[derive(Default)]
+pub struct Channel {
+    callers: List,
+    receivers: List,
+    signals: u64,
+}
+
+#[derive(Clone, Copy)]
+enum Backing {
+    /// Frames from the pool, found through `depth` levels of index frames.
+    Pool { root: Frame, depth: u32 },
+    /// A fixed physical range the pool never owned.
+    Fixed { first: Frame, device: bool },
+}
+
+pub struct Memory {
+    pages: u64,
+    backing: Backing,
+    mappings: List,
+    /// How many mappings can write and how many can execute. One of the
+    /// two is always zero.
+    writable: u32,
+    executable: u32,
+}
+
+pub struct Mapping {
+    space: Index,
+    memory: Index,
+    address: u64,
+    pages: u64,
+    access: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct Handle {
+    space: Index,
+    object: Ref,
+    rights: u64,
+    badge: u64,
+}
+
+pub enum Device {
+    Machine,
+    Ports { base: u16, count: u32 },
+    Interrupt { line: u32, channel: Ref, bits: u64 },
+}
+
+#[derive(Clone, Copy, Default)]
+struct Cpu {
+    current: Index,
+    /// A thread that should run next if time remains in this slice.
+    hint: Ref,
+    slice_end: u64,
+    /// When the current thread was last given the CPU.
+    since: u64,
+    preempt: bool,
+    idle: bool,
+}
+
+/// What happened on a CPU.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Event {
+    /// The CPU entered the kernel for the first time, was woken or its
+    /// timer expired.
+    Tick,
+    /// The running thread executed `syscall`.
+    Call,
+    /// The running thread caused an exception.
+    Fault {
+        vector: u64,
+        address: u64,
+        error: u64,
+    },
+    /// An interrupt line fired.
+    Line(u32),
+}
+
+/// What a CPU should do now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Next {
+    /// Run a thread until something happens or the deadline passes.
+    Run {
+        context: Frame,
+        root: Frame,
+        deadline: u64,
+    },
+    /// Wait for an interrupt or the deadline.
+    Idle { deadline: u64 },
+    /// Nothing will ever run again.
+    Stop { code: u64 },
+}
+
+pub struct Kernel<'a, H> {
+    pub hardware: H,
+    slots: Slots<'a>,
+    pool: Pool<'a>,
+    /// Supplies the upper half of every space.
+    kernel_root: Frame,
+    root_budget: Index,
+    /// Budgets with runnable threads, in the order they get the CPU.
+    ring: List,
+    timers: List,
+    /// Objects that nothing refers to any more.
+    doomed: List,
+    threads: u64,
+    lines: [Index; LINES],
+    cpus: [Cpu; CPUS],
+    /// The CPU whose event is being handled.
+    cpu: usize,
+    /// No CPU uses a user page table until this event ends.
+    quiet: bool,
+    /// This event made a thread runnable.
+    woke: bool,
+    stopped: Option<u64>,
+}
+
+/// Apply a list operation to a list stored inside a slot.
+macro_rules! on_list {
+    ($slots:expr, $get:ident($index:expr).$field:ident, $operation:ident($($argument:expr),*)) => {{
+        let owner = $index;
+        let mut list = $slots.$get(owner).$field;
+        let result = $slots.$operation(&mut list, $($argument),*);
+        paste_mut!($slots, $get, owner).$field = list;
+        result
+    }};
+}
+macro_rules! paste_mut {
+    ($slots:expr, budget, $index:expr) => {
+        $slots.budget_mut($index)
+    };
+    ($slots:expr, space, $index:expr) => {
+        $slots.space_mut($index)
+    };
+    ($slots:expr, channel, $index:expr) => {
+        $slots.channel_mut($index)
+    };
+    ($slots:expr, memory, $index:expr) => {
+        $slots.memory_mut($index)
+    };
+}
+use {on_list, paste_mut};
+
+impl<'a, H: Hardware> Kernel<'a, H> {
+    /// Take over every free frame of `pool`. Entries of `kernel_root` in
+    /// the upper half must never change again.
+    pub fn new(hardware: H, slots: &'a mut [Slot], pool: Pool<'a>, kernel_root: Frame) -> Self {
+        let mut slots = Slots::new(slots);
+        let budget = Budget {
+            frame_limit: pool.free(),
+            frames: 0,
+            object_limit: slots.capacity() as u64 - 1,
+            objects: 0,
+            cpu_time: 0,
+            owned: List::default(),
+            runnable: List::default(),
+        };
+        let root_budget = slots.insert(Node::Budget(budget), NONE);
+        Self {
+            hardware,
+            slots,
+            pool,
+            kernel_root,
+            root_budget,
+            ring: List::default(),
+            timers: List::default(),
+            doomed: List::default(),
+            threads: 0,
+            lines: [NONE; LINES],
+            cpus: [Cpu::default(); CPUS],
+            cpu: 0,
+            quiet: false,
+            woke: false,
+            stopped: None,
+        }
+    }
+
+    /// Account for whatever ended the last [`Next`] on this CPU.
+    pub fn event(&mut self, cpu: usize, event: Event) {
+        self.begin(cpu);
+        let now = self.hardware.now();
+        let current = self.cpus[cpu].current;
+        if current != NONE {
+            let budget = self.slots[current].budget;
+            let spent = now.saturating_sub(self.cpus[cpu].since);
+            self.slots.budget_mut(budget).cpu_time += spent;
+            self.cpus[cpu].since = now;
+        }
+        match event {
+            Event::Line(line) => self.interrupt(line),
+            // Another CPU may have ended this thread while it was entering
+            // the kernel. Its request ends with it.
+            _ if current == NONE => {}
+            Event::Tick => {}
+            Event::Call => self.call(current),
+            Event::Fault {
+                vector,
+                address,
+                error,
+            } => {
+                let context = self.slots.thread(current).context;
+                let instruction = self.hardware.load(context, context::RIP);
+                self.report(
+                    current,
+                    Message::Fault,
+                    [vector, address, instruction, error],
+                );
+            }
+        }
+        if matches!(event, Event::Line(_)) && self.woke {
+            self.cpus[cpu].preempt = true;
+        }
+        self.reap();
+    }
+
+    fn begin(&mut self, cpu: usize) {
+        self.cpu = cpu;
+        self.quiet = false;
+        self.woke = false;
+        self.cpus[cpu].idle = false;
+    }
+
+    /// End everything and count what was not given back. Used when the
+    /// machine stops. Zero means that every frame and object is free.
+    pub fn finish(&mut self) -> (u64, u64) {
+        self.begin(self.cpu);
+        // The first program may have ended the whole machine itself.
+        if !matches!(self.slots[self.root_budget].node, Node::Free) {
+            self.destroy(self.root_budget);
+        }
+        self.reap();
+        (
+            self.pool.managed() - self.pool.free(),
+            self.slots.capacity() as u64 - self.free_slots(),
+        )
+    }
+
+    pub fn free_frames(&self) -> u64 {
+        self.pool.free()
+    }
+
+    fn free_slots(&self) -> u64 {
+        (1..=self.slots.capacity() as Index)
+            .filter(|&index| matches!(self.slots[index].node, Node::Free))
+            .count() as u64
+    }
+
+    fn quiesce(&mut self) {
+        if !self.quiet {
+            self.hardware.quiesce();
+            self.quiet = true;
+        }
+    }
+
+    fn register(&self, thread: Index, register: usize) -> u64 {
+        self.hardware
+            .load(self.slots.thread(thread).context, register)
+    }
+
+    fn set_register(&mut self, thread: Index, register: usize, value: u64) {
+        let context = self.slots.thread(thread).context;
+        self.hardware.store(context, register, value);
+    }
+
+    fn kind(&self, index: Index) -> Option<Kind> {
+        Some(match &self.slots[index].node {
+            Node::Budget(_) => Kind::Budget,
+            Node::Space(_) => Kind::Space,
+            Node::Thread(_) => Kind::Thread,
+            Node::Channel(_) => Kind::Channel,
+            Node::Memory(_) => Kind::Memory,
+            Node::Device(Device::Machine) => Kind::Machine,
+            Node::Device(Device::Ports { .. }) => Kind::Ports,
+            Node::Device(Device::Interrupt { .. }) => Kind::Interrupt,
+            Node::Free | Node::Mapping(_) | Node::Handle(_) => return None,
+        })
+    }
+}

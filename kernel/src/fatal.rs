@@ -17,12 +17,12 @@ pub(crate) enum Phase {
     /// Reading the loader's handoff and preparing memory, on the loader's
     /// stack and page tables.
     Handoff = 1,
-    /// After the switch, including any selected program.
+    /// After the switch, for as long as programs run.
     Ready = 2,
 }
 
 /// Marks the reporter as claimed. The exception stub swaps this value in
-/// with a single atomic XCHG before reporting a fatal exception.
+/// with a single atomic XCHG before reporting an exception in the kernel.
 pub(crate) const REPORTING: u8 = 3;
 pub(crate) static PHASE: AtomicU8 = AtomicU8::new(Phase::Entry as u8);
 

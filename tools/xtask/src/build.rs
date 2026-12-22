@@ -1,4 +1,4 @@
-//! Building the images reproducibly.
+//! Building the images and user programs reproducibly.
 //!
 //! The same sources must produce the same bytes on any machine and from any
 //! checkout path. The build therefore ignores the environment variables
@@ -7,39 +7,32 @@
 //! the repository still apply: a wrapper or flag set there is the one thing
 //! this cannot rule out.
 
-use crate::{Result, TARGET, cargo, execute, observe::Layout, sha256};
+use crate::bundle::{self, File as Packed};
+use crate::scenario::{Bundle, SAMPLE};
+use crate::{Result, TARGET, cargo, elf, execute, observe::Layout, sha256};
 use std::env;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub(super) const PROFILE: &str = "kernel";
+const PROFILE: &str = "kernel";
+/// Every crate of user programs.
+const PROGRAMS: [&str; 5] = [
+    "kest-init",
+    "kest-console",
+    "kest-shell",
+    "kest-check",
+    "kest-demos",
+];
 
 /// Where finished images are published, relative to the workspace root.
 pub const OUTPUT: &str = "target/kest";
 
-#[derive(Clone, Copy)]
-pub enum Example {
-    Assembly,
-    Rust,
-}
-
-impl Example {
-    pub const ALL: [Self; 2] = [Self::Assembly, Self::Rust];
-
-    pub fn file_name(self) -> &'static str {
-        match self {
-            Self::Assembly => "return-42.kex",
-            Self::Rust => "fibonacci.kex",
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Image {
     /// The kernel.
     Kernel,
-    /// The kernel with its checks and faults built in.
+    /// The kernel with its faults built in.
     TestImage,
 }
 
@@ -64,7 +57,7 @@ fn lock_output(root: &Path) -> Result<(PathBuf, File)> {
     Ok((output, lock))
 }
 
-pub(super) fn optimized() -> Command {
+fn optimized() -> Command {
     let mut build = cargo();
     // Nothing from the caller's environment may change the generated code.
     for (key, _) in env::vars_os() {
@@ -96,7 +89,7 @@ pub fn image(root: &Path, image: Image, environment: &[(&str, &str)]) -> Result<
     let mut build = optimized();
     build
         .current_dir(root)
-        .args(["--config", &remap_paths(root)?, "build", "--quiet"])
+        .args(["--config", &flags(root, &[])?, "build", "--quiet"])
         .arg("--target-dir")
         .arg(root.join("target"))
         .args(["--package", "kest-kernel", "--bin", "kest-kernel"])
@@ -116,115 +109,96 @@ pub fn image(root: &Path, image: Image, environment: &[(&str, &str)]) -> Result<
     Ok(published)
 }
 
-/// Link one freestanding object as a flat Kest program.
-pub fn example(root: &Path, kind: Example, environment: &[(&str, &str)]) -> Result<PathBuf> {
-    let (output, _lock) = lock_output(root)?;
-    let input = match kind {
-        Example::Assembly => PathBuf::from("user/return-42.s"),
-        Example::Rust => {
-            let object = output.join("fibonacci.o");
-            execute(
-                Command::new("rustc")
-                    .current_dir(root)
-                    .envs(environment.iter().copied())
-                    .args([
-                        "--target",
-                        TARGET,
-                        "--edition=2024",
-                        "--crate-type=lib",
-                        "--emit=obj",
-                    ])
-                    .args(["-Copt-level=s", "-Cpanic=abort", "-Dwarnings"])
-                    .args(["user/fibonacci.rs", "-o"])
-                    .arg(&object),
-            )?;
-            object
+/// Build every user program. Returns each name with its stripped file.
+///
+/// The programs have a target directory of their own, because they link
+/// differently from the kernel and Cargo would otherwise rebuild both.
+pub fn programs(root: &Path, environment: &[(&str, &str)]) -> Result<Vec<Packed>> {
+    let (_, _lock) = lock_output(root)?;
+    let target = root.join("target/user");
+    let link = [
+        "-Clink-arg=-Tuser/program.ld",
+        "-Clink-arg=-zmax-page-size=4096",
+    ];
+    let mut build = optimized();
+    build
+        .current_dir(root)
+        .args(["--config", &flags(root, &link)?, "build", "--quiet"])
+        .arg("--target-dir")
+        .arg(&target)
+        .args(["--target", TARGET, "--profile", "user"])
+        .args(PROGRAMS.iter().flat_map(|name| ["--package", name]));
+    execute(build.envs(environment.iter().copied()))?;
+
+    // Every executable in the output directory comes from one of these
+    // crates. Cargo leaves those of removed programs behind, so ask the
+    // sources for the names.
+    let output = target.join(TARGET).join("user");
+    let mut names: Vec<String> = Vec::new();
+    for package in PROGRAMS {
+        let source = root
+            .join("user")
+            .join(package.trim_start_matches("kest-"))
+            .join("src");
+        if source.join("main.rs").is_file() {
+            names.push(package.into());
         }
-    };
-    let path = output.join(kind.file_name());
-    execute(
-        Command::new("cc")
-            .current_dir(root)
-            .envs(environment.iter().copied())
-            .args([
-                "-nostdlib",
-                "-static",
-                "-Wl,--oformat=binary,--build-id=none,--orphan-handling=error,-T,user/kex.ld",
-            ])
-            .arg(input)
-            .arg("-o")
-            .arg(&path),
-    )?;
-    Ok(path)
+        if let Ok(entries) = fs::read_dir(source.join("bin")) {
+            for entry in entries {
+                let path = entry?.path();
+                let name = path.file_stem().and_then(|name| name.to_str());
+                names.push(name.ok_or("program names must be UTF-8")?.into());
+            }
+        }
+    }
+    names.sort();
+    names
+        .into_iter()
+        .map(|name| {
+            let bytes = elf::strip(&fs::read(output.join(&name))?)?;
+            let name = name.trim_start_matches("kest-").into();
+            Ok(Packed { name, bytes })
+        })
+        .collect()
 }
 
-/// Keep all C state in the two existing user pages. The optional
-/// source port also reserves the bottom of its stack for zeroed data.
-pub enum Port<'a> {
-    Grep {
-        source: &'a Path,
-        inline_pattern: bool,
-    },
-    Wc(&'a Path),
-}
-
-pub fn search(
-    root: &Path,
-    upstream: Option<Port<'_>>,
-    environment: &[(&str, &str)],
-) -> Result<PathBuf> {
-    let (output, _lock) = lock_output(root)?;
-    let mut cc = Command::new("cc");
-    cc.current_dir(root)
-        .envs(environment.iter().copied())
-        .args([
-            "-std=gnu11",
-            "-Os",
-            "-Wall",
-            "-Werror",
-            "-ffreestanding",
-            "-fno-builtin",
-            "-fno-pie",
-            "-fno-stack-protector",
-            "-fno-asynchronous-unwind-tables",
-            "-fno-unwind-tables",
-            "-mno-red-zone",
-            "-mgeneral-regs-only",
-            "-fdata-sections",
-            "-fno-common",
-            "-nostdlib",
-            "-static",
-            "-Wl,--oformat=binary,--build-id=none,--orphan-handling=error",
-            "user/search/start.s",
-        ]);
-    let name = match upstream {
-        None => {
-            cc.args(["-Wl,-T,user/kex.ld", "user/search/native.c"]);
-            "search.kex"
-        }
-        Some(Port::Grep {
-            source,
-            inline_pattern,
-        }) => {
-            if inline_pattern {
-                cc.arg("-DSBASE_INLINE_PATTERN");
-            }
-            cc.args(["-Wl,-T,user/search/port.ld", "user/search/port.c", "-I"])
-                .arg(source);
-            "search-port.kex"
-        }
-        Some(Port::Wc(source)) => {
-            cc.args(["-Wl,-T,user/search/port.ld", "user/search/count.c", "-I"])
-                .arg(source);
-            for file in ["rune.c", "isspacerune.c", "runetype.c"] {
-                cc.arg(source.join("libutf").join(file));
-            }
-            "wc-port.kex"
-        }
+/// Pack programs into one of the bundles that scenarios boot with. `main`
+/// replaces the program that runs first after the console.
+pub fn bundle(programs: &[Packed], kind: Bundle, main: Option<&str>) -> Result<Option<Vec<u8>>> {
+    let copy = |file: &Packed| Packed {
+        name: file.name.clone(),
+        bytes: file.bytes.clone(),
     };
-    let path = output.join(name);
-    execute(cc.arg("-o").arg(&path))?;
-    Ok(path)
+    let init = programs
+        .iter()
+        .find(|file| file.name == "init")
+        .ok_or("the first program was not built")?;
+    let mut files: Vec<Packed> = programs
+        .iter()
+        .filter(|file| file.name != "init")
+        .map(copy)
+        .collect();
+    files.push(Packed {
+        name: "sample".into(),
+        bytes: SAMPLE.into(),
+    });
+    let main = main.or((kind == Bundle::Check).then_some("check"));
+    if let Some(name) = main {
+        files.push(Packed {
+            name: "main".into(),
+            bytes: name.into(),
+        });
+    }
+    Ok(match kind {
+        Bundle::Shell | Bundle::Check => Some(bundle::pack(&init.bytes, &files)?),
+        Bundle::Garbage => Some(vec![0xa5; 4096]),
+        Bundle::Truncated => {
+            let mut bundle = bundle::pack(&init.bytes, &files)?;
+            bundle.truncate(4096);
+            Some(bundle)
+        }
+        Bundle::Missing => None,
+    })
 }
 
 /// The build ID the linker stored in an image: the eight bytes after the
@@ -261,10 +235,11 @@ pub fn all() -> Result<()> {
         eprintln!("{}", Layout::read(&bytes)?.footprint(name));
         println!("{}  {OUTPUT}/{name}", sha256::of_bytes(&bytes));
     }
-    for kind in Example::ALL {
-        let path = example(&root, kind, &[])?;
-        println!("{}  {OUTPUT}/{}", sha256::of_file(&path)?, kind.file_name());
-    }
+    let programs = programs(&root, &[])?;
+    let bytes = bundle(&programs, Bundle::Shell, None)?.ok_or("no bundle")?;
+    let path = format!("{OUTPUT}/bundle.bin");
+    fs::write(&path, &bytes)?;
+    println!("{}  {path}", sha256::of_bytes(&bytes));
     Ok(())
 }
 
@@ -278,10 +253,12 @@ fn remap_flag(from: &Path, to: &str) -> Result<String> {
     Ok(format!(r#""--remap-path-prefix={path}={to}""#))
 }
 
-/// Compiler flags that replace the checkout path and the toolchain's source
-/// path with fixed names. Debug information and panic locations would
-/// otherwise differ from one machine to the next.
-fn remap_paths(root: &Path) -> Result<String> {
+/// Compiler flags for the bare-metal target, as a Cargo configuration.
+///
+/// They replace the checkout path and the toolchain's source path with fixed
+/// names. Debug information and panic locations would otherwise differ from
+/// one machine to the next.
+fn flags(root: &Path, extra: &[&str]) -> Result<String> {
     let rustc = |arguments: &[&str]| -> Result<String> {
         let output = Command::new("rustc")
             .current_dir(root)
@@ -306,7 +283,10 @@ fn remap_paths(root: &Path) -> Result<String> {
         &format!("/rustc/{commit}"),
     )?;
     let source = remap_flag(root, "/kest")?;
-    Ok(format!("target.{TARGET}.rustflags=[{toolchain},{source}]"))
+    let extra: String = extra.iter().map(|flag| format!(",\"{flag}\"")).collect();
+    Ok(format!(
+        "target.{TARGET}.rustflags=[{toolchain},{source}{extra}]"
+    ))
 }
 
 #[cfg(test)]
@@ -314,41 +294,6 @@ mod tests {
     use super::*;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
-
-    #[test]
-    fn the_example_only_returns_42() -> Result<()> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let bytes = fs::read(example(&root, Example::Assembly, &[])?)?;
-        assert_eq!(&bytes, b"KEX1\x07\0\0\0\xb8\x2a\0\0\0\xcd\x80");
-        Ok(())
-    }
-
-    #[test]
-    fn the_rust_example_calls_into_the_kex_payload() -> Result<()> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let bytes = fs::read(example(&root, Example::Rust, &[])?)?;
-        assert_eq!(&bytes[..4], b"KEX1");
-        let length = u32::from_le_bytes(bytes[4..8].try_into()?) as usize;
-        let code = &bytes[8..];
-        assert_eq!(length, code.len());
-        assert!(bytes.len() <= crate::observe::PAGE);
-        // mov edi, 10 / call rel32 / int 0x80. Leave the Rust body to the compiler.
-        assert_eq!(&code[..6], b"\xbf\x0a\0\0\0\xe8");
-        assert_eq!(&code[10..12], b"\xcd\x80");
-        let target = 10 + i64::from(i32::from_le_bytes(code[6..10].try_into()?));
-        assert!((12..length as i64).contains(&target));
-        Ok(())
-    }
-
-    #[test]
-    fn the_recovery_check_matches_the_built_example() -> Result<()> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let bytes = fs::read(example(&root, Example::Assembly, &[])?)?;
-        let checks = fs::read_to_string(root.join("kernel/src/selftest/checks.rs"))?;
-        assert_eq!(&bytes[8..], b"\xb8\x2a\0\0\0\xcd\x80");
-        assert!(checks.contains(r#"const EXAMPLE: &[u8] = b"\xb8\x2a\0\0\0\xcd\x80";"#));
-        Ok(())
-    }
 
     #[test]
     fn the_build_id_is_read_from_the_one_note_that_holds_it() -> Result<()> {
