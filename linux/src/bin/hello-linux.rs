@@ -2,7 +2,8 @@
 //!
 //! With the argument `overflow` a thread uses up its stack instead. With
 //! `slow` it waits a while without looking at the input, and with `eager` it
-//! looks all the time and never waits.
+//! looks all the time and never waits. With `forgetful` it drops a line that
+//! arrived before it reads.
 
 use std::fs::OpenOptions;
 use std::io::{BufRead, ErrorKind, IsTerminal, Read, Write};
@@ -12,6 +13,8 @@ use std::time::Duration;
 
 unsafe extern "C" {
     fn poll(list: *mut u8, count: u64, milliseconds: i32) -> i32;
+    fn tcgetattr(file: i32, attributes: *mut [u32; 16]) -> i32;
+    fn tcsetattr(file: i32, when: i32, attributes: *const [u32; 16]) -> i32;
 }
 
 fn main() -> std::io::Result<()> {
@@ -25,6 +28,22 @@ fn main() -> std::io::Result<()> {
         let enough = start.elapsed().as_millis() >= 700;
         println!("ready: {ready}, waited long enough: {enough}");
         println!("typed: {:?}", reader.join().unwrap().unwrap()?);
+        return Ok(());
+    }
+    if std::env::args().nth(1).as_deref() == Some("forgetful") {
+        const INPUT: u64 = 1 << 32;
+        const DROP_INPUT: i32 = 2;
+        let mut attributes = [0; 16];
+        println!("Forget this.");
+        // SAFETY: The list has one entry, and the attributes fit.
+        let left = unsafe {
+            let mut list = [INPUT, 0];
+            assert_eq!(poll(list.as_mut_ptr().cast(), 1, -1), 1);
+            assert_eq!(tcgetattr(0, &mut attributes), 0);
+            assert_eq!(tcsetattr(0, DROP_INPUT, &attributes), 0);
+            poll(list.as_mut_ptr().cast(), 1, 0)
+        };
+        println!("left: {left}");
         return Ok(());
     }
     if std::env::args().nth(1).as_deref() == Some("eager") {

@@ -10,6 +10,8 @@ answer Type something. | now
 type with bundle,random linux hello-linux eager
 answer Read this. | one
 answer Look for this. | two
+type with bundle,random linux hello-linux forgetful
+answer Forget this. | three
 type with bundle,random linux nosuch
 type exit
 expect this program needs `random`
@@ -19,5 +21,6 @@ expect ready: 0, waited long enough: true
 expect typed: "now"
 expect read: one\n
 expect found: two\n
+expect left: 0
 expect linux: there is no nosuch
 code 0

@@ -12,6 +12,7 @@ use kest::{FOREVER, PAGE, now, println, random, registers as at};
 use kest_linux::path::{Directory, Place};
 use kest_linux::record::Facts;
 use kest_linux::regions::{self, READ, WRITE};
+use kest_linux::terminal::ATTRIBUTES;
 use kest_linux::{Errno, Result, number, signal};
 
 /// Paths start at the root for calls that name no directory.
@@ -516,6 +517,9 @@ impl Server<'_> {
 
     fn control(&mut self, file: u64, request: u64, argument: u64) -> Result<u64> {
         const GET_ATTRIBUTES: u64 = 0x5401;
+        const SET_ATTRIBUTES: u64 = 0x5402;
+        const SET_AFTER_TEXT: u64 = 0x5403;
+        const SET_AND_DISCARD: u64 = 0x5404;
         const GET_SIZE: u64 = 0x5413;
         const SET_IMPATIENT: u64 = 0x5421;
         if request == SET_IMPATIENT {
@@ -528,13 +532,17 @@ impl Server<'_> {
         }
         match request {
             GET_ATTRIBUTES => {
-                // A terminal that hands over whole lines and shows what is
-                // typed, turns carriage returns into new lines and back.
-                let mut attributes = [0; 36];
-                for (field, value) in [0x100_u32, 5, 0xbf, 0x8a3b].iter().enumerate() {
-                    attributes[field * 4..][..4].copy_from_slice(&value.to_le_bytes());
-                }
+                let attributes = self.tables.terminal.attributes();
                 self.store(argument, &attributes)?;
+            }
+            // Text is shown at once, so there is none to wait for.
+            SET_ATTRIBUTES | SET_AFTER_TEXT | SET_AND_DISCARD => {
+                let mut attributes = [0; ATTRIBUTES];
+                self.load(argument, &mut attributes)?;
+                if request == SET_AND_DISCARD {
+                    self.tables.terminal.discard();
+                }
+                self.tables.terminal.set_attributes(&attributes);
             }
             GET_SIZE => {
                 let [rows, columns] = [24_u64, 80];
