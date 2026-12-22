@@ -3,6 +3,6 @@
 main check-random
 device virtio-disk
 service random virtio-random 00:05.0
-expect init: gave up on virtio-random: it keeps ending
+expect init: restarted virtio-random
 expect random: refused: Gone
 code 1
