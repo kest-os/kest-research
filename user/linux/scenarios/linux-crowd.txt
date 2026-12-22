@@ -9,6 +9,8 @@ expect too long: Some(ArgumentListTooLong)
 expect started many: true
 expect then: Some(WouldBlock)
 expect and again: Some(WouldBlock)
+expect refused copies: 100
+expect refused large ones: [100, 100, 100, 100, 100, 100, 100, 100]
 expect linux: out of memory
 expect ate everything: Some(9)
 expect left three behind

@@ -250,15 +250,17 @@ impl Server<'_> {
                 const FORGET: u64 = 4;
                 match c {
                     FORGET => self.tables.processes.memory().regions.forget(a, b)?,
-                    // How memory will be used, and what to do with it when
-                    // the program forks or crashes, which it cannot survive.
-                    0..=3 | 8 | 10..=17 | 20 | 21 => {}
+                    // How memory will be used, that copies of the program
+                    // get it, as they always do, and what to do with it when
+                    // the program crashes, which it cannot survive.
+                    0..=3 | 8 | 11..=17 | 20 | 21 => {}
                     _ => return Err(Errno::INVAL),
                 }
                 0
             }
             number::BRK => self.set_heap(a),
             number::CLONE => return self.clone(index, arguments),
+            number::FORK => return self.clone(index, [signal::CHLD.into(), 0, 0]),
             number::EXECVE => return self.execute(index, arguments).map(|()| None),
             number::WAIT4 => return self.wait_for_child(index, arguments),
             number::EXIT => {
@@ -663,30 +665,23 @@ impl Server<'_> {
         Ok(0)
     }
 
-    /// Start a thread, or a process that borrows this one's memory. One with
-    /// a copy of it is refused.
+    /// Start a thread, or a process that borrows this one's memory or has a
+    /// copy of it.
     fn clone(&mut self, index: usize, [flags, stack, parent]: [u64; 3]) -> Result<Option<u64>> {
         /// Share memory until the other has its own, wait for that, and get
         /// a signal when it ends.
-        const LEND: u64 = 0x100 | 0x4000 | signal::CHLD as u64;
+        const LEND: u64 = 0x100 | 0x4000 | COPY;
+        /// Share nothing, and get the signal.
+        const COPY: u64 = signal::CHLD as u64;
         /// Share memory, files, handlers and everything else.
         const THREAD: u64 = 0x100 | 0x200 | 0x400 | 0x800 | 0x1_0000;
         const POINTER: u64 = 0x8_0000;
         const TELL_PARENT: u64 = 0x10_0000;
         const CLEAR: u64 = 0x20_0000;
         const TELL_CHILD: u64 = 0x100_0000;
+        const OPTIONS: u64 = POINTER | TELL_PARENT | CLEAR | TELL_CHILD;
         /// The signal for the end of a process, and two without effect here.
         const IGNORED: u64 = 0xff | 0x4_0000 | 0x40_0000;
-        if flags == LEND {
-            return self.lend(index, stack).map(|()| None);
-        }
-        if flags & THREAD != THREAD {
-            return Err(Errno::NOSYS);
-        }
-        only(
-            flags,
-            THREAD | POINTER | TELL_PARENT | CLEAR | TELL_CHILD | IGNORED,
-        )?;
         let mut registers = self.registers(index)?;
         let (child, pointer) = (registers[at::R10], registers[at::R8]);
         registers[at::RAX] = 0;
@@ -697,15 +692,27 @@ impl Server<'_> {
             registers[at::FS_BASE] = pointer;
         }
         let clear = if flags & CLEAR != 0 { child } else { 0 };
-        let mask = self.thread(index).ok_or(Errno::SRCH)?.mask;
-        let process = self.tables.processes.current();
-        let number = self.create(process, &registers, clear, mask)?.number;
-        for (flag, address) in [(TELL_PARENT, parent), (TELL_CHILD, child)] {
-            if flags & flag != 0 {
-                // The thread runs by now. Like Linux, do not take that back
-                // because nobody can be told its number.
-                let _ = self.store(address, &(number as u32).to_le_bytes());
-            }
+        let (process, number) = if flags == LEND {
+            return self.lend(index, &registers).map(|()| None);
+        } else if flags & !OPTIONS == COPY {
+            self.fork(index, &registers, clear)?
+        } else if flags & THREAD == THREAD {
+            only(flags, THREAD | OPTIONS | IGNORED)?;
+            let mask = self.thread(index).ok_or(Errno::SRCH)?.mask;
+            let process = self.tables.processes.current();
+            let thread = self.create(process, &registers, clear, mask)?;
+            (process, thread.number)
+        } else {
+            return Err(Errno::NOSYS);
+        };
+        // It is too late to fail. Like Linux, do not take the new one back
+        // because nobody can be told its number.
+        let shown = (number as u32).to_le_bytes();
+        if flags & TELL_PARENT != 0 {
+            let _ = self.store(parent, &shown);
+        }
+        if flags & TELL_CHILD != 0 {
+            let _ = self.within(process, |server| server.store(child, &shown));
         }
         Ok(Some(number))
     }

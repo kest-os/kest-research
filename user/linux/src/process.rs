@@ -1,7 +1,8 @@
 //! Programs that start others: how each begins, is replaced and ends.
 //!
-//! A new process first runs in the memory of the one that started it, which
-//! waits. It gets its own when it starts another program.
+//! A new process gets a copy of the memory of the one that started it, or
+//! borrows it while that one waits. It gets new memory when it starts another
+//! program.
 
 use crate::calls::only;
 use crate::files::{CURRENT, Open};
@@ -178,6 +179,23 @@ impl Processes {
         self.all[index].state == State::Running
     }
 
+    /// A place for one more.
+    fn free(&self) -> Result<usize> {
+        let mut all = self.all.iter();
+        let free = all.position(|process| process.state == State::None);
+        free.ok_or(Errno::AGAIN)
+    }
+
+    /// Fill empty memory with a copy of what the current process has.
+    fn copy_memory(&mut self, new: usize) -> Result<()> {
+        let old = self.all[self.current].memory;
+        let both = self.memories.get_disjoint_mut([old, new]);
+        let [old, new] = both.map_err(|_| Errno::NOMEM)?;
+        new.heap = old.heap;
+        new.heap_end = old.heap_end;
+        old.regions.copy_to(&mut new.regions)
+    }
+
     fn release(&mut self, memory: usize) {
         let memory = &mut self.memories[memory];
         memory.users -= 1;
@@ -330,33 +348,69 @@ impl Server<'_> {
 
     /// Start a process that borrows the memory of this one. The thread waits
     /// until it gives that back.
-    pub fn lend(&mut self, index: usize, stack: u64) -> Result<()> {
-        let free = self.tables.processes.all.iter();
-        let free = free
-            .map(|process| process.state)
-            .position(|state| state == State::None);
-        let slot = free.ok_or(Errno::AGAIN)?;
-        let mut registers = self.registers(index)?;
-        registers[at::RAX] = 0;
-        if stack != 0 {
-            registers[at::RSP] = stack;
+    pub fn lend(&mut self, index: usize, registers: &Registers) -> Result<()> {
+        let slot = self.tables.processes.free()?;
+        let memory = self.tables.processes.own().memory;
+        let number = self.go_on(index, slot, memory, registers, 0)?;
+        self.tables.processes.memories[memory].users += 1;
+        self.wait(index, Wait::Lent { to: number }, FOREVER);
+        Ok(())
+    }
+
+    /// Start a process with a copy of this one's memory. Returns its place
+    /// in the table and its number.
+    pub fn fork(
+        &mut self,
+        index: usize,
+        registers: &Registers,
+        clear: u64,
+    ) -> Result<(usize, u64)> {
+        let slot = self.tables.processes.free()?;
+        let new = self.claim_memory()?;
+        let copied = self.tables.processes.copy_memory(new);
+        let number = copied.and_then(|()| self.go_on(index, slot, new, registers, clear));
+        match number {
+            Ok(number) => {
+                self.tables.processes.memory().regions.share();
+                Ok((slot, number))
+            }
+            Err(error) => {
+                self.tables.processes.release(new);
+                Err(error)
+            }
         }
+    }
+
+    /// Start a process like this one, but with only one of its threads.
+    fn go_on(
+        &mut self,
+        index: usize,
+        slot: usize,
+        memory: usize,
+        registers: &Registers,
+        clear: u64,
+    ) -> Result<u64> {
         let thread = self.thread(index).ok_or(Errno::SRCH)?;
         let (mask, alternate) = (thread.mask, thread.alternate);
-        let child = self.create(slot, &registers, 0, mask)?;
-        let number = child.number;
-        child.alternate = alternate;
         let own = *self.tables.processes.own();
         self.tables.processes.all[slot] = Process {
-            number,
+            state: State::None,
             parent: own.number,
+            memory,
             pending: 0,
             ..own
         };
-        self.tables.processes.memories[own.memory].users += 1;
+        let number = self.within(slot, |server| {
+            let thread = server.create(slot, registers, clear, mask)?;
+            thread.alternate = alternate;
+            Ok(thread.number)
+        })?;
+        // Nothing can fail from here on.
+        let process = &mut self.tables.processes.all[slot];
+        process.state = State::Running;
+        process.number = number;
         self.tables.files.share(slot);
-        self.wait(index, Wait::Lent { to: number }, FOREVER);
-        Ok(())
+        Ok(number)
     }
 
     /// This process no longer uses the memory that it borrowed, if it did.

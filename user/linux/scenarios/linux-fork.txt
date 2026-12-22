@@ -1,0 +1,6 @@
+# A Linux program copies itself, and the copies are apart.
+main linux check-linux-fork
+device virtio-random
+service random virtio-random 00:04.0
+expect linux fork: passed=19 failed=0
+code 0
