@@ -185,4 +185,4 @@ These parts of the [design](design.md) do not hold yet.
 - **Waiting.** A call has no deadline. If a service takes a request and never answers, only ending the service or the caller ends the wait.
 - **Clients.** A service learns nothing when a client ends and keeps the place it had. The file service shows every client the same files.
 - **Single points of failure.** The machine stops with init, the PCI service or the main program, which is the shell unless you name another.
-- **Evidence.** The tests for block and files are known to [reject providers that break a promise](testing.md#prove-that-the-tests-notice). Those for net and random may miss some. Nothing compares the speed of a component with that of the one it replaces.
+- **Evidence.** Each contract's test is known to [reject some providers](testing.md#prove-that-the-tests-notice), which does not show that it rejects all wrong ones. Nobody can test that random bytes are unpredictable, and QEMU never drops a frame. Nothing compares the speed of a component with that of the one it replaces.

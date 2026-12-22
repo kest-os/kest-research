@@ -1,0 +1,5 @@
+promise random: half of all bits are set
+scenario random-virtio
+file user/random/src/bin/virtio-random.rs
+- let byte: u8 = self.buffer.mapping.read(index as usize);
++ let byte: u8 = self.buffer.mapping.read::<u8>(index as usize) & 0x7f;

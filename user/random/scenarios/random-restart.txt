@@ -5,5 +5,5 @@ device virtio-random
 service random virtio-random 00:04.0 90
 expect init: restarted virtio-random
 expect init: restarted virtio-random
-expect random: 600 words, none twice
+expect checks passed=
 code 0

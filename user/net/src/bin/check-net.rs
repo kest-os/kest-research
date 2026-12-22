@@ -5,10 +5,11 @@
 #![no_std]
 #![no_main]
 
-use core::sync::atomic::{AtomicU64, Ordering};
-use kest::net::{Failure, HEADER, NAME, Net, RECEIVE};
+use core::cell::Cell;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use kest::net::{Failure, HEADER, NAME, Net, RECEIVE, SEND};
 use kest::object::{Budget, Channel, Memory, Space, sleep};
-use kest::testing::{Outcome, ensure};
+use kest::testing::{Broken, Outcome, Report, ensure};
 use kest::{Error, PAGE, now, println, rights, startup, system, thread};
 
 kest::main!(main);
@@ -19,22 +20,46 @@ const BROADCAST: [u8; 6] = [0xff; 6];
 const ARP: [u8; 2] = [0x08, 0x06];
 const IP: [u8; 2] = [0x08, 0x00];
 
-/// The memory has one page to send from and one to receive into.
+/// The memory has one page to send from and one to receive into. Frames start
+/// at different places in their page.
 const SENDING: usize = 0;
+const PLACES: usize = 40;
 const RECEIVING: usize = PAGE as usize;
 /// Longer than any answer from the router takes.
 const PATIENCE: u64 = 5_000_000_000;
 
+const READY: &str = "the test can run";
+const UNATTACHED: usize = 0;
+const DESCRIBED: usize = 1;
+const WHOLE: usize = 2;
+const KEPT: usize = 3;
+const BOTH: usize = 4;
+const RULES: usize = 5;
+const REPLACED: usize = 6;
+const TAKEN: usize = 7;
+const RESTARTED: usize = 8;
+const PROMISES: [&str; 9] = [
+    "a client without memory is refused",
+    "the description makes sense",
+    "frames arrive whole and in order",
+    "32 frames are kept while nobody receives",
+    "a receive that waits does not stop a send",
+    "a request that breaks a rule is refused",
+    "attaching again ends a receive that waits",
+    "a client that takes its memory away harms only itself",
+    "the next provider knows nothing of the client",
+];
+/// The one that is tested now.
+static TESTING: AtomicUsize = AtomicUsize::new(UNATTACHED);
+
 fn main() -> u64 {
-    match run() {
+    let mut report = Report::new("net", 0);
+    match run(&mut report) {
         Ok(()) => {
-            println!("net: every promise held");
+            report.finish();
             0
         }
-        Err(promise) => {
-            println!("net: {promise}");
-            1
-        }
+        Err(Broken) => 1,
     }
 }
 
@@ -46,7 +71,8 @@ extern "C" fn watch(timer: u64) -> ! {
     loop {
         sleep(&timer, 100_000_000);
         if now() > DEADLINE.load(Ordering::Relaxed) {
-            println!("net: a frame never arrived");
+            let promise = PROMISES[TESTING.load(Ordering::Relaxed)];
+            println!("check net: {promise}: a frame never arrived");
             kest::exit(1);
         }
     }
@@ -58,60 +84,62 @@ struct Tester<'a> {
     net: Net<'a>,
     here: [u8; 6],
     router: [u8; 6],
+    /// Counts frames, to choose where the next one starts.
+    sent: Cell<usize>,
 }
 
-fn run() -> Outcome {
+fn run(report: &mut Report) -> core::result::Result<(), Broken> {
     let space = startup::space();
     let budget = startup::budget();
     let service = Channel::from_raw(startup::require(NAME));
-    let timer = budget.channel().map_err(|_| "no timer")?;
-    thread::spawn(&space, &budget, watch, timer.into_raw()).map_err(|_| "no thread")?;
-
-    let early = service.call([RECEIVE, 0, 1, 0]);
-    ensure(
-        matches!(early, Ok([status, ..]) if status == Failure::NotAttached as u64),
-        "a client without memory was served",
-    )?;
-    let memory = budget.memory(2).map_err(|_| "no memory")?;
-    let net = Net::new(service, &space, &memory).map_err(|_| "attaching memory failed")?;
-    let card = net.describe().map_err(|_| "no description")?;
-    ensure(card.address[0] & 1 == 0, "the card has a group address")?;
-    ensure(card.address != [0; 6], "the card has no address")?;
-    ensure(
-        (1514..=9018).contains(&card.largest),
-        "a strange largest frame",
-    )?;
+    report.still(READY, start_watch(&space, &budget))?;
+    test(report, UNATTACHED, || unattached(&service))?;
+    let memory = budget.memory(2).map_err(|_| "no memory");
+    let memory = report.still(READY, memory)?;
+    let net = Net::new(service, &space, &memory).map_err(|_| "attaching memory failed");
     let mut tester = Tester {
         space: &space,
         budget: &budget,
-        net,
-        here: card.address,
+        net: report.still(READY, net)?,
+        here: [0; 6],
         router: [0; 6],
+        sent: Cell::new(0),
     };
+    let largest = test(report, DESCRIBED, || tester.described())?;
+    test(report, WHOLE, || tester.pings())?;
+    test(report, KEPT, || tester.keeps_frames())?;
+    test(report, BOTH, || tester.sends_while_receiving())?;
+    test(report, RULES, || tester.refusals(largest))?;
+    test(report, REPLACED, || tester.replacement(&memory))?;
+    test(report, TAKEN, || tester.hostile_memory(&memory))?;
+    test(report, RESTARTED, || {
+        tester.restart(&memory)?;
+        tester.ping(999, 64)
+    })
+}
 
-    tester.router = tester.resolve()?;
-    ensure(tester.router[0] & 1 == 0, "the router has a group address")?;
-    for _ in 0..200 {
-        let again = tester.resolve()?;
-        ensure(again == tester.router, "the router changed its address")?;
+fn test<T>(
+    report: &mut Report,
+    promise: usize,
+    run: impl FnOnce() -> Outcome<T>,
+) -> core::result::Result<T, Broken> {
+    TESTING.store(promise, Ordering::Relaxed);
+    report.holds(PROMISES[promise], run())
+}
+
+fn start_watch(space: &Space, budget: &Budget) -> Outcome {
+    let timer = budget.channel().map_err(|_| "no timer")?;
+    let watcher = thread::spawn(space, budget, watch, timer.into_raw());
+    watcher.map(|_| ()).map_err(|_| "no thread")
+}
+
+fn unattached(service: &Channel) -> Outcome {
+    for request in [SEND, RECEIVE] {
+        let early = service.call([request, 0, 60, 0]);
+        let refused = matches!(early, Ok([status, ..]) if status == Failure::NotAttached as u64);
+        ensure(refused, "it was served")?;
     }
-    // Every length that fits a whole frame, with contents that depend on it.
-    for (number, length) in [0, 1, 2, 17, 18, 19, 500, 1001, 1471, 1472]
-        .into_iter()
-        .cycle()
-        .take(120)
-        .enumerate()
-    {
-        tester.ping(number as u16, length)?;
-    }
-    tester.keeps_frames()?;
-    tester.sends_while_receiving()?;
-    tester.refusals(card.largest)?;
-    // Attaching again ends a receive that still waits, and all goes on.
-    tester.replacement(&memory)?;
-    tester.hostile_memory(&memory)?;
-    tester.restart(&memory)?;
-    tester.ping(999, 64)
+    Ok(())
 }
 
 fn checksum(bytes: &[u8]) -> u16 {
@@ -126,7 +154,35 @@ fn checksum(bytes: &[u8]) -> u16 {
 }
 
 impl Tester<'_> {
-    fn send(&self, to: [u8; 6], kind: [u8; 2], payload: &[u8]) -> Outcome {
+    /// Learn the addresses of both ends. Returns the largest frame.
+    fn described(&mut self) -> Outcome<usize> {
+        let card = self.net.describe().map_err(|_| "no answer")?;
+        ensure(card.address[0] & 1 == 0, "the card has a group address")?;
+        ensure(card.address != [0; 6], "the card has no address")?;
+        let usual = (1514..=9018).contains(&card.largest);
+        ensure(usual, "a strange largest frame")?;
+        self.here = card.address;
+        self.router = self.resolve()?;
+        ensure(self.router[0] & 1 == 0, "the router has a group address")?;
+        Ok(card.largest)
+    }
+
+    fn pings(&self) -> Outcome {
+        for _ in 0..200 {
+            let again = self.resolve()?;
+            ensure(again == self.router, "the router changed its address")?;
+        }
+        // Every length that fits a whole frame, with contents that depend on
+        // it.
+        let lengths = [0, 1, 2, 17, 18, 19, 500, 1001, 1471, 1472];
+        for (number, length) in lengths.into_iter().cycle().take(120).enumerate() {
+            self.ping(number as u16, length)?;
+        }
+        Ok(())
+    }
+
+    /// Write a frame to the memory. Returns its length.
+    fn write(&self, place: usize, to: [u8; 6], kind: [u8; 2], payload: &[u8]) -> usize {
         let mut frame = [0; 1514];
         frame[..6].copy_from_slice(&to);
         frame[6..12].copy_from_slice(&self.here);
@@ -134,11 +190,22 @@ impl Tester<'_> {
         frame[HEADER..][..payload.len()].copy_from_slice(payload);
         // The shortest frame on a real network, without its checksum.
         let length = (HEADER + payload.len()).max(60);
-        self.net.memory.copy_in(SENDING, &frame[..length]);
+        self.net.memory.copy_in(place, &frame[..length]);
+        length
+    }
+
+    fn send(&self, to: [u8; 6], kind: [u8; 2], payload: &[u8]) -> Outcome {
+        let place = SENDING + self.sent.replace(self.sent.get() + 1) % PLACES * 64;
+        let length = self.write(place, to, kind, payload);
         for _ in 0..1000 {
-            match self.net.send(SENDING, length) {
+            match self.net.send(place, length) {
                 Err(Failure::Busy) => kest::sys::yield_now(),
-                result => return result.map_err(|_| "a send failed"),
+                Err(_) => return Err("a send failed"),
+                Ok(()) => {
+                    // The memory is the client's again.
+                    self.net.memory.copy_in(place, &[0xee; HEADER + 8]);
+                    return Ok(());
+                }
             }
         }
         Err("the card never had room again")
@@ -163,14 +230,18 @@ impl Tester<'_> {
         }
     }
 
-    /// Ask for the router's address.
-    fn ask(&self) -> Outcome {
+    /// What asks for the router's address.
+    fn question(&self) -> [u8; 28] {
         let mut request = [0; 28];
         request[..8].copy_from_slice(&[0, 1, 8, 0, 6, 4, 0, 1]);
         request[8..14].copy_from_slice(&self.here);
         request[14..18].copy_from_slice(&HERE);
         request[24..].copy_from_slice(&ROUTER);
-        self.send(BROADCAST, ARP, &request)
+        request
+    }
+
+    fn ask(&self) -> Outcome {
+        self.send(BROADCAST, ARP, &self.question())
     }
 
     fn answer(&self) -> Result<[u8; 6], &'static str> {
@@ -315,22 +386,20 @@ impl Tester<'_> {
     /// Lend memory and take it away before a frame arrives. Only the
     /// requests may fail.
     fn hostile_memory(&self, memory: &Memory) -> Outcome {
-        const REQUEST: usize = 60;
-        // Leaves the bytes of a request where frames are sent from.
-        self.resolve()?;
+        let length = self.write(SENDING, BROADCAST, ARP, &self.question());
         let short = self.budget.create(2, 4).map_err(|_| "no memory")?;
         let lent = short.memory(1).map_err(|_| "no memory")?;
-        lent.copy_from(0, memory, SENDING, REQUEST)
+        lent.copy_from(0, memory, SENDING, length)
             .map_err(|_| "a copy failed")?;
         self.net
             .attach(&lent)
             .map_err(|_| "attaching again failed")?;
-        self.net.send(0, REQUEST).map_err(|_| "a send failed")?;
+        self.net.send(0, length).map_err(|_| "a send failed")?;
         short.destroy().map_err(|_| "no memory")?;
         DEADLINE.store(now() + PATIENCE, Ordering::Relaxed);
         for result in [
             self.net.receive(0, PAGE as usize).map(|_| ()),
-            self.net.send(0, REQUEST),
+            self.net.send(0, length),
         ] {
             ensure(
                 result != Err(Failure::Lost),
@@ -379,10 +448,13 @@ impl Tester<'_> {
         thread::spawn(self.space, self.budget, wait, copy).map_err(|_: Error| "no thread")?;
         let timer = self.budget.channel().map_err(|_| "no timer")?;
         sleep(&timer, 20_000_000);
+        // A provider that lets it wait would never answer.
+        DEADLINE.store(now() + PATIENCE, Ordering::Relaxed);
         ensure(
             self.net.receive(RECEIVING, 100) == Err(Failure::Busy),
             "two receives waited at the same time",
         )?;
+        DEADLINE.store(u64::MAX, Ordering::Relaxed);
         self.net
             .attach(memory)
             .map_err(|_| "attaching again failed")?;

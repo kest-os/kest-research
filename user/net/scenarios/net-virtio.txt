@@ -2,5 +2,5 @@
 main check-net
 device virtio-network
 service net virtio-net 00:07.0
-expect net: every promise held
+expect checks passed=
 code 0

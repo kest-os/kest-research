@@ -1,0 +1,5 @@
+promise net: attaching again ends a receive that waits
+scenario net-virtio
+file user/kest/src/net.rs
+- Some(_) if receiver.is_some() => answer(token, Err(Failure::Busy)),
++ Some(_) if false => answer(token, Err(Failure::Busy)),

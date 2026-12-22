@@ -1,0 +1,6 @@
+promise random: no word is handed out twice
+scenario random-virtio
+file user/random/src/bin/virtio-random.rs
+- have += bytes;
++ have = BYTES;
++ answer[1] = answer[0];
