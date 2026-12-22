@@ -38,8 +38,9 @@ const READERS: usize = 8;
 const WAITING: usize = 8;
 /// Writers that wait for the end of another's line. Any more do not wait.
 const HELD: usize = 16;
-/// How long a line may keep others waiting, in nanoseconds.
-const PATIENCE: u64 = 20_000_000;
+/// How long a line may keep others waiting, in nanoseconds. A busy machine
+/// can need a while for an ordinary one.
+const PATIENCE: u64 = 200_000_000;
 const CTRL_C: u8 = 3;
 /// Ends this driver, to show that another takes over.
 const CTRL_BACKSLASH: u8 = 0x1c;
