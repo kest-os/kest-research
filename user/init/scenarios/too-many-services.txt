@@ -1,0 +1,14 @@
+# init has room for eight services and says so if there are more.
+main hello
+service disk1 ramdisk - 8
+service disk2 ramdisk - 8
+service disk3 ramdisk - 8
+service disk4 ramdisk - 8
+service disk5 ramdisk - 8
+service disk6 ramdisk - 8
+service disk7 ramdisk - 8
+service disk8 ramdisk - 8
+service disk9 ramdisk - 8
+expect init: ignored `disk9 ramdisk - 8`: too many services
+expect Hello from user space.
+code 0

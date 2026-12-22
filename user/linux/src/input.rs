@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use kest::console::{CHUNK, Console, NAME, pack, unpack};
 use kest::object::{Budget, Channel, Message, Space};
 use kest::startup::{self, Own};
-use kest::{FOREVER, Result, rights, thread};
+use kest::{Error, FOREVER, Result, rights, thread};
 
 /// The signal that something was typed, or that the console is gone.
 pub const ARRIVED: u64 = 1;
@@ -67,8 +67,8 @@ extern "C" fn read(_: u64) -> ! {
         let length = loop {
             match console.read(&mut bytes) {
                 Ok(length) => break length,
-                // The driver was replaced.
-                Err(kest::Error::Lost) => {}
+                // The driver was replaced or needs room.
+                Err(Error::Lost | Error::Limit) => {}
                 Err(_) => break 0,
             }
         };

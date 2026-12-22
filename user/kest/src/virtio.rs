@@ -11,9 +11,14 @@ use crate::pci::{Buffer, Function};
 use crate::{Error, PAGE, Result};
 use core::sync::atomic::{Ordering, fence};
 
-pub const VENDOR: u16 = 0x1af4;
+const VENDOR: u16 = 0x1af4;
 /// Modern devices are numbered from here by their type.
-pub const FIRST_DEVICE: u16 = 0x1040;
+const FIRST_DEVICE: u16 = 0x1040;
+
+// Types of devices.
+pub const NETWORK: u16 = 1;
+pub const BLOCK: u16 = 2;
+pub const ENTROPY: u16 = 4;
 
 /// The device follows version 1 of the specification. Every driver needs it.
 const VERSION_1: u64 = 1 << 32;
@@ -71,9 +76,14 @@ pub struct Device<'a> {
 }
 
 impl<'a> Device<'a> {
-    /// Reset the device and agree on features. `wanted` lists those this
-    /// driver can use. The result says which of them the device has.
-    pub fn open(function: &'a Function, space: &'a Space, wanted: u64) -> Result<Self> {
+    /// Reset a device of type `kind` and agree on features. `wanted` lists
+    /// those this driver can use. The result says which of them the device
+    /// has.
+    pub fn open(function: &'a Function, space: &'a Space, kind: u16, wanted: u64) -> Result<Self> {
+        let identity = function.identity()?;
+        if (identity.vendor, identity.device) != (VENDOR, FIRST_DEVICE + kind) {
+            return Err(Error::Invalid);
+        }
         let mut registers = [const { None }; 6];
         let mut places = [None; 5];
         let mut multiplier = 0;

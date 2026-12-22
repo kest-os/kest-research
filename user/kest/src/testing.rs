@@ -1,0 +1,53 @@
+//! What the tests of the contracts share.
+
+use crate::object::{Channel, Memory};
+use crate::rights;
+
+/// The first promise that did not hold, if there is one.
+pub type Outcome = core::result::Result<(), &'static str>;
+
+pub fn ensure(condition: bool, promise: &'static str) -> Outcome {
+    if condition { Ok(()) } else { Err(promise) }
+}
+
+/// Numbers that a seed repeats. The seed must not be zero.
+pub struct Random(pub u64);
+
+impl Random {
+    pub fn number(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    pub fn below(&mut self, limit: usize) -> usize {
+        (self.number() >> 11) as usize % limit
+    }
+}
+
+/// Clients that every provider must have room for.
+const CLIENTS: u64 = 32;
+/// Enough to fill a provider that has more room.
+const CROWD: u64 = 256;
+/// No test uses badges this high for anything else.
+const FIRST_BADGE: u64 = 1 << 32;
+
+/// Attach clients beside the `known` ones until the provider refuses one.
+/// `attach` is the request, and `busy` is how it must be refused.
+pub fn crowd(service: &Channel, memory: &Memory, known: u64, attach: u64, busy: u64) -> Outcome {
+    for client in known..CROWD {
+        let lent = memory.duplicate(rights::READ | rights::WRITE);
+        let another = service.badged(rights::CALL, FIRST_BADGE + client);
+        let (Ok(lent), Ok(another)) = (lent, another) else {
+            return Err("no handles for the test");
+        };
+        let answer = another.call_with(lent.into_raw(), [attach, 0, 0, 0]);
+        let ([status, ..], _) = answer.map_err(|_| "a crowd ended the provider")?;
+        if status != 0 {
+            ensure(client >= CLIENTS, "there is no room for 32 clients")?;
+            return ensure(status == busy, "a client too many was not told so");
+        }
+    }
+    Ok(())
+}

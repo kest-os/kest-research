@@ -39,7 +39,7 @@ pub const MACHINE_CHECK: u32 = 18;
 
 /// One bit per synchronous fault or trap a program can cause
 /// (Intel SDM, volume 3A, table 7-1). A bad TSS belongs
-/// to the kernel. Interrupts, aborts and unsupported vectors stay fatal.
+/// to the kernel.
 pub const PROGRAM_FAULTS: u32 = {
     let mut mask = 0;
     let mut vector = 0;

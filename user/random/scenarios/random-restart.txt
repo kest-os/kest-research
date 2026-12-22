@@ -1,5 +1,5 @@
 # A driver ends in the middle of its work. Its device is stopped, its buffers
-# are given back and another driver takes over without its clients noticing.
+# are given back and another driver takes over. Clients only ask again.
 main check-random
 device virtio-random
 service random virtio-random 00:04.0 90

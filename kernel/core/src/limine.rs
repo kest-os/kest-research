@@ -2,8 +2,8 @@
 //!
 //! The kernel asks the loader for six things: four-level paging, the
 //! memory map, the direct map of RAM, the image's load address, one module
-//! and the other CPUs. The image holds the request block and reads raw words from
-//! loader memory. This module makes every decision about those words, and
+//! and the other CPUs. The image holds the request block and reads raw words
+//! from loader memory. This module makes every decision about those words, and
 //! approves each pointer before the image follows it.
 
 use crate::fits_span;

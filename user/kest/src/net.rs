@@ -22,6 +22,7 @@
 //!   refused with [`Failure::Invalid`].
 //! - When a send succeeds, the frame's bytes have been taken and the client
 //!   may use the memory again. Like any network, this one may still lose it.
+//!   While the card has no room, a send is refused with [`Failure::Busy`].
 //! - A receive waits until a frame arrives. Meanwhile the service goes on
 //!   serving sends. One receive can wait at a time, and another is refused
 //!   with [`Failure::Busy`].
@@ -35,7 +36,7 @@
 
 use crate::map::{Lent, Mapping, Taken};
 use crate::object::{Channel, Memory, Message, Space, Token};
-use crate::{Error, PAGE, rights};
+use crate::{Error, PAGE, clients, rights};
 
 pub const DESCRIBE: u64 = 1;
 pub const ATTACH: u64 = 2;
@@ -188,11 +189,7 @@ pub fn serve(listen: &Channel, card: &mut impl Card) -> Error {
     let mut memory: Option<Lent> = None;
     let mut receiver: Option<(Token, usize, usize)> = None;
     let answer = |token: Token, result: Result<[u64; 3]>| {
-        // A client that has ended no longer cares.
-        let _ = token.reply(match result {
-            Ok([a, b, c]) => [0, a, b, c],
-            Err(failure) => [failure as u64, 0, 0, 0],
-        });
+        clients::answer(token, result.map_err(|failure| failure as u64));
     };
     loop {
         match listen.receive(crate::FOREVER) {

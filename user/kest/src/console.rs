@@ -2,21 +2,26 @@
 //!
 //! | Request | Words | Answer |
 //! | --- | --- | --- |
-//! | [`WRITE`] | operation, length, 16 bytes | zero |
-//! | [`READ`] | operation | length, 16 bytes. Waits for at least one byte. |
-//! | [`INTERRUPT`] | operation | zero. Waits until someone presses Ctrl-C. |
+//! | [`WRITE`] | length, 16 bytes | |
+//! | [`READ`] | | length, 16 bytes. Waits for at least one byte. |
+//! | [`INTERRUPT`] | | Waits until someone presses Ctrl-C. |
+//!
+//! The first word of every answer is zero or an [`Error`].
 //!
 //! A line that a client has begun is not mixed with what others write, unless
 //! it takes long to end. Reading ends it as well.
 //!
 //! Ctrl-C does not appear as input. The service remembers nothing about its
 //! clients between calls. If its driver is replaced, those who wait learn
-//! that their call was lost and simply ask again.
+//! that their call was lost and simply ask again. The driver also answers
+//! the longest wait with [`Error::Lost`] when it needs the room, because
+//! whoever waits may have ended. If every wait is recent, a new one is
+//! refused with [`Error::Limit`].
 
 use crate::object::Channel;
-use crate::{Error, Result, startup};
+use crate::startup::{self, Own};
+use crate::{Error, Result};
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const WRITE: u64 = 1;
 pub const READ: u64 = 2;
@@ -53,53 +58,45 @@ impl Console {
         &self.0
     }
 
+    fn ask(&self, words: [u64; 4]) -> Result<[u64; 3]> {
+        let [status, a, b, c] = self.0.call(words)?;
+        match status {
+            0 => Ok([a, b, c]),
+            _ => Err(Error::from_raw(status).unwrap_or(Error::Invalid)),
+        }
+    }
+
     pub fn write(&self, bytes: &[u8]) -> Result<()> {
         for chunk in bytes.chunks(CHUNK) {
             let [a, b] = pack(chunk);
-            self.0.call([WRITE, chunk.len() as u64, a, b])?;
+            self.ask([WRITE, chunk.len() as u64, a, b])?;
         }
         Ok(())
     }
 
     /// Wait for input. Returns how many bytes arrived.
     pub fn read(&self, buffer: &mut [u8; CHUNK]) -> Result<usize> {
-        let [length, a, b, _] = self.0.call([READ, 0, 0, 0])?;
+        let [length, a, b] = self.ask([READ, 0, 0, 0])?;
         *buffer = unpack([a, b]);
         Ok((length as usize).min(CHUNK))
     }
 
     /// Wait until someone presses Ctrl-C.
     pub fn interrupt(&self) -> Result<()> {
-        self.0.call([INTERRUPT, 0, 0, 0]).map(|_| ())
+        self.ask([INTERRUPT, 0, 0, 0]).map(|_| ())
     }
 }
 
-/// The handle that `print!` uses, or zero.
-static OUTPUT: AtomicU64 = AtomicU64::new(0);
-
-/// Send `print!` output to a console, for a program that was not started
-/// with one.
-pub fn set_output(channel: Channel) {
-    OUTPUT.store(channel.into_raw(), Ordering::Relaxed);
-}
-
+/// Where `print!` writes: the console that this program was given.
 pub struct Output;
 
 impl fmt::Write for Output {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        let handle = match OUTPUT.load(Ordering::Relaxed) {
-            0 => startup::grant(NAME).ok_or(fmt::Error)?,
-            handle => handle,
-        };
+        let handle = startup::grant(NAME).ok_or(fmt::Error)?;
         // The handle stays open for the life of the program.
-        let console = core::mem::ManuallyDrop::new(Console(Channel::from_raw(handle)));
-        match console.write(text.as_bytes()) {
-            Ok(()) => Ok(()),
-            // The driver ended. Its supervisor may start another, but this
-            // text is gone.
-            Err(Error::Lost | Error::Gone) => Err(fmt::Error),
-            Err(_) => Err(fmt::Error),
-        }
+        let console = Own::new(Console(Channel::from_raw(handle)));
+        // If the driver ended, another may take over, but this text is gone.
+        console.write(text.as_bytes()).map_err(|_| fmt::Error)
     }
 }
 

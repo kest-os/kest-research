@@ -1190,9 +1190,9 @@ fn ending_a_long_chain_of_objects_needs_no_recursion() {
         rig.make_quietly(Call::Grant, &[space, next]);
         next = space;
     }
-    let before = rig.kernel.free_frames();
+    let before = rig.kernel.pool.free();
     rig.call(rig.init, Call::Close, &[next]).unwrap();
-    assert_eq!(rig.kernel.free_frames(), before + 1001);
+    assert_eq!(rig.kernel.pool.free(), before + 1001);
 }
 
 impl Rig {

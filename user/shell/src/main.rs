@@ -1,8 +1,9 @@
 //! Starts programs by name.
 //!
 //! Each program runs in a budget of its own, at most half of what is left,
-//! and receives only a console and whatever the command line gives it. Ctrl-C destroys the budget, which
-//! stops the program no matter what it is doing and returns every frame.
+//! and receives only a console and whatever the command line gives it. Ctrl-C
+//! destroys the budget, which stops the program no matter what it is doing
+//! and returns every frame.
 #![no_std]
 #![no_main]
 
@@ -59,7 +60,7 @@ fn main() -> u64 {
         return 1;
     };
     let space = startup::space();
-    let bundle = Memory::from_raw(startup::require("bundle"));
+    let bundle = Memory::from_raw(startup::require(startup::BUNDLE));
     // SAFETY: This name is only ever given to the bundle.
     let Ok(files) = (unsafe { kest::map::immutable(&space, bundle) }) else {
         return 1;
@@ -94,14 +95,12 @@ fn main() -> u64 {
             "help" => println!("{HELP}"),
             "exit" => return arguments.trim().parse().unwrap_or(0),
             "restart" => {
-                let system = Channel::from_raw(startup::require(system::NAME));
+                let system = startup::channel(system::NAME);
                 let service = arguments.trim();
                 match system::restart(&system, service) {
                     Ok(()) => println!("{service}: restarted"),
                     Err(error) => println!("restart: {error:?}"),
                 }
-                // The handle stays open for the next time.
-                system.into_raw();
             }
             "ls" => {
                 for file in bundle::files(shell.files) {
@@ -149,8 +148,8 @@ extern "C" fn forward_interrupts(events: u64) -> ! {
     loop {
         match console.interrupt() {
             Ok(()) if events.signal(INTERRUPTED).is_ok() => {}
-            // The driver was replaced. Ask the new one.
-            Err(Error::Lost) => {}
+            // The driver was replaced or needs room. Ask again.
+            Err(Error::Lost | Error::Limit) => {}
             _ => kest::end_thread(),
         }
     }
@@ -180,8 +179,8 @@ impl Shell {
             let Some(index) = self.unread.next() else {
                 self.unread = match self.console.read(&mut self.typed) {
                     Ok(count) => 0..count,
-                    // The driver was replaced. Ask the new one.
-                    Err(Error::Lost) => 0..0,
+                    // The driver was replaced or needs room. Ask again.
+                    Err(Error::Lost | Error::Limit) => 0..0,
                     Err(_) => return None,
                 };
                 continue;
@@ -293,7 +292,7 @@ impl Shell {
             let own = startup::grant(name).ok_or(Error::BadHandle)?;
             let own = Own::new(Memory::from_raw(own));
             let access = match name {
-                "bundle" => rights::READ,
+                startup::BUNDLE => rights::READ,
                 _ => rights::CALL,
             };
             add(name, own.duplicate(access)?)?;

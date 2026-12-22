@@ -22,8 +22,9 @@
 //!
 //! - Each client, told apart by its badge, attaches its own memory to one
 //!   provider. Without it a request is refused with
-//!   [`Failure::NotAttached`]. Nothing that a client does to its memory can
-//!   harm the provider or another client.
+//!   [`Failure::NotAttached`]. There is room for at least 32 clients, and
+//!   another is refused with [`Failure::Busy`]. Nothing that a client does to
+//!   its memory can harm the provider or another client.
 //! - A file is named by a number while the provider runs. The number stays
 //!   the same when the file is renamed and never names another file. After
 //!   the file is removed it is refused with [`Failure::NotFound`]. Numbers
@@ -54,9 +55,10 @@
 //! A provider implements [`Store`] and hands it to [`serve`]. The program
 //! `check-files` tests a provider against these promises.
 
+use crate::clients::{Clients, Refusal, answer};
 use crate::map::{Buffer, Lent, Mapping, Taken};
 use crate::object::{Channel, Memory, Message, Space};
-use crate::{Error, PAGE, rights};
+use crate::{Error, rights};
 
 pub const ATTACH: u64 = 1;
 pub const FIND: u64 = 2;
@@ -108,6 +110,15 @@ impl Failure {
 impl From<Taken> for Failure {
     fn from(_: Taken) -> Self {
         Self::NotAttached
+    }
+}
+
+impl From<Refusal> for Failure {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Full => Self::Busy,
+            Refusal::NoMemory => Self::Invalid,
+        }
     }
 }
 
@@ -271,14 +282,11 @@ pub trait Store {
     fn sync(&mut self) -> Result<()>;
 }
 
-/// Clients that a provider remembers at the same time.
-const CLIENTS: usize = 32;
-
 /// Answer clients one at a time until the channel is gone.
 ///
 /// `scratch` is a buffer of at least one page that names pass through.
 pub fn serve(listen: &Channel, scratch: &Buffer<'_>, store: &mut impl Store) -> Error {
-    let mut clients: [Option<(u64, Lent)>; CLIENTS] = [const { None }; CLIENTS];
+    let mut clients = Clients::new();
     loop {
         let (badge, words, handle, token) = match listen.receive(crate::FOREVER) {
             Ok(Message::Call {
@@ -290,34 +298,14 @@ pub fn serve(listen: &Channel, scratch: &Buffer<'_>, store: &mut impl Store) -> 
             Ok(_) => continue,
             Err(error) => return error,
         };
-        let known = clients
-            .iter()
-            .position(|client| client.as_ref().is_some_and(|(owner, _)| *owner == badge));
-        let answer = if words[0] == ATTACH {
-            let slot = known.or_else(|| clients.iter().position(Option::is_none));
-            let memory = handle
-                .map(|handle| Memory::from_raw(handle.into_raw()))
-                .and_then(|memory| Lent::new(memory).ok());
-            match (slot, memory) {
-                (Some(slot), Some(memory)) => {
-                    let pages = memory.len() as u64 / PAGE;
-                    clients[slot] = Some((badge, memory));
-                    Ok([pages, 0, 0])
-                }
-                (None, _) => Err(Failure::Busy),
-                (_, None) => Err(Failure::Invalid),
-            }
+        let result = if words[0] == ATTACH {
+            let attached = clients.attach(badge, handle);
+            attached.map(|pages| [pages, 0, 0]).map_err(Failure::from)
         } else {
-            known
-                .and_then(|at| clients[at].as_ref())
-                .ok_or(Failure::NotAttached)
-                .and_then(|(_, memory)| perform(words, memory, scratch, store))
+            let memory = clients.memory(badge).ok_or(Failure::NotAttached);
+            memory.and_then(|memory| perform(words, memory, scratch, store))
         };
-        // A client that has ended no longer cares.
-        let _ = token.reply(match answer {
-            Ok([a, b, c]) => [0, a, b, c],
-            Err(failure) => [failure as u64, 0, 0, 0],
-        });
+        answer(token, result.map_err(|failure| failure as u64));
     }
 }
 
@@ -373,9 +361,8 @@ fn perform(
 #[cfg(test)]
 #[test]
 fn names_are_short_and_have_no_zero_or_slash() {
-    use std::vec;
     assert_eq!(Name::new(b"a b.\xff").unwrap().as_bytes(), b"a b.\xff");
-    assert!(Name::new(&vec![b'x'; NAME_BYTES]).is_some());
+    assert!(Name::new(&[b'x'; NAME_BYTES]).is_some());
     for bad in [&b""[..], b"a/b", b"a\0", &[b'x'; NAME_BYTES + 1]] {
         assert_eq!(Name::new(bad), None);
     }

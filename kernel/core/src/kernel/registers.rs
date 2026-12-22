@@ -5,7 +5,7 @@
 //! it held.
 
 use super::*;
-use crate::context::{self, FLAGS, FLOAT, FS_BASE, RIP};
+use crate::context::{self, FLAGS, FLOAT, FS_BASE, INITIAL_FLAGS, RIP, VECTOR_CONTROL};
 use crate::inventory::PAGE_SIZE;
 use kest_abi::registers::{self, BYTES, WORDS};
 use kest_abi::{Error, USER_END};
@@ -13,10 +13,6 @@ use kest_abi::{Error, USER_END};
 /// The arithmetic flags, single steps, the direction and the two flags that
 /// any program can change.
 const FREE_FLAGS: u64 = 0x24_0dd5;
-/// Always set while a program runs: a constant bit, and interrupts.
-const FIXED_FLAGS: u64 = 0x202;
-/// Holds MXCSR in its lower half and its valid bits in the upper.
-const VECTOR_CONTROL: usize = FLOAT + 3;
 /// The valid bits if the CPU names none.
 const VECTOR_CONTROL_BITS: u64 = 0xffbf;
 
@@ -81,7 +77,7 @@ impl<H: Hardware> Kernel<'_, H> {
             let place = place(index);
             // What the CPU refuses to load would fault in the kernel.
             let value = match place {
-                FLAGS => value & FREE_FLAGS | FIXED_FLAGS,
+                FLAGS => value & FREE_FLAGS | INITIAL_FLAGS,
                 VECTOR_CONTROL => {
                     let known = self.hardware.load(context, place) >> 32;
                     let valid = if known == 0 {

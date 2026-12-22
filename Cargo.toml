@@ -1,8 +1,8 @@
 [workspace]
 members = ["abi", "kernel", "kernel/core", "tools/xtask", "user/*", "linux"]
-# Plain `cargo build` and `cargo test` cover the crates that run on the host.
-# The kernel image and user programs only build for the bare-metal target,
-# through `cargo xtask`.
+# Plain `cargo build` and `cargo test` cover the crates that only run on the
+# host. `cargo xtask` builds the rest for its own targets and also runs the
+# host tests of user libraries.
 default-members = ["abi", "kernel/core", "tools/xtask"]
 resolver = "3"
 

@@ -194,7 +194,8 @@ pub mod rights {
     pub const SIGNAL: u64 = 1 << 4;
     /// Receive from a channel.
     pub const RECEIVE: u64 = 1 << 5;
-    /// Charge a budget, or change what a space contains.
+    /// Charge a budget, change what a space contains, claim from the machine
+    /// or handle an interrupt.
     pub const USE: u64 = 1 << 6;
     pub const DESTROY: u64 = 1 << 7;
     pub const DUPLICATE: u64 = 1 << 8;

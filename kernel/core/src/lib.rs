@@ -1,15 +1,14 @@
-//! Portable kernel logic.
+//! Every decision the kernel makes.
 //!
-//! This crate decides and the kernel image acts. Everything here is a pure
-//! calculation over plain values: whether the loader's handoff is
-//! acceptable, which frames of physical memory may be used, which frame an
-//! allocation takes and what every page-table entry must contain. Nothing
-//! here touches hardware, so the crate forbids `unsafe` and its tests run on
-//! the host.
+//! This crate decides and the kernel image acts. [`kernel`] is the state
+//! machine that programs drive once the machine runs. The other modules
+//! decide what boot needs first: whether the loader's handoff is
+//! acceptable, which frames may be used and how addresses are laid out.
 //!
-//! A result from this crate grants nothing by itself. The image must still
-//! establish that the memory it is about to touch exists, is mapped and is
-//! exclusively owned.
+//! The machine is only reachable through [`hardware`]. The crate therefore
+//! forbids `unsafe`, and its tests run on the host against a simulated
+//! machine. The image must establish that the memory it touches on core's
+//! behalf exists and is mapped.
 #![no_std]
 #![forbid(unsafe_code)]
 

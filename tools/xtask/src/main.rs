@@ -20,6 +20,7 @@ mod test;
 use build::Image;
 use std::env;
 use std::error::Error;
+use std::fs;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
@@ -85,12 +86,8 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-/// The services for [`qemu::BY_HAND`].
-const SERVICES: &str = "\
-random virtio-random 00:04.0
-block virtio-block 00:05.0
-files treefs -
-";
+/// The services that init starts on the machine of [`qemu::BY_HAND`].
+const SERVICES: &str = "user/init/services.txt";
 
 fn prepare(program: Option<&str>) -> Result<(std::path::PathBuf, Vec<u8>)> {
     let root = env::current_dir()?;
@@ -101,7 +98,11 @@ fn prepare(program: Option<&str>) -> Result<(std::path::PathBuf, Vec<u8>)> {
         let names: Vec<&str> = programs.iter().map(|file| &file.name[..]).collect();
         return Err(format!("no program `{name}`. There are {}", names.join(", ")).into());
     }
-    let bundle = build::bundle(&programs, program, SERVICES)?;
+    let bundle = build::bundle(
+        &programs,
+        program,
+        &fs::read_to_string(root.join(SERVICES))?,
+    )?;
     Ok((build::image(&root, Image::Kernel, &[])?, bundle))
 }
 

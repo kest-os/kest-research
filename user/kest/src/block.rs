@@ -17,14 +17,16 @@
 //!   [`Failure::NotAttached`]. Memory is attached to one provider only, so a
 //!   client whose provider was replaced attaches again. A flush is refused
 //!   as well, so nobody is told that writes are safe which another provider
-//!   may have lost.
+//!   may have lost. There is room for at least 32 clients, and another is
+//!   refused with [`Failure::Busy`].
 //! - Nothing that a client does to its memory can harm the provider or
 //!   another client.
 //! - A read or write covers whole sectors, at least one and at most what the
 //!   memory holds. The offset is a multiple of 512. A request that breaks a
 //!   rule is refused with [`Failure::Invalid`], and one that reaches past
-//!   the last sector with [`Failure::OutOfRange`]. A refused request changes
-//!   neither the sectors nor the memory.
+//!   the last sector with [`Failure::OutOfRange`]. A write to a disk that
+//!   describes itself as read-only is refused with [`Failure::ReadOnly`]. A
+//!   refused request changes neither the sectors nor the memory.
 //! - A read returns what the last successful write to each sector left, by
 //!   any client. Sectors that were not named keep their value.
 //! - After a successful flush, every earlier successful write survives the
@@ -33,8 +35,10 @@
 //!   sectors it named hold their old or their new value, each by itself.
 //!
 //! A provider implements [`Disk`] and hands it to [`serve`], which makes
-//! every check above. [`verify`] tests a provider against these promises.
+//! every check above. The program `check-block` tests a provider against these
+//! promises.
 
+use crate::clients::{Clients, Refusal, answer};
 use crate::map::{Lent, Mapping, Taken};
 use crate::object::{Channel, Memory, Message, Space};
 use crate::{Error, PAGE, rights};
@@ -89,6 +93,15 @@ impl From<Taken> for Failure {
     }
 }
 
+impl From<Refusal> for Failure {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Full => Self::Busy,
+            Refusal::NoMemory => Self::Invalid,
+        }
+    }
+}
+
 impl From<Error> for Failure {
     fn from(error: Error) -> Self {
         if error == Error::Lost {
@@ -112,7 +125,8 @@ pub struct Description {
 /// A client with its transfer memory.
 pub struct Block<'a> {
     service: Channel,
-    memory: Mapping<'a>,
+    /// Where every transfer passes through.
+    pub memory: Mapping<'a>,
 }
 
 impl<'a> Block<'a> {
@@ -134,7 +148,8 @@ impl<'a> Block<'a> {
         check(status)
     }
 
-    fn ask(&self, words: [u64; 4]) -> Result<[u64; 3]> {
+    /// Send any request, valid or not. For the contract's test.
+    pub fn ask(&self, words: [u64; 4]) -> Result<[u64; 3]> {
         let [status, a, b, c] = self.service.call(words)?;
         check(status)?;
         Ok([a, b, c])
@@ -240,12 +255,9 @@ pub trait Disk {
     fn flush(&mut self) -> Result<()>;
 }
 
-/// Clients that a provider remembers at the same time.
-const CLIENTS: usize = 32;
-
 /// Answer clients one at a time until the channel is gone.
 pub fn serve(listen: &Channel, disk: &mut impl Disk) -> Error {
-    let mut clients: [Option<(u64, Lent)>; CLIENTS] = [const { None }; CLIENTS];
+    let mut clients = Clients::new();
     loop {
         let (badge, words, handle, token) = match listen.receive(crate::FOREVER) {
             Ok(Message::Call {
@@ -257,11 +269,8 @@ pub fn serve(listen: &Channel, disk: &mut impl Disk) -> Error {
             Ok(_) => continue,
             Err(error) => return error,
         };
-        let known = clients
-            .iter()
-            .position(|client| client.as_ref().is_some_and(|(owner, _)| *owner == badge));
-        let memory = known.and_then(|at| clients[at].as_ref().map(|(_, memory)| memory));
-        let answer = match words[0] {
+        let memory = clients.memory(badge);
+        let result = match words[0] {
             DESCRIBE => {
                 let description = disk.describe();
                 Ok([
@@ -271,19 +280,8 @@ pub fn serve(listen: &Channel, disk: &mut impl Disk) -> Error {
                 ])
             }
             ATTACH => {
-                let slot = known.or_else(|| clients.iter().position(Option::is_none));
-                let memory = handle
-                    .map(|handle| Memory::from_raw(handle.into_raw()))
-                    .and_then(|memory| Lent::new(memory).ok());
-                match (slot, memory) {
-                    (Some(slot), Some(memory)) => {
-                        let pages = memory.len() as u64 / PAGE;
-                        clients[slot] = Some((badge, memory));
-                        Ok([pages, 0, 0])
-                    }
-                    (None, _) => Err(Failure::Busy),
-                    (_, None) => Err(Failure::Invalid),
-                }
+                let attached = clients.attach(badge, handle);
+                attached.map(|pages| [pages, 0, 0]).map_err(Failure::from)
             }
             READ | WRITE => memory.ok_or(Failure::NotAttached).and_then(|memory| {
                 let transfer = transfer(words, disk.describe(), memory.len())?;
@@ -300,30 +298,9 @@ pub fn serve(listen: &Channel, disk: &mut impl Disk) -> Error {
             FLUSH => disk.flush().map(|()| [0; 3]),
             _ => Err(Failure::Invalid),
         };
-        // A client that has ended no longer cares.
-        let _ = token.reply(match answer {
-            Ok([a, b, c]) => [0, a, b, c],
-            Err(failure) => [failure as u64, 0, 0, 0],
-        });
+        answer(token, result.map_err(|failure| failure as u64));
     }
 }
-
-/// Test a provider. It overwrites the first sectors, at most 256, and
-/// reports the first promise that did not hold.
-///
-/// `clients` are two handles to the same provider with different badges.
-/// `restart` ends the provider and has another one take over.
-pub fn verify(
-    clients: [Channel; 2],
-    space: &Space,
-    budget: &crate::object::Budget,
-    seed: u64,
-    restart: impl FnMut() -> bool,
-) -> core::result::Result<(), &'static str> {
-    verify::run(clients, space, budget, seed, restart)
-}
-
-mod verify;
 
 const _: () = assert!((PAGE as usize).is_multiple_of(SECTOR));
 

@@ -109,7 +109,7 @@ pub type Copied = core::result::Result<(), Taken>;
 
 /// Memory that a client lent.
 ///
-/// The client may destroy it at any time. A server that mapped it would then
+/// It disappears when the budget that pays for it ends. A server that mapped it would then
 /// fault, so it only ever copies.
 pub struct Lent {
     memory: Memory,

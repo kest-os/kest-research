@@ -1,0 +1,59 @@
+//! What providers remember about their clients.
+
+use crate::PAGE;
+use crate::map::Lent;
+use crate::object::{Carried, Memory, Token};
+
+/// Clients that a provider remembers at the same time.
+const MOST: usize = 32;
+
+/// The memory that each client lent, by the client's badge.
+pub struct Clients([Option<(u64, Lent)>; MOST]);
+
+/// Why a client's memory was not attached.
+pub enum Refusal {
+    /// There is no room for another client.
+    Full,
+    /// The client sent no memory.
+    NoMemory,
+}
+
+impl Clients {
+    pub const fn new() -> Self {
+        Self([const { None }; MOST])
+    }
+
+    fn known(&self, badge: u64) -> Option<usize> {
+        let is =
+            |client: &Option<(u64, Lent)>| matches!(client, Some((owner, _)) if *owner == badge);
+        self.0.iter().position(is)
+    }
+
+    pub fn memory(&self, badge: u64) -> Option<&Lent> {
+        let (_, memory) = self.0[self.known(badge)?].as_ref()?;
+        Some(memory)
+    }
+
+    /// Use the memory behind `handle` for this client from now on. Returns
+    /// its pages.
+    pub fn attach(&mut self, badge: u64, handle: Option<Carried>) -> Result<u64, Refusal> {
+        let free = || self.0.iter().position(Option::is_none);
+        let slot = self.known(badge).or_else(free).ok_or(Refusal::Full)?;
+        let memory = handle
+            .map(|handle| Memory::from_raw(handle.into_raw()))
+            .and_then(|memory| Lent::new(memory).ok())
+            .ok_or(Refusal::NoMemory)?;
+        let pages = memory.len() as u64 / PAGE;
+        self.0[slot] = Some((badge, memory));
+        Ok(pages)
+    }
+}
+
+/// Answer with zero and three words, or with what went wrong.
+pub fn answer(token: Token, result: Result<[u64; 3], u64>) {
+    // A client that has ended no longer cares.
+    let _ = token.reply(match result {
+        Ok([a, b, c]) => [0, a, b, c],
+        Err(failure) => [failure, 0, 0, 0],
+    });
+}

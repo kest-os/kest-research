@@ -40,7 +40,6 @@ pub struct Cpu {
     pub efer: u64,
     /// Entry 0 of the Page Attribute Table, or 0 if the CPU lacks PAT.
     pub pat0: u8,
-    pub gigabyte_pages: bool,
 }
 
 impl Cpu {
@@ -91,7 +90,6 @@ mod tests {
         cr4: 0x20,
         efer: 0xd00,
         pat0: 6,
-        gigabyte_pages: false,
     };
 
     #[test]

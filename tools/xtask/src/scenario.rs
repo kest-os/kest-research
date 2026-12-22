@@ -7,7 +7,8 @@
 //! ```text
 //! # Lines that start with a hash are comments.
 //! main PROGRAM [ARGUMENTS]          runs instead of the shell
-//! service NAME PROGRAM FUNCTION     a line for the services file
+//! service NAME PROGRAM FUNCTION [ARGUMENTS]
+//!                                   a line for the services file, see init
 //! device virtio-disk                attach a device, see qemu.rs
 //! expect TEXT                       must appear, after the one before
 //! type TEXT                         typed at the next prompt
@@ -352,6 +353,7 @@ impl Scenario {
                 self.script.len()
             )),
             End::Failed(reason) => Err(reason.clone()),
+            End::Running(cpus) => Err(format!("did not halt:{cpus}")),
             end => Err(format!("did not halt ({end:?})")),
         };
         verdict.map_err(|reason| Failure {

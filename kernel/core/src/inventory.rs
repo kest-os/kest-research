@@ -2,7 +2,7 @@
 //!
 //! [`calculate`] validates the loader's memory map and returns its usable
 //! RAM as extents, without frame zero. It refuses any map that contradicts
-//! itself, exceeds the reference machine or calls the memory of the kernel
+//! itself, exceeds [`RAM_LIMIT`] or calls the memory of the kernel
 //! image or the module usable. It only calculates: it neither publishes the
 //! result nor grants access to any frame.
 

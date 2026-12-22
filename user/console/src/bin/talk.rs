@@ -17,7 +17,7 @@ fn talk(name: &str) {
 }
 
 fn main() -> u64 {
-    if let Some(listen) = startup::grant("listen") {
+    if let Some(listen) = startup::grant(startup::LISTEN) {
         let listen = Channel::from_raw(listen);
         while let Ok(Message::Call { token, .. }) = listen.receive(FOREVER) {
             let _ = token.reply([0; 4]);

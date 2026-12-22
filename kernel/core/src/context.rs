@@ -34,6 +34,8 @@ pub const SAVED: usize = 22;
 pub const FS_BASE: usize = 22;
 /// The 512-byte area for floating-point and vector registers.
 pub const FLOAT: usize = 64;
+/// Holds MXCSR in its lower half and its valid bits in the upper.
+pub const VECTOR_CONTROL: usize = FLOAT + 3;
 
 /// The registers of a message, in argument order.
 pub const WORDS: [usize; 4] = [RDX, R10, R8, R9];
@@ -46,12 +48,12 @@ pub const PUBLISHED: [usize; kest_abi::registers::FLOAT] = [
     FS_BASE,
 ];
 
-/// Interrupts enabled, everything else clear.
-const INITIAL_FLAGS: u64 = 0x202;
+/// Interrupts enabled, everything else clear but a bit that is always set.
+pub const INITIAL_FLAGS: u64 = 0x202;
 /// All floating-point exceptions masked, as the CPU sets them at reset and
 /// the System V ABI expects them.
-const FLOAT_CONTROL: u64 = 0x37f;
-const VECTOR_CONTROL: u64 = 0x1f80;
+const INITIAL_FLOAT_CONTROL: u64 = 0x37f;
+const INITIAL_VECTOR_CONTROL: u64 = 0x1f80;
 
 /// Fill a zeroed context frame for a new thread.
 pub fn initialize(hw: &mut impl Hardware, context: Frame, entry: u64, stack: u64, argument: u64) {
@@ -62,8 +64,8 @@ pub fn initialize(hw: &mut impl Hardware, context: Frame, entry: u64, stack: u64
         (RSP, stack),
         (SS, USER_DATA.into()),
         (RDI, argument),
-        (FLOAT, FLOAT_CONTROL),
-        (FLOAT + 3, VECTOR_CONTROL),
+        (FLOAT, INITIAL_FLOAT_CONTROL),
+        (VECTOR_CONTROL, INITIAL_VECTOR_CONTROL),
     ] {
         hw.store(context, index, value);
     }

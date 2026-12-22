@@ -9,7 +9,7 @@ Follow the [quick start](../README.md#quick-start) for setup. Run these commands
 | Stage | What it establishes |
 | --- | --- |
 | `check` | Formatting, lints, documentation and [repository rules](../tools/xtask/src/rules.rs) hold. |
-| `host` | The simulated kernel, the contract, the program loader and the runner pass their tests. |
+| `host` | The simulated kernel, the calls, the libraries of user programs and the runner pass their tests. Checks for Linux programs hold on this machine. |
 | `guest` | The images behave on the [reference machine](architecture.md#the-reference-machine). |
 | `repro` | A second checkout builds identical files. |
 
@@ -34,7 +34,7 @@ The simulator cannot show what only a CPU does. It handles whole events, so it d
 
 ## Prove that the tests notice
 
-`cargo xtask stress` simulates 250,000 events per number of CPUs and then makes a list of [deliberate mistakes](../tools/xtask/src/stress.rs), one at a time, in a private copy. Each must fail the host tests. Set `KEST_SEED` to replay a run. When you add a rule to the kernel, add the mistake that would break it.
+`cargo xtask stress` runs the suite, simulates 250,000 events per number of CPUs and then makes each of a list of [deliberate mistakes](../tools/xtask/src/stress.rs) in a private copy. Each must fail the host tests. Set `KEST_SEED` to replay a run. When you add a rule to the kernel, add the mistake that would break it.
 
 ## Boot scenarios
 
@@ -84,9 +84,9 @@ A program named `check-*` also runs on the host during `cargo xtask test host`. 
 
 ## Write a driver or service
 
-1. Pick a [contract](architecture.md#contracts) and implement its trait: `Disk` for block, `Card` for net or `Store` for files. The contract's `serve` function answers clients and has checked every request before your code sees it.
+1. Pick a [contract](architecture.md#contracts) and implement its trait: `Disk` for block, `Card` for net, `Store` for files or `Source` for random. The contract's `serve` function answers clients and has checked every request before your code sees it.
 2. Add the program to a crate in `user`. A driver starts from its [PCI function](../user/kest/src/pci.rs). [`virtio.rs`](../user/kest/src/virtio.rs) helps with any VirtIO device, and [virtio-random](../user/random/src/bin/virtio-random.rs) is the smallest complete driver.
-3. Put a scenario beside it that runs the contract's test. The [runner](../tools/xtask/src/scenario.rs) finds every file in `user/*/scenarios` and lists the format and the devices it can attach.
+3. Put a scenario beside it that runs the contract's test. The [runner](../tools/xtask/src/scenario.rs) finds every file in `user/*/scenarios` and describes the format. It can attach [these devices](../tools/xtask/src/qemu.rs).
 
    ```text
    # The reference provider keeps every promise of the block service.
@@ -98,7 +98,9 @@ A program named `check-*` also runs on the host during `cargo xtask test host`. 
 
 4. Run it with `cargo xtask test guest NAME`. If the crate has a library, `cargo xtask test host` also runs its tests on the host.
 
-This never changes the kernel, the runner or another component. If it seems to, the contract is missing something. Raise that instead of working around it.
+To have `cargo xtask run` start the service too, add its line to [services.txt](../user/init/services.txt).
+
+This never changes the kernel, the runner or another component. A device that the runner cannot attach yet is a change to the reference machine, so ask first. If anything else seems to be needed, the contract is missing something. Raise that instead of working around it.
 
 ## Diagnose a failed boot
 
@@ -110,7 +112,7 @@ A failing scenario prints the console text and the emulator's own messages. Save
 cargo xtask locate target/kest/guests/NAME/serial.log target/kest/kernel.elf
 ```
 
-This compares the build ID in the report with the image and prints the source line of the saved instruction. Panics already name their location. Double faults and machine checks save no usable address.
+For a `fault-*` scenario the image is `target/kest/test-image.elf`. The command compares the build ID in the report with the image and prints the source line of the saved instruction. Panics already name their location. Double faults and machine checks save no usable address.
 
 ### Use a debugger
 

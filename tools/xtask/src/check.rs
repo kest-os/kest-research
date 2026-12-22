@@ -1,19 +1,21 @@
 //! Static checks: everything that can be decided without running the
 //! kernel.
 
+use crate::test::packages;
 use crate::{LINUX_TARGET, Result, TARGET, cargo, execute, rules};
-use std::fs;
+use std::{env, fs};
 
 /// A named check. It prints nothing unless it fails.
 pub type Step = (&'static str, fn() -> Result<()>);
 
-pub const STEPS: [Step; 9] = [
+pub const STEPS: [Step; 10] = [
     ("no third-party crates", dependencies),
     ("formatting", formatting),
     ("lints for host crates", host_lints),
     ("lints for the kernel", || kernel_lints(false)),
     ("lints for the test image", || kernel_lints(true)),
     ("lints for user programs", user_lints),
+    ("lints for the tests of user libraries", user_test_lints),
     ("lints for Linux programs", linux_lints),
     ("documentation builds without warnings", documentation),
     ("repository rules", rules::check),
@@ -53,22 +55,40 @@ fn host_lints() -> Result<()> {
     execute(cargo().args(["clippy", "--quiet", "--all-targets", "--", "-Dwarnings"]))
 }
 
+/// Cover the crates that build only for the user target.
+const USER: [&str; 11] = [
+    "--workspace",
+    "--exclude",
+    "kest-kernel",
+    "--exclude",
+    "xtask",
+    "--exclude",
+    "linux-programs",
+    "--target",
+    TARGET,
+    "--target-dir",
+    "target/user",
+];
+
 fn user_lints() -> Result<()> {
     // Test targets would need the standard library.
     let mut clippy = cargo();
-    clippy.args(["clippy", "--quiet", "--workspace", "--lib", "--bins"]);
-    clippy.args(["--exclude", "kest-kernel"]);
-    clippy.args([
-        "--exclude",
-        "xtask",
-        "--exclude",
-        "linux-programs",
-        "--target",
-        TARGET,
-        "--profile",
-        "user",
-    ]);
-    execute(clippy.args(["--target-dir", "target/user", "--", "-Dwarnings"]))
+    clippy.args(["clippy", "--quiet", "--lib", "--bins"]);
+    execute(
+        clippy
+            .args(USER)
+            .args(["--profile", "user", "--", "-Dwarnings"]),
+    )
+}
+
+/// The tests of user libraries run on the host, so they build for it.
+fn user_test_lints() -> Result<()> {
+    let mut clippy = cargo();
+    clippy.args(["clippy", "--quiet", "--lib", "--profile", "test"]);
+    for package in packages(&env::current_dir()?)? {
+        clippy.args(["--package", &package]);
+    }
+    execute(clippy.args(["--tests", "--", "-Dwarnings"]))
 }
 
 fn linux_lints() -> Result<()> {
@@ -102,6 +122,12 @@ fn documentation() -> Result<()> {
         doc
     };
     execute(&mut doc())?;
+    execute(doc().args(USER))?;
+    execute(
+        doc()
+            .args(["--package", "linux-programs", "--target", LINUX_TARGET])
+            .args(["--target-dir", "target/user"]),
+    )?;
     execute(doc().args(["--package", "kest-kernel", "--target", TARGET]))?;
     execute(
         doc()

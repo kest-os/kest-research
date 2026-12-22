@@ -11,7 +11,7 @@ use kest::map::Lent;
 use kest::net::{Card, Description, Failure, HEADER, serve};
 use kest::object::{Channel, Space};
 use kest::pci::{self, Buffer, Function};
-use kest::virtio::{Device, Piece, Queue};
+use kest::virtio::{Device, NETWORK, Piece, Queue};
 use kest::{Error, PAGE, Result, startup};
 
 kest::main!(main);
@@ -41,7 +41,7 @@ const FEWEST: usize = 32;
 
 fn main() -> u64 {
     let function = Function::new(Channel::from_raw(startup::require(pci::NAME)));
-    let listen = Channel::from_raw(startup::require("listen"));
+    let listen = Channel::from_raw(startup::require(startup::LISTEN));
     let space = startup::space();
     let error = match VirtioNet::open(&function, &space, &listen) {
         Ok(mut card) => serve(&listen, &mut card),
@@ -124,7 +124,7 @@ struct VirtioNet<'a> {
 
 impl<'a> VirtioNet<'a> {
     fn open(function: &'a Function, space: &'a Space, listen: &Channel) -> Result<Self> {
-        let device = Device::open(function, space, HAS_ADDRESS)?;
+        let device = Device::open(function, space, NETWORK, HAS_ADDRESS)?;
         if device.features & HAS_ADDRESS == 0 {
             return Err(Error::Invalid);
         }

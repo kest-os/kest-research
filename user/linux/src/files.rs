@@ -32,7 +32,7 @@ const LASTING: u64 = 0x1000;
 /// Facts about the file, such as its times, last as well.
 const WHOLLY: u64 = 0x10_0000;
 /// The directory of the program, which is always the root.
-const CURRENT: u32 = -100_i32 as u32;
+pub const CURRENT: u32 = -100_i32 as u32;
 const DIRECTORY: u64 = 0x1_0000;
 const NAMELESS: u64 = 0x40_0000;
 /// Those above, and some that change nothing here. They are about terminals,

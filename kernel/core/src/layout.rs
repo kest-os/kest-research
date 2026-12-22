@@ -16,8 +16,6 @@ pub const IO_APIC: u64 = LOCAL_APIC + PAGE_SIZE;
 pub const CPU_STACKS: u64 = LOCAL_APIC + 0x20_0000;
 /// Virtual base address where the kernel image is linked.
 pub const IMAGE: u64 = 0xffff_ffff_8000_0000;
-/// The image must fit one last-level table.
-pub const IMAGE_LIMIT: u64 = 0x20_0000;
 
 const _: () = assert!(DIRECT_MAP + RAM_LIMIT <= LOCAL_APIC);
 const _: () = assert!(stacks(CPUS) <= IMAGE);

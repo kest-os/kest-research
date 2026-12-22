@@ -289,7 +289,7 @@ pub enum Message {
     },
     /// Every bit that was set since the last receive.
     Signal(u64),
-    /// A supervised thread ended.
+    /// The last thread of a supervised space ended.
     Exit { badge: u64, code: u64 },
     /// A supervised thread faulted. It waits for an answer. Destroying its
     /// budget is one.
@@ -440,9 +440,7 @@ impl Ports {
         )
         .map(|_| ())
     }
-}
 
-impl Ports {
     /// Read four bytes at once.
     pub fn read_wide(&self, offset: u16) -> Result<u32> {
         Ok(call(Call::PortRead, [self.0, offset.into(), 4, 0, 0, 0])?.rdi as u32)

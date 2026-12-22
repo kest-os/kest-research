@@ -1,0 +1,5 @@
+# More threads wait for the console than it has room for, and then end.
+# Nobody types meanwhile, so nobody may hear anything.
+main check-console
+expect console: nobody heard what did not happen
+code 0

@@ -28,7 +28,7 @@ use kest::bundle::{self, INIT_BUNDLE};
 use kest::console::NAME;
 use kest::launch::Launch;
 use kest::object::{Budget, Channel, Machine, Memory, Message, Space, Token};
-use kest::{Error, FOREVER, PAGE, Result, pci, rights, system};
+use kest::{Error, FOREVER, PAGE, Result, pci, rights, startup, system};
 use log::Log;
 use reset::Resets;
 
@@ -277,7 +277,7 @@ impl System {
         let text = core::str::from_utf8(text).unwrap_or("");
         let mut lines = text.lines().filter(|line| !line.trim().is_empty());
         let mut taken = [0; SERVICES];
-        core::array::from_fn(|index| {
+        let services = core::array::from_fn(|index| {
             let line = lines.next()?;
             let mut words = line.splitn(4, ' ');
             let mut word = || words.next().unwrap_or("");
@@ -307,7 +307,12 @@ impl System {
                 restarts: 0,
                 asked: None,
             })
-        })
+        });
+        for line in lines {
+            self.log
+                .line(format_args!("ignored `{line}`: too many services"));
+        }
+        services
     }
 
     /// A service has ended or must end now. If it drove a function, that is
@@ -392,7 +397,7 @@ impl System {
             file,
             [
                 (NAME, self.console.client(PCI)?.into_raw()),
-                ("listen", listen.into_raw()),
+                (startup::LISTEN, listen.into_raw()),
                 ("machine", machine.into_raw()),
             ],
         )?;
@@ -421,7 +426,7 @@ impl System {
         let listen = rights::RECEIVE | rights::SIGNAL | rights::DUPLICATE;
         let listen = service.channel.duplicate(listen)?;
         grants[0] = (NAME, self.console.client(badge)?.into_raw());
-        grants[1] = ("listen", listen.into_raw());
+        grants[1] = (startup::LISTEN, listen.into_raw());
         let mut count = 2;
         if let Some(pci) = pci.filter(|_| service.function != 0) {
             let function = pci.badged(rights::CALL, service.function)?;
@@ -461,7 +466,7 @@ impl System {
         launch.start(
             file,
             [
-                ("listen", self.console.duplicate(listen)?.into_raw()),
+                (startup::LISTEN, self.console.duplicate(listen)?.into_raw()),
                 ("ports", ports.into_raw()),
                 ("irq", interrupt.into_raw()),
             ],
@@ -493,7 +498,7 @@ impl System {
         let mut grants = [("", 0); 3 + SERVICES];
         grants[0] = (NAME, self.console.client(MAIN)?.into_raw());
         let bundle = bundle.duplicate(rights::READ | rights::DUPLICATE)?;
-        grants[1] = ("bundle", bundle.into_raw());
+        grants[1] = (startup::BUNDLE, bundle.into_raw());
         let system = self.supervisor.badged(rights::CALL, REQUEST)?;
         grants[2] = (system::NAME, system.into_raw());
         let mut count = 3;

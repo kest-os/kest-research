@@ -109,7 +109,7 @@ fn ensure(condition: bool, reason: &'static str) -> core::result::Result<(), Rea
 
 fn main() -> u64 {
     let function = Function::new(Channel::from_raw(startup::require(pci::NAME)));
-    let listen = Channel::from_raw(startup::require("listen"));
+    let listen = Channel::from_raw(startup::require(startup::LISTEN));
     let space = startup::space();
     let text = core::str::from_utf8(startup::arguments()).unwrap_or("");
     let pages = text.trim().parse().unwrap_or(DATA_PAGES);
