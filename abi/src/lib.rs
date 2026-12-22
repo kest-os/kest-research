@@ -17,6 +17,10 @@ pub const PAGE: u64 = 4096;
 pub const USER_END: u64 = 0x0000_7fff_ffff_f000;
 /// A deadline that never arrives.
 pub const FOREVER: u64 = u64::MAX;
+/// The most that one [`Call::MemoryCopy`] moves.
+pub const COPY_BYTES: u64 = 1 << 20;
+/// Asks for an interrupt that a device raises by writing to memory.
+pub const MESSAGE: u64 = u64::MAX;
 
 macro_rules! numbered {
     ($(#[$meta:meta])* $name:ident { $($(#[$doc:meta])* $variant:ident = $value:literal,)* }) => {
@@ -99,8 +103,9 @@ numbered! {
         PortRead = 21,
         /// Write a port. `ports`, `offset`, `width`, `value`.
         PortWrite = 22,
-        /// Deliver an interrupt line as signal bits. `machine`, `line`,
-        /// `channel`, `bits`.
+        /// Deliver an interrupt as signal bits. `machine`, `line` or
+        /// [`MESSAGE`], `channel`, `bits`. For a message, RSI and RDX hold
+        /// the address and value that a device must write to raise it.
         InterruptCreate = 23,
         /// Allow the next interrupt. `interrupt`.
         InterruptAcknowledge = 24,
@@ -108,6 +113,15 @@ numbered! {
         DeviceMemoryCreate = 25,
         /// Stop the machine. `machine`, `code`.
         Shutdown = 26,
+        /// Where a device finds one page of memory. `machine`, `memory`,
+        /// `page`. Address in RDI. The caller must stop the device before
+        /// the memory goes away, because the kernel cannot.
+        MemoryAddress = 27,
+        /// Copy between two memory objects without mapping either. `to`,
+        /// `offset`, `from`, `offset`, `bytes`, at most [`COPY_BYTES`]. If
+        /// one of them has been destroyed, only the call fails. The ranges
+        /// must not overlap.
+        MemoryCopy = 28,
     }
 }
 
@@ -151,7 +165,7 @@ numbered! {
         Memory = 5,
         /// RSI first port, RDX count.
         Ports = 6,
-        /// RSI line.
+        /// RSI line, or a larger number for a message.
         Interrupt = 7,
         Machine = 8,
     }

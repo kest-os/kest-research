@@ -123,6 +123,18 @@ const MISTAKES: &[Mistake] = &[
         to: "if false {",
     },
     Mistake {
+        what: "copy into code that another program runs",
+        file: "spaces.rs",
+        from: "if target.executable > 0 {",
+        to: "if false {",
+    },
+    Mistake {
+        what: "copy past the end of an object",
+        file: "spaces.rs",
+        from: "            || !inside(source, from_offset)\n",
+        to: "",
+    },
+    Mistake {
         what: "map past the end of an object",
         file: "spaces.rs",
         from: "|| offset.checked_add(pages).is_none_or(|end| end > available)",

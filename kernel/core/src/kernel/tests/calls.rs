@@ -6,9 +6,9 @@ use crate::context::{self, ARGUMENTS, R8, R9, R10, R12, R13, RAX, RDI, RDX, RSI}
 use crate::frames::Frame;
 use crate::hardware::Hardware;
 use crate::kernel::slots::{Index, Node, Role};
-use crate::kernel::{Event, Next, SLICE, State};
+use crate::kernel::{Event, LINES, MESSAGES, Next, SLICE, State};
 use kest_abi::bundle::{INIT_CODE, INIT_DATA, INIT_STACK_TOP};
-use kest_abi::{Call, Error, FOREVER, Kind, Message, PAGE, rights};
+use kest_abi::{Call, Error, FOREVER, Kind, MESSAGE, Message, PAGE, rights};
 use std::vec::Vec;
 
 struct Rig {
@@ -652,6 +652,77 @@ fn a_mapping_must_fit_the_object_and_the_user_half() {
 }
 
 #[test]
+fn a_copy_moves_exactly_the_bytes_asked_for() {
+    let mut rig = Rig::new();
+    let to = rig.make(Call::MemoryCreate, &[rig.budget, 3]);
+    // The bundle holds a different value in every word.
+    let copy = [to, 4090, rig.bundle, 4093, 4100];
+    rig.call(rig.init, Call::MemoryCopy, &copy).unwrap();
+    let byte = |rig: &Rig, handle: u64, at: u64| {
+        let handle = rig
+            .kernel
+            .slots
+            .handle(crate::kernel::slots::unpack(handle));
+        let frame = rig.kernel.page(handle.object.index, at / PAGE);
+        let word = rig.kernel.hardware.load(frame, (at % PAGE / 8) as usize);
+        word.to_le_bytes()[(at % 8) as usize]
+    };
+    for at in 0..3 * PAGE {
+        let expected = if (4090..4090 + 4100).contains(&at) {
+            byte(&rig, rig.bundle, at + 3)
+        } else {
+            0
+        };
+        assert_eq!(byte(&rig, to, at), expected, "byte {at}");
+    }
+}
+
+#[test]
+fn a_copy_obeys_rights_bounds_and_the_end_of_an_object() {
+    let mut rig = Rig::new();
+    let to = rig.make(Call::MemoryCreate, &[rig.budget, 1]);
+    let from = rig.make(Call::MemoryCreate, &[rig.budget, 2]);
+    let device = rig.make(Call::DeviceMemoryCreate, &[rig.machine, 0x1_0000_0000, 1]);
+    let read_only = rig.make(Call::Duplicate, &[to, rights::READ, 0]);
+    let write_only = rig.make(Call::Duplicate, &[from, rights::WRITE, 0]);
+    for (arguments, error) in [
+        ([read_only, 0, from, 0, 1], Error::Denied),
+        ([to, 0, write_only, 0, 1], Error::Denied),
+        ([rig.bundle, 0, from, 0, 1], Error::Denied),
+        ([to, 0, device, 0, 1], Error::Invalid),
+        ([device, 0, from, 0, 1], Error::Invalid),
+        ([to, 1, from, 0, PAGE], Error::Invalid),
+        ([to, 0, from, PAGE + 1, PAGE], Error::Invalid),
+        ([to, u64::MAX, from, 0, 2], Error::Invalid),
+        ([to, 0, from, 0, u64::MAX], Error::Invalid),
+        ([from, 0, from, 99, 100], Error::Invalid),
+        ([to, 0, rig.budget, 0, 1], Error::WrongKind),
+    ] {
+        let result = rig.call(rig.init, Call::MemoryCopy, &arguments);
+        assert_eq!(result, Err(error), "{arguments:?}");
+    }
+    let touching = [from, 0, from, 100, 100];
+    rig.call(rig.init, Call::MemoryCopy, &touching).unwrap();
+
+    // Not even a copy changes code that runs.
+    let child = rig.child(0);
+    let code = rights::READ | rights::EXECUTE;
+    let map = [child.space, to, 0x40_0000, 0, 1, code];
+    rig.call(rig.init, Call::Map, &map).unwrap();
+    let copy = [to, 0, from, 0, 8];
+    let result = rig.call(rig.init, Call::MemoryCopy, &copy);
+    assert_eq!(result, Err(Error::Occupied));
+
+    // A program that lent memory can take it away. The borrower only sees
+    // an error.
+    let lent = rig.make(Call::MemoryCreate, &[child.budget, 1]);
+    rig.call(rig.init, Call::Destroy, &[child.budget]).unwrap();
+    let copy = [from, 0, lent, 0, 8];
+    let result = rig.call(rig.init, Call::MemoryCopy, &copy);
+    assert_eq!(result, Err(Error::Gone));
+}
+
+#[test]
 fn an_unmapped_page_is_gone_at_once() {
     let mut rig = Rig::new();
     let memory = rig.make(Call::MemoryCreate, &[rig.budget, 1]);
@@ -715,6 +786,57 @@ fn an_interrupt_waits_for_its_driver() {
     rig.call(rig.init, Call::Close, &[interrupt]).unwrap();
     assert!(!rig.kernel.hardware.enabled[4]);
     rig.make(Call::InterruptCreate, &line);
+}
+
+#[test]
+fn messages_are_handed_out_one_by_one_and_never_blocked() {
+    let mut rig = Rig::new();
+    let channel = rig.make(Call::ChannelCreate, &[rig.budget]);
+    let create = [rig.machine, MESSAGE, channel, 0b100];
+    let first = rig.call(rig.init, Call::InterruptCreate, &create).unwrap();
+    let second = rig.call(rig.init, Call::InterruptCreate, &create).unwrap();
+    assert_eq!([first[RSI], first[RDX]], [0xfee0_0000, 0x50]);
+    assert_eq!([second[RSI], second[RDX]], [0xfee0_0000, 0x51]);
+    enter(&mut rig.kernel, 0, Event::Line(LINES as u32 + 1));
+    let r = rig.call(rig.init, Call::Receive, &[channel, 0]).unwrap();
+    assert_eq!((r[R13], r[RDX]), (Message::Signal as u64, 0b100));
+    // A message that is given back can be had again, but only so many exist.
+    rig.call(rig.init, Call::Close, &[first[RDI]]).unwrap();
+    let mut last = 0;
+    for _ in 1..MESSAGES {
+        last = rig.call(rig.init, Call::InterruptCreate, &create).unwrap()[RDX];
+    }
+    assert_eq!(last, 0x50 + MESSAGES as u64 - 1);
+    let more = rig.call(rig.init, Call::InterruptCreate, &create);
+    assert_eq!(more, Err(Error::Limit));
+}
+
+#[test]
+fn only_the_machine_reveals_where_memory_is() {
+    let mut rig = Rig::new();
+    let memory = rig.make(Call::MemoryCreate, &[rig.budget, 3]);
+    let access = rights::READ | rights::WRITE;
+    let map = [rig.space, memory, 0x5000_0000, 0, 3, access];
+    rig.call(rig.init, Call::Map, &map).unwrap();
+    rig.schedule(rig.init);
+    for page in 0..3 {
+        let virtual_address = 0x5000_0000 + page * PAGE;
+        let expected = rig.kernel.hardware.access(0, virtual_address, true, false);
+        let arguments = [rig.machine, memory, page];
+        let found = rig.call(rig.init, Call::MemoryAddress, &arguments).unwrap()[RDI];
+        assert_eq!(Some(found), expected);
+        rig.schedule(rig.init);
+    }
+    let read_only = rig.make(Call::Duplicate, &[memory, rights::READ, 0]);
+    for (machine, memory, page, error) in [
+        (rig.machine, memory, 3, Error::Invalid),
+        (rig.machine, read_only, 0, Error::Denied),
+        (rig.machine, rig.bundle, 0, Error::Denied),
+        (rig.budget, memory, 0, Error::WrongKind),
+    ] {
+        let result = rig.call(rig.init, Call::MemoryAddress, &[machine, memory, page]);
+        assert_eq!(result, Err(error));
+    }
 }
 
 #[test]

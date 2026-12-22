@@ -1,26 +1,44 @@
 //! What each boot must show.
+//!
+//! The scenarios for the system as a whole are here. Those for one component
+//! live beside it in `user/*/scenarios`, so that adding a component never
+//! changes the runner. Each file is one scenario, named after the file:
+//!
+//! ```text
+//! # Lines that start with a hash are comments.
+//! main PROGRAM [ARGUMENTS]          runs instead of the shell
+//! service NAME PROGRAM FUNCTION     a line for the services file
+//! device virtio-disk                attach a device, see qemu.rs
+//! expect TEXT                       must appear, after the one before
+//! type TEXT                         typed at the next prompt
+//! code NUMBER                       how the main program must end
+//! ```
 
-use crate::build::Image;
-use crate::qemu::{self, End, Guest, Outcome, Step};
-use crate::{observe, qemu::MEMORY_MIB};
+use crate::build::{self, Image};
+use crate::bundle::File;
+use crate::observe;
+use crate::qemu::{self, Device, End, Guest, MEMORY_MIB, Outcome, Step};
+use std::fs;
 use std::path::Path;
 
 pub struct Scenario {
     pub name: String,
     pub image: Image,
-    pub bundle: Bundle,
-    pub memory_mib: u32,
-    pub fault: Option<String>,
-    script: &'static [Step],
+    bundle: Bundle,
+    memory_mib: u32,
+    fault: Option<String>,
+    devices: Vec<Device>,
+    script: Vec<Step>,
     expect: Expect,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Bundle {
-    /// Every program, with the shell in charge.
-    Shell,
-    /// Every program, with `check` in charge.
-    Check,
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Bundle {
+    /// Every program.
+    Programs {
+        main: Option<String>,
+        services: String,
+    },
     /// A page that is not a bundle.
     Garbage,
     /// A valid header whose first program lies outside the file.
@@ -28,23 +46,11 @@ pub enum Bundle {
     Missing,
 }
 
-impl Bundle {
-    pub const ALL: [Self; 5] = [
-        Self::Shell,
-        Self::Check,
-        Self::Garbage,
-        Self::Truncated,
-        Self::Missing,
-    ];
-}
-
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum Expect {
     /// These texts appear in this order, the machine stops with this code
     /// and every frame and object was given back.
-    Stops {
-        code: u64,
-        texts: &'static [&'static str],
-    },
+    Stops { code: u64, texts: Vec<String> },
     /// `check` reports at least this many passing checks and no other.
     Checks(usize),
     /// The kernel refuses to boot.
@@ -60,115 +66,99 @@ fn scenario(name: &str, bundle: Bundle, expect: Expect) -> Scenario {
         bundle,
         memory_mib: MEMORY_MIB,
         fault: None,
-        script: &[],
+        devices: Vec::new(),
+        script: Vec::new(),
         expect,
+    }
+}
+
+fn running(main: Option<&str>) -> Bundle {
+    Bundle::Programs {
+        main: main.map(Into::into),
+        services: String::new(),
     }
 }
 
 const PROMPT: &str = "kest> ";
 
-/// Every boot of the ordinary image.
+/// Type a line at each prompt and expect these texts and this exit code.
+fn shell(name: &str, lines: &[&str], texts: &[&str], code: u64) -> Scenario {
+    let mut scenario = scenario(
+        name,
+        running(None),
+        Expect::Stops {
+            code,
+            texts: texts.iter().map(|&text| text.into()).collect(),
+        },
+    );
+    let typed = |line: &&str| (PROMPT.into(), format!("{line}\r"));
+    scenario.script = lines.iter().map(typed).collect();
+    scenario
+}
+
+/// Every boot that concerns the system as a whole.
 pub fn all() -> Vec<Scenario> {
+    // A crash, a runaway program and one that takes all it can get leave
+    // the shell exactly as they found it.
+    let mut recovery = shell(
+        "recovery",
+        &["crash", "spin", "greedy", "crash", "hello", "exit"],
+        &[
+            "crash: fault 14 at 0x",
+            "address 0xdead0000\n",
+            "spin: stopped\n",
+            "Got ",
+            "crash: fault 14 at 0x",
+            "Hello from user space.\n",
+        ],
+        0,
+    );
+    let interrupt = ("Spinning. Press Ctrl-C.\n".into(), "\u{3}".into());
+    recovery.script.insert(2, interrupt);
+    // The console driver ends while a program runs. The next one still stops
+    // the program, and a Ctrl-C at the prompt stops nothing.
+    let mut restart = shell(
+        "console-restart",
+        &["spin", "\u{3}hello", "exit"],
+        &["spin: stopped\n", "Hello from user space.\n"],
+        0,
+    );
+    let steps = [
+        ("Spinning. Press Ctrl-C.\n".into(), "\u{1c}".into()),
+        ("init: restarted the console\n".into(), "\u{3}".into()),
+    ];
+    restart.script.splice(1..1, steps);
+    let mut large = shell(
+        "memory-above-4-gib",
+        &["hello", "exit"],
+        &["Hello from user space.\n"],
+        0,
+    );
+    large.memory_mib = 5120;
     vec![
-        Scenario {
-            script: &[(PROMPT, "help\r"), (PROMPT, "exit\r")],
-            ..scenario(
-                "boot",
-                Bundle::Shell,
-                Expect::Stops {
-                    code: 0,
-                    texts: &["kest: memory frames=", "Kest. Type", "Ctrl-C stops"],
-                },
-            )
-        },
-        Scenario {
-            script: &[
-                (PROMPT, "hello world\r"),
-                (PROMPT, "lines < sample\r"),
-                (PROMPT, "nosuch\r"),
-                (PROMPT, "exit 7\r"),
-            ],
-            ..scenario(
-                "programs",
-                Bundle::Shell,
-                Expect::Stops {
-                    code: 7,
-                    texts: &["Hello, world.\n", SAMPLE_COUNTS, "nosuch: not found\n"],
-                },
-            )
-        },
-        // A crash, a runaway program and one that takes all it can get
-        // leave the shell exactly as they found it.
-        Scenario {
-            script: &[
-                (PROMPT, "crash\r"),
-                (PROMPT, "spin\r"),
-                ("Spinning. Press Ctrl-C.\n", "\u{3}"),
-                (PROMPT, "greedy\r"),
-                (PROMPT, "crash\r"),
-                (PROMPT, "hello\r"),
-                (PROMPT, "exit\r"),
-            ],
-            ..scenario(
-                "recovery",
-                Bundle::Shell,
-                Expect::Stops {
-                    code: 0,
-                    texts: &[
-                        "crash: fault 14 at 0x",
-                        "address 0xdead0000\n",
-                        "spin: stopped\n",
-                        "Got ",
-                        "crash: fault 14 at 0x",
-                        "Hello from user space.\n",
-                    ],
-                },
-            )
-        },
-        // The console driver ends while a program runs. The next one still
-        // stops the program, and a Ctrl-C at the prompt stops nothing.
-        Scenario {
-            script: &[
-                (PROMPT, "spin\r"),
-                ("Spinning. Press Ctrl-C.\n", "\u{1c}"),
-                ("init: restarted the console\n", "\u{3}"),
-                (PROMPT, "\u{3}hello\r"),
-                (PROMPT, "exit\r"),
-            ],
-            ..scenario(
-                "console-restart",
-                Bundle::Shell,
-                Expect::Stops {
-                    code: 0,
-                    texts: &["spin: stopped\n", "Hello from user space.\n"],
-                },
-            )
-        },
+        shell(
+            "boot",
+            &["help", "exit"],
+            &["kest: memory frames=", "Kest. Type", "Ctrl-C stops"],
+            0,
+        ),
+        shell(
+            "programs",
+            &["hello world", "lines < sample", "nosuch", "exit 7"],
+            &["Hello, world.\n", SAMPLE_COUNTS, "nosuch: not found\n"],
+            7,
+        ),
         // Type ahead, faster than any program reads.
-        Scenario {
-            script: &[(PROMPT, "hello a\rhello b\rhello c\rexit 3\r")],
-            ..scenario(
-                "typed-ahead",
-                Bundle::Shell,
-                Expect::Stops {
-                    code: 3,
-                    texts: &["Hello, a.\n", "Hello, b.\n", "Hello, c.\n"],
-                },
-            )
-        },
-        scenario("checks", Bundle::Check, Expect::Checks(12)),
-        Scenario {
-            memory_mib: 5120,
-            script: &[(PROMPT, "hello\r"), (PROMPT, "exit\r")],
-            ..scenario(
-                "memory-above-4-gib",
-                Bundle::Shell,
-                Expect::Stops {
-                    code: 0,
-                    texts: &["Hello from user space.\n"],
-                },
-            )
-        },
+        shell(
+            "typed-ahead",
+            &["hello a\rhello b\rhello c\rexit 3"],
+            &["Hello, a.\n", "Hello, b.\n", "Hello, c.\n"],
+            3,
+        ),
+        recovery,
+        restart,
+        large,
+        scenario("checks", running(Some("check")), Expect::Checks(12)),
         scenario(
             "bundle-missing",
             Bundle::Missing,
@@ -183,6 +173,68 @@ pub fn all() -> Vec<Scenario> {
     ]
 }
 
+/// The scenarios that components bring along.
+pub fn beside_programs(
+    root: &Path,
+) -> Result<Vec<Scenario>, Box<dyn std::error::Error + Send + Sync>> {
+    let mut scenarios = Vec::new();
+    for component in fs::read_dir(root.join("user"))? {
+        let Ok(files) = fs::read_dir(component?.path().join("scenarios")) else {
+            continue;
+        };
+        for file in files {
+            let path = file?.path();
+            let name = path.file_stem().and_then(|name| name.to_str());
+            let scenario = parse(name.unwrap_or_default(), &fs::read_to_string(&path)?)
+                .map_err(|reason| format!("{}: {reason}", path.display()))?;
+            scenarios.push(scenario);
+        }
+    }
+    scenarios.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(scenarios)
+}
+
+fn parse(name: &str, text: &str) -> Result<Scenario, String> {
+    if !qemu::is_name(name) {
+        return Err("the file name must use lowercase letters, digits and hyphens".into());
+    }
+    let mut main = None;
+    let mut services = String::new();
+    let mut code = None;
+    let mut texts = Vec::new();
+    let mut devices = Vec::new();
+    let mut script = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_end();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let bad = || format!("cannot understand `{line}`");
+        let (key, value) = line.split_once(' ').ok_or_else(bad)?;
+        match key {
+            "main" if main.is_none() => main = Some(value.to_owned()),
+            "service" => services += &format!("{value}\n"),
+            "device" => devices.push(Device::parse(value).ok_or_else(bad)?),
+            "expect" => texts.push(value.to_owned()),
+            "type" => script.push((PROMPT.into(), format!("{value}\r"))),
+            "code" if code.is_none() => code = Some(value.parse().map_err(|_| bad())?),
+            _ => return Err(bad()),
+        }
+    }
+    let code = code.ok_or("missing the exit code")?;
+    if texts.is_empty() {
+        return Err("a scenario must expect something".into());
+    }
+    let mut scenario = scenario(
+        name,
+        Bundle::Programs { main, services },
+        Expect::Stops { code, texts },
+    );
+    scenario.devices = devices;
+    scenario.script = script;
+    Ok(scenario)
+}
+
 /// The file `sample` and what `wc` says about it.
 pub const SAMPLE: &str = "one two  three\n\tfour\n\nfive six\x0bseven\nno newline";
 const SAMPLE_COUNTS: &str = "4 9 47\n";
@@ -194,7 +246,7 @@ pub fn faults(names: &[&str]) -> Vec<Scenario> {
         .map(|name| Scenario {
             image: Image::TestImage,
             fault: Some((*name).into()),
-            ..scenario(&format!("fault-{name}"), Bundle::Shell, Expect::Fault)
+            ..scenario(&format!("fault-{name}"), running(None), Expect::Fault)
         })
         .collect()
 }
@@ -211,25 +263,47 @@ pub struct Verified {
     pub notes: Vec<String>,
 }
 
+impl Bundle {
+    fn pack(&self, programs: &[File]) -> crate::Result<Option<Vec<u8>>> {
+        Ok(match self {
+            Self::Programs { main, services } => {
+                Some(build::bundle(programs, main.as_deref(), services)?)
+            }
+            Self::Garbage => Some(vec![0xa5; observe::PAGE]),
+            Self::Truncated => {
+                let mut bundle = build::bundle(programs, None, "")?;
+                bundle.truncate(observe::PAGE);
+                Some(bundle)
+            }
+            Self::Missing => None,
+        })
+    }
+}
+
 impl Scenario {
     pub fn run(
         &self,
         kernel: &Path,
         layout: &observe::Layout,
         build_id: &str,
-        bundle: Option<&[u8]>,
+        programs: &[File],
     ) -> Result<Verified, Failure> {
+        let bundle = self.bundle.pack(programs).map_err(|error| Failure {
+            reason: error.to_string(),
+            outcome: None,
+        })?;
         let guest = Guest {
             name: &self.name,
             kernel,
-            bundle,
+            bundle: bundle.as_deref(),
             memory_mib: self.memory_mib,
             fault: self.fault.as_deref(),
             accelerated: false,
+            devices: &self.devices,
         };
         // A rejected boot may still use the loader's tables.
         let inspect = !matches!(self.expect, Expect::Reject(_));
-        let outcome = qemu::boot(&guest, self.script, |monitor, dump, _| {
+        let outcome = qemu::boot(&guest, &self.script, |monitor, dump, _| {
             if inspect {
                 observe::kernel_mappings(layout, &self.name, monitor, dump)?;
             }
@@ -261,9 +335,9 @@ impl Scenario {
         match &self.expect {
             Expect::Stops { code, texts } => {
                 let mut rest = text;
-                for expected in *texts {
+                for expected in texts {
                     let at = rest
-                        .find(expected)
+                        .find(&expected[..])
                         .ok_or_else(|| format!("missing `{}`", expected.trim_end()))?;
                     rest = &rest[at + expected.len()..];
                 }
@@ -394,6 +468,36 @@ mod tests {
         assert!(fault(text, "x", "cd").is_err());
         assert!(fault(&text.replace("rip=1\n\n", "rip=2\n\n"), "x", "ab").is_err());
         assert!(fault(&format!("{text}{text}"), "x", "ab").is_err());
+    }
+
+    #[test]
+    fn a_scenario_beside_a_program_is_read_line_by_line() {
+        let text = "# why\nmain check\nservice block ram - 9 x\ndevice nvme-disk\n\n\
+                    type hello\nexpect a b\nexpect c\ncode 3\n";
+        let scenario = parse("some-name", text).ok().unwrap();
+        let bundle = Bundle::Programs {
+            main: Some("check".into()),
+            services: "block ram - 9 x\n".into(),
+        };
+        assert_eq!(scenario.bundle, bundle);
+        assert_eq!(scenario.devices, [Device::NvmeDisk]);
+        assert_eq!(scenario.script, [(PROMPT.into(), "hello\r".into())]);
+        let expect = Expect::Stops {
+            code: 3,
+            texts: vec!["a b".into(), "c".into()],
+        };
+        assert_eq!(scenario.expect, expect);
+        for (name, bad) in [
+            ("Bad", text.to_owned()),
+            ("x", text.replace("code 3\n", "")),
+            ("x", text.replace("expect", "suspect")),
+            ("x", text.replace("nvme-disk", "floppy")),
+            ("x", text.replace("code 3", "code three")),
+            ("x", format!("{text}main other\n")),
+            ("x", "code 0\n".into()),
+        ] {
+            assert!(parse(name, &bad).is_err(), "{name}: {bad}");
+        }
     }
 
     #[test]

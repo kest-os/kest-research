@@ -57,10 +57,64 @@ pub struct Guest<'a> {
     pub fault: Option<&'a str>,
     /// Run on the host's CPU instead of an emulated one.
     pub accelerated: bool,
+    pub devices: &'a [Device],
 }
 
 /// Something to wait for on the console, and what to type then.
-pub type Step = (&'static str, &'static str);
+pub type Step = (String, String);
+
+/// Hardware beyond the reference machine, for the driver of that device.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Device {
+    /// An empty writable disk of 1 MiB behind VirtIO at `00:05.0`.
+    VirtioDisk,
+    /// The same behind NVMe at `00:06.0`.
+    NvmeDisk,
+    /// A VirtIO entropy source at `00:04.0`.
+    VirtioRandom,
+    /// A VirtIO network card at `00:07.0`. QEMU itself is the other end: a
+    /// router at 10.0.2.2 for the network 10.0.2.0/24.
+    VirtioNetwork,
+}
+
+impl Device {
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "virtio-disk" => Self::VirtioDisk,
+            "nvme-disk" => Self::NvmeDisk,
+            "virtio-network" => Self::VirtioNetwork,
+            "virtio-random" => Self::VirtioRandom,
+            _ => return None,
+        })
+    }
+
+    fn attach(self, qemu: &mut Command, directory: &Path) -> Result<()> {
+        const DISK_BYTES: u64 = 1 << 20;
+        let mut disk = |name: &str, device: &str| -> Result<()> {
+            let path = directory.join(format!("{name}.raw"));
+            File::create(&path)?.set_len(DISK_BYTES)?;
+            let path = option(&path)?;
+            qemu.arg("-drive")
+                .arg(format!("if=none,id={name},format=raw,file={path}"))
+                .arg("-device")
+                .arg(format!("{device},drive={name}"));
+            Ok(())
+        };
+        match self {
+            Self::VirtioDisk => disk("virtio", "virtio-blk-pci,addr=05.0,disable-legacy=on"),
+            Self::NvmeDisk => disk("nvme", "nvme,addr=06.0,serial=kest"),
+            Self::VirtioRandom => {
+                qemu.args(["-device", "virtio-rng-pci,addr=04.0,disable-legacy=on"]);
+                Ok(())
+            }
+            Self::VirtioNetwork => {
+                qemu.args(["-netdev", "user,id=network,restrict=on", "-device"])
+                    .arg("virtio-net-pci,addr=07.0,disable-legacy=on,netdev=network,romfile=");
+                Ok(())
+            }
+        }
+    }
+}
 
 /// How a boot ended.
 #[derive(Debug, Eq, PartialEq)]
@@ -191,6 +245,9 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
         option(&partition)?
     ))
     .args(["-device", "virtio-blk-pci,drive=esp,bootindex=1"]);
+    for device in guest.devices {
+        device.attach(&mut qemu, &directory)?;
+    }
     if let Some(name) = guest.fault {
         qemu.arg("-fw_cfg")
             .arg(format!("name=opt/kest/fault,string={name}"));
@@ -314,7 +371,7 @@ pub fn boot(
         text = after_firmware(&bytes);
         let mut failed = None;
         while let Some((expected, typed)) = script.get(steps)
-            && let Some(at) = text.get(seen..).and_then(|new| new.find(expected))
+            && let Some(at) = text.get(seen..).and_then(|new| new.find(&expected[..]))
         {
             seen += at + expected.len();
             steps += 1;
@@ -493,6 +550,7 @@ pub fn debug(kernel: &Path, bundle: &[u8]) -> Result<()> {
         memory_mib: MEMORY_MIB,
         fault: None,
         accelerated: false,
+        devices: &[],
     };
     let stub = socket("gdb");
     let machine = start(&guest, |qemu| {

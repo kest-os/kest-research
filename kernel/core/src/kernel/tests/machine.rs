@@ -4,7 +4,7 @@ use crate::context;
 use crate::frames::{Frame, Pool};
 use crate::hardware::Hardware;
 use crate::inventory::Extent;
-use crate::kernel::{Event, Kernel, LINES, Next, Slot};
+use crate::kernel::{Event, Kernel, Next, SOURCES, Slot};
 use crate::tables::{self, ENTRIES, PRESENT, USER, WRITE};
 use kest_abi::PAGE;
 use kest_abi::bundle::Init;
@@ -54,7 +54,7 @@ pub struct Machine {
     pub active: usize,
     /// Registers that a CPU is about to save when the kernel stops it.
     pub in_flight: HashMap<usize, [u64; 7]>,
-    pub enabled: [bool; LINES],
+    pub enabled: [bool; SOURCES],
     pub ports: HashMap<u16, u32>,
     pub quiesced: u64,
 }
@@ -73,7 +73,7 @@ impl Machine {
                 .collect(),
             active: 0,
             in_flight: HashMap::new(),
-            enabled: [false; LINES],
+            enabled: [false; SOURCES],
             ports: HashMap::new(),
             quiesced: 0,
         }
@@ -115,6 +115,16 @@ impl Hardware for Machine {
 
     fn clear(&mut self, frame: Frame) {
         self.memory.insert(frame, Box::new([0; ENTRIES]));
+    }
+
+    fn copy(&mut self, to: (Frame, usize), from: (Frame, usize), bytes: usize) {
+        for index in 0..bytes {
+            let (source, target) = (from.1 + index, to.1 + index);
+            let byte = self.load(from.0, source / 8).to_le_bytes()[source % 8];
+            let mut word = self.load(to.0, target / 8).to_le_bytes();
+            word[target % 8] = byte;
+            self.store(to.0, target / 8, u64::from_le_bytes(word));
+        }
     }
 
     fn now(&self) -> u64 {
@@ -162,6 +172,10 @@ impl Hardware for Machine {
 
     fn enable_line(&mut self, line: u32, enabled: bool) {
         self.enabled[line as usize] = enabled;
+    }
+
+    fn message(&self, message: usize) -> (u64, u32) {
+        (0xfee0_0000, 0x50 + message as u32)
     }
 
     fn port_read(&mut self, port: u16, _width: u8) -> u32 {

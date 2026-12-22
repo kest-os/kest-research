@@ -14,6 +14,7 @@ use kest::console::NAME;
 use kest::launch::Launch;
 use kest::map::Mapping;
 use kest::object::{Budget, Channel, Memory, Message, Space, sleep};
+use kest::startup::Own;
 use kest::{Error, FOREVER, PAGE, Result, now, println, rights, startup, thread};
 
 kest::main!(main);
@@ -56,8 +57,8 @@ fn ensure(condition: bool, reason: &'static str, detail: u64) -> core::result::R
 }
 
 struct World {
-    space: Space,
-    budget: Budget,
+    space: Own<Space>,
+    budget: Own<Budget>,
     probe: &'static [u8],
 }
 

@@ -1,0 +1,14 @@
+[package]
+name = "kest-blocks"
+version = "0.0.0"
+description = "Block devices that need no hardware, and the test for all of them."
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kest = { path = "../kest" }
+
+[lints]
+workspace = true

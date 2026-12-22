@@ -85,6 +85,56 @@ impl<'a> Mapping<'a> {
     }
 }
 
+/// Memory of this program's own together with its mapping, for a server that
+/// moves bytes to and from its clients.
+pub struct Buffer<'a> {
+    pub memory: Memory,
+    pub mapping: Mapping<'a>,
+}
+
+impl<'a> Buffer<'a> {
+    pub fn new(space: &'a Space, memory: Memory) -> Result<Self> {
+        Ok(Self {
+            mapping: Mapping::new(space, &memory, true)?,
+            memory,
+        })
+    }
+}
+
+/// Memory that a client lent.
+///
+/// The client may destroy it at any time. A server that mapped it would then
+/// fault, so it only ever copies.
+pub struct Lent {
+    memory: Memory,
+    bytes: usize,
+}
+
+impl Lent {
+    pub fn new(memory: Memory) -> Result<Self> {
+        let bytes = (memory.pages()? * PAGE) as usize;
+        Ok(Self { memory, bytes })
+    }
+
+    pub fn len(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes == 0
+    }
+
+    /// Copy from this program's memory to the client's.
+    pub fn put(&self, offset: usize, source: &Memory, from: usize, bytes: usize) -> Result<()> {
+        self.memory.copy_from(offset, source, from, bytes)
+    }
+
+    /// Copy from the client's memory to this program's.
+    pub fn get(&self, offset: usize, target: &Memory, to: usize, bytes: usize) -> Result<()> {
+        target.copy_from(to, &self.memory, offset, bytes)
+    }
+}
+
 impl Drop for Mapping<'_> {
     fn drop(&mut self) {
         let address = self.start.addr().get() as u64;

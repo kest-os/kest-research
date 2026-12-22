@@ -6,6 +6,7 @@ use kest_kernel_core::context;
 use kest_kernel_core::frames::Frame;
 use kest_kernel_core::hardware::Hardware;
 use kest_kernel_core::inventory::{self, MapEntry};
+use kest_kernel_core::kernel::LINES;
 use kest_kernel_core::layout::DIRECT_MAP;
 use kest_kernel_core::tables::ENTRIES;
 
@@ -115,6 +116,16 @@ impl Hardware for Machine {
         unsafe { self.pointer(frame, 0).write_bytes(0, ENTRIES) }
     }
 
+    fn copy(&mut self, to: (Frame, usize), from: (Frame, usize), bytes: usize) {
+        let limit = ENTRIES * 8;
+        assert!(to.1 + bytes <= limit && from.1 + bytes <= limit);
+        let target = self.pointer(to.0, 0).cast::<u8>().wrapping_add(to.1);
+        let source = self.pointer(from.0, 0).cast::<u8>().wrapping_add(from.1);
+        // SAFETY: As for `load` and `store`. Core has checked that the
+        // ranges do not overlap.
+        unsafe { arch::copy(target, source, bytes) }
+    }
+
     fn now(&self) -> u64 {
         self.clock.now()
     }
@@ -146,7 +157,13 @@ impl Hardware for Machine {
     }
 
     fn enable_line(&mut self, line: u32, enabled: bool) {
-        apic::enable_line(line, enabled);
+        if line < LINES as u32 {
+            apic::enable_line(line, enabled);
+        }
+    }
+
+    fn message(&self, message: usize) -> (u64, u32) {
+        apic::message(message as u32)
     }
 
     fn port_read(&mut self, port: u16, width: u8) -> u32 {

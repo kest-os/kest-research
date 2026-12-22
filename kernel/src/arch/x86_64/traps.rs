@@ -8,13 +8,13 @@ use core::arch::{asm, global_asm};
 use core::mem::{offset_of, size_of};
 use kest_kernel_core::context;
 use kest_kernel_core::descriptors::{
-    self, CALL_VECTOR, GDT_ENTRIES, IDT_ENTRIES, KERNEL_CODE, KERNEL_DATA, LINE_VECTOR, PAGE_FAULT,
-    SPURIOUS_VECTOR, TASK_STATE, TASK_STATE_BYTES, TIMER_VECTOR, USER_CODE, USER_DATA, VECTORS,
-    WAKE_VECTOR,
+    self, CALL_VECTOR, GDT_ENTRIES, IDT_ENTRIES, KERNEL_CODE, KERNEL_DATA, LINE_VECTOR,
+    MESSAGE_VECTOR, PAGE_FAULT, SPURIOUS_VECTOR, TASK_STATE, TASK_STATE_BYTES, TIMER_VECTOR,
+    USER_CODE, USER_DATA, VECTORS, WAKE_VECTOR,
 };
 use kest_kernel_core::frames::Frame;
 use kest_kernel_core::hardware::Hardware;
-use kest_kernel_core::kernel::{Event, LINES};
+use kest_kernel_core::kernel::{Event, LINES, MESSAGES};
 
 const STAR: u32 = 0xc000_0081;
 const LSTAR: u32 = 0xc000_0082;
@@ -61,6 +61,7 @@ const _: () = {
     assert!(offset_of!(TaskState, io_map) == 102);
     assert!(TIMER_VECTOR as usize == VECTORS);
     assert!(LINE_VECTOR as usize + LINES <= SPURIOUS_VECTOR as usize);
+    assert!(MESSAGE_VECTOR as usize + MESSAGES == IDT_ENTRIES);
     // The entry code pushes in the order that core reads.
     assert!(context::VECTOR == 15 && context::SS + 1 == context::SAVED);
 };
@@ -286,6 +287,7 @@ fn interrupt(machine: &mut Machine, vector: u64) -> Event {
     const WAKE: u64 = WAKE_VECTOR as u64;
     const FIRST: u64 = LINE_VECTOR as u64;
     const LAST: u64 = FIRST + LINES as u64 - 1;
+    const FIRST_MESSAGE: u64 = MESSAGE_VECTOR as u64;
     match vector {
         TIMER | WAKE => {
             machine.disarm();
@@ -298,6 +300,10 @@ fn interrupt(machine: &mut Machine, vector: u64) -> Event {
             machine.enable_line(line, false);
             apic::end_of_interrupt();
             Event::Line(line)
+        }
+        FIRST_MESSAGE.. => {
+            apic::end_of_interrupt();
+            Event::Line(LINES as u32 + (vector - FIRST_MESSAGE) as u32)
         }
         // A withdrawn interrupt needs no acknowledgement.
         _ => Event::Tick,

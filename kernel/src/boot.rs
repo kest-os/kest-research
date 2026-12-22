@@ -94,6 +94,8 @@ impl Hardware for LoaderView {
         }
     }
 
+    fn copy(&mut self, _to: (Frame, usize), _from: (Frame, usize), _bytes: usize) {}
+
     fn now(&self) -> u64 {
         0
     }
@@ -107,6 +109,10 @@ impl Hardware for LoaderView {
     }
 
     fn enable_line(&mut self, _line: u32, _enabled: bool) {}
+
+    fn message(&self, _message: usize) -> (u64, u32) {
+        (0, 0)
+    }
 
     fn port_read(&mut self, _port: u16, _width: u8) -> u32 {
         0

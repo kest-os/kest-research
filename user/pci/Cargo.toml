@@ -1,0 +1,14 @@
+[package]
+name = "kest-pci"
+version = "0.0.0"
+description = "Finds PCI functions and lends each to one driver."
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kest = { path = "../kest" }
+
+[lints]
+workspace = true

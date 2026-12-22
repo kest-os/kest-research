@@ -5,6 +5,7 @@ use kest_abi::PAGE;
 use kest_abi::bundle::{INIT_CODE, INIT_DATA, Init, write_header};
 
 /// A file to include, by the name programs know it under.
+#[derive(Clone)]
 pub struct File {
     pub name: String,
     pub bytes: Vec<u8>,

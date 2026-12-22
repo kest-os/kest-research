@@ -16,6 +16,9 @@ pub trait Hardware {
     /// Zero a whole frame.
     fn clear(&mut self, frame: Frame);
 
+    /// Copy bytes between two frames. Neither range leaves its frame.
+    fn copy(&mut self, to: (Frame, usize), from: (Frame, usize), bytes: usize);
+
     /// Nanoseconds since boot. Never runs backwards.
     fn now(&self) -> u64;
 
@@ -36,8 +39,12 @@ pub trait Hardware {
     /// itself. `first` and `count` are in pages.
     fn is_device(&self, first: u64, count: u64) -> bool;
 
-    /// Allow or block delivery of an interrupt line.
+    /// Allow or block delivery of an interrupt line. Messages cannot be
+    /// blocked here. Each one is a single event.
     fn enable_line(&mut self, line: u32, enabled: bool);
+
+    /// The address and value a device must write to raise a message.
+    fn message(&self, message: usize) -> (u64, u32);
 
     fn port_read(&mut self, port: u16, width: u8) -> u32;
 

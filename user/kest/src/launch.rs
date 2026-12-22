@@ -25,9 +25,14 @@ impl Launch<'_> {
     /// its own space and a share of its own budget. The handles leave this
     /// program even if the launch fails.
     pub fn start<const N: usize>(&self, file: &[u8], grants: [(&str, u64); N]) -> Result<Space> {
-        let started = self.build(file, &grants);
+        self.start_with(file, &grants)
+    }
+
+    /// Like `start`, for a number of handles that is not known in advance.
+    pub fn start_with(&self, file: &[u8], grants: &[(&str, u64)]) -> Result<Space> {
+        let started = self.build(file, grants);
         if started.is_err() {
-            for (_, handle) in grants {
+            for &(_, handle) in grants {
                 // Those that already moved are no longer valid here.
                 drop(Channel::from_raw(handle));
             }

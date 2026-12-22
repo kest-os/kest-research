@@ -74,6 +74,24 @@ Pull requests run `cargo xtask test --against DIR`, which also requires every te
 
 Neither the kernel nor the runner changes. The [runtime library](../user/kest/src/lib.rs) wraps every kernel object. The [`lines` program](../user/demos/src/bin/lines.rs) shows how to use a granted file and the [console driver](../user/console/src/main.rs) how to serve clients.
 
+## Write a driver or service
+
+1. Pick a [contract](architecture.md#contracts) and implement its trait: `Disk` for block, `Card` for net or `Store` for files. The contract's `serve` function answers clients and has checked every request before your code sees it.
+2. Add the program to a crate in `user`. A driver starts from its [PCI function](../user/kest/src/pci.rs). [`virtio.rs`](../user/kest/src/virtio.rs) helps with any VirtIO device, and [virtio-random](../user/random/src/bin/virtio-random.rs) is the smallest complete driver.
+3. Put a scenario beside it that runs the contract's test. The [runner](../tools/xtask/src/scenario.rs) finds every file in `user/*/scenarios` and lists the format and the devices it can attach.
+
+   ```text
+   # The reference provider keeps every promise of the block service.
+   main check-block
+   service block ramdisk - 2048
+   expect block: every promise held
+   code 0
+   ```
+
+4. Run it with `cargo xtask test guest NAME`. If the crate has a library, `cargo xtask test host` also runs its tests on the host.
+
+This never changes the kernel, the runner or another component. If it seems to, the contract is missing something. Raise that instead of working around it.
+
 ## Diagnose a failed boot
 
 A failing scenario prints the console text and the emulator's own messages. Save `serial.log` and the matching image from `target/kest` before you retry.

@@ -35,7 +35,7 @@ SECTIONS
     ASSERT(SIZEOF(.note.gnu.build-id) == 24, "expected eight build ID bytes")
     .rodata : {
         KEEP(*(.rodata.kest.vectors))
-        ASSERT(. - KEST_VECTORS == 80 * 8, "expected 80 interrupt vectors")
+        ASSERT(. - KEST_VECTORS == 144 * 8, "expected 144 interrupt vectors")
         *(.rodata .rodata.*)
     } :rodata
     .got : { *(.got .got.*) } :rodata

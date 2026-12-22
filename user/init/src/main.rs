@@ -1,18 +1,36 @@
 //! The first program.
 //!
 //! It receives the whole machine from the kernel and passes on only what
-//! each program needs: the console driver gets the serial port, everything
-//! else gets a console to talk to. It restarts the driver if it ends. When
-//! the main program ends, it stops the machine with that program's code.
+//! each program needs. The console driver gets the serial port. Everything
+//! else gets a console to talk to.
+//!
+//! The bundle can hold a file `services`. Each line starts one program that
+//! others can call:
+//!
+//! ```text
+//! NAME PROGRAM FUNCTION [ARGUMENTS]
+//! ```
+//!
+//! `FUNCTION` is the address of a PCI function for the program to drive, or
+//! `-`. The main program receives a channel to each service under its name,
+//! and so does every service that comes later in the file.
+//! A service that ends is started again on the same channel, after its
+//! function has been stopped. When the main program ends, this program stops
+//! the machine with its code.
 #![no_std]
 #![no_main]
 
+mod log;
+mod reset;
+
 use core::sync::atomic::{AtomicBool, Ordering};
 use kest::bundle::{self, INIT_BUNDLE};
-use kest::console::{NAME, set_output};
+use kest::console::NAME;
 use kest::launch::Launch;
 use kest::object::{Budget, Channel, Machine, Memory, Message, Space};
-use kest::{FOREVER, PAGE, Result, println, rights};
+use kest::{Error, FOREVER, PAGE, Result, pci, rights, system};
+use log::Log;
+use reset::Resets;
 
 kest::entry!(start);
 
@@ -21,18 +39,28 @@ const SERIAL_PORT: u16 = 0x3f8;
 const SERIAL_PORTS: u32 = 8;
 const SERIAL_LINE: u32 = 4;
 
-// Badges of supervised programs.
+// Badges, of supervised programs and of console clients.
 const CONSOLE: u64 = 1;
 const MAIN: u64 = 2;
+const PCI: u64 = 3;
+const INIT: u64 = 4;
+/// The main program, when it asks for something.
+const REQUEST: u64 = 5;
+/// The first service. The others follow.
+const SERVICE: u64 = 16;
+const SERVICES: usize = 8;
 
 const CONSOLE_FRAMES: u64 = 128;
 const CONSOLE_OBJECTS: u64 = 64;
+const SERVICE_FRAMES: u64 = 4096;
+const SERVICE_OBJECTS: u64 = 512;
 /// What this program keeps for itself and for restarting services.
 const RESERVED_FRAMES: u64 = 512;
 const RESERVED_OBJECTS: u64 = 512;
 /// A driver that keeps failing will not get better.
 const RESTARTS: u32 = 8;
 
+const SERVICES_FILE: &str = "services";
 /// Names the program to run instead of the shell.
 const MAIN_FILE: &str = "main";
 const SHELL: &str = "shell";
@@ -41,6 +69,22 @@ const SHELL: &str = "shell";
 const NO_MAIN_PROGRAM: u64 = 200;
 const NO_CONSOLE: u64 = 201;
 const MAIN_FAULTED: u64 = 202;
+/// A device may still write to memory that its lender no longer holds.
+const LOST_PCI: u64 = 203;
+const NO_SERVICE: u64 = 204;
+
+/// One line of the services file, and what became of it.
+struct Service {
+    name: &'static str,
+    program: &'static str,
+    /// The badge of the PCI function it drives, or zero.
+    function: u64,
+    arguments: &'static str,
+    /// Kept open so that callers survive a restart.
+    channel: Channel,
+    budget: Option<Budget>,
+    restarts: u32,
+}
 
 struct System {
     space: Space,
@@ -50,6 +94,7 @@ struct System {
     /// Kept open so that callers survive a restart of the driver.
     console: Channel,
     files: &'static [u8],
+    log: Log,
 }
 
 extern "C" fn start(space: u64, budget: u64, machine: u64, bundle: u64, pages: u64) -> ! {
@@ -57,7 +102,14 @@ extern "C" fn start(space: u64, budget: u64, machine: u64, bundle: u64, pages: u
     assert!(!STARTED.swap(true, Ordering::Relaxed));
     let budget = Budget::from_raw(budget);
     let machine = Machine::from_raw(machine);
+    let space = Space::from_raw(space);
     let (Ok(supervisor), Ok(console)) = (budget.channel(), budget.channel()) else {
+        machine.shutdown(NO_CONSOLE)
+    };
+    let log = console
+        .client(INIT)
+        .and_then(|client| Log::new(&space, &budget, client));
+    let Ok(log) = log else {
         machine.shutdown(NO_CONSOLE)
     };
     // SAFETY: The kernel maps the whole bundle here, read-only, for as long
@@ -67,14 +119,16 @@ extern "C" fn start(space: u64, budget: u64, machine: u64, bundle: u64, pages: u
         core::slice::from_raw_parts(start, (pages * PAGE) as usize)
     };
     let system = System {
-        space: Space::from_raw(space),
+        space,
         budget,
         machine,
         supervisor,
         console,
         files,
+        log,
     };
     let code = system.run(&Memory::from_raw(bundle));
+    system.log.finish();
     system.machine.shutdown(code)
 }
 
@@ -89,54 +143,293 @@ impl System {
         let Ok(mut driver) = self.start_console() else {
             return NO_CONSOLE;
         };
-        if let Ok(client) = self.console.client(CONSOLE) {
-            set_output(client);
+        let mut services = self.services();
+        let functions = services.iter().flatten().any(|s| s.function != 0);
+        let pci = match functions.then(|| self.start_pci()).transpose() {
+            Ok(pci) => pci,
+            Err(error) => {
+                self.log.line(format_args!("cannot start pci: {error:?}"));
+                return NO_SERVICE;
+            }
+        };
+        let resets = pci
+            .as_ref()
+            .map(|pci| Resets::new(&self.space, &self.budget, pci, &self.supervisor))
+            .transpose();
+        let Ok(resets) = resets else {
+            return NO_SERVICE;
+        };
+        for index in 0..services.len() {
+            match self.start_service(index, &services, pci.as_ref()) {
+                Ok(budget) => {
+                    if let Some(service) = &mut services[index] {
+                        service.budget = budget;
+                    }
+                }
+                Err(error) => {
+                    let program = services[index].as_ref().map_or("", |s| s.program);
+                    self.log
+                        .line(format_args!("cannot start {program}: {error:?}"));
+                    return NO_SERVICE;
+                }
+            }
         }
+
         let main = self
             .file(MAIN_FILE)
             .and_then(|name| core::str::from_utf8(name).ok())
             .map_or(SHELL, str::trim);
-        if let Err(error) = self.start_main(main, bundle) {
-            println!("init: cannot start {main}: {error:?}");
+        if let Err(error) = self.start_main(main, bundle, &services) {
+            self.log
+                .line(format_args!("cannot start {main}: {error:?}"));
             return NO_MAIN_PROGRAM;
         }
         let mut restarts = 0;
         loop {
-            match self.supervisor.receive(FOREVER) {
+            let (badge, end) = match self.supervisor.receive(FOREVER) {
+                Ok(Message::Signal(bits)) => {
+                    // Functions have been stopped, or could not be.
+                    for index in 0..SERVICES {
+                        if bits & reset::stopped(index) != 0 {
+                            self.start_again(index, &mut services, pci.as_ref());
+                        } else if bits & reset::failed(index) != 0 {
+                            self.give_up(index, &mut services, "its function did not stop");
+                        }
+                    }
+                    continue;
+                }
+                Ok(Message::Call {
+                    badge: REQUEST,
+                    words,
+                    token,
+                    ..
+                }) => {
+                    let wanted = services.iter().position(|service| {
+                        let name = service.as_ref().and_then(|s| system::pack(s.name));
+                        words[0] == system::RESTART && name == Some(words[1])
+                    });
+                    let _ = token.reply([wanted.map_or(Error::Invalid as u64, |_| 0), 0, 0, 0]);
+                    if let Some(index) = wanted {
+                        self.end(index, &mut services, resets.as_ref(), pci.as_ref());
+                    }
+                    continue;
+                }
                 Ok(Message::Exit { badge: MAIN, code }) => return code,
+                Ok(Message::Exit { badge, code }) => (badge, Err(code)),
                 Ok(Message::Fault {
-                    badge: MAIN,
+                    badge,
                     vector,
                     address,
                     instruction,
                     ..
-                }) => {
-                    println!(
-                        "init: {main} faulted: vector {vector} at {instruction:#x}, address {address:#x}"
-                    );
-                    return MAIN_FAULTED;
-                }
-                Ok(
-                    Message::Exit { badge: CONSOLE, .. } | Message::Fault { badge: CONSOLE, .. },
-                ) => {
+                }) => (badge, Ok((vector, instruction, address))),
+                _ => continue,
+            };
+            let index = badge.checked_sub(SERVICE).map_or(SERVICES, |i| i as usize);
+            let service = services.get(index).and_then(Option::as_ref);
+            let name = match badge {
+                MAIN => main,
+                CONSOLE => "console",
+                PCI => "pci",
+                _ => service.map_or("a program", |s| s.program),
+            };
+            match end {
+                Ok((vector, instruction, address)) => self.log.line(format_args!(
+                    "{name} faulted: vector {vector} at {instruction:#x}, address {address:#x}"
+                )),
+                Err(code) => self.log.line(format_args!("{name} ended with {code}")),
+            }
+            match badge {
+                MAIN => return MAIN_FAULTED,
+                PCI => return LOST_PCI,
+                CONSOLE => {
                     restarts += 1;
                     let _ = driver.destroy();
                     match self.start_console() {
                         Ok(next) if restarts <= RESTARTS => driver = next,
                         _ => return NO_CONSOLE,
                     }
-                    println!("init: restarted the console");
+                    self.log.line(format_args!("restarted the console"));
+                }
+                _ if service.is_some() => {
+                    self.end(index, &mut services, resets.as_ref(), pci.as_ref());
                 }
                 _ => {}
             }
         }
     }
 
+    /// Read the services file. A line that makes no sense is reported and
+    /// skipped.
+    fn services(&self) -> [Option<Service>; SERVICES] {
+        let text = self.file(SERVICES_FILE).unwrap_or(b"");
+        let text = core::str::from_utf8(text).unwrap_or("");
+        let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+        let mut taken = [0; SERVICES];
+        core::array::from_fn(|index| {
+            let line = lines.next()?;
+            let mut words = line.splitn(4, ' ');
+            let (name, program, function) = (words.next()?, words.next()?, words.next()?);
+            let function = match function {
+                "-" => 0,
+                address => match pci::parse_address(address) {
+                    Some(badge) => badge,
+                    None => {
+                        self.log.line(format_args!("ignored `{line}`"));
+                        return None;
+                    }
+                },
+            };
+            // Two drivers would undo each other's work.
+            if function != 0 && taken.contains(&function) {
+                self.log
+                    .line(format_args!("ignored `{line}`: the function is taken"));
+                return None;
+            }
+            taken[index] = function;
+            Some(Service {
+                name,
+                program,
+                function,
+                arguments: words.next().unwrap_or(""),
+                channel: self.budget.channel().ok()?,
+                budget: None,
+                restarts: 0,
+            })
+        })
+    }
+
+    /// A service has ended or must end now. If it drove a function, that is
+    /// stopped before anything else. Until then the device may still use its
+    /// buffers, which the PCI service therefore keeps.
+    fn end(
+        &self,
+        index: usize,
+        services: &mut [Option<Service>; SERVICES],
+        resets: Option<&Resets>,
+        pci: Option<&Channel>,
+    ) {
+        let Some(service) = &mut services[index] else {
+            return;
+        };
+        // It may be on its way already.
+        let Some(budget) = service.budget.take() else {
+            return;
+        };
+        let _ = budget.destroy();
+        match resets.filter(|_| service.function != 0) {
+            Some(resets) => resets.request(index, service.function),
+            None => self.start_again(index, services, pci),
+        }
+    }
+
+    fn start_again(
+        &self,
+        index: usize,
+        services: &mut [Option<Service>; SERVICES],
+        pci: Option<&Channel>,
+    ) {
+        let Some(service) = &mut services[index] else {
+            return;
+        };
+        service.restarts += 1;
+        if service.restarts > RESTARTS {
+            return self.give_up(index, services, "it keeps ending");
+        }
+        let program = service.program;
+        match self.start_service(index, services, pci) {
+            Ok(budget) => {
+                if let Some(service) = &mut services[index] {
+                    service.budget = budget;
+                }
+                self.log.line(format_args!("restarted {program}"));
+            }
+            Err(_) => self.give_up(index, services, "it cannot start"),
+        }
+    }
+
+    /// Closing the channel tells everyone who waits.
+    fn give_up(&self, index: usize, services: &mut [Option<Service>; SERVICES], reason: &str) {
+        if let Some(service) = services[index].take() {
+            self.log
+                .line(format_args!("gave up on {}: {reason}", service.program));
+        }
+    }
+
+    /// Start the one other program that holds the machine.
+    fn start_pci(&self) -> Result<Channel> {
+        let channel = self.budget.channel()?;
+        let budget = self.budget.create(SERVICE_FRAMES, SERVICE_OBJECTS)?;
+        let supervisor = self.supervisor.client(PCI)?;
+        let listen = channel.duplicate(rights::RECEIVE)?;
+        let machine = self.machine.duplicate(rights::USE)?;
+        let file = self.file("pci").ok_or(Error::Gone)?;
+        let launch = Launch {
+            space: &self.space,
+            budget: &budget,
+            supervisor: Some(&supervisor),
+            arguments: b"",
+        };
+        launch.start(
+            file,
+            [
+                (NAME, self.console.client(PCI)?.into_raw()),
+                ("listen", listen.into_raw()),
+                ("machine", machine.into_raw()),
+            ],
+        )?;
+        budget.into_raw();
+        // Without a receiver here, calls fail as soon as the service ends.
+        channel.client(0)
+    }
+
+    /// Start a service, if there is one at `index`. It receives its end of
+    /// the channel, the services before it and, if it drives a function, a
+    /// channel that reaches only that one.
+    fn start_service(
+        &self,
+        index: usize,
+        services: &[Option<Service>; SERVICES],
+        pci: Option<&Channel>,
+    ) -> Result<Option<Budget>> {
+        let Some(service) = &services[index] else {
+            return Ok(None);
+        };
+        let budget = self.budget.create(SERVICE_FRAMES, SERVICE_OBJECTS)?;
+        let badge = SERVICE + index as u64;
+        let supervisor = self.supervisor.client(badge)?;
+        let file = self.file(service.program).ok_or(Error::Gone)?;
+        let mut grants = [("", 0); 3 + SERVICES];
+        let listen = rights::RECEIVE | rights::SIGNAL | rights::DUPLICATE;
+        let listen = service.channel.duplicate(listen)?;
+        grants[0] = (NAME, self.console.client(badge)?.into_raw());
+        grants[1] = ("listen", listen.into_raw());
+        let mut count = 2;
+        if let Some(pci) = pci.filter(|_| service.function != 0) {
+            let function = pci.badged(rights::CALL, service.function)?;
+            grants[count] = (pci::NAME, function.into_raw());
+            count += 1;
+        }
+        for earlier in services[..index].iter().flatten() {
+            let channel = earlier.channel.client(badge)?;
+            grants[count] = (earlier.name, channel.into_raw());
+            count += 1;
+        }
+        let launch = Launch {
+            space: &self.space,
+            budget: &budget,
+            supervisor: Some(&supervisor),
+            arguments: service.arguments.as_bytes(),
+        };
+        launch.start_with(file, &grants[..count])?;
+        Ok(Some(budget))
+    }
+
     /// Start the serial driver with the port, its interrupt and the
     /// receiving end of the console channel.
     fn start_console(&self) -> Result<Budget> {
         let budget = self.budget.create(CONSOLE_FRAMES, CONSOLE_OBJECTS)?;
-        let file = self.file("console").ok_or(kest::Error::Gone)?;
+        let file = self.file("console").ok_or(Error::Gone)?;
         let listen = rights::RECEIVE | rights::SIGNAL;
         let ports = self.machine.ports(SERIAL_PORT, SERIAL_PORTS)?;
         let interrupt = self.machine.interrupt(SERIAL_LINE, &self.console, 1)?;
@@ -159,8 +452,15 @@ impl System {
     }
 
     /// Start the main program with everything that is left.
-    fn start_main(&self, name: &str, bundle: &Memory) -> Result<()> {
-        let file = self.file(name).ok_or(kest::Error::Gone)?;
+    fn start_main(
+        &self,
+        name: &str,
+        bundle: &Memory,
+        services: &[Option<Service>; SERVICES],
+    ) -> Result<()> {
+        // Words after the first are the program's arguments.
+        let (name, arguments) = name.split_once(' ').unwrap_or((name, ""));
+        let file = self.file(name).ok_or(Error::Gone)?;
         let usage = self.budget.usage()?;
         let frames = (usage.frame_limit - usage.frames).saturating_sub(RESERVED_FRAMES);
         let objects = (usage.object_limit - usage.objects).saturating_sub(RESERVED_OBJECTS);
@@ -170,15 +470,22 @@ impl System {
             space: &self.space,
             budget: &budget,
             supervisor: Some(&supervisor),
-            arguments: b"",
+            arguments: arguments.as_bytes(),
         };
-        launch.start(
-            file,
-            [
-                (NAME, self.console.client(MAIN)?.into_raw()),
-                ("bundle", bundle.duplicate(rights::READ)?.into_raw()),
-            ],
-        )?;
+        let mut grants = [("", 0); 3 + SERVICES];
+        grants[0] = (NAME, self.console.client(MAIN)?.into_raw());
+        grants[1] = ("bundle", bundle.duplicate(rights::READ)?.into_raw());
+        let system = self.supervisor.badged(rights::CALL, REQUEST)?;
+        grants[2] = (system::NAME, system.into_raw());
+        let mut count = 3;
+        for service in services.iter().flatten() {
+            // Without a badge, so that the program can tell its own clients
+            // apart.
+            let channel = service.channel.client(0)?;
+            grants[count] = (service.name, channel.into_raw());
+            count += 1;
+        }
+        launch.start_with(file, &grants[..count])?;
         // The program lives on without a name for its budget.
         budget.into_raw();
         Ok(())

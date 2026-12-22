@@ -134,6 +134,18 @@ impl Memory {
     pub fn pages(&self) -> Result<u64> {
         Ok(inspect(self.0, Kind::Memory)?.rsi)
     }
+
+    /// Copy bytes from another object. Neither has to be mapped, and if one
+    /// is destroyed meanwhile, this only returns an error.
+    pub fn copy_from(&self, to: usize, source: &Memory, from: usize, bytes: usize) -> Result<()> {
+        const STEP: usize = kest_abi::COPY_BYTES as usize;
+        for done in (0..bytes).step_by(STEP) {
+            let (to, from) = ((to + done) as u64, (from + done) as u64);
+            let count = STEP.min(bytes - done) as u64;
+            call(Call::MemoryCopy, [self.0, to, source.0, from, count, 0])?;
+        }
+        Ok(())
+    }
 }
 
 impl Space {
@@ -334,6 +346,20 @@ impl Machine {
         Ok(Interrupt(results.rdi))
     }
 
+    /// An interrupt that a device raises by writing a value to an address.
+    /// Returns both.
+    pub fn message(&self, channel: &Channel, bits: u64) -> Result<(Interrupt, u64, u32)> {
+        let arguments = [self.0, kest_abi::MESSAGE, channel.0, bits, 0, 0];
+        let results = call(Call::InterruptCreate, arguments)?;
+        Ok((Interrupt(results.rdi), results.rsi, results.rdx as u32))
+    }
+
+    /// Where a device finds one page of memory. Whoever tells a device must
+    /// stop it before the memory goes away.
+    pub fn address(&self, memory: &Memory, page: u64) -> Result<u64> {
+        Ok(call(Call::MemoryAddress, [self.0, memory.0, page, 0, 0, 0])?.rdi)
+    }
+
     /// Device registers as memory.
     pub fn device_memory(&self, physical: u64, pages: u64) -> Result<Memory> {
         let results = call(Call::DeviceMemoryCreate, [self.0, physical, pages, 0, 0, 0])?;
@@ -355,6 +381,22 @@ impl Ports {
         call(
             Call::PortWrite,
             [self.0, offset.into(), 1, value.into(), 0, 0],
+        )
+        .map(|_| ())
+    }
+}
+
+impl Ports {
+    /// Read four bytes at once.
+    pub fn read_wide(&self, offset: u16) -> Result<u32> {
+        Ok(call(Call::PortRead, [self.0, offset.into(), 4, 0, 0, 0])?.rdi as u32)
+    }
+
+    /// Write four bytes at once.
+    pub fn write_wide(&self, offset: u16, value: u32) -> Result<()> {
+        call(
+            Call::PortWrite,
+            [self.0, offset.into(), 4, value.into(), 0, 0],
         )
         .map(|_| ())
     }

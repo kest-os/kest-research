@@ -8,7 +8,7 @@
 //! this cannot rule out.
 
 use crate::bundle::{self, File as Packed};
-use crate::scenario::{Bundle, SAMPLE};
+use crate::scenario::SAMPLE;
 use crate::{Result, TARGET, cargo, elf, execute, observe::Layout, sha256};
 use std::env;
 use std::fs::{self, File};
@@ -16,15 +16,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const PROFILE: &str = "kernel";
-/// Every crate of user programs.
-const PROGRAMS: [&str; 5] = [
-    "kest-init",
-    "kest-console",
-    "kest-shell",
-    "kest-check",
-    "kest-demos",
-];
-
 /// Where finished images are published, relative to the workspace root.
 pub const OUTPUT: &str = "target/kest";
 
@@ -109,6 +100,20 @@ pub fn image(root: &Path, image: Image, environment: &[(&str, &str)]) -> Result<
     Ok(published)
 }
 
+/// The directories in `user` that hold programs.
+fn program_crates(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut crates = Vec::new();
+    for entry in fs::read_dir(root.join("user"))? {
+        let path = entry?.path();
+        let source = path.join("src");
+        if source.join("main.rs").is_file() || source.join("bin").is_dir() {
+            crates.push(path);
+        }
+    }
+    crates.sort();
+    Ok(crates)
+}
+
 /// Build every user program. Returns each name with its stripped file.
 ///
 /// The programs have a target directory of their own, because they link
@@ -120,14 +125,22 @@ pub fn programs(root: &Path, environment: &[(&str, &str)]) -> Result<Vec<Packed>
         "-Clink-arg=-Tuser/program.ld",
         "-Clink-arg=-zmax-page-size=4096",
     ];
+    let crates = program_crates(root)?;
+    let package = |path: &Path| -> Result<String> {
+        let name = path.file_name().and_then(|name| name.to_str());
+        Ok(format!("kest-{}", name.ok_or("crate names must be UTF-8")?))
+    };
     let mut build = optimized();
     build
         .current_dir(root)
-        .args(["--config", &flags(root, &link)?, "build", "--quiet"])
+        .args(["--config", &flags(root, &link)?, "build", "--quiet"]);
+    for path in &crates {
+        build.args(["--package", &package(path)?]);
+    }
+    build
         .arg("--target-dir")
         .arg(&target)
-        .args(["--target", TARGET, "--profile", "user"])
-        .args(PROGRAMS.iter().flat_map(|name| ["--package", name]));
+        .args(["--target", TARGET, "--profile", "user"]);
     execute(build.envs(environment.iter().copied()))?;
 
     // Every executable in the output directory comes from one of these
@@ -135,13 +148,10 @@ pub fn programs(root: &Path, environment: &[(&str, &str)]) -> Result<Vec<Packed>
     // sources for the names.
     let output = target.join(TARGET).join("user");
     let mut names: Vec<String> = Vec::new();
-    for package in PROGRAMS {
-        let source = root
-            .join("user")
-            .join(package.trim_start_matches("kest-"))
-            .join("src");
+    for path in crates {
+        let source = path.join("src");
         if source.join("main.rs").is_file() {
-            names.push(package.into());
+            names.push(package(&path)?);
         }
         if let Ok(entries) = fs::read_dir(source.join("bin")) {
             for entry in entries {
@@ -162,12 +172,12 @@ pub fn programs(root: &Path, environment: &[(&str, &str)]) -> Result<Vec<Packed>
         .collect()
 }
 
-/// Pack programs into one of the bundles that scenarios boot with. `main`
-/// replaces the program that runs first after the console.
-pub fn bundle(programs: &[Packed], kind: Bundle, main: Option<&str>) -> Result<Option<Vec<u8>>> {
-    let copy = |file: &Packed| Packed {
-        name: file.name.clone(),
-        bytes: file.bytes.clone(),
+/// Pack every program and the sample file. `main` runs instead of the shell
+/// and `services` is what `user/init` starts.
+pub fn bundle(programs: &[Packed], main: Option<&str>, services: &str) -> Result<Vec<u8>> {
+    let text = |name: &str, text: &str| Packed {
+        name: name.into(),
+        bytes: text.into(),
     };
     let init = programs
         .iter()
@@ -176,29 +186,16 @@ pub fn bundle(programs: &[Packed], kind: Bundle, main: Option<&str>) -> Result<O
     let mut files: Vec<Packed> = programs
         .iter()
         .filter(|file| file.name != "init")
-        .map(copy)
+        .cloned()
         .collect();
-    files.push(Packed {
-        name: "sample".into(),
-        bytes: SAMPLE.into(),
-    });
-    let main = main.or((kind == Bundle::Check).then_some("check"));
+    files.push(text("sample", SAMPLE));
     if let Some(name) = main {
-        files.push(Packed {
-            name: "main".into(),
-            bytes: name.into(),
-        });
+        files.push(text("main", name));
     }
-    Ok(match kind {
-        Bundle::Shell | Bundle::Check => Some(bundle::pack(&init.bytes, &files)?),
-        Bundle::Garbage => Some(vec![0xa5; 4096]),
-        Bundle::Truncated => {
-            let mut bundle = bundle::pack(&init.bytes, &files)?;
-            bundle.truncate(4096);
-            Some(bundle)
-        }
-        Bundle::Missing => None,
-    })
+    if !services.is_empty() {
+        files.push(text("services", services));
+    }
+    bundle::pack(&init.bytes, &files)
 }
 
 /// The build ID the linker stored in an image: the eight bytes after the
@@ -236,7 +233,7 @@ pub fn all() -> Result<()> {
         println!("{}  {OUTPUT}/{name}", sha256::of_bytes(&bytes));
     }
     let programs = programs(&root, &[])?;
-    let bytes = bundle(&programs, Bundle::Shell, None)?.ok_or("no bundle")?;
+    let bytes = bundle(&programs, None, "")?;
     let path = format!("{OUTPUT}/bundle.bin");
     fs::write(&path, &bytes)?;
     println!("{}  {path}", sha256::of_bytes(&bytes));
