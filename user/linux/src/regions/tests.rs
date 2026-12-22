@@ -263,7 +263,77 @@ fn a_new_program_finds_nothing_of_the_old_one() {
     assert_eq!(access(&mut regions, start, None), Ok(0));
 }
 
-/// Compare long runs of random requests with a table of single pages.
+#[test]
+fn a_copy_shares_memory_until_someone_writes() {
+    const BASE: u64 = 0x10_0000;
+    const NEXT: u64 = BASE + CHUNK * PAGE;
+    let (mut first, mut second) = (small(), small());
+    first.place(BASE, 2 * CHUNK * PAGE, READ | WRITE).unwrap();
+    for address in [BASE, BASE + PAGE, NEXT] {
+        access(&mut first, address, Some(7)).unwrap();
+    }
+    first.copy_to(&mut second).unwrap();
+    first.share();
+    first.backing.limit = Some(CHUNK as usize);
+    second.backing.limit = Some(0);
+    for address in [BASE, BASE + PAGE, NEXT] {
+        for regions in [&mut first, &mut second] {
+            assert_eq!(access(regions, address, None), Ok(7));
+        }
+    }
+    // One write is enough to separate the piece, but not the others.
+    assert_eq!(access(&mut first, BASE, Some(8)), Ok(7));
+    assert_eq!(access(&mut first, BASE + PAGE, Some(9)), Ok(7));
+    assert_eq!(access(&mut second, BASE, Some(6)), Err(Errno::NOMEM));
+    assert_eq!(access(&mut first, NEXT, Some(8)), Err(Errno::NOMEM));
+    second.backing.limit = None;
+    assert_eq!(access(&mut second, BASE, Some(6)), Ok(7));
+    for (address, values) in [(BASE, [8, 6]), (BASE + PAGE, [9, 7]), (NEXT, [7, 7])] {
+        let found = [&mut first, &mut second].map(|r| access(r, address, None).unwrap());
+        assert_eq!(found, values);
+    }
+}
+
+#[test]
+fn a_copy_knows_which_memory_has_a_file() {
+    const BASE: u64 = 0x10_0000;
+    let (mut regions, mut other) = (small(), small());
+    regions.place(BASE, 2 * PAGE, READ | WRITE).unwrap();
+    access(&mut regions, BASE, Some(7)).unwrap();
+    regions.describe(BASE, PAGE, Source::File).unwrap();
+    regions
+        .describe(BASE + PAGE, PAGE, Source::Nothing)
+        .unwrap();
+    regions.copy_to(&mut other).unwrap();
+    regions.share();
+    assert_eq!(other.forget(BASE, PAGE), Err(Errno::INVAL));
+    assert_eq!(access(&mut other, BASE, None), Ok(7));
+    assert_eq!(access(&mut other, BASE + PAGE, None), Err(Errno::FAULT));
+}
+
+#[test]
+fn a_copy_that_does_not_fit_changes_nothing() {
+    const BASE: u64 = 0x10_0000;
+    let mut regions = small();
+    for page in [0, 2, 4] {
+        let address = BASE + page * PAGE;
+        regions.place(address, PAGE, READ | WRITE).unwrap();
+        access(&mut regions, address, Some(7)).unwrap();
+    }
+    let places = std::vec![None, None];
+    let mut other = Regions::new(Machine::default(), places.leak());
+    assert_eq!(regions.copy_to(&mut other), Err(Errno::NOMEM));
+    other.clear(Machine::default());
+    assert_eq!(access(&mut other, BASE, None), Err(Errno::FAULT));
+    // Nobody shares it, so writing takes no memory.
+    regions.backing.limit = Some(0);
+    for page in [0, 2, 4] {
+        assert_eq!(access(&mut regions, BASE + page * PAGE, Some(8)), Ok(7));
+    }
+}
+
+/// Compare long runs of random requests with a table of single pages. Now
+/// and then one process becomes a copy of another.
 #[test]
 fn random_requests_agree_with_a_simple_model() {
     const PAGES: u64 = 400;
@@ -276,11 +346,23 @@ fn random_requests_agree_with_a_simple_model() {
         state % limit
     };
     for _ in 0..40 {
+        let mut processes = [const { None }; 3];
         let mut regions = small();
         // Keep everything inside the pages that the model knows.
         regions.place(FIRST, BASE - FIRST, 0).unwrap();
-        let mut model = BTreeMap::<u64, (u8, u8)>::new();
-        for _ in 0..1500 {
+        processes[0] = Some((regions, BTreeMap::<u64, (u8, u8)>::new()));
+        for _ in 0..3000 {
+            let (from, to) = (random(3) as usize, random(3) as usize);
+            if from != to && random(50) == 0 && processes[from].is_some() {
+                let mut copy = small();
+                let (regions, model) = processes[from].as_mut().unwrap();
+                regions.copy_to(&mut copy).unwrap();
+                regions.share();
+                processes[to] = Some((copy, model.clone()));
+            }
+            let Some((regions, model)) = &mut processes[from] else {
+                continue;
+            };
             let page = random(PAGES);
             let most = if random(4) == 0 { 150 } else { 12 };
             let count = 1 + random(most).min(PAGES - page - 1);
@@ -299,7 +381,7 @@ fn random_requests_agree_with_a_simple_model() {
                         assert!(!model.keys().any(|page| taken.contains(page)));
                         assert!(taken.end <= page || page + count <= taken.start);
                         let value = random(256) as u8;
-                        let written = access(&mut regions, found, Some(value)).is_ok();
+                        let written = access(regions, found, Some(value)).is_ok();
                         regions.replace(start, bytes, found).unwrap();
                         model.extend((page..page + count).map(|page| (page, (allowed, 0))));
                         if written {
@@ -368,14 +450,16 @@ fn random_requests_agree_with_a_simple_model() {
                             Ok(old)
                         }
                     };
-                    assert_eq!(access(&mut regions, start, write), expected);
+                    assert_eq!(access(regions, start, write), expected);
                 }
             }
         }
-        for page in 0..PAGES {
-            let found = access(&mut regions, BASE + page * PAGE, None).ok();
-            let expected = model.get(&page).filter(|entry| entry.0 != 0);
-            assert_eq!(found, expected.map(|entry| entry.1));
+        for (regions, model) in processes.iter_mut().flatten() {
+            for page in 0..PAGES {
+                let found = access(regions, BASE + page * PAGE, None).ok();
+                let expected = model.get(&page).filter(|entry| entry.0 != 0);
+                assert_eq!(found, expected.map(|entry| entry.1));
+            }
         }
     }
 }

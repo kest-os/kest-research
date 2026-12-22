@@ -7,6 +7,9 @@
 //! The mappings are only a cache of this table. Changing a region removes
 //! its mapping, and the next touch brings it back. A thread that touches a
 //! region meanwhile faults, waits for this program and then tries again.
+//!
+//! A copy of a process first has the same memory. Neither may write to it.
+//! The first touch that wants to gets memory of its own.
 
 use crate::list::List;
 use crate::{Errno, Result};
@@ -69,10 +72,28 @@ pub struct Region<M> {
     start: u64,
     pages: u64,
     access: u8,
-    /// The memory and its first page that belongs here.
-    memory: Option<(M, u64)>,
+    part: Option<Part<M>>,
     mapped: bool,
     source: Source,
+}
+
+/// Where the contents of a region are.
+struct Part<M> {
+    memory: M,
+    /// The first page of the memory that belongs to the region.
+    first: u64,
+    /// Another process may have it too, so nobody writes to it.
+    shared: bool,
+}
+
+impl<M> Part<M> {
+    fn own(memory: M) -> Self {
+        Self {
+            memory,
+            first: 0,
+            shared: false,
+        }
+    }
 }
 
 /// Where the contents of a region came from.
@@ -166,11 +187,12 @@ impl<B: Backing<Memory: 'static>> Regions<B> {
             return Err(Errno::NOMEM);
         }
         let front = (address - region.start) / PAGE;
-        let memory = match &region.memory {
-            Some((memory, first)) => {
-                let shared = self.backing.share(memory).ok_or(Errno::NOMEM)?;
-                Some((shared, first + front))
-            }
+        let part = match &region.part {
+            Some(part) => Some(Part {
+                memory: self.backing.share(&part.memory).ok_or(Errno::NOMEM)?,
+                first: part.first + front,
+                shared: part.shared,
+            }),
             None => None,
         };
         self.hide(index);
@@ -179,7 +201,7 @@ impl<B: Backing<Memory: 'static>> Regions<B> {
             start: address,
             pages: region.pages - front,
             access: region.access,
-            memory,
+            part,
             mapped: false,
             source: region.source,
         };
@@ -201,7 +223,7 @@ impl<B: Backing<Memory: 'static>> Regions<B> {
             && let Some(before) = self.list.get_mut(before)
             && before.end() == start
             && before.access == access
-            && before.memory.is_none()
+            && before.part.is_none()
             && before.source == Source::Program
         {
             before.pages += pages;
@@ -211,7 +233,7 @@ impl<B: Backing<Memory: 'static>> Regions<B> {
             start,
             pages,
             access,
-            memory: None,
+            part: None,
             mapped: false,
             source: Source::Program,
         };
@@ -365,7 +387,7 @@ impl<B: Backing<Memory: 'static>> Regions<B> {
             if let Some(region) = self.list.get_mut(index) {
                 region.source = source;
                 if source == Source::Nothing {
-                    region.memory = None;
+                    region.part = None;
                 }
             }
             index += 1;
@@ -396,7 +418,7 @@ impl<B: Backing<Memory: 'static>> Regions<B> {
         while self.list.get(index).is_some_and(|r| r.start < end) {
             self.hide(index);
             if let Some(region) = self.list.get_mut(index) {
-                region.memory = None;
+                region.part = None;
             }
             index += 1;
         }
@@ -461,7 +483,7 @@ impl<B: Backing<Memory: 'static>> Regions<B> {
         while let Some(before) = first.checked_sub(1).and_then(|at| self.list.get(at))
             && before.end() == start
             && before.access == access
-            && before.memory.is_some()
+            && before.part.is_some()
             && before.source == source
             && before.pages <= pages
             && before.pages + pages <= CHUNK
@@ -481,9 +503,10 @@ impl<B: Backing<Memory: 'static>> Regions<B> {
             // Nobody may write to it any more.
             self.hide(small);
             if let Some(region) = self.list.get(small)
-                && let Some((from, first)) = &region.memory
+                && let Some(part) = &region.part
             {
-                if !self.backing.copy(&memory, at, from, *first, region.pages) {
+                let (from, first) = (&part.memory, part.first);
+                if !self.backing.copy(&memory, at, from, first, region.pages) {
                     return index;
                 }
                 at += region.pages;
@@ -495,9 +518,69 @@ impl<B: Backing<Memory: 'static>> Regions<B> {
         if let Some(region) = self.list.get_mut(first) {
             region.start = start;
             region.pages = pages;
-            region.memory = Some((memory, 0));
+            region.part = Some(Part::own(memory));
         }
         first
+    }
+
+    /// Give a region memory of its own with the same contents.
+    fn separate(&mut self, index: usize) -> Result<()> {
+        let region = self.list.get(index).ok_or(Errno::FAULT)?;
+        let part = region.part.as_ref().ok_or(Errno::FAULT)?;
+        let own = self.backing.allocate(region.pages).ok_or(Errno::NOMEM)?;
+        let (from, first) = (&part.memory, part.first);
+        if !self.backing.copy(&own, 0, from, first, region.pages) {
+            return Err(Errno::NOMEM);
+        }
+        self.hide(index);
+        if let Some(region) = self.list.get_mut(index) {
+            region.part = Some(Part::own(own));
+        }
+        Ok(())
+    }
+
+    /// Let `other`, which is empty, start with everything that is here. If
+    /// this fails, it has some of it and must be cleared. If not, nobody may
+    /// use it before [`Regions::share`].
+    pub fn copy_to(&mut self, other: &mut Self) -> Result<()> {
+        for index in 0..self.list.len() {
+            let region = self.list.get(index).ok_or(Errno::FAULT)?;
+            let part = match &region.part {
+                Some(part) => Some(Part {
+                    memory: self.backing.share(&part.memory).ok_or(Errno::NOMEM)?,
+                    first: part.first,
+                    shared: true,
+                }),
+                None => None,
+            };
+            let copy = Region {
+                start: region.start,
+                pages: region.pages,
+                access: region.access,
+                part,
+                mapped: false,
+                source: region.source,
+            };
+            let added = other.list.insert(index, copy);
+            added.map_err(|_| Errno::NOMEM)?;
+        }
+        Ok(())
+    }
+
+    /// Do not write to the present memory any more, because there is a copy
+    /// that has it too. This is the moment that the copy shows.
+    pub fn share(&mut self) {
+        for index in 0..self.list.len() {
+            if let Some(region) = self.list.get_mut(index)
+                && let Some(part) = &mut region.part
+                && !part.shared
+            {
+                part.shared = true;
+                if region.access & WRITE != 0 {
+                    self.hide(index);
+                }
+            }
+        }
     }
 
     /// Bring in the page at `address` for a program that wants `access`.
@@ -514,7 +597,7 @@ impl<B: Backing<Memory: 'static>> Regions<B> {
         if region.access == 0 || region.access & access != access {
             return Err(Errno::ACCES);
         }
-        if region.memory.is_none() && region.pages > CHUNK {
+        if region.part.is_none() && region.pages > CHUNK {
             let size = CHUNK * PAGE;
             let (start, end) = (region.start, region.end());
             let first = (address - address % size).max(start);
@@ -523,39 +606,47 @@ impl<B: Backing<Memory: 'static>> Regions<B> {
             self.split(last)?;
         }
         let mut index = self.after(address);
-        if self.list.get(index).is_some_and(|r| r.memory.is_none()) {
+        if self.list.get(index).is_some_and(|r| r.part.is_none()) {
             index = self.gather(index);
+        }
+        let region = self.list.get(index).ok_or(Errno::FAULT)?;
+        if access & WRITE != 0 && region.part.as_ref().is_some_and(|part| part.shared) {
+            self.separate(index)?;
         }
         let region = self.list.get_mut(index).ok_or(Errno::FAULT)?;
         if region.mapped {
             return Ok(());
         }
-        if region.memory.is_none() {
+        if region.part.is_none() {
             let memory = self.backing.allocate(region.pages).ok_or(Errno::NOMEM)?;
-            region.memory = Some((memory, 0));
+            region.part = Some(Part::own(memory));
         }
-        let mut again = true;
-        while let Some((memory, first)) = &region.memory {
-            let (start, pages) = (region.start, region.pages);
-            match self
-                .backing
-                .map(memory, start, *first, pages, region.access)
-            {
-                Ok(()) => break,
-                // A neighbour that was cut from the same memory needs it
-                // differently, so this part becomes memory of its own.
-                Err(Refusal::Conflict) if again => {
-                    again = false;
-                    let own = self.backing.allocate(pages).ok_or(Errno::NOMEM)?;
-                    if !self.backing.copy(&own, 0, memory, *first, pages) {
-                        return Err(Errno::NOMEM);
-                    }
-                    region.memory = Some((own, 0));
-                }
-                Err(_) => return Err(Errno::NOMEM),
+        match self.show(index) {
+            // A neighbour that was cut from the same memory needs it
+            // differently, so this part becomes memory of its own.
+            Err(Refusal::Conflict) => {
+                self.separate(index)?;
+                self.show(index)
             }
+            result => result,
         }
-        region.mapped = true;
+        .map_err(|_| Errno::NOMEM)
+    }
+
+    /// Map a region that has memory.
+    fn show(&mut self, index: usize) -> core::result::Result<(), Refusal> {
+        if let Some(region) = self.list.get_mut(index)
+            && let Some(part) = &region.part
+        {
+            let access = match part.shared {
+                true => region.access & !WRITE,
+                false => region.access,
+            };
+            let (start, pages) = (region.start, region.pages);
+            self.backing
+                .map(&part.memory, start, part.first, pages, access)?;
+            region.mapped = true;
+        }
         Ok(())
     }
 
@@ -572,10 +663,10 @@ impl<B: Backing<Memory: 'static>> Regions<B> {
             other => other,
         })?;
         let region = self.list.get(self.after(address)).ok_or(Errno::FAULT)?;
-        let (memory, first) = region.memory.as_ref().ok_or(Errno::FAULT)?;
-        let offset = first * PAGE + (address - region.start);
+        let part = region.part.as_ref().ok_or(Errno::FAULT)?;
+        let offset = part.first * PAGE + (address - region.start);
         Ok(Piece {
-            memory,
+            memory: &part.memory,
             offset: offset as usize,
             length: length.min((region.end() - address) as usize),
         })
