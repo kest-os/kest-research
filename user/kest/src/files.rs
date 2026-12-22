@@ -45,10 +45,11 @@
 //!   least a third of the disk in total are possible.
 //! - **If the provider ends, the next one finds exactly the state of the
 //!   last successful sync.** If it ends during a sync, the next one finds
-//!   either that state or the new one, never a mixture. The same holds if
-//!   the disk's provider ends or the machine loses power, as long as the
-//!   disk keeps what was flushed. One that ends with its provider does not,
-//!   and says so with [`crate::block::Description::volatile`].
+//!   either that state or the new one, never a mixture. What it finds
+//!   counts as synced. The same holds if the disk's provider ends or the
+//!   machine loses power, as long as the disk keeps what was flushed. One
+//!   that ends with its provider does not, and says so with
+//!   [`crate::block::Description::volatile`].
 //! - A blank disk, whose first MiB is zero, becomes an empty store. A
 //!   provider recognises its own disks and leaves every other one alone.
 //!

@@ -21,8 +21,11 @@ const PASSAGE: usize = PASSAGE_PAGES as usize * PAGE as usize / SECTOR;
 pub enum Fate {
     /// They keep their old values.
     Lost,
-    /// They have their new values, as if only the program had ended.
+    /// They have their new values for good.
     Kept,
+    /// Only the program ended, and the disk goes on. They have their new
+    /// values, which are still not flushed and can be lost another time.
+    Cached,
     /// Only the last write reached the disk, before all others.
     Reordered,
     /// Each one is lost or not.
@@ -30,7 +33,13 @@ pub enum Fate {
 }
 
 impl Fate {
-    pub const ALL: [Self; 4] = [Self::Lost, Self::Kept, Self::Reordered, Self::Mixed];
+    pub const ALL: [Self; 5] = [
+        Self::Lost,
+        Self::Kept,
+        Self::Cached,
+        Self::Reordered,
+        Self::Mixed,
+    ];
 }
 
 /// The budget of the store that runs.
@@ -171,6 +180,7 @@ impl<'a> Fragile<'a> {
         match Fate::ALL[fate as usize] {
             Fate::Lost => self.settle(|_| false),
             Fate::Kept => self.settle(|_| true),
+            Fate::Cached => Ok(()),
             Fate::Reordered => {
                 let last = self.last.clone();
                 self.settle(|sector| last.contains(&sector))

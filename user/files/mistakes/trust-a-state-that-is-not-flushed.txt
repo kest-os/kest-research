@@ -1,0 +1,4 @@
+promise files: an interrupted sync leaves one whole state
+scenario files-treefs-virtio
+file user/files/src/treefs.rs
+- volume.disk.flush().map_err(|_| Unusable::Device)?;

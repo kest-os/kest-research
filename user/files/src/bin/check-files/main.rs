@@ -38,7 +38,7 @@ const MEMORY_PAGES: u64 = 4;
 const PAGE: usize = kest::PAGE as usize;
 /// Random requests between two crashes.
 const STEPS: usize = 60;
-const CRASHES: usize = 12;
+const CRASHES: usize = 15;
 /// Every store has room for this many files.
 const ROOM: usize = 64;
 /// Files that this test creates beside those of the model and two large
@@ -206,6 +206,13 @@ fn run(store: &str, seed: u64, report: &mut Report) -> Result<(), Broken> {
             match report.still(INTERRUPTED, interrupted)? {
                 Some(next) => store = next,
                 None => break,
+            }
+            if let Fate::Cached = fate {
+                // What the store found may still be lost by the disk, but
+                // from now on it counts as synced.
+                report.still(CONTENTS, tester.steps(&store, model, STEPS / 10))?;
+                let power = [Fate::Lost, Fate::Reordered, Fate::Mixed][requests % 3];
+                store = report.still(INTERRUPTED, tester.stop(model, power))?;
             }
         }
     }

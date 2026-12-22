@@ -82,6 +82,7 @@ impl FakeDisk {
 
     /// Lose power. Each sector keeps any value it had since the last flush.
     fn crash(&self, random: &mut Random) {
+        self.go_on();
         let state = &mut *self.0.borrow_mut();
         let mut pending: Vec<_> = state.pending.drain().collect();
         pending.sort_by_key(|(sector, _)| *sector);
@@ -91,6 +92,11 @@ impl FakeDisk {
                 state.durable.insert(sector, *value);
             }
         }
+    }
+
+    /// Work again. What was not flushed is still there and can still be lost.
+    fn go_on(&self) {
+        let state = &mut *self.0.borrow_mut();
         state.fails_after = None;
         state.failed = false;
     }
@@ -443,6 +449,42 @@ fn a_crash_leaves_the_last_sync() {
     }
     if std::env::var("KEST_SEED").is_err() {
         assert!(interrupted.iter().all(|&count| count > 5), "too few");
+    }
+}
+
+/// End only the store after each request of a sync, and lose power later.
+/// What the next store found in between is still there.
+#[test]
+fn a_state_that_was_found_lasts() {
+    for seed in seeds(60) {
+        std::println!("seed {seed}");
+        let random = &mut Random::new(seed);
+        let blocks = 256;
+        let limit = u64::from(blocks) * BLOCK as u64 / 8;
+        let disk = FakeDisk::default();
+        let mut volume = open(&disk, blocks);
+        let mut model = Model::new();
+        for after in 0.. {
+            for _ in 0..4 {
+                assert!(!step(&mut volume, &mut model, random, limit));
+            }
+            disk.fails(true, after);
+            let synced = sync(&mut volume).is_ok();
+            disk.go_on();
+            if synced {
+                break;
+            }
+            volume = open(&disk, blocks);
+            let found = contents(&mut volume);
+            model = found.clone();
+            for _ in 0..4 {
+                assert!(!step(&mut volume, &mut model, random, limit));
+            }
+            disk.crash(random);
+            volume = open(&disk, blocks);
+            assert!(contents(&mut volume) == found, "what was found is gone");
+            model = found;
+        }
     }
 }
 
