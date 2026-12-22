@@ -18,29 +18,54 @@ use std::{env, fs};
 // https://dl.suckless.org/sbase/sha256sums.txt
 const RELEASE: &str = "86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634";
 
+// https://git.suckless.org/sbase/commit/52f075d1fbaea818ae220cf90f800cde38d7fe44.html
+// git archive --format=tar --prefix=sbase-replay/ at that commit.
+const REPLAY: &str = "6933d40374c509ccda1e1989b497dec5fc50ae1898ef9c32ac8e51f9810a29f8";
+
+#[derive(Debug, Eq, PartialEq)]
+struct Revision {
+    directory: &'static str,
+    inline_pattern: bool,
+}
+
+fn revision(digest: &str) -> Result<Revision> {
+    match digest {
+        RELEASE => Ok(Revision {
+            directory: "sbase-0.1",
+            inline_pattern: false,
+        }),
+        REPLAY => Ok(Revision {
+            directory: "sbase-replay",
+            inline_pattern: true,
+        }),
+        _ => Err("expected the pinned sbase release or replay archive".into()),
+    }
+}
+
 pub fn run(archive: &Path) -> Result<()> {
     let bytes = fs::read(archive)?;
-    if sha256::of_bytes(&bytes) != RELEASE {
-        return Err("expected the verified sbase-0.1.tar.gz release".into());
-    }
+    let digest = sha256::of_bytes(&bytes);
+    let revision = revision(&digest)?;
+    println!("Verified {} (SHA-256 {digest}).", revision.directory);
     let root = env::current_dir()?;
     let scratch =
         std::path::absolute(env::temp_dir())?.join(format!("kest-search-{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&scratch)?;
-    let result = compare(&root, &scratch, &bytes);
+    let result = compare(&root, &scratch, &bytes, revision);
     fs::remove_dir_all(scratch)?;
     result
 }
 
-fn compare(root: &Path, scratch: &Path, bytes: &[u8]) -> Result<()> {
+fn compare(root: &Path, scratch: &Path, bytes: &[u8], revision: Revision) -> Result<()> {
     // Extract exactly the bytes we checked even if the caller replaces the file.
-    fs::write(scratch.join("release.tar.gz"), bytes)?;
+    let directory = revision.directory;
+    fs::write(scratch.join("archive"), bytes)?;
     execute(
         Command::new("tar")
             .current_dir(scratch)
-            .args(["-xzf", "release.tar.gz"]),
+            .args(["-xf", "archive"]),
     )?;
-    let source = scratch.join("sbase-0.1");
+    let source = scratch.join(directory);
     let make = Command::new("make")
         .current_dir(&source)
         .args(["-s", "-j2", "grep", "wc", "CFLAGS=-Os"])
@@ -53,9 +78,19 @@ fn compare(root: &Path, scratch: &Path, bytes: &[u8]) -> Result<()> {
         .into());
     }
     let native = fs::read(build::search(root, None, &[])?)?;
-    let port = fs::read(build::search(root, Some(Port::Grep(&source)), &[])?)?;
+    let port = fs::read(build::search(
+        root,
+        Some(Port::Grep {
+            source: &source,
+            inline_pattern: revision.inline_pattern,
+        }),
+        &[],
+    )?)?;
     let wc = fs::read(build::search(root, Some(Port::Wc(&source)), &[])?)?;
-    let notices = root.join(build::OUTPUT).join("search-port-notices");
+    let notices = root
+        .join(build::OUTPUT)
+        .join("search-port-notices")
+        .join(directory);
     fs::create_dir_all(notices.join("libutf"))?;
     for file in [
         "LICENSE",
@@ -174,6 +209,26 @@ fn search_rejects_an_unverified_release_before_extraction() {
     let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
     assert_eq!(
         run(&input).unwrap_err().to_string(),
-        "expected the verified sbase-0.1.tar.gz release"
+        "expected the pinned sbase release or replay archive"
     );
+}
+
+#[test]
+fn only_the_exact_archive_digest_selects_the_pattern_layout() {
+    for (digest, directory, inline_pattern) in [
+        (RELEASE, "sbase-0.1", false),
+        (REPLAY, "sbase-replay", true),
+    ] {
+        assert_eq!(
+            revision(digest).unwrap(),
+            Revision {
+                directory,
+                inline_pattern
+            }
+        );
+        assert!(revision(&digest[..63]).is_err());
+        let mut altered = digest.to_owned();
+        altered.replace_range(0..1, if digest.starts_with('0') { "1" } else { "0" });
+        assert!(revision(&altered).is_err());
+    }
 }

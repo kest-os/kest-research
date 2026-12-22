@@ -241,11 +241,11 @@ The program tags ASCII diagnostics with bit seven in its [output](#program-outpu
 
 ### Search comparison
 
-For the [optional comparison](testing.md#compare-search-programs), the [runner](../tools/xtask/src/search.rs) checks the [release checksum](https://dl.suckless.org/sbase/sha256sums.txt) before unpacking sbase in a temporary directory. It builds Linux grep and wc, then includes the same unmodified `grep.c` and `wc.c` in separate freestanding programs. It keeps the upstream notices in `target/kest/search-port-notices/`. The ordinary suite runs native search without upstream source.
+For the [optional comparison](testing.md#compare-search-programs), the [runner](../tools/xtask/src/search.rs) selects the sbase revision by the SHA-256 of the supplied archive. It unpacks only the verified bytes in a temporary directory. It builds Linux grep and wc, then includes the same unmodified `grep.c` and `wc.c` in separate freestanding programs. It keeps the upstream notices in separate directories under `target/kest/search-port-notices/`. The ordinary suite runs native search without upstream source.
 
 Both ports use the same [runtime](../user/search/runtime.h) to open a selected name, read a bounded stream, close it and report output or diagnostics. After a successful grant reply it bounds the stream by the operand length. Counting the zero padding as input can add a word after a trailing newline. Stopping at NUL can lose data. The length alone grants no access. A refused append stops further output and forces exit 3 even if the command already reported an open error.
 
-* [grep](../user/search/port.c) supports one literal pattern, a line buffer and bounded string operations for `-Fl`. An open error gives exit 2.
+* [grep](../user/search/port.c) supports one literal pattern, a line buffer and bounded string operations for `-Fl`. The release stores the pattern separately. The replay revision stores it at the end of the same allocation. Both layouts allow one pattern and check the exact allocation size. An open error gives exit 2.
 * [wc](../user/search/count.c) supplies a rune reader over the same stream, a lookup for sbase’s whitespace tables and the two output formats used by `-lw`. The release supplies the decoder, character classification, counting and totals. An open error gives exit 1. Both commands continue to later operands.
 
 The [linker](../user/search/port.ld) reserves at most 1 KiB at the bottom of the zeroed stack for static storage. Calls needed only by unsupported modes trap. Neither port provides a general heap, standard input or arbitrary file access.

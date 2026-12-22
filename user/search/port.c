@@ -1,4 +1,4 @@
-/* Link the release's grep.c unchanged. Only the -Fl invocation in
+/* Link upstream grep.c unchanged. Only the -Fl invocation in
  * this experiment has runtime support. Unknown operations must trap. */
 #include "grep.c"
 #include "runtime.h"
@@ -36,13 +36,36 @@ strstr(const char *text, const char *pattern)
 void *
 enmalloc(int status, size_t n)
 {
+#ifdef SBASE_INLINE_PATTERN
+    /* addpattern reserves nine extra bytes for its longest expansion.
+     * A static GNU C initializer gives the flexible array that storage. */
+    enum { EXTRA = 9, CAPACITY = sizeof(arguments.pattern) - 1 + EXTRA };
+    static struct pattern node = { .pattern = { [CAPACITY - 1] = 0 } };
+    size_t length = strlen(arguments.pattern);
+    if (length >= sizeof(arguments.pattern))
+        __builtin_trap();
+    size_t expected = sizeof(node) + length + EXTRA;
+#else
     static struct pattern node;
+    size_t expected = sizeof(node);
+#endif
     static int used;
-    if (n != sizeof(node) || used++)
+    if (n != expected || used++)
         __builtin_trap();
     return &node;
 }
 
+#ifdef SBASE_INLINE_PATTERN
+void *
+memcpy(void *dest, const void *src, size_t n)
+{
+    if (n > sizeof(arguments.pattern))
+        __builtin_trap();
+    for (size_t i = 0; i < n; ++i)
+        ((unsigned char *)dest)[i] = ((const unsigned char *)src)[i];
+    return dest;
+}
+#else
 char *
 enstrdup(int status, const char *s)
 {
@@ -53,6 +76,7 @@ enstrdup(int status, const char *s)
         pattern[i] = s[i];
     return pattern;
 }
+#endif
 
 FILE *
 fmemopen(void *s, size_t n, const char *mode)
