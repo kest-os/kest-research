@@ -25,8 +25,8 @@ impl<'a> Mapping<'a> {
     pub fn new(space: &'a Space, memory: &Memory, writable: bool) -> Result<Self> {
         let pages = memory.pages()?;
         let bytes = pages * PAGE;
-        // Leave an unmapped page between neighbours. Addresses are never
-        // reused, and there are enough of them for any program's lifetime.
+        // Leave an unmapped page between neighbours. There are enough
+        // addresses for any program's lifetime.
         let address = NEXT.fetch_add(bytes + PAGE, Ordering::Relaxed);
         let access = rights::READ | if writable { rights::WRITE } else { 0 };
         space.map(memory, address, 0, pages, access)?;
@@ -147,7 +147,14 @@ impl Drop for Mapping<'_> {
     fn drop(&mut self) {
         let address = self.start.addr().get() as u64;
         // SAFETY: No pointer into the mapping leaves this type.
-        let _ = unsafe { self.space.unmap(address) };
+        let unmapped = unsafe { self.space.unmap(address) };
+        if unmapped.is_ok() {
+            // Use the addresses again if they were the last ones. Page tables
+            // stay, so a program that maps and unmaps all the time would
+            // otherwise need more and more of them.
+            let end = address + self.bytes as u64 + PAGE;
+            let _ = NEXT.compare_exchange(end, address, Ordering::Relaxed, Ordering::Relaxed);
+        }
     }
 }
 

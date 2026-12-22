@@ -1,7 +1,7 @@
 //! Starts programs by name.
 //!
-//! Each program runs in a budget of its own and receives only a console and
-//! whatever the command line gives it. Ctrl-C destroys the budget, which
+//! Each program runs in a budget of its own, at most half of what is left,
+//! and receives only a console and whatever the command line gives it. Ctrl-C destroys the budget, which
 //! stops the program no matter what it is doing and returns every frame.
 #![no_std]
 #![no_main]
@@ -17,8 +17,8 @@ use kest::{Error, FOREVER, PAGE, Result, print, println, rights, startup, system
 
 kest::main!(main);
 
-const PROGRAM_FRAMES: u64 = 4096;
-const PROGRAM_OBJECTS: u64 = 256;
+/// The most handles that one command can pass on.
+const GRANTS: usize = 8;
 const LINE: usize = 256;
 /// The bit that says someone pressed Ctrl-C.
 const INTERRUPTED: u64 = 1;
@@ -27,6 +27,9 @@ const HELP: &str = "\
 Type the name of a program to run it, with `< FILE` to give it a file.
 Ctrl-C stops a running program.
 
+  with NAME,NAME PROGRAM
+          run a program that may also use what this shell has under these
+          names, such as `bundle` or a service
   ls      list the programs and files in the bundle
   free    show what this shell may still use
   restart SERVICE
@@ -116,7 +119,15 @@ fn main() -> u64 {
                 Err(error) => println!("{error:?}"),
             },
             _ => {
-                if let Err(error) = shell.run(name, arguments.trim(), input) {
+                let (grants, name, arguments) = match name {
+                    "with" => {
+                        let (grants, rest) = arguments.split_once(' ').unwrap_or((arguments, ""));
+                        let (name, arguments) = rest.split_once(' ').unwrap_or((rest, ""));
+                        (grants, name, arguments)
+                    }
+                    _ => ("", name, arguments),
+                };
+                if let Err(error) = shell.run(name, arguments.trim(), input, grants) {
                     match error {
                         Error::Gone => println!("{name}: not found"),
                         _ => println!("{name}: cannot start: {error:?}"),
@@ -194,16 +205,25 @@ impl Shell {
         }
     }
 
-    fn run(&mut self, name: &str, arguments: &str, input: Option<&str>) -> Result<()> {
+    fn run(
+        &mut self,
+        name: &str,
+        arguments: &str,
+        input: Option<&str>,
+        grants: &str,
+    ) -> Result<()> {
         let program = self.file(name)?;
         let input = input.map(|name| self.file(name)).transpose()?;
         let before = self.budget.usage()?;
         self.launched += 1;
         let badge = self.launched;
-        let budget = self.budget.create(PROGRAM_FRAMES, PROGRAM_OBJECTS)?;
+        let budget = self.budget.create(
+            (before.frame_limit - before.frames) / 2,
+            (before.object_limit - before.objects) / 2,
+        )?;
         // A Ctrl-C at the prompt was not meant for this program.
         while self.events.receive(0).is_ok() {}
-        let started = self.start(&budget, badge, program, arguments, input);
+        let started = self.start(&budget, badge, program, arguments, input, grants);
         if let Err(error) = started {
             let _ = budget.destroy();
             return Err(error);
@@ -224,7 +244,8 @@ impl Shell {
         }
         println!("[{time} us]");
         let missing = (after.frames - before.frames, after.objects - before.objects);
-        if missing != (0, 0) {
+        // Mapping a larger file than ever before takes a page table or two.
+        if missing.0 > 2 || missing.1 != 0 {
             println!(
                 "{name}: {} frames and {} objects are missing",
                 missing.0, missing.1
@@ -240,6 +261,7 @@ impl Shell {
         program: &[u8],
         arguments: &str,
         input: Option<&[u8]>,
+        grants: &str,
     ) -> Result<()> {
         let supervisor = self.events.client(badge)?;
         let launch = Launch {
@@ -248,26 +270,41 @@ impl Shell {
             supervisor: Some(&supervisor),
             arguments: arguments.as_bytes(),
         };
-        let console = self.console.channel().duplicate(rights::CALL)?;
-        match input {
-            None => launch.start(program, [(NAME, console.into_raw())])?,
-            Some(bytes) => {
-                // The first word holds the length, because memory comes in
-                // whole pages.
-                let memory = budget.memory((bytes.len() as u64 + 8).div_ceil(PAGE))?;
-                {
-                    let mapping = Mapping::new(&self.space, &memory, true)?;
-                    mapping.write(0, bytes.len() as u64);
-                    mapping.copy_in(8, bytes);
-                }
-                let input = memory.duplicate(rights::READ)?;
-                launch.start(
-                    program,
-                    [(NAME, console.into_raw()), ("input", input.into_raw())],
-                )?
-            }
+        // Everything that might fail comes before the handles are given up.
+        let mut given: [Option<(&str, Memory)>; GRANTS] = [const { None }; GRANTS];
+        let mut free = given.iter_mut();
+        let mut add = |name, handle| -> Result<()> {
+            *free.next().ok_or(Error::Limit)? = Some((name, handle));
+            Ok(())
         };
-        Ok(())
+        let console = self.console.channel().duplicate(rights::CALL)?;
+        // Only the value matters here, not the kind.
+        add(NAME, Memory::from_raw(console.into_raw()))?;
+        if let Some(bytes) = input {
+            // The first word holds the length, because memory comes in
+            // whole pages.
+            let memory = budget.memory((bytes.len() as u64 + 8).div_ceil(PAGE))?;
+            let mapping = Mapping::new(&self.space, &memory, true)?;
+            mapping.write(0, bytes.len() as u64);
+            mapping.copy_in(8, bytes);
+            add("input", memory.duplicate(rights::READ)?)?;
+        }
+        for name in grants.split(',').filter(|name| !name.is_empty()) {
+            let own = startup::grant(name).ok_or(Error::BadHandle)?;
+            let own = Own::new(Memory::from_raw(own));
+            let access = match name {
+                "bundle" => rights::READ,
+                _ => rights::CALL,
+            };
+            add(name, own.duplicate(access)?)?;
+        }
+        let mut list = [("", 0); GRANTS];
+        let mut count = 0;
+        for (name, handle) in given.into_iter().flatten() {
+            list[count] = (name, handle.into_raw());
+            count += 1;
+        }
+        launch.start_with(program, &list[..count]).map(|_| ())
     }
 
     fn wait(&self, running: u64) -> Outcome {

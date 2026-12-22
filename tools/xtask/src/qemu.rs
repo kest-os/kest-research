@@ -68,7 +68,7 @@ pub type Step = (String, String);
 /// Hardware beyond the reference machine, for the driver of that device.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Device {
-    /// An empty writable disk of 1 MiB behind VirtIO at `00:05.0`.
+    /// An empty writable disk of 8 MiB behind VirtIO at `00:05.0`.
     VirtioDisk,
     /// The same behind NVMe at `00:06.0`.
     NvmeDisk,
@@ -78,6 +78,9 @@ pub enum Device {
     /// router at 10.0.2.2 for the network 10.0.2.0/24.
     VirtioNetwork,
 }
+
+/// What a machine has that someone uses by hand.
+pub const BY_HAND: [Device; 1] = [Device::VirtioRandom];
 
 impl Device {
     pub fn parse(name: &str) -> Option<Self> {
@@ -571,7 +574,7 @@ pub fn debug(kernel: &Path, bundle: &[u8]) -> Result<()> {
         cpus: CPUS,
         fault: None,
         accelerated: false,
-        devices: &[],
+        devices: &BY_HAND,
     };
     let stub = socket("gdb");
     let machine = start(&guest, |qemu| {
