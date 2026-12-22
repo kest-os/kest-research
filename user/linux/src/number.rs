@@ -51,6 +51,7 @@ numbers! {
     FTRUNCATE = 77,
     GETCWD = 79,
     CHDIR = 80,
+    FCHDIR = 81,
     RENAME = 82,
     MKDIR = 83,
     RMDIR = 84,

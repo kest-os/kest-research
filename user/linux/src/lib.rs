@@ -51,6 +51,7 @@ impl Errno {
     pub const SPIPE: Self = Self(29);
     pub const ROFS: Self = Self(30);
     pub const PIPE: Self = Self(32);
+    pub const RANGE: Self = Self(34);
     pub const NAMETOOLONG: Self = Self(36);
     pub const NOSYS: Self = Self(38);
     pub const NOTEMPTY: Self = Self(39);

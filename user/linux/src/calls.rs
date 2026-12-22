@@ -9,13 +9,13 @@ use kest::console::{CHUNK, Console, NAME};
 use kest::object::Channel;
 use kest::startup::{self, Own};
 use kest::{FOREVER, PAGE, now, println, random, registers as at};
-use kest_linux::path::{Directory, Place};
+use kest_linux::path::LONGEST;
 use kest_linux::record::Facts;
 use kest_linux::regions::{self, READ, WRITE};
 use kest_linux::terminal::ATTRIBUTES;
 use kest_linux::{Errno, Result, number, signal};
 
-/// Paths start at the root for calls that name no directory.
+/// Paths start in the directory of the process for calls that name no other.
 const CURRENT: u64 = files::CURRENT as u64;
 const VECTORS: u64 = 1024;
 
@@ -191,17 +191,33 @@ impl Server<'_> {
                 const DIRECTORY: u64 = 0x200;
                 only(c, DIRECTORY)?;
                 let path = self.path(a, b)?;
-                if c & DIRECTORY != 0 {
-                    return Err(Errno::PERM);
+                if c & DIRECTORY == 0 {
+                    self.unlink(&path)?
+                } else {
+                    self.remove_directory(&path)?
                 }
-                self.unlink(&path)?
             }
-            // The directories are what they are.
-            number::MKDIR | number::MKDIRAT | number::RMDIR => return Err(Errno::PERM),
-            number::CHDIR => match self.path(CURRENT, a)?.place() {
-                Place::Directory(Directory::Root) => 0,
-                _ => return Err(Errno::ACCES),
-            },
+            number::MKDIR => {
+                let path = self.path(CURRENT, a)?;
+                self.make_directory(&path)?
+            }
+            number::MKDIRAT => {
+                let path = self.path(a, b)?;
+                self.make_directory(&path)?
+            }
+            number::RMDIR => {
+                let path = self.path(CURRENT, a)?;
+                self.remove_directory(&path)?
+            }
+            number::CHDIR => {
+                let path = self.path(CURRENT, a)?;
+                let open = self.target(&path)?;
+                self.change_directory(open)?
+            }
+            number::FCHDIR => {
+                let open = self.tables.files.kind(a)?;
+                self.change_directory(open)?
+            }
             number::READLINK => {
                 let path = self.path(CURRENT, a)?;
                 self.facts_at(&path)?;
@@ -359,12 +375,14 @@ impl Server<'_> {
                 self.store(a, &names).map(|()| 0)?
             }
             number::GETCWD => {
-                const PATH: &[u8] = b"/\0";
-                if b < PATH.len() as u64 {
-                    return Err(Errno::INVAL);
+                let mut path = [0; LONGEST];
+                let begin = self.current(&mut path)?;
+                let path = &path[begin..];
+                if b < path.len() as u64 {
+                    return Err(if b == 0 { Errno::INVAL } else { Errno::RANGE });
                 }
-                self.store(a, PATH)?;
-                PATH.len() as u64
+                self.store(a, path)?;
+                path.len() as u64
             }
             number::GETRANDOM => {
                 let mut done = 0;

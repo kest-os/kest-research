@@ -8,7 +8,7 @@ use core::ops::ControlFlow;
 use kest::files::{self, Failure, File, Files, Name};
 use kest::{FOREVER, PAGE, bundle};
 use kest_linux::losses::Losses;
-use kest_linux::path::{self, Directory, LONGEST, Place};
+use kest_linux::path::{self, Directory, LONGEST, Place, Tree};
 use kest_linux::pipe::Ring;
 use kest_linux::record::{self, Facts, Kind};
 use kest_linux::regions::{READ, Source, WRITE};
@@ -38,7 +38,7 @@ const LASTING: u64 = 0x1000;
 const WHOLLY: u64 = 0x10_0000;
 /// Close the descriptor when another program replaces this one.
 pub const CLOSE_LATER: u64 = 0x8_0000;
-/// The directory of the program, which is always the root.
+/// The directory that the process is in.
 pub const CURRENT: u32 = -100_i32 as u32;
 const DIRECTORY: u64 = 0x1_0000;
 const NAMELESS: u64 = 0x40_0000;
@@ -72,9 +72,7 @@ pub enum Open {
     Random,
     File(File),
     Program(&'static [u8], u64),
-    Root,
-    Programs,
-    Devices,
+    Directory(Directory),
     /// One side of a pipe, by its place in the table.
     Pipe(usize, Side),
     /// The provider of the file was replaced. Its number may now mean
@@ -114,9 +112,14 @@ struct Descriptor {
 /// The open files of all processes.
 pub struct Descriptors {
     descriptors: [[Option<Descriptor>; DESCRIPTORS]; PROCESSES],
+    /// The directory that each process is in.
+    directories: [Open; PROCESSES],
     /// The process that is being served.
     current: usize,
     descriptions: [Option<Description>; OPEN],
+    /// Counts the providers of the file service. What one calls a file means
+    /// nothing to the next.
+    provider: u64,
     losses: Losses,
     /// Someone gave up a lock, so those who wait can try again.
     pub unlocked: bool,
@@ -150,8 +153,10 @@ impl Descriptors {
         });
         Self {
             descriptors,
+            directories: [Open::Directory(Directory::ROOT); PROCESSES],
             current: 0,
             descriptions,
+            provider: 0,
             losses: Losses::NONE,
             unlocked: false,
             pipes: [const { None }; PIPES],
@@ -175,8 +180,15 @@ impl Descriptors {
         self.descriptions[slot].as_mut().ok_or(Errno::BADF)
     }
 
-    /// Give a new process descriptors for everything that this one has open.
+    /// The directory that this process is in.
+    pub fn directory(&mut self) -> &mut Open {
+        &mut self.directories[self.current]
+    }
+
+    /// Give a new process descriptors for everything that this one has open,
+    /// and the same directory.
     pub fn share(&mut self, process: usize) {
+        self.directories[process] = self.directories[self.current];
         self.descriptors[process] = self.descriptors[self.current];
         for descriptor in self.descriptors[process].iter().flatten() {
             if let Some(description) = &mut self.descriptions[usize::from(descriptor.slot)] {
@@ -353,15 +365,37 @@ impl Descriptors {
         Ok(free)
     }
 
-    /// All open files of the file service.
-    fn files(&mut self) -> impl Iterator<Item = &mut Open> {
-        let all = self.descriptions.iter_mut().flatten();
-        all.map(|description| &mut description.open)
-            .filter(|open| matches!(open, Open::File(_)))
+    fn is_open(&mut self, file: File) -> bool {
+        let mut all = self.descriptions.iter().flatten();
+        all.any(|description| description.open == Open::File(file))
     }
 
-    fn is_open(&mut self, file: File) -> bool {
-        self.files().any(|open| *open == Open::File(file))
+    /// The numbers of the file service mean nothing any more, except for the
+    /// one of the root.
+    fn lose_files(&mut self) {
+        self.provider += 1;
+        let all = self.descriptions.iter_mut().flatten();
+        let open = all.map(|description| &mut description.open);
+        for open in open.chain(&mut self.directories) {
+            let kept = match open {
+                Open::File(_) => false,
+                Open::Directory(Directory::Stored(file)) => *file == File::ROOT,
+                _ => true,
+            };
+            if !kept {
+                *open = Open::Lost;
+            }
+        }
+    }
+}
+
+/// Distinguishes a directory from everything else.
+fn number(directory: Directory) -> u64 {
+    match directory {
+        Directory::ROOT => 1,
+        Directory::Programs => 2,
+        Directory::Devices => 3,
+        Directory::Stored(file) => FILES.wrapping_add(file.0),
     }
 }
 
@@ -376,8 +410,9 @@ fn errno(failure: Failure) -> Errno {
     }
 }
 
-/// A path, copied from the program.
+/// A path, copied from the program, and the directory that it starts in.
 pub struct Path {
+    start: Directory,
     bytes: [u8; LONGEST],
     length: usize,
 }
@@ -387,10 +422,6 @@ impl Path {
         self.length == 0
     }
 
-    pub fn place(&self) -> Place<'_> {
-        path::resolve(&self.bytes[..self.length])
-    }
-
     fn push(&mut self, byte: u8) -> Result<()> {
         *self.bytes.get_mut(self.length).ok_or(Errno::NAMETOOLONG)? = byte;
         self.length += 1;
@@ -398,49 +429,70 @@ impl Path {
     }
 }
 
+impl Tree for Server<'_> {
+    fn enter(&mut self, directory: Directory, name: &[u8]) -> Result<Directory> {
+        match self.member(directory, name)? {
+            Open::Directory(directory) => Ok(directory),
+            _ => Err(Errno::NOTDIR),
+        }
+    }
+
+    fn above(&mut self, directory: Directory) -> Result<Directory> {
+        let Directory::Stored(file) = directory else {
+            return Ok(Directory::ROOT);
+        };
+        if file == File::ROOT {
+            return Ok(Directory::ROOT);
+        }
+        let facts = self.ask(|files| files.describe(file))?;
+        Ok(Directory::Stored(facts.directory))
+    }
+}
+
 impl Server<'_> {
-    /// Read the path at `address`, which starts at the open directory
-    /// `base` or at the root.
+    /// Read the path at `address`, which starts in the open directory `base`
+    /// or in the one that the process is in.
     pub fn path(&mut self, base: u64, address: u64) -> Result<Path> {
         let mut path = Path {
+            start: Directory::ROOT,
             bytes: [0; LONGEST],
             length: 0,
         };
         let mut at = address;
-        loop {
+        'path: loop {
             // Do not touch the next page, which need not exist.
             let mut part = [0; 64];
             let count = (PAGE - at % PAGE).min(part.len() as u64) as usize;
             self.load(at, &mut part[..count])?;
             for &byte in &part[..count] {
                 if byte == 0 {
-                    return self.based(base as u32 == CURRENT, base, path);
+                    break 'path;
                 }
                 path.push(byte)?;
             }
             at += count as u64;
         }
+        // An empty path may stand for the open file itself.
+        if !path.is_empty() && path.bytes[0] != b'/' {
+            path.start = match self.at(base)? {
+                Open::Directory(directory) => directory,
+                Open::Lost => return Err(Errno::IO),
+                _ => return Err(Errno::NOTDIR),
+            };
+        }
+        Ok(path)
     }
 
-    fn based(&mut self, current: bool, base: u64, path: Path) -> Result<Path> {
-        // An empty path may stand for the open file itself.
-        if current || path.is_empty() || path.bytes[0] == b'/' {
-            return Ok(path);
+    /// What is open there, or the directory that the process is in.
+    fn at(&mut self, file: u64) -> Result<Open> {
+        if file as u32 == CURRENT {
+            return Ok(*self.tables.files.directory());
         }
-        let start: &[u8] = match self.tables.files.kind(base)? {
-            Open::Root => b"/",
-            Open::Programs => b"/bin/",
-            Open::Devices => b"/dev/",
-            _ => return Err(Errno::NOTDIR),
-        };
-        let mut whole = Path {
-            bytes: [0; LONGEST],
-            length: 0,
-        };
-        for &byte in start.iter().chain(&path.bytes[..path.length]) {
-            whole.push(byte)?;
-        }
-        Ok(whole)
+        self.tables.files.kind(file)
+    }
+
+    fn follow<'p>(&mut self, path: &'p Path) -> Result<Place<'p>> {
+        path::follow(path.start, &path.bytes[..path.length], self)
     }
 
     /// Ask the file service. If its provider was replaced, every open file
@@ -471,9 +523,7 @@ impl Server<'_> {
             self.tables.files.losses.restarted();
             // Those who wait for a lock have to hear about it.
             self.tables.files.unlocked = true;
-            for open in self.tables.files.files() {
-                *open = Open::Lost;
-            }
+            self.tables.files.lose_files();
             let _ = files.attach(&self.staging.memory);
         }
         result.map_err(errno)
@@ -491,23 +541,32 @@ impl Server<'_> {
         }
     }
 
-    fn find(&mut self, name: &[u8]) -> Result<Open> {
+    fn find(&mut self, directory: File, name: &[u8]) -> Result<Open> {
         Name::new(name).ok_or(Errno::NAMETOOLONG)?;
         if self.files.is_none() {
             return Err(Errno::NOENT);
         }
-        let (file, facts) = self.ask_again(|files| files.find(File::ROOT, name, None))?;
-        match facts.kind {
-            files::Kind::File => Ok(Open::File(file)),
-            files::Kind::Directory => Err(Errno::ACCES),
-        }
+        let request = |files: &Files<'_>| files.find(directory, name, None);
+        // Only the root is the same for another provider.
+        let found = if directory == File::ROOT {
+            self.ask_again(request)
+        } else {
+            self.ask(request)
+        };
+        let (file, facts) = found?;
+        Ok(match facts.kind {
+            files::Kind::File => Open::File(file),
+            files::Kind::Directory => Open::Directory(Directory::Stored(file)),
+        })
     }
 
-    fn create_file(&mut self, name: &[u8]) -> Result<Open> {
+    fn create_in(&mut self, directory: Directory, name: &[u8], kind: files::Kind) -> Result<File> {
+        let Directory::Stored(directory) = directory else {
+            return Err(Errno::ACCES);
+        };
         Name::new(name).ok_or(Errno::NAMETOOLONG)?;
-        let kind = Some(files::Kind::File);
-        let (file, _) = self.change(|files| files.find(File::ROOT, name, kind))?;
-        Ok(Open::File(file))
+        let found = self.change(|files| files.find(directory, name, Some(kind)));
+        found.map(|(file, _)| file)
     }
 
     fn program(&self, name: &[u8]) -> Result<Open> {
@@ -517,26 +576,40 @@ impl Server<'_> {
         Ok(Open::Program(file.bytes, number))
     }
 
-    /// What is at a place now.
-    pub fn visit(&mut self, place: Place<'_>) -> Result<Open> {
-        match place {
-            Place::Directory(Directory::Root) => Ok(Open::Root),
-            Place::Directory(Directory::Programs) => Ok(Open::Programs),
-            Place::Directory(Directory::Devices) => Ok(Open::Devices),
-            Place::Entry(Directory::Root, name) => self.find(name),
-            Place::Entry(Directory::Programs, name) => self.program(name),
-            Place::Entry(Directory::Devices, name) => match name {
+    /// What has this name in a directory now.
+    fn member(&mut self, directory: Directory, name: &[u8]) -> Result<Open> {
+        match directory {
+            Directory::Stored(directory) => self.find(directory, name),
+            Directory::Programs => self.program(name),
+            Directory::Devices => match name {
                 b"null" => Ok(Open::Null),
                 b"random" | b"urandom" => Ok(Open::Random),
                 b"tty" => Ok(Open::Terminal),
                 _ => Err(Errno::NOENT),
             },
-            Place::Below(directory, name) => {
-                let entry = self.visit(Place::Entry(directory, name));
-                entry.and(Err(Errno::NOTDIR))
-            }
-            Place::Nowhere => Err(Errno::NOENT),
         }
+    }
+
+    /// What is at a place now.
+    fn visit(&mut self, place: Place<'_>) -> Result<Open> {
+        match place {
+            Place::Directory(directory) => Ok(Open::Directory(directory)),
+            Place::Entry {
+                directory,
+                name,
+                slash,
+            } => match self.member(directory, name)? {
+                open @ Open::Directory(_) => Ok(open),
+                _ if slash => Err(Errno::NOTDIR),
+                open => Ok(open),
+            },
+        }
+    }
+
+    /// What a path leads to now.
+    pub fn target(&mut self, path: &Path) -> Result<Open> {
+        let place = self.follow(path)?;
+        self.visit(place)
     }
 
     pub fn open(&mut self, path: &Path, flags: u64) -> Result<u64> {
@@ -550,23 +623,28 @@ impl Server<'_> {
         // Find out that there is no room before anything changes.
         self.tables.files.room()?;
         let writes = flags & ACCESS != 0 || flags & (EMPTY | CREATE) != 0;
-        let found = self.visit(path.place());
-        let open = match (found, path.place()) {
+        let place = self.follow(path)?;
+        let open = match (self.visit(place), place) {
             (Ok(_), _) if flags & CREATE != 0 && flags & ONLY_NEW != 0 => {
                 return Err(Errno::EXIST);
             }
-            (Err(Errno::NOENT), Place::Entry(Directory::Root, name)) if flags & CREATE != 0 => {
-                self.create_file(name)?
+            (Err(Errno::NOENT), Place::Entry { slash: true, .. }) if flags & CREATE != 0 => {
+                return Err(Errno::ISDIR);
             }
-            (Err(Errno::NOENT), Place::Entry(..)) if flags & CREATE != 0 => {
-                return Err(Errno::ACCES);
+            (
+                Err(Errno::NOENT),
+                Place::Entry {
+                    directory, name, ..
+                },
+            ) if flags & CREATE != 0 => {
+                Open::File(self.create_in(directory, name, files::Kind::File)?)
             }
             (found, _) => found?,
         };
         match open {
-            Open::Root | Open::Programs | Open::Devices if writes => return Err(Errno::ISDIR),
+            Open::Directory(_) if writes => return Err(Errno::ISDIR),
             Open::Program(..) if flags & (ACCESS | EMPTY) != 0 => return Err(Errno::ACCES),
-            Open::Root | Open::Programs | Open::Devices => {}
+            Open::Directory(_) => {}
             _ if flags & DIRECTORY != 0 => return Err(Errno::NOTDIR),
             Open::File(file) if flags & EMPTY != 0 => {
                 self.change(|files| files.resize(file, 0))?;
@@ -601,9 +679,10 @@ impl Server<'_> {
 
     fn facts(&mut self, open: Open) -> Result<Facts> {
         let (kind, number, writable) = match open {
-            Open::Root => (Kind::Directory, 1, true),
-            Open::Programs => (Kind::Directory, 2, false),
-            Open::Devices => (Kind::Directory, 3, false),
+            Open::Directory(directory) => {
+                let writable = matches!(directory, Directory::Stored(_));
+                (Kind::Directory, number(directory), writable)
+            }
             Open::Terminal => (Kind::Stream, 4, true),
             Open::Null => (Kind::Stream, 5, true),
             Open::Random => (Kind::Stream, 6, true),
@@ -621,16 +700,12 @@ impl Server<'_> {
     }
 
     pub fn facts_at(&mut self, path: &Path) -> Result<Facts> {
-        let open = self.visit(path.place())?;
+        let open = self.target(path)?;
         self.facts(open)
     }
 
     pub fn facts_of(&mut self, file: u64) -> Result<Facts> {
-        let open = if file as u32 == CURRENT {
-            Open::Root
-        } else {
-            self.tables.files.kind(file)?
-        };
+        let open = self.at(file)?;
         self.facts(open)
     }
 
@@ -678,7 +753,7 @@ impl Server<'_> {
                     filled.and_then(|()| self.store_some(to, part))
                 }
                 Open::Null => Ok(0),
-                Open::Root | Open::Programs | Open::Devices => return Err(Errno::ISDIR),
+                Open::Directory(_) => return Err(Errno::ISDIR),
                 Open::Terminal | Open::Pipe(..) => return Err(Errno::SPIPE),
                 Open::Lost => return Err(Errno::IO),
             };
@@ -772,7 +847,7 @@ impl Server<'_> {
     }
 
     pub fn resize_at(&mut self, path: &Path, size: u64) -> Result<u64> {
-        match self.visit(path.place())? {
+        match self.target(path)? {
             Open::File(file) => self.change(|files| files.resize(file, size)).map(|()| 0),
             Open::Program(..) => Err(Errno::ACCES),
             _ => Err(Errno::ISDIR),
@@ -780,35 +855,60 @@ impl Server<'_> {
     }
 
     pub fn rename(&mut self, from: &Path, to: &Path) -> Result<u64> {
-        let target = match to.place() {
-            Place::Entry(Directory::Root, name) => Name::new(name).ok_or(Errno::NAMETOOLONG)?,
-            Place::Below(..) => return Err(Errno::NOTDIR),
+        let provider = self.tables.files.provider;
+        let source = self.follow(from)?;
+        let target = self.follow(to)?;
+        let source = match (source, self.visit(source)?) {
+            (Place::Entry { .. }, open) => open,
+            (Place::Directory(_), _) => return Err(Errno::BUSY),
+        };
+        let Place::Entry {
+            directory,
+            name,
+            slash,
+        } = target
+        else {
+            return Err(Errno::BUSY);
+        };
+        let replaced = match self.visit(target) {
+            Ok(open) => Some(open),
+            Err(Errno::NOENT) => None,
+            Err(error) => return Err(error),
+        };
+        let file = match source {
+            Open::File(_) if slash => return Err(Errno::NOTDIR),
+            Open::File(file) => match replaced {
+                Some(Open::Directory(_)) => return Err(Errno::ISDIR),
+                // Linux keeps a replaced file until it is closed. The file
+                // service does not, so refuse instead of failing later.
+                Some(Open::File(other)) if other != file && self.tables.files.is_open(other) => {
+                    return Err(Errno::BUSY);
+                }
+                _ => file,
+            },
+            Open::Directory(Directory::Stored(file)) => match replaced {
+                Some(Open::Directory(_)) | None => file,
+                Some(_) => return Err(Errno::NOTDIR),
+            },
             _ => return Err(Errno::ACCES),
         };
-        let replaced = match self.visit(to.place()) {
-            Ok(Open::File(file)) => Some(file),
-            Err(Errno::NOENT) => None,
-            other => return other.and(Err(Errno::ACCES)),
-        };
-        let Open::File(file) = self.visit(from.place())? else {
+        let Directory::Stored(directory) = directory else {
             return Err(Errno::ACCES);
         };
-        if replaced == Some(file) {
-            return Ok(0);
+        Name::new(name).ok_or(Errno::NAMETOOLONG)?;
+        // Looking for one path can reach another provider than the other did.
+        if provider != self.tables.files.provider {
+            return Err(Errno::IO);
         }
-        if replaced.is_some_and(|other| self.tables.files.is_open(other)) {
-            return Err(Errno::BUSY);
-        }
-        self.change(|files| files.rename(file, File::ROOT, target.as_bytes()))
+        self.change(|files| files.rename(file, directory, name))
             .map(|()| 0)
     }
 
-    /// Linux keeps a removed or replaced file until it is closed. The file
-    /// service does not, so refuse instead of failing later.
+    /// An open file cannot be removed, for the same reason.
     pub fn unlink(&mut self, path: &Path) -> Result<u64> {
-        let file = match self.visit(path.place())? {
+        let file = match self.target(path)? {
             Open::File(file) => file,
-            Open::Root | Open::Programs | Open::Devices => return Err(Errno::ISDIR),
+            Open::Directory(_) => return Err(Errno::ISDIR),
             _ => return Err(Errno::ACCES),
         };
         if self.tables.files.is_open(file) {
@@ -817,11 +917,90 @@ impl Server<'_> {
         self.change(|files| files.remove(file)).map(|()| 0)
     }
 
+    pub fn make_directory(&mut self, path: &Path) -> Result<u64> {
+        let place = self.follow(path)?;
+        match (self.visit(place), place) {
+            (
+                Err(Errno::NOENT),
+                Place::Entry {
+                    directory, name, ..
+                },
+            ) => {
+                self.create_in(directory, name, files::Kind::Directory)?;
+                Ok(0)
+            }
+            (Err(Errno::NOTDIR) | Ok(_), _) => Err(Errno::EXIST),
+            (Err(error), _) => Err(error),
+        }
+    }
+
+    pub fn remove_directory(&mut self, path: &Path) -> Result<u64> {
+        let place = self.follow(path)?;
+        match (self.visit(place)?, place) {
+            (Open::Directory(Directory::Stored(file)), Place::Entry { .. }) => {
+                self.change(|files| files.remove(file)).map(|()| 0)
+            }
+            // Such as `.` and those that cannot change.
+            (Open::Directory(_), _) => Err(Errno::INVAL),
+            _ => Err(Errno::NOTDIR),
+        }
+    }
+
+    /// Put the process into a directory.
+    pub fn change_directory(&mut self, open: Open) -> Result<u64> {
+        match open {
+            Open::Directory(_) => *self.tables.files.directory() = open,
+            Open::Lost => return Err(Errno::IO),
+            _ => return Err(Errno::NOTDIR),
+        }
+        Ok(0)
+    }
+
+    /// The path of the directory that the process is in, with a zero at its
+    /// end. Returns where it begins in `path`.
+    pub fn current(&mut self, path: &mut [u8; LONGEST]) -> Result<usize> {
+        let mut directory = match *self.tables.files.directory() {
+            Open::Directory(directory) => directory,
+            _ => return Err(Errno::IO),
+        };
+        path[LONGEST - 1] = 0;
+        let mut begin = LONGEST - 1;
+        let mut prepend = |name: &[u8]| {
+            let end = begin;
+            begin = begin.checked_sub(name.len() + 1).ok_or(Errno::RANGE)?;
+            path[begin] = b'/';
+            path[begin + 1..end].copy_from_slice(name);
+            Ok(())
+        };
+        if directory == Directory::ROOT {
+            prepend(b"")?;
+        }
+        while directory != Directory::ROOT {
+            let above = self.above(directory)?;
+            let mut at = 0;
+            let name = loop {
+                match self.entry(above, at)? {
+                    ControlFlow::Continue((found, .., name, _))
+                        if found == number(directory)
+                            && !matches!(name.as_bytes(), b"." | b"..") =>
+                    {
+                        break name;
+                    }
+                    ControlFlow::Continue((.., next)) => at = next,
+                    ControlFlow::Break(()) => return Err(Errno::NOENT),
+                }
+            };
+            prepend(name.as_bytes())?;
+            directory = above;
+        }
+        Ok(begin)
+    }
+
     /// Make changes last. Fails once for every open file if some were lost
     /// since it was opened or last synced.
     pub fn sync(&mut self, file: u64) -> Result<u64> {
         match self.tables.files.kind(file)? {
-            Open::File(_) | Open::Root => {}
+            Open::File(_) | Open::Directory(Directory::Stored(_)) => {}
             Open::Lost => return Err(Errno::IO),
             _ => return Err(Errno::INVAL),
         }
@@ -849,12 +1028,17 @@ impl Server<'_> {
     /// List an open directory.
     pub fn list(&mut self, file: u64, buffer: u64, bytes: u64) -> Result<u64> {
         let description = *self.tables.files.get(file)?;
+        let directory = match description.open {
+            Open::Directory(directory) => directory,
+            Open::Lost => return Err(Errno::IO),
+            _ => return Err(Errno::NOTDIR),
+        };
         let mut listing = [0; 1024];
         let length = (bytes.min(listing.len() as u64)) as usize;
         let mut used = 0;
         let mut position = description.position;
         loop {
-            let next = self.entry(description.open, position)?;
+            let next = self.entry(directory, position)?;
             let ControlFlow::Continue((number, kind, name, next)) = next else {
                 break;
             };
@@ -877,47 +1061,58 @@ impl Server<'_> {
     /// The entry of a directory at a position and the position after it, or
     /// the end. Positions count entries. Only those of the file service say
     /// which file came before, because others may be removed meanwhile.
-    fn entry(&mut self, open: Open, at: u64) -> Result<ControlFlow<(), (u64, Kind, Name, u64)>> {
-        const DIRECTORIES: [&[u8]; 4] = [b".", b"..", b"bin", b"dev"];
+    fn entry(
+        &mut self,
+        directory: Directory,
+        at: u64,
+    ) -> Result<ControlFlow<(), (u64, Kind, Name, u64)>> {
         const DEVICES: [&[u8]; 4] = [b"null", b"random", b"tty", b"urandom"];
-        // The root comes first and is its own parent.
-        const ROOT: usize = 4;
-        const OTHER: usize = 2;
-        let own = if open == Open::Root { ROOT } else { OTHER };
-        let position = usize::try_from(at).map_err(|_| Errno::INVAL)?;
         let entry = |number, kind, name| {
             let name = Name::new(name).ok_or(Errno::IO)?;
             Ok(ControlFlow::Continue((number, kind, name, at + 1)))
         };
-        if !matches!(open, Open::Root | Open::Programs | Open::Devices) {
-            return Err(Errno::NOTDIR);
+        let shown = match directory {
+            Directory::ROOT => &Directory::SHOWN[..],
+            _ => &[],
+        };
+        let position = usize::try_from(at).map_err(|_| Errno::INVAL)?;
+        let position = match position {
+            0 => return entry(number(directory), Kind::Directory, b"."),
+            1 => {
+                let above = self.above(directory)?;
+                return entry(number(above), Kind::Directory, b"..");
+            }
+            _ => position - 2,
+        };
+        if let Some((name, directory)) = shown.get(position) {
+            return entry(number(*directory), Kind::Directory, name);
         }
-        if position < own {
-            return entry(1, Kind::Directory, DIRECTORIES[position]);
-        }
-        let position = position - own;
-        match open {
-            Open::Root if self.files.is_some() => {
+        let position = position - shown.len();
+        match directory {
+            Directory::Stored(directory) if self.files.is_some() => {
                 let last = (position > 0).then_some(File(position as u64));
-                match self.ask(|files| files.list(File::ROOT, last)) {
+                match self.ask(|files| files.list(directory, last)) {
                     Ok((file, kind, name)) => {
-                        let number = FILES.wrapping_add(file.0);
-                        let next = file.0.checked_add(ROOT as u64).ok_or(Errno::IO)?;
+                        let before = 2 + shown.len() as u64;
+                        let next = file.0.checked_add(before).ok_or(Errno::IO)?;
                         let kind = match kind {
                             files::Kind::File => Kind::File,
                             files::Kind::Directory => Kind::Directory,
                         };
+                        let number = FILES.wrapping_add(file.0);
                         Ok(ControlFlow::Continue((number, kind, name, next)))
                     }
                     Err(Errno::NOENT) => Ok(ControlFlow::Break(())),
                     Err(error) => Err(error),
                 }
             }
-            Open::Programs => match bundle::files(self.programs).nth(position) {
+            Directory::Programs => match bundle::files(self.programs).nth(position) {
                 Some(file) => entry(PROGRAMS + position as u64, Kind::File, file.name.as_bytes()),
                 None => Ok(ControlFlow::Break(())),
             },
-            Open::Devices if position < DEVICES.len() => entry(5, Kind::Stream, DEVICES[position]),
+            Directory::Devices if position < DEVICES.len() => {
+                entry(5, Kind::Stream, DEVICES[position])
+            }
             _ => Ok(ControlFlow::Break(())),
         }
     }

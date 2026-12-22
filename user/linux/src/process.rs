@@ -430,7 +430,7 @@ impl Server<'_> {
         [path, arguments, environment]: [u64; 3],
     ) -> Result<()> {
         let path = self.path(CURRENT.into(), path)?;
-        let Open::Program(file, _) = self.visit(path.place())? else {
+        let Open::Program(file, _) = self.target(&path)? else {
             return Err(Errno::ACCES);
         };
         self.take_strings(arguments, |all| &mut all.arguments)?;

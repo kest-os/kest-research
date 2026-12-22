@@ -45,11 +45,18 @@ const CHECKS: &[(&str, Check)] = &[
     ("programs-can-share-a-position", child_position),
     ("large-files-work", large_files),
     ("a-thread-can-write-while-another-reads", threads),
+    ("directories-hold-files", directories),
+    ("a-directory-moves-with-its-files", moving_directory),
+    ("a-directory-is-not-a-file", kinds),
+    ("a-program-is-in-a-directory", current_directory),
 ];
 
 fn main() {
     if let Some(text) = std::env::args().nth(1) {
-        print!("{text}");
+        match text.strip_prefix("read ") {
+            Some(path) => print!("{}", fs::read_to_string(path).unwrap_or_default()),
+            None => print!("{text}"),
+        }
         return;
     }
     let mut failed = 0;
@@ -800,4 +807,168 @@ fn threads() -> io::Result<()> {
         assert!(block.iter().all(|&byte| byte as usize == number % 4 + 1));
     }
     fs::remove_file("ring")
+}
+
+/// The names in a directory, in order.
+fn names(path: &str) -> io::Result<Vec<String>> {
+    let entries = fs::read_dir(path)?;
+    let names = entries.map(|entry| Ok(entry?.file_name().into_string().unwrap()));
+    let mut names: Vec<_> = names.collect::<io::Result<_>>()?;
+    names.sort();
+    Ok(names)
+}
+
+fn directories() -> io::Result<()> {
+    fs::create_dir("up")?;
+    fs::create_dir_all("up/a/b/c")?;
+    for (path, text) in [("up/note", "1"), ("up/a/note", "2"), ("up/a/b/note", "3")] {
+        fs::write(path, text)?;
+    }
+    assert_eq!(fs::read("up/a/note")?, b"2", "names are apart");
+    assert_eq!(fs::read("up/a/b/../../note")?, b"1");
+    assert_eq!(fs::read("up//a/./b/note")?, b"3");
+    assert_eq!(names("up")?, ["a", "note"]);
+    assert_eq!(names("up/a/")?, ["b", "note"]);
+    assert_eq!(names("up/a/b/c")?, [""; 0]);
+    assert!(fs::metadata("up/a")?.is_dir());
+    assert!(fs::metadata("up/a/")?.is_dir());
+    // A listing agrees with what is found by name.
+    for entry in fs::read_dir("up")? {
+        let entry = entry?;
+        assert_eq!(entry.metadata()?.ino(), fs::metadata(entry.path())?.ino());
+        let is_directory = entry.file_name() == "a";
+        assert_eq!(entry.file_type()?.is_dir(), is_directory);
+    }
+    assert_eq!(fs::metadata("up/a/..")?.ino(), fs::metadata("up")?.ino());
+
+    let error = fs::remove_dir("up/a/b").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::DirectoryNotEmpty);
+    fs::remove_file("up/a/b/note")?;
+    fs::remove_dir("up/a/b/c")?;
+    fs::remove_dir("up/a/b/")?;
+    assert_eq!(names("up/a")?, ["note"]);
+    assert_eq!(
+        fs::File::open("up")?.sync_all().err().map(|e| e.kind()),
+        None
+    );
+    fs::remove_dir_all("up")?;
+    assert!(!fs::exists("up")?);
+    Ok(())
+}
+
+fn moving_directory() -> io::Result<()> {
+    fs::create_dir_all("one/inner")?;
+    fs::create_dir("two")?;
+    fs::write("one/inner/note", "kept")?;
+    let mut open = File::open("one/inner/note")?;
+    fs::rename("one/inner", "two/moved")?;
+    assert_eq!(names("one")?, [""; 0]);
+    assert_eq!(fs::read("two/moved/note")?, b"kept");
+    let mut text = String::new();
+    open.read_to_string(&mut text)?;
+    assert_eq!(text, "kept");
+    drop(open);
+
+    // Into itself, over a full one and over an empty one.
+    let kind = |result: io::Result<()>| result.unwrap_err().kind();
+    assert_eq!(
+        kind(fs::rename("two", "two/moved/two")),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(kind(fs::rename("one", "two")), ErrorKind::DirectoryNotEmpty);
+    fs::rename("two/", "one/")?;
+    assert!(!fs::exists("two")?);
+    fs::rename("one", "one")?;
+    // A file can leave and replace another one.
+    fs::write("note", "old")?;
+    fs::rename("one/moved/note", "note")?;
+    assert_eq!(fs::read("note")?, b"kept");
+    assert_eq!(names("one/moved")?, [""; 0]);
+    fs::remove_file("note")?;
+    fs::remove_dir_all("one")
+}
+
+fn kinds() -> io::Result<()> {
+    fs::create_dir("place")?;
+    fs::write("note", "kept")?;
+    let kind = |result: io::Result<()>| result.unwrap_err().kind();
+    for path in ["place", "place/", "note", "."] {
+        assert_eq!(
+            kind(fs::create_dir(path)),
+            ErrorKind::AlreadyExists,
+            "{path}"
+        );
+    }
+    assert_eq!(kind(fs::create_dir("none/new")), ErrorKind::NotFound);
+    assert_eq!(kind(fs::create_dir("note/new")), ErrorKind::NotADirectory);
+    assert_eq!(kind(fs::remove_dir("none")), ErrorKind::NotFound);
+    assert_eq!(kind(fs::remove_dir("note")), ErrorKind::NotADirectory);
+    assert_eq!(kind(fs::remove_dir("place/.")), ErrorKind::InvalidInput);
+    assert_eq!(kind(fs::remove_file("place")), ErrorKind::IsADirectory);
+    assert_eq!(kind(fs::rename("note", "place")), ErrorKind::IsADirectory);
+    assert_eq!(kind(fs::rename("place", "note")), ErrorKind::NotADirectory);
+    assert_eq!(kind(fs::rename("note", "new/")), ErrorKind::NotADirectory);
+    assert_eq!(
+        kind(File::create("place").map(drop)),
+        ErrorKind::IsADirectory
+    );
+    assert_eq!(
+        kind(File::create("new/").map(drop)),
+        ErrorKind::IsADirectory
+    );
+    assert_eq!(
+        kind(File::create("none/new").map(drop)),
+        ErrorKind::NotFound
+    );
+    let mut bytes = [0; 4];
+    let read = File::open("place")?.read(&mut bytes).map(drop);
+    assert_eq!(kind(read), ErrorKind::IsADirectory);
+    assert_eq!(
+        kind(fs::read_dir("note").map(drop)),
+        ErrorKind::NotADirectory
+    );
+    assert_eq!(fs::read("note")?, b"kept");
+    fs::remove_file("note")?;
+    fs::remove_dir("place")
+}
+
+fn current_directory() -> io::Result<()> {
+    unsafe extern "C" {
+        fn fchdir(directory: i32) -> i32;
+        fn getcwd(buffer: *mut u8, size: usize) -> *mut u8;
+    }
+    let start = std::env::current_dir()?;
+    let before = File::open(".")?;
+    fs::create_dir_all("work/deep")?;
+    std::env::set_current_dir("work/deep")?;
+    assert_eq!(std::env::current_dir()?, start.join("work/deep"));
+    fs::write("note", "here")?;
+    fs::write("../note", "above")?;
+    let program = "/bin/check-linux-files";
+    if fs::exists(program)? {
+        // Another program starts where this one is.
+        let output = Command::new(program).arg("read note").output()?;
+        assert_eq!(output.stdout, b"here");
+    }
+    // Whoever moves the directory takes along those who are in it.
+    fs::rename("../../work", start.join("moved"))?;
+    assert_eq!(std::env::current_dir()?, start.join("moved/deep"));
+    assert_eq!(fs::read("../note")?, b"above");
+    let mut small = [0; 2];
+    // SAFETY: The buffer has the length that is given.
+    let path = unsafe { getcwd(small.as_mut_ptr(), small.len()) };
+    assert!(path.is_null());
+    assert_eq!(io::Error::last_os_error().raw_os_error(), Some(34));
+
+    fs::remove_file("note")?;
+    fs::remove_dir(start.join("moved/deep"))?;
+    let kind = |result: io::Result<()>| result.unwrap_err().kind();
+    assert_eq!(kind(fs::write("new", "")), ErrorKind::NotFound);
+    assert_eq!(kind(std::env::current_dir().map(drop)), ErrorKind::NotFound);
+    // SAFETY: The descriptor is open.
+    assert_eq!(unsafe { fchdir(before.as_raw_fd()) }, 0);
+    assert_eq!(std::env::current_dir()?, start);
+    let error = std::env::set_current_dir("moved/note").unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotADirectory);
+    fs::remove_dir_all("moved")
 }
