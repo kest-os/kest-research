@@ -5,5 +5,5 @@ type restart nothing
 type restart random
 type exit
 expect restart: Invalid
-expect init: restarted virtio-random
+expect random: restarted
 code 0

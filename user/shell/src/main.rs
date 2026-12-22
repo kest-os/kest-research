@@ -92,8 +92,10 @@ fn main() -> u64 {
             "exit" => return arguments.trim().parse().unwrap_or(0),
             "restart" => {
                 let system = Channel::from_raw(startup::require(system::NAME));
-                if let Err(error) = system::restart(&system, arguments.trim()) {
-                    println!("restart: {error:?}");
+                let service = arguments.trim();
+                match system::restart(&system, service) {
+                    Ok(()) => println!("{service}: restarted"),
+                    Err(error) => println!("restart: {error:?}"),
                 }
                 // The handle stays open for the next time.
                 system.into_raw();
