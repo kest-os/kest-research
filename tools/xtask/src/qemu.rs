@@ -138,7 +138,7 @@ pub enum End {
     /// The kernel wrote a final record and its CPUs are halted.
     Halted,
     /// The kernel wrote a final record but a CPU kept running.
-    Running,
+    Running(String),
     /// QEMU exited on its own, as it does when the guest resets.
     Exited,
     /// Nothing further arrived before the deadline.
@@ -409,10 +409,7 @@ pub fn boot(
         }
         if is_final(&text) {
             let cpus = (guest.cpus as usize, used);
-            break confirm_halt(&mut machine.child, &control, cpus, |monitor, cpus| {
-                fs::write(machine.directory.join("registers.json"), cpus.concat())?;
-                inspect(monitor, cpus)
-            });
+            break confirm_halt(&mut machine, &control, cpus, inspect);
         }
     };
     let _ = machine.child.kill();
@@ -440,13 +437,17 @@ pub fn boot(
 }
 
 /// Ask the emulator, not the kernel, whether the first CPUs have stopped.
+/// The registers of every CPU are kept either way.
 fn confirm_halt(
-    child: &mut Child,
+    machine: &mut Machine,
     control: &Path,
     (all, used): (usize, usize),
     inspect: impl FnOnce(&mut Monitor, &[&str]) -> Result<()>,
 ) -> Result<End> {
     let started = Instant::now();
+    let child = &mut machine.child;
+    let registers = machine.directory.join("registers.json");
+    let mut running = String::new();
     let mut monitor = match Monitor::connect(control) {
         Ok(monitor) => monitor,
         // An emulator that is gone cannot answer. That is a reset.
@@ -461,11 +462,15 @@ fn confirm_halt(
                 if each.len() != all {
                     return Err(format!("the emulator listed {} CPUs", each.len()).into());
                 }
-                let mut halted = true;
-                for cpu in each.iter().take(used) {
-                    halted &= crate::observe::register(cpu, "HLT")? == 1;
+                running.clear();
+                for (index, cpu) in each.iter().take(used).enumerate() {
+                    if crate::observe::register(cpu, "HLT")? != 1 {
+                        let at = crate::observe::register(cpu, "RIP")?;
+                        running += &format!(" CPU {index} at {at:#x}");
+                    }
                 }
-                if halted {
+                fs::write(&registers, each.concat())?;
+                if running.is_empty() {
                     inspect(&mut monitor, &each)?;
                     return Ok(End::Halted);
                 }
@@ -475,7 +480,7 @@ fn confirm_halt(
             Err(error) => return Err(format!("the emulator's monitor failed: {error}").into()),
         }
     }
-    Ok(End::Running)
+    Ok(End::Running(running))
 }
 
 /// Minimal client for QMP (QEMU Machine Protocol): one JSON object per line.

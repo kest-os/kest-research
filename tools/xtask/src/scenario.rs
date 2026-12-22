@@ -353,6 +353,7 @@ impl Scenario {
                 self.script.len()
             )),
             End::Failed(reason) => Err(reason.clone()),
+            End::Running(cpus) => Err(format!("did not halt:{cpus}")),
             end => Err(format!("did not halt ({end:?})")),
         };
         verdict.map_err(|reason| Failure {
