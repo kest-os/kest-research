@@ -1,0 +1,6 @@
+promise files: a directory keeps its files apart
+scenario files-treefs-virtio
+file user/files/src/treefs.rs
+- if let Some((_, entry)) = self.named(directory, name) {
++ let found = self.named(directory, name).or_else(|| self.named(ROOT, name));
++ if let Some((_, entry)) = found {

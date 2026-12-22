@@ -53,6 +53,7 @@ impl Errno {
     pub const PIPE: Self = Self(32);
     pub const NAMETOOLONG: Self = Self(36);
     pub const NOSYS: Self = Self(38);
+    pub const NOTEMPTY: Self = Self(39);
     pub const OPNOTSUPP: Self = Self(95);
     pub const TIMEDOUT: Self = Self(110);
 }

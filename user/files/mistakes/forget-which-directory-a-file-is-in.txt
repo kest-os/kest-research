@@ -1,0 +1,4 @@
+promise files: a store that stops keeps the last sync
+scenario files-treefs-virtio
+file user/files/src/treefs/format.rs
+- record[NAME_BYTES + 20..][..2].copy_from_slice(&self.directory.to_le_bytes());

@@ -5,7 +5,7 @@ use crate::pipes::{PIPES, Pipe, Side};
 use crate::process::PROCESSES;
 use crate::server::{Server, Wait};
 use core::ops::ControlFlow;
-use kest::files::{Failure, Files, Name};
+use kest::files::{self, Failure, File, Files, Name};
 use kest::{FOREVER, PAGE, bundle};
 use kest_linux::losses::Losses;
 use kest_linux::path::{self, Directory, LONGEST, Place};
@@ -70,10 +70,7 @@ pub enum Open {
     /// Reads nothing and takes everything.
     Null,
     Random,
-    File {
-        file: kest::files::File,
-        name: Name,
-    },
+    File(File),
     Program(&'static [u8], u64),
     Root,
     Programs,
@@ -346,10 +343,7 @@ impl Descriptors {
         self.unlocked |= gives_up;
         let conflict = |other: &Description| match (wanted, other.lock) {
             (None, _) | (_, None) | (Some(Lock::Shared), Some(Lock::Shared)) => false,
-            _ => match (open, other.open) {
-                (Open::File { file, .. }, Open::File { file: other, .. }) => file == other,
-                (one, other) => one == other,
-            },
+            _ => open == other.open,
         };
         let free = !self.descriptions.iter().flatten().any(conflict);
         let mut all = self.descriptions.iter_mut().flatten();
@@ -363,12 +357,11 @@ impl Descriptors {
     fn files(&mut self) -> impl Iterator<Item = &mut Open> {
         let all = self.descriptions.iter_mut().flatten();
         all.map(|description| &mut description.open)
-            .filter(|open| matches!(open, Open::File { .. }))
+            .filter(|open| matches!(open, Open::File(_)))
     }
 
-    fn is_open(&mut self, file: kest::files::File) -> bool {
-        self.files()
-            .any(|open| matches!(open, Open::File { file: other, .. } if *other == file))
+    fn is_open(&mut self, file: File) -> bool {
+        self.files().any(|open| *open == Open::File(file))
     }
 }
 
@@ -378,6 +371,7 @@ fn errno(failure: Failure) -> Errno {
         Failure::NotFound => Errno::NOENT,
         Failure::NoSpace => Errno::NOSPC,
         Failure::Busy => Errno::AGAIN,
+        Failure::NotEmpty => Errno::NOTEMPTY,
         _ => Errno::IO,
     }
 }
@@ -498,18 +492,22 @@ impl Server<'_> {
     }
 
     fn find(&mut self, name: &[u8]) -> Result<Open> {
-        let name = Name::new(name).ok_or(Errno::NAMETOOLONG)?;
+        Name::new(name).ok_or(Errno::NAMETOOLONG)?;
         if self.files.is_none() {
             return Err(Errno::NOENT);
         }
-        let (file, _) = self.ask_again(|files| files.find(name.as_bytes(), false))?;
-        Ok(Open::File { file, name })
+        let (file, facts) = self.ask_again(|files| files.find(File::ROOT, name, None))?;
+        match facts.kind {
+            files::Kind::File => Ok(Open::File(file)),
+            files::Kind::Directory => Err(Errno::ACCES),
+        }
     }
 
     fn create_file(&mut self, name: &[u8]) -> Result<Open> {
-        let name = Name::new(name).ok_or(Errno::NAMETOOLONG)?;
-        let (file, _) = self.change(|files| files.find(name.as_bytes(), true))?;
-        Ok(Open::File { file, name })
+        Name::new(name).ok_or(Errno::NAMETOOLONG)?;
+        let kind = Some(files::Kind::File);
+        let (file, _) = self.change(|files| files.find(File::ROOT, name, kind))?;
+        Ok(Open::File(file))
     }
 
     fn program(&self, name: &[u8]) -> Result<Open> {
@@ -570,7 +568,7 @@ impl Server<'_> {
             Open::Program(..) if flags & (ACCESS | EMPTY) != 0 => return Err(Errno::ACCES),
             Open::Root | Open::Programs | Open::Devices => {}
             _ if flags & DIRECTORY != 0 => return Err(Errno::NOTDIR),
-            Open::File { file, .. } if flags & EMPTY != 0 => {
+            Open::File(file) if flags & EMPTY != 0 => {
                 self.change(|files| files.resize(file, 0))?;
             }
             _ => {}
@@ -591,27 +589,13 @@ impl Server<'_> {
         self.tables.files.replace(file, target, marked)
     }
 
-    /// The size of an open file. The service tells it only by name, and
-    /// someone else may have changed that.
     fn size(&mut self, open: Open) -> Result<u64> {
-        let Open::File { file, name } = open else {
-            return Ok(match open {
-                Open::Program(bytes, _) => bytes.len() as u64,
-                _ => 0,
-            });
-        };
-        match self.ask(|files| files.find(name.as_bytes(), false)) {
-            Ok((found, size)) if found == file => return Ok(size),
-            Ok(_) | Err(Errno::NOENT) => {}
-            Err(error) => return Err(error),
-        }
-        let mut last = None;
-        loop {
-            let (found, size, _) = self.ask(|files| files.list(last))?;
-            if found == file {
-                return Ok(size);
-            }
-            last = Some(found);
+        match open {
+            Open::File(file) => self
+                .ask(|files| files.describe(file))
+                .map(|facts| facts.size),
+            Open::Program(bytes, _) => Ok(bytes.len() as u64),
+            _ => Ok(0),
         }
     }
 
@@ -624,7 +608,7 @@ impl Server<'_> {
             Open::Null => (Kind::Stream, 5, true),
             Open::Random => (Kind::Stream, 6, true),
             Open::Program(_, number) => (Kind::File, number, false),
-            Open::File { file, .. } => (Kind::File, FILES.wrapping_add(file.0), true),
+            Open::File(file) => (Kind::File, FILES.wrapping_add(file.0), true),
             Open::Pipe(slot, _) => (Kind::Pipe, PIPE + slot as u64, true),
             Open::Lost => return Err(Errno::IO),
         };
@@ -677,7 +661,7 @@ impl Server<'_> {
             let to = buffer.checked_add(done).ok_or(Errno::FAULT)?;
             let wanted = (bytes - done).min(STAGING as u64) as usize;
             let count = match open {
-                Open::File { file, .. } => {
+                Open::File(file) => {
                     let count = self.ask(|files| files.read(file, at, wanted));
                     count.and_then(|count| self.unstage_some(to, count))
                 }
@@ -720,7 +704,7 @@ impl Server<'_> {
         let description = *self.tables.files.get(file)?;
         let bytes = bytes.min(MOST);
         let file_number = match description.open {
-            Open::File { file, .. } => file,
+            Open::File(file) => file,
             Open::Null | Open::Random => return Ok(bytes),
             Open::Pipe(..) => return Err(Errno::SPIPE),
             Open::Lost => return Err(Errno::IO),
@@ -779,7 +763,7 @@ impl Server<'_> {
     pub fn resize(&mut self, file: u64, size: u64) -> Result<u64> {
         let description = *self.tables.files.get(file)?;
         match description.open {
-            Open::File { file, .. } if description.flags & ACCESS != 0 => {
+            Open::File(file) if description.flags & ACCESS != 0 => {
                 self.change(|files| files.resize(file, size)).map(|()| 0)
             }
             Open::Lost => Err(Errno::IO),
@@ -789,7 +773,7 @@ impl Server<'_> {
 
     pub fn resize_at(&mut self, path: &Path, size: u64) -> Result<u64> {
         match self.visit(path.place())? {
-            Open::File { file, .. } => self.change(|files| files.resize(file, size)).map(|()| 0),
+            Open::File(file) => self.change(|files| files.resize(file, size)).map(|()| 0),
             Open::Program(..) => Err(Errno::ACCES),
             _ => Err(Errno::ISDIR),
         }
@@ -802,11 +786,11 @@ impl Server<'_> {
             _ => return Err(Errno::ACCES),
         };
         let replaced = match self.visit(to.place()) {
-            Ok(Open::File { file, .. }) => Some(file),
+            Ok(Open::File(file)) => Some(file),
             Err(Errno::NOENT) => None,
             other => return other.and(Err(Errno::ACCES)),
         };
-        let Open::File { file, .. } = self.visit(from.place())? else {
+        let Open::File(file) = self.visit(from.place())? else {
             return Err(Errno::ACCES);
         };
         if replaced == Some(file) {
@@ -815,25 +799,15 @@ impl Server<'_> {
         if replaced.is_some_and(|other| self.tables.files.is_open(other)) {
             return Err(Errno::BUSY);
         }
-        self.change(|files| files.rename(file, target.as_bytes()))?;
-        for open in self.tables.files.files() {
-            if let Open::File {
-                file: other,
-                name: known,
-            } = open
-                && *other == file
-            {
-                *known = target;
-            }
-        }
-        Ok(0)
+        self.change(|files| files.rename(file, File::ROOT, target.as_bytes()))
+            .map(|()| 0)
     }
 
     /// Linux keeps a removed or replaced file until it is closed. The file
     /// service does not, so refuse instead of failing later.
     pub fn unlink(&mut self, path: &Path) -> Result<u64> {
         let file = match self.visit(path.place())? {
-            Open::File { file, .. } => file,
+            Open::File(file) => file,
             Open::Root | Open::Programs | Open::Devices => return Err(Errno::ISDIR),
             _ => return Err(Errno::ACCES),
         };
@@ -847,7 +821,7 @@ impl Server<'_> {
     /// since it was opened or last synced.
     pub fn sync(&mut self, file: u64) -> Result<u64> {
         match self.tables.files.kind(file)? {
-            Open::File { .. } | Open::Root => {}
+            Open::File(_) | Open::Root => {}
             Open::Lost => return Err(Errno::IO),
             _ => return Err(Errno::INVAL),
         }
@@ -924,12 +898,16 @@ impl Server<'_> {
         let position = position - own;
         match open {
             Open::Root if self.files.is_some() => {
-                let last = (position > 0).then_some(kest::files::File(position as u64));
-                match self.ask(|files| files.list(last)) {
-                    Ok((file, _, name)) => {
+                let last = (position > 0).then_some(File(position as u64));
+                match self.ask(|files| files.list(File::ROOT, last)) {
+                    Ok((file, kind, name)) => {
                         let number = FILES.wrapping_add(file.0);
                         let next = file.0.checked_add(ROOT as u64).ok_or(Errno::IO)?;
-                        Ok(ControlFlow::Continue((number, Kind::File, name, next)))
+                        let kind = match kind {
+                            files::Kind::File => Kind::File,
+                            files::Kind::Directory => Kind::Directory,
+                        };
+                        Ok(ControlFlow::Continue((number, kind, name, next)))
                     }
                     Err(Errno::NOENT) => Ok(ControlFlow::Break(())),
                     Err(error) => Err(error),
@@ -1035,7 +1013,7 @@ impl Server<'_> {
         let description = self.tables.files.get(file)?;
         match description.open {
             _ if description.flags & ACCESS == WRITE_ONLY => Err(Errno::ACCES),
-            Open::File { .. } | Open::Program(..) if !shared => Ok(()),
+            Open::File(_) | Open::Program(..) if !shared => Ok(()),
             _ => Err(Errno::NODEV),
         }
     }

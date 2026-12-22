@@ -2,7 +2,7 @@
 #![no_std]
 #![no_main]
 
-use kest::files::{self, Failure, File, Files};
+use kest::files::{self, Failure, File, Files, Kind};
 use kest::object::Channel;
 use kest::{block, println, startup, system};
 
@@ -21,7 +21,7 @@ fn main() -> u64 {
     let memory = startup::budget().memory(1).unwrap();
     let channel = Channel::from_raw(startup::require(files::NAME));
     let store = Files::new(channel, &space, &memory).unwrap();
-    let (file, _) = store.find(b"note", true).unwrap();
+    let (file, _) = store.find(File::ROOT, b"note", Some(Kind::File)).unwrap();
     store.memory.copy_in(0, b"old");
     store.write(file, 0, 3).unwrap();
     store.sync().unwrap();
@@ -36,8 +36,8 @@ fn main() -> u64 {
     assert_eq!(store.read(file, 0, 3), Err(Failure::NotAttached));
 
     store.attach(&memory).unwrap();
-    let (recovered, size) = store.find(b"note", false).unwrap();
-    assert_eq!(size, 3);
+    let (recovered, facts) = store.find(File::ROOT, b"note", None).unwrap();
+    assert_eq!(facts.size, 3);
     assert_eq!(&contents(&store, recovered), b"old");
     println!("files: recovered the last sync after disk replacement");
     0

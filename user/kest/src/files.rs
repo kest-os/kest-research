@@ -1,22 +1,25 @@
 //! The file service: named sequences of bytes that survive a crash.
 //!
-//! A name has 1 to [`NAME_BYTES`] bytes, none of them zero or a slash. There
-//! are no directories. Names and contents travel through the memory that a
-//! client attaches, always from its start.
+//! Each file is in a directory, and so is each directory except
+//! [`File::ROOT`], which always exists. A name has 1 to [`NAME_BYTES`] bytes,
+//! none of them zero or a slash. Names and contents travel through the memory
+//! that a client attaches, always from its start.
 //!
 //! | Request | Words | Answer |
 //! | --- | --- | --- |
 //! | [`ATTACH`] | and memory for transfers | its pages |
-//! | [`FIND`] | length of the name, one to create it if missing | file, size |
+//! | [`FIND`] | directory, length of the name, and the [`Kind`] to create if it is missing, or zero | file, size, kind |
+//! | [`DESCRIBE`] | file | size, kind, its directory |
 //! | [`READ`] | file, position, length | bytes read |
 //! | [`WRITE`] | file, position, length | |
 //! | [`RESIZE`] | file, size | |
-//! | [`RENAME`] | file, length of the new name | |
+//! | [`RENAME`] | file, its new directory, length of its new name | |
 //! | [`REMOVE`] | file | |
-//! | [`LIST`] | the file listed before, or zero | file, size, and length of the name |
+//! | [`LIST`] | directory, the file listed before, or zero | file, kind, and length of the name |
 //! | [`SYNC`] | | |
 //!
-//! The first word of every answer is zero or a [`Failure`].
+//! The first word of every answer is zero or a [`Failure`]. A directory has the
+//! size zero.
 //!
 //! # What a provider promises
 //!
@@ -25,24 +28,30 @@
 //!   [`Failure::NotAttached`]. There is room for at least 32 clients, and
 //!   another is refused with [`Failure::Busy`]. Nothing that a client does to
 //!   its memory can harm the provider or another client.
-//! - A file is named by a number while the provider runs. The number stays
-//!   the same when the file is renamed and never names another file. After
-//!   the file is removed it is refused with [`Failure::NotFound`]. Numbers
-//!   mean nothing to the next provider.
+//! - A file or directory is named by a number while the provider runs. The
+//!   number stays the same when it is renamed and never names another. After
+//!   it is removed the number is refused with [`Failure::NotFound`]. Except
+//!   for the root, numbers mean nothing to the next provider.
 //! - A read returns what was written last, by any client. It is short only
 //!   at the end of the file, and empty past it.
 //! - A write past the end first fills the gap with zeroes. So does growing a
 //!   file. Bytes that were cut off never come back.
-//! - Renaming to a name that exists removes the other file in the same step.
-//! - Listing starts with zero, goes on after the file that was named last
-//!   and ends with [`Failure::NotFound`]. It names every file once that
-//!   exists all the time, whatever happens to the others, even to the last
-//!   one. Zero is never the number of a file.
-//! - A request that breaks a rule is refused with [`Failure::Invalid`]. One
-//!   that does not fit is refused with [`Failure::NoSpace`]. Either changes
-//!   nothing.
-//! - At least 64 files, files of at least a quarter of the disk and at
-//!   least a third of the disk in total are possible.
+//! - A name is unique in its directory. Renaming to one that exists removes
+//!   the other in the same step. Whatever is in a directory moves with it.
+//! - Listing a directory starts with zero, goes on after the file that was
+//!   named last and ends with [`Failure::NotFound`]. It names everything once
+//!   that is in it all the time, whatever happens to the rest, even to the
+//!   last one.
+//! - A directory is only removed, or replaced by another, if it is empty. If
+//!   the request breaks no other rule, that is refused with
+//!   [`Failure::NotEmpty`].
+//! - A request that breaks a rule is refused with [`Failure::Invalid`]. So is
+//!   one that takes a file for a directory or the other way around, puts a
+//!   directory below itself, or renames or removes the root. One that does
+//!   not fit is refused with [`Failure::NoSpace`]. None of them changes
+//!   anything.
+//! - At least 64 files and directories, files of at least a quarter of the
+//!   disk and at least a third of the disk in total are possible.
 //! - **If the provider ends, the next one finds exactly the state of the
 //!   last successful sync.** If it ends during a sync, the next one finds
 //!   either that state or the new one, never a mixture. What it finds
@@ -70,6 +79,7 @@ pub const RENAME: u64 = 6;
 pub const REMOVE: u64 = 7;
 pub const LIST: u64 = 8;
 pub const SYNC: u64 = 9;
+pub const DESCRIBE: u64 = 10;
 
 pub const NAME_BYTES: usize = 64;
 /// The name under which programs receive the service.
@@ -93,10 +103,12 @@ pub enum Failure {
     /// This client has not attached memory to this provider, or has since
     /// destroyed it.
     NotAttached = 8,
+    /// There is something in the directory.
+    NotEmpty = 9,
 }
 
 impl Failure {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Invalid,
         Self::NotFound,
         Self::NoSpace,
@@ -105,6 +117,7 @@ impl Failure {
         Self::Lost,
         Self::Gone,
         Self::NotAttached,
+        Self::NotEmpty,
     ];
 }
 
@@ -135,9 +148,45 @@ impl From<Error> for Failure {
 
 pub type Result<T> = core::result::Result<T, Failure>;
 
-/// A file while its provider runs.
+/// A file or directory while its provider runs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct File(pub u64);
+
+impl File {
+    /// The directory that everything else is below.
+    pub const ROOT: Self = Self(0);
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u64)]
+pub enum Kind {
+    File = 1,
+    Directory = 2,
+}
+
+impl Kind {
+    fn from_word(word: u64) -> Option<Self> {
+        let known = [Self::File, Self::Directory];
+        known.into_iter().find(|kind| *kind as u64 == word)
+    }
+}
+
+/// What a provider knows about a file or directory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Facts {
+    pub kind: Kind,
+    pub size: u64,
+    /// The one that it is in. The root is in itself.
+    pub directory: File,
+}
+
+impl Facts {
+    pub const ROOT: Self = Self {
+        kind: Kind::Directory,
+        size: 0,
+        directory: File::ROOT,
+    };
+}
 
 /// A valid name.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -200,14 +249,27 @@ impl<'a> Files<'a> {
         Ok([a, b, c])
     }
 
-    /// Find a file and its size, or create an empty one.
-    pub fn find(&self, name: &[u8], create: bool) -> Result<(File, u64)> {
+    /// Find what has this name in a directory, or create it, empty. What
+    /// exists can be of another kind.
+    pub fn find(
+        &self,
+        directory: File,
+        name: &[u8],
+        create: Option<Kind>,
+    ) -> Result<(File, Facts)> {
         if name.len() > NAME_BYTES {
             return Err(Failure::Invalid);
         }
         self.memory.copy_in(0, name);
-        let [file, size, _] = self.ask([FIND, name.len() as u64, create.into(), 0])?;
-        Ok((File(file), size))
+        let create = create.map_or(0, |kind| kind as u64);
+        let words = [FIND, directory.0, name.len() as u64, create];
+        let [file, size, kind] = self.ask(words)?;
+        Ok((File(file), facts(kind, size, directory)?))
+    }
+
+    pub fn describe(&self, file: File) -> Result<Facts> {
+        let [size, kind, directory] = self.ask([DESCRIBE, file.0, 0, 0])?;
+        facts(kind, size, File(directory))
     }
 
     /// Read into the memory. Returns how many bytes there were.
@@ -226,32 +288,43 @@ impl<'a> Files<'a> {
         self.ask([RESIZE, file.0, size, 0]).map(|_| ())
     }
 
-    pub fn rename(&self, file: File, name: &[u8]) -> Result<()> {
+    pub fn rename(&self, file: File, directory: File, name: &[u8]) -> Result<()> {
         if name.len() > NAME_BYTES {
             return Err(Failure::Invalid);
         }
         self.memory.copy_in(0, name);
-        self.ask([RENAME, file.0, name.len() as u64, 0]).map(|_| ())
+        self.ask([RENAME, file.0, directory.0, name.len() as u64])
+            .map(|_| ())
     }
 
     pub fn remove(&self, file: File) -> Result<()> {
         self.ask([REMOVE, file.0, 0, 0]).map(|_| ())
     }
 
-    /// The next file after the one that was listed before.
-    pub fn list(&self, after: Option<File>) -> Result<(File, u64, Name)> {
+    /// What comes in a directory after the one that was listed before.
+    pub fn list(&self, directory: File, after: Option<File>) -> Result<(File, Kind, Name)> {
         let after = after.map_or(0, |file| file.0);
-        let [file, size, length] = self.ask([LIST, after, 0, 0])?;
+        let [file, kind, length] = self.ask([LIST, directory.0, after, 0])?;
+        let kind = Kind::from_word(kind).ok_or(Failure::Device)?;
         let mut name = [0; NAME_BYTES];
         let length = (length as usize).min(NAME_BYTES);
         self.memory.copy_out(0, &mut name[..length]);
         let name = Name::new(&name[..length]).ok_or(Failure::Device)?;
-        Ok((File(file), size, name))
+        Ok((File(file), kind, name))
     }
 
     pub fn sync(&self) -> Result<()> {
         self.ask([SYNC, 0, 0, 0]).map(|_| ())
     }
+}
+
+fn facts(kind: u64, size: u64, directory: File) -> Result<Facts> {
+    let kind = Kind::from_word(kind).ok_or(Failure::Device)?;
+    Ok(Facts {
+        kind,
+        size,
+        directory,
+    })
 }
 
 fn check(status: u64) -> Result<()> {
@@ -263,10 +336,12 @@ fn check(status: u64) -> Result<()> {
 }
 
 /// What a provider adds to [`serve`]. Names are valid, lengths fit the
-/// memory and positions plus lengths do not overflow. Whether a file exists
+/// memory and positions plus lengths do not overflow. A `directory` can be the
+/// root, and a `file` never is. Whether they exist and of which kind they are
 /// is for the provider to find out.
 pub trait Store {
-    fn find(&mut self, name: Name, create: bool) -> Result<(File, u64)>;
+    fn find(&mut self, directory: File, name: Name, create: Option<Kind>) -> Result<(File, Facts)>;
+    fn describe(&mut self, file: File) -> Result<Facts>;
 
     /// Copy up to `length` bytes to the start of `memory`. Returns how many.
     fn read(&mut self, file: File, position: u64, length: usize, memory: &Lent) -> Result<usize>;
@@ -276,10 +351,10 @@ pub trait Store {
     fn write(&mut self, file: File, position: u64, length: usize, memory: &Lent) -> Result<()>;
 
     fn resize(&mut self, file: File, size: u64) -> Result<()>;
-    fn rename(&mut self, file: File, name: Name) -> Result<()>;
+    fn rename(&mut self, file: File, directory: File, name: Name) -> Result<()>;
     fn remove(&mut self, file: File) -> Result<()>;
-    /// The first file, or the next one after a file that may be gone.
-    fn list(&mut self, after: Option<File>) -> Result<(File, u64, Name)>;
+    /// The first in a directory, or the next after one that may be gone.
+    fn list(&mut self, directory: File, after: Option<File>) -> Result<(File, Kind, Name)>;
     fn sync(&mut self) -> Result<()>;
 }
 
@@ -327,10 +402,25 @@ fn perform(
         Name::new(bytes).ok_or(Failure::Invalid)
     };
     let file = File(a);
+    let on_file = matches!(request, READ | WRITE | RESIZE | RENAME | REMOVE);
+    if on_file && file == File::ROOT {
+        return Err(Failure::Invalid);
+    }
     match request {
         FIND => {
-            let (file, size) = store.find(name(a)?, b != 0)?;
-            Ok([file.0, size, 0])
+            let create = match c {
+                0 => None,
+                kind => Some(Kind::from_word(kind).ok_or(Failure::Invalid)?),
+            };
+            let (file, facts) = store.find(file, name(b)?, create)?;
+            Ok([file.0, facts.size, facts.kind as u64])
+        }
+        DESCRIBE => {
+            let facts = match file {
+                File::ROOT => Facts::ROOT,
+                file => store.describe(file)?,
+            };
+            Ok([facts.size, facts.kind as u64, facts.directory.0])
         }
         READ | WRITE => {
             if c > memory.len() as u64 || b.checked_add(c).is_none() {
@@ -346,13 +436,14 @@ fn perform(
             }
         }
         RESIZE => store.resize(file, b).map(|()| [0; 3]),
-        RENAME => store.rename(file, name(b)?).map(|()| [0; 3]),
+        RENAME => store.rename(file, File(b), name(c)?).map(|()| [0; 3]),
         REMOVE => store.remove(file).map(|()| [0; 3]),
         LIST => {
-            let (file, size, name) = store.list((a != 0).then_some(file))?;
+            let after = (b != 0).then_some(File(b));
+            let (file, kind, name) = store.list(file, after)?;
             scratch.mapping.copy_in(0, name.as_bytes());
             memory.put(0, &scratch.memory, 0, name.as_bytes().len())?;
-            Ok([file.0, size, name.as_bytes().len() as u64])
+            Ok([file.0, kind as u64, name.as_bytes().len() as u64])
         }
         SYNC => store.sync().map(|()| [0; 3]),
         _ => Err(Failure::Invalid),

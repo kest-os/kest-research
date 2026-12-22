@@ -20,9 +20,10 @@ pub use format::{BLOCK, Page};
 use batch::Batch;
 use core::ops::Range;
 use format::{
-    FANOUT, MAX_HEIGHT, Pointer, RECORDS, Record, Root, SLOTS, TABLES, blocks, height, span,
+    FANOUT, MAX_HEIGHT, Place, Pointer, RECORDS, ROOT, Record, Root, SLOTS, TABLES, blocks, height,
+    span,
 };
-use kest::files::{Failure, File, Name, Result};
+use kest::files::{Facts, Failure, File, Kind, Name, Result};
 use usage::Usage;
 
 /// A disk, and the memory that blocks pass through on their way. A failure
@@ -236,6 +237,9 @@ impl<'a, D: Disk> Volume<'a, D> {
                 }
             }
         }
+        if !self.is_tree() {
+            return Err(Unusable::Damaged);
+        }
         self.root = root;
         self.usage.commit();
         self.changed = false;
@@ -420,7 +424,8 @@ impl<'a, D: Disk> Volume<'a, D> {
         self.numbered * FILES as u64 + slot as u64
     }
 
-    fn slot(&self, file: File) -> Result<(usize, Record)> {
+    /// Where something of either kind is.
+    fn any(&self, file: File) -> Result<(usize, Record)> {
         let slot = (file.0 % FILES as u64) as usize;
         match self.tables.files[slot] {
             Some(entry) if entry.number == file.0 => Ok((slot, entry.record)),
@@ -428,12 +433,74 @@ impl<'a, D: Disk> Volume<'a, D> {
         }
     }
 
-    fn named(&self, name: Name) -> Option<(usize, &Entry)> {
-        let mut files = self.tables.files.iter().enumerate();
-        files.find_map(|(slot, entry)| {
+    /// Where a file is.
+    fn slot(&self, file: File) -> Result<(usize, Record)> {
+        let (slot, record) = self.any(file)?;
+        match record.kind {
+            Kind::File => Ok((slot, record)),
+            Kind::Directory => Err(Failure::Invalid),
+        }
+    }
+
+    fn directory(&self, file: File) -> Result<Place> {
+        if file == File::ROOT {
+            return Ok(ROOT);
+        }
+        let (slot, record) = self.any(file)?;
+        match record.kind {
+            Kind::Directory => Ok(slot as Place + 1),
+            Kind::File => Err(Failure::Invalid),
+        }
+    }
+
+    /// What is in a directory, from a slot on.
+    fn members(&self, directory: Place, first: usize) -> impl Iterator<Item = (usize, &Entry)> {
+        let files = self.tables.files.iter().enumerate().skip(first);
+        files.filter_map(move |(slot, entry)| {
             let entry = entry.as_ref()?;
-            (entry.record.name == name).then_some((slot, entry))
+            (entry.record.directory == directory).then_some((slot, entry))
         })
+    }
+
+    fn named(&self, directory: Place, name: Name) -> Option<(usize, &Entry)> {
+        self.members(directory, 0)
+            .find(|(_, entry)| entry.record.name == name)
+    }
+
+    /// What is at a place other than the root.
+    fn at(&self, place: Place) -> Option<&Entry> {
+        self.tables.files.get(usize::from(place) - 1)?.as_ref()
+    }
+
+    /// Whether everything is in a directory that leads to the root. A damaged
+    /// table can lead in a circle.
+    fn is_tree(&self) -> bool {
+        self.tables.files.iter().flatten().all(|entry| {
+            let mut place = entry.record.directory;
+            for _ in 0..=FILES {
+                if place == ROOT {
+                    return true;
+                }
+                match self.at(place) {
+                    Some(above) if above.record.kind == Kind::Directory => {
+                        place = above.record.directory;
+                    }
+                    _ => return false,
+                }
+            }
+            false
+        })
+    }
+
+    /// Whether a directory is the one at `other` or somewhere below it.
+    fn is_within(&self, mut place: Place, other: Place) -> bool {
+        while place != other
+            && place != ROOT
+            && let Some(entry) = self.at(place)
+        {
+            place = entry.record.directory;
+        }
+        place == other
     }
 
     /// Replace a record and remember to write it.
@@ -449,53 +516,86 @@ impl<'a, D: Disk> Volume<'a, D> {
         self.changed = true;
     }
 
-    pub fn find(&mut self, name: Name, create: bool) -> Result<(File, u64)> {
-        if let Some((_, entry)) = self.named(name) {
-            return Ok((File(entry.number), entry.record.size));
+    fn facts(&self, record: &Record) -> Facts {
+        let directory = match record.directory {
+            ROOT => None,
+            place => self.at(place),
+        };
+        Facts {
+            kind: record.kind,
+            size: record.size,
+            directory: directory.map_or(File::ROOT, |entry| File(entry.number)),
         }
-        if !create {
-            return Err(Failure::NotFound);
+    }
+
+    pub fn find(
+        &mut self,
+        directory: File,
+        name: Name,
+        create: Option<Kind>,
+    ) -> Result<(File, Facts)> {
+        let directory = self.directory(directory)?;
+        if let Some((_, entry)) = self.named(directory, name) {
+            return Ok((File(entry.number), self.facts(&entry.record)));
         }
+        let kind = create.ok_or(Failure::NotFound)?;
         let slot = self.tables.files.iter().position(Option::is_none);
         let slot = slot.ok_or(Failure::NoSpace)?;
         let number = self.number(slot);
-        self.tables.files[slot] = Some(Entry {
-            number,
-            record: Record {
-                name,
-                size: 0,
-                height: 0,
-                contents: Pointer::NULL,
-            },
-        });
+        let record = Record {
+            name,
+            kind,
+            directory,
+            size: 0,
+            height: 0,
+            contents: Pointer::NULL,
+        };
+        self.tables.files[slot] = Some(Entry { number, record });
         self.touch(slot);
-        Ok((File(number), 0))
+        Ok((File(number), self.facts(&record)))
     }
 
-    /// A file never changes its place, and its number tells the place even
+    pub fn describe(&self, file: File) -> Result<Facts> {
+        self.any(file).map(|(_, record)| self.facts(&record))
+    }
+
+    /// A file never changes its slot, and its number tells the slot even
     /// after it is gone.
-    pub fn list(&self, after: Option<File>) -> Result<(File, u64, Name)> {
+    pub fn list(&self, directory: File, after: Option<File>) -> Result<(File, Kind, Name)> {
+        let directory = self.directory(directory)?;
         let first = after.map_or(0, |file| (file.0 % FILES as u64) as usize + 1);
-        let rest = self.tables.files[first..].iter();
-        rest.flatten()
-            .next()
-            .map(|entry| (File(entry.number), entry.record.size, entry.record.name))
+        let next = self.members(directory, first).next();
+        next.map(|(_, entry)| (File(entry.number), entry.record.kind, entry.record.name))
             .ok_or(Failure::NotFound)
     }
 
-    pub fn rename(&mut self, file: File, name: Name) -> Result<()> {
-        let (slot, record) = self.slot(file)?;
-        match self.named(name) {
+    pub fn rename(&mut self, file: File, directory: File, name: Name) -> Result<()> {
+        let (slot, record) = self.any(file)?;
+        let directory = self.directory(directory)?;
+        if self.is_within(directory, slot as Place + 1) {
+            return Err(Failure::Invalid);
+        }
+        match self.named(directory, name) {
             Some((other, _)) if other == slot => return Ok(()),
+            Some((_, other)) if other.record.kind != record.kind => return Err(Failure::Invalid),
             Some((_, other)) => self.remove(File(other.number))?,
             None => {}
         }
-        self.update(slot, Record { name, ..record });
+        let record = Record {
+            name,
+            directory,
+            ..record
+        };
+        self.update(slot, record);
         Ok(())
     }
 
     pub fn remove(&mut self, file: File) -> Result<()> {
-        let (slot, record) = self.slot(file)?;
+        let (slot, record) = self.any(file)?;
+        // Only a directory can hold something. Looking takes a while.
+        if record.kind == Kind::Directory && self.members(slot as Place + 1, 0).next().is_some() {
+            return Err(Failure::NotEmpty);
+        }
         self.tables.files[slot] = None;
         self.touch(slot);
         self.release_after(record.contents, record.height, 0);

@@ -7,7 +7,8 @@
 //! ```text
 //! root slot      magic, generation, a pointer to each table block, digest
 //! table block    32 records of 128 bytes
-//! record         name, size, pointer to the contents, name length, height
+//! record         name, size, pointer to the contents, name length, height,
+//!                kind, place of its directory
 //! map block      512 pointers
 //! pointer        block, digest of that block
 //! ```
@@ -17,7 +18,7 @@
 //! for zeroes that take no space.
 
 use kest::block::SECTOR;
-use kest::files::{NAME_BYTES, Name};
+use kest::files::{Kind, NAME_BYTES, Name};
 
 pub const BLOCK: usize = 4096;
 pub type Page = [u8; BLOCK];
@@ -185,10 +186,17 @@ impl Root {
     }
 }
 
-/// A file as the table describes it.
+/// Where a directory is in the table, counted from one. The root is not in
+/// the table and has place zero.
+pub type Place = u16;
+pub const ROOT: Place = 0;
+
+/// A file or directory as the table describes it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Record {
     pub name: Name,
+    pub kind: Kind,
+    pub directory: Place,
     pub size: u64,
     pub height: usize,
     /// Bytes past the size, up to the end of the last block, can be anything.
@@ -204,6 +212,11 @@ impl Record {
         self.contents.encode(record, NAME_BYTES + 8);
         record[NAME_BYTES + 16] = name.len() as u8;
         record[NAME_BYTES + 17] = self.height as u8;
+        record[NAME_BYTES + 18] = match self.kind {
+            Kind::File => 0,
+            Kind::Directory => 1,
+        };
+        record[NAME_BYTES + 20..][..2].copy_from_slice(&self.directory.to_le_bytes());
     }
 
     /// Read a record, if there is one at `index`.
@@ -214,15 +227,23 @@ impl Record {
             return Ok(None);
         }
         let name = record[..NAME_BYTES].get(..length).and_then(Name::new);
+        let kind = match record[NAME_BYTES + 18] {
+            0 => Kind::File,
+            1 => Kind::Directory,
+            _ => return Err(Damaged),
+        };
         let record = Self {
             name: name.ok_or(Damaged)?,
+            kind,
+            directory: Place::from_le_bytes([record[NAME_BYTES + 20], record[NAME_BYTES + 21]]),
             size: word(record, NAME_BYTES),
             height: usize::from(record[NAME_BYTES + 17]),
             contents: Pointer::decode(record, NAME_BYTES + 8),
         };
         let valid = record.height <= MAX_HEIGHT
             && blocks(record.size) <= span(record.height).min(u64::from(disk))
-            && record.contents.is_valid(disk);
+            && record.contents.is_valid(disk)
+            && (record.kind == Kind::File || record.size == 0 && record.contents.is_null());
         valid.then_some(Some(record)).ok_or(Damaged)
     }
 }
