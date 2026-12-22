@@ -39,7 +39,7 @@ Signals are bits that accumulate until someone receives them. Interrupts arrive 
 
 [Memory](../kernel/core/src/kernel/spaces.rs) is allocated and cleared when it is created. An access to a mapped page never waits, and fails only once the budget that pays for the page has ended. No memory object is writable and executable at the same time, in one mapping or across several. A launcher writes code first, removes that mapping and then maps it for execution.
 
-One call copies between two memory objects without mapping either. Services use it to move their clients' data. If the budget behind lent memory ends, the copy fails and the service carries on. Only ending that budget takes the memory back.
+One call copies between two memory objects without mapping either. Services use it to move their clients' data. Whoever created the memory can destroy it at any time, which takes it back from everyone. The copy then fails and the service carries on.
 
 ### Time
 
@@ -181,7 +181,6 @@ These parts of the [design](design.md) do not hold yet.
 
 - **CPU time.** Mapping or destroying a large object is one event, and every other CPU that needs the kernel waits until it is done. Nobody is charged for the wait. A budget can have less than its share if others use several CPUs at once.
 - **Devices.** Nothing confines what a device writes, so a program that drives one is trusted fully.
-- **Taking back.** A client cannot take back memory that it lent without ending the budget that pays for it.
 - **Waiting.** A call has no deadline. If a service takes a request and never answers, only ending the service or the caller ends the wait.
 - **Clients.** A service learns nothing when a client ends and keeps the place it had. The file service shows every client the same files.
 - **Single points of failure.** The machine stops with init, the PCI service or the main program, which is the shell unless you name another.

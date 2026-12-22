@@ -32,6 +32,7 @@ const CHECKS: &[(&str, Check)] = &[
         "memory-is-gone-while-it-is-in-use",
         memory_is_gone_while_in_use,
     ),
+    ("lent-memory-can-be-taken-back", lent_memory_is_taken_back),
     ("registers-survive-interruption", registers_survive),
     (
         "a-busy-program-can-be-stopped",
@@ -300,6 +301,27 @@ fn a_revoked_mapping_is_gone(world: &World) -> core::result::Result<(), Failure>
 }
 
 fn memory_is_gone_while_in_use(world: &World) -> core::result::Result<(), Failure> {
+    take_away(world, |owner, _| owner.destroy())
+}
+
+fn lent_memory_is_taken_back(world: &World) -> core::result::Result<(), Failure> {
+    take_away(world, |owner, memory| {
+        memory.destroy()?;
+        // The budget goes on, and what it paid for is free again.
+        let usage = owner.usage()?;
+        if (usage.frames, usage.objects) == (0, 0) {
+            Ok(())
+        } else {
+            Err(Error::Limit)
+        }
+    })
+}
+
+/// End memory while another program writes to it.
+fn take_away(
+    world: &World,
+    take: fn(Budget, Memory) -> Result<()>,
+) -> core::result::Result<(), Failure> {
     const PAGES: u64 = 16;
     for _ in 0..10 {
         let events = world.budget.channel()?;
@@ -318,7 +340,7 @@ fn memory_is_gone_while_in_use(world: &World) -> core::result::Result<(), Failur
         drop(mapping);
         // The program may be writing on another CPU at this moment. The
         // next owner gets the same frames.
-        owner.destroy()?;
+        take(owner, memory)?;
         let memory = world.budget.memory(PAGES)?;
         let mapping = Mapping::new(&world.space, &memory, true)?;
         for _ in 0..20 {

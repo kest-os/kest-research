@@ -65,7 +65,9 @@ numbered! {
         /// Describe an object. `handle`. Returns a [`Kind`] in RDI and its
         /// numbers in RSI, RDX, R10, R8, R9, R12 and R13.
         Inspect = 5,
-        /// Stop a budget, space or thread and everything inside it. `handle`.
+        /// End an object, whoever uses it. `handle`. A budget, space or thread
+        /// stops with everything inside it. Memory disappears from every
+        /// space, and calls that wait in a channel fail.
         Destroy = 6,
         /// Move part of a budget into a new one. `budget`, `frames`,
         /// `objects`, `share`. The share is of its CPU time, in parts of

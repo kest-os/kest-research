@@ -217,6 +217,12 @@ const MISTAKES: &[Mistake] = &[
         to: "",
     },
     Mistake {
+        what: "let a program end what it only borrowed",
+        file: "calls.rs",
+        from: "if handle.rights & rights::DESTROY == 0 {",
+        to: "if false {",
+    },
+    Mistake {
         what: "skip the check for a needed right",
         file: "calls.rs",
         from: "if handle.rights & needed != needed {",

@@ -113,12 +113,6 @@ impl<H: Hardware> Kernel<'_, H> {
             Call::Destroy => {
                 let handle = *self.slots.handle(self.find_handle(space, a)?);
                 let object = self.slots.resolve(handle.object).ok_or(Error::Gone)?;
-                if !matches!(
-                    self.kind(object),
-                    Some(Kind::Budget | Kind::Space | Kind::Thread)
-                ) {
-                    return Err(Error::WrongKind);
-                }
                 if handle.rights & rights::DESTROY == 0 {
                     return Err(Error::Denied);
                 }

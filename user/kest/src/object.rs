@@ -35,6 +35,12 @@ macro_rules! objects {
                 self.badged(rights, 0)
             }
 
+            /// End the object, whoever else uses it. A budget, space or
+            /// thread stops with everything inside it.
+            pub fn destroy(self) -> Result<()> {
+                call(Call::Destroy, [self.0, 0, 0, 0, 0, 0]).map(|_| ())
+            }
+
             /// Like `duplicate`, with a badge that receivers will see.
             pub fn badged(&self, rights: u64, badge: u64) -> Result<Self> {
                 Ok(Self(call(Call::Duplicate, [self.0, rights, badge, 0, 0, 0])?.rdi))
@@ -142,11 +148,6 @@ impl Budget {
             shares_given: results.r13,
         })
     }
-
-    /// Stop everything that this budget pays for and take back all of it.
-    pub fn destroy(self) -> Result<()> {
-        call(Call::Destroy, [self.0, 0, 0, 0, 0, 0]).map(|_| ())
-    }
 }
 
 impl Memory {
@@ -210,12 +211,6 @@ impl Space {
     pub fn start_stopped(&self, badge: u64) -> Result<Thread> {
         let arguments = [self.0, PAGE, PAGE, 0, badge, 0];
         Ok(Thread(call(Call::ThreadCreate, arguments)?.rdi))
-    }
-}
-
-impl Thread {
-    pub fn destroy(self) -> Result<()> {
-        call(Call::Destroy, [self.0, 0, 0, 0, 0, 0]).map(|_| ())
     }
 }
 
