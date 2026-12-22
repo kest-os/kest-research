@@ -30,6 +30,7 @@ impl<H: Hardware> Kernel<'_, H> {
         )?;
         if init.total_data_pages != 0 {
             let data = self.create_memory(budget, init.total_data_pages)?;
+            while self.grow(data) {}
             for page in 0..init.data_pages {
                 let from = self.page(file, init.data + page);
                 let to = self.page(data, page);
@@ -42,6 +43,7 @@ impl<H: Hardware> Kernel<'_, H> {
             self.map(space, data, INIT_DATA, 0, init.total_data_pages, access)?;
         }
         let stack = self.create_memory(budget, INIT_STACK_PAGES)?;
+        while self.grow(stack) {}
         self.map(
             space,
             stack,

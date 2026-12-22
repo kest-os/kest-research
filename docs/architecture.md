@@ -78,7 +78,7 @@ Core reaches the machine only through the [hardware interface](../kernel/core/sr
 
 One event is handled at a time. The kernel runs with interrupts masked and never blocks. Every event, and every question about what to do next, names its CPU.
 
-A [lock](../kernel/src/lock.rs) lets one CPU at a time into core, in the order they arrive. Programs run outside it. The kernel uses up to 32 CPUs.
+A [lock](../kernel/src/lock.rs) lets one CPU at a time into core, in the order they arrive. Programs run outside it. The kernel uses up to 32 CPUs. Clearing memory takes far longer than anything else the kernel does, so an event clears at most 64 pages. If more are needed, core tells the CPU to rest until now. Others then have their turn and interrupts are served before it goes on, as part of the turn of the thread that asked. Memory has no handle until all of it is clear.
 
 ### Reusing a frame
 
@@ -179,7 +179,7 @@ A panic or exception in the kernel ends in [one report](../kernel/src/fatal.rs) 
 
 These parts of the [design](design.md) do not hold yet.
 
-- **CPU time.** Creating or destroying a large object is one event, and every other CPU that needs the kernel waits until it is done. Nobody is charged for the wait. A budget can have less than its share if others use several CPUs at once.
+- **CPU time.** Mapping or destroying a large object is one event, and every other CPU that needs the kernel waits until it is done. Nobody is charged for the wait. A budget can have less than its share if others use several CPUs at once.
 - **Devices.** Nothing confines what a device writes, so a program that drives one is trusted fully.
 - **Taking back.** A client cannot take back memory that it lent without ending the budget that pays for it.
 - **Waiting.** A call has no deadline. If a service takes a request and never answers, only ending the service or the caller ends the wait.

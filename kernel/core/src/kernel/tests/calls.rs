@@ -5,8 +5,8 @@ use super::machine::{self, BUNDLE, INIT, Mode, TestKernel, enter, resume};
 use crate::context::{self, ARGUMENTS, R8, R9, R10, R12, R13, RAX, RDI, RDX, RSI};
 use crate::frames::Frame;
 use crate::hardware::Hardware;
-use crate::kernel::slots::{Index, Node, Role};
-use crate::kernel::{Event, LINES, MESSAGES, Next, PATIENCE, SHARE_TIME, State};
+use crate::kernel::slots::{Index, Node, Ref, Role};
+use crate::kernel::{Event, LINES, MESSAGES, Next, PATIENCE, SHARE_TIME, STEP, State};
 use kest_abi::bundle::{INIT_CODE, INIT_DATA, INIT_STACK_TOP};
 use kest_abi::{Call, Error, FOREVER, Kind, MESSAGE, Message, PAGE, rights};
 use std::vec::Vec;
@@ -88,6 +88,19 @@ impl Rig {
         }
         enter(&mut self.kernel, 0, Event::Call);
         audit(&self.kernel);
+        // Large memory takes several events. The last one answers the call.
+        while self.is_making(thread) {
+            let rests = matches!(resume(&mut self.kernel, 0), Next::Idle { .. });
+            assert_eq!(rests, self.is_making(thread));
+            enter(&mut self.kernel, 0, Event::Tick);
+            audit(&self.kernel);
+        }
+    }
+
+    fn is_making(&self, thread: Index) -> bool {
+        self.kernel.slots.get(thread).is_some_and(
+            |slot| matches!(&slot.node, Node::Thread(thread) if thread.making != Ref::default()),
+        )
     }
 
     /// The result of a call that has finished.
@@ -544,6 +557,131 @@ fn a_supervisor_reads_and_sets_the_registers_of_a_stopped_thread() {
     rig.schedule(thread);
     assert_eq!(rig.kernel.register(thread, RAX), 6);
     assert_eq!(rig.kernel.register(thread, context::RSP), 0x3000);
+}
+
+/// Begin to make memory that takes many events, and let one of them pass.
+fn begin_large_memory(rig: &mut Rig, thread: Index, budget: u64) {
+    rig.schedule(thread);
+    for (register, value) in [
+        (RAX, Call::MemoryCreate as u64),
+        (RDI, budget),
+        (RSI, 20 * STEP),
+    ] {
+        rig.kernel.set_register(thread, register, value);
+    }
+    enter(&mut rig.kernel, 0, Event::Call);
+    audit(&rig.kernel);
+    let now = rig.kernel.hardware.time;
+    let next = resume(&mut rig.kernel, 0);
+    assert_eq!(next, Next::Idle { deadline: now });
+    audit(&rig.kernel);
+}
+
+#[test]
+fn others_use_the_kernel_while_large_memory_is_made() {
+    let mut rig = Rig::on(2, 1000, 200);
+    let child = rig.child(0);
+    let channel = rig.make(Call::ChannelCreate, &[rig.budget]);
+    let port = rig.give(&child, channel, rights::SIGNAL, 0);
+    rig.schedule(rig.init);
+    assert!(matches!(resume(&mut rig.kernel, 1), Next::Run { .. }));
+    assert_eq!(rig.kernel.cpus[1].current, child.thread);
+
+    let (init, budget) = (rig.init, rig.budget);
+    begin_large_memory(&mut rig, init, budget);
+    let mut events = 1;
+    while rig.is_making(rig.init) {
+        // The other CPU gets an answer between any two steps.
+        rig.kernel
+            .set_register(child.thread, RAX, Call::Signal as u64);
+        rig.kernel.set_register(child.thread, RDI, port);
+        rig.kernel.set_register(child.thread, RSI, 1);
+        enter(&mut rig.kernel, 1, Event::Call);
+        assert_eq!(rig.kernel.register(child.thread, RAX), 0);
+        resume(&mut rig.kernel, 1);
+        enter(&mut rig.kernel, 0, Event::Tick);
+        resume(&mut rig.kernel, 0);
+        audit(&rig.kernel);
+        events += 1;
+    }
+    // The kernel was free after every step, and not after two.
+    assert_eq!(events, 20);
+    let memory = rig.result(rig.init).unwrap()[RDI];
+    assert_eq!(rig.numbers(memory)[0], 20 * STEP);
+    enter(&mut rig.kernel, 1, Event::Tick);
+}
+
+#[test]
+fn large_memory_gives_back_every_page() {
+    let mut rig = Rig::with(1000, 200);
+    // There is room for it twice, but not three times.
+    let large = rig.make(Call::BudgetCreate, &[rig.budget, 50 * STEP, 5]);
+    for _ in 0..3 {
+        let memory = rig.make(Call::MemoryCreate, &[large, 20 * STEP]);
+        assert_eq!(rig.numbers(memory)[0], 20 * STEP);
+        rig.call(rig.init, Call::Close, &[memory]).unwrap();
+    }
+}
+
+#[test]
+fn unfinished_memory_ends_with_whoever_makes_it() {
+    let mut rig = Rig::with(1000, 200);
+    let child = rig.child(0);
+    let large = rig.make(Call::BudgetCreate, &[rig.budget, 200, 5]);
+    let own = rig.make(Call::Grant, &[child.space, large]);
+    let free = rig.kernel.pool.free();
+    begin_large_memory(&mut rig, child.thread, own);
+    assert!(rig.kernel.pool.free() < free);
+    rig.kernel.kill(child.thread);
+    rig.kernel.reap();
+    audit(&rig.kernel);
+    // The thread's own frame came back as well.
+    assert!(rig.kernel.pool.free() > free);
+}
+
+#[test]
+fn unfinished_memory_ends_with_its_budget() {
+    let mut rig = Rig::with(1000, 200);
+    let child = rig.child(0);
+    let large = rig.make(Call::BudgetCreate, &[rig.budget, 200, 5]);
+    let copy = rig.make(Call::Duplicate, &[large, rights::USE, 0]);
+    let own = rig.make(Call::Grant, &[child.space, copy]);
+    begin_large_memory(&mut rig, child.thread, own);
+    let handle = crate::kernel::slots::unpack(large);
+    let budget = rig.kernel.slots.handle(handle).object.index;
+    rig.kernel.destroy(budget);
+    rig.kernel.reap();
+    audit(&rig.kernel);
+    enter(&mut rig.kernel, 0, Event::Tick);
+    assert!(matches!(resume(&mut rig.kernel, 0), Next::Run { .. }));
+    rig.schedule(child.thread);
+    assert_eq!(rig.result(child.thread), Err(Error::Gone));
+}
+
+#[test]
+fn whoever_makes_large_memory_shares_the_cpu() {
+    let mut rig = Rig::with(1000, 200);
+    let (maker, other) = (rig.child(0), rig.child(0));
+    let large = rig.make(Call::BudgetCreate, &[rig.budget, 200, 5]);
+    let own = rig.make(Call::Grant, &[maker.space, large]);
+    let quiet = rig.make(Call::ChannelCreate, &[rig.budget]);
+    rig.schedule(maker.thread);
+    rig.start(rig.init, Call::Receive, &[quiet, FOREVER]);
+    begin_large_memory(&mut rig, maker.thread, own);
+    // Each step takes a third of a turn, so the other one runs in between.
+    let mut turns = 0;
+    while rig.is_making(maker.thread) {
+        let making = rig.kernel.cpus[0].current == maker.thread;
+        turns += u32::from(!making);
+        rig.kernel.hardware.time += if making { TURN / 3 } else { TURN };
+        enter(&mut rig.kernel, 0, Event::Tick);
+        resume(&mut rig.kernel, 0);
+        audit(&rig.kernel);
+    }
+    assert!(turns >= 4, "the other one had {turns} turns");
+    rig.schedule(maker.thread);
+    rig.result(maker.thread).unwrap();
+    rig.schedule(other.thread);
 }
 
 #[test]

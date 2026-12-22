@@ -35,9 +35,13 @@ impl<H: Hardware> Kernel<'_, H> {
         if self.slots.resolve(name).is_some()
             && matches!(self.slots.thread(index).state, State::Running(_))
         {
-            let status = result.map_or_else(|error| error as u64, |()| 0);
-            self.set_register(index, RAX, status);
+            self.finish_call(index, result);
         }
+    }
+
+    pub(super) fn finish_call(&mut self, index: Index, result: Result<(), Error>) {
+        let status = result.map_or_else(|error| error as u64, |()| 0);
+        self.set_register(index, RAX, status);
     }
 
     /// Look up a handle and require its kind and rights.
@@ -60,7 +64,7 @@ impl<H: Hardware> Kernel<'_, H> {
     }
 
     /// Return a handle to a new object, or undo its creation.
-    fn publish(&mut self, thread: Index, object: Index) -> Result<(), Error> {
+    pub(super) fn publish(&mut self, thread: Index, object: Index) -> Result<(), Error> {
         let space = self.slots.thread(thread).space;
         match self.insert_handle(space, object, rights::ALL, 0) {
             Ok(value) => {
@@ -158,8 +162,8 @@ impl<H: Hardware> Kernel<'_, H> {
             }
             Call::MemoryCreate => {
                 let (budget, _) = self.resolve(space, a, Kind::Budget, rights::USE)?;
-                let object = self.create_memory(budget, b)?;
-                self.publish(thread, object)?;
+                let memory = self.create_memory(budget, b)?;
+                self.hand_over(thread, memory);
             }
             Call::SpaceCreate => {
                 let (budget, _) = self.resolve(space, a, Kind::Budget, rights::USE)?;

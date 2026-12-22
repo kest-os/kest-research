@@ -5,7 +5,7 @@ use crate::frames::{Frame, Pool};
 use crate::hardware::Hardware;
 use crate::inventory::Extent;
 use crate::kernel::slots::NONE;
-use crate::kernel::{CPUS, Event, Kernel, Next, PATIENCE, SOURCES, Slot};
+use crate::kernel::{CPUS, Event, Kernel, Next, PATIENCE, SOURCES, STEP, Slot};
 use crate::tables::{self, ENTRIES, PRESENT, USER, WRITE};
 use kest_abi::PAGE;
 use kest_abi::bundle::Init;
@@ -58,6 +58,8 @@ pub struct Machine {
     pub enabled: [bool; SOURCES],
     pub ports: HashMap<u16, u32>,
     pub quiesced: u64,
+    /// Frames cleared since a CPU last entered the kernel.
+    cleared: u64,
     /// CPUs that were woken and have not entered the kernel yet.
     pub told: [bool; CPUS],
 }
@@ -79,6 +81,7 @@ impl Machine {
             enabled: [false; SOURCES],
             ports: HashMap::new(),
             quiesced: 0,
+            cleared: 0,
             told: [false; CPUS],
         }
     }
@@ -118,6 +121,7 @@ impl Hardware for Machine {
     }
 
     fn clear(&mut self, frame: Frame) {
+        self.cleared += 1;
         self.memory.insert(frame, Box::new([0; ENTRIES]));
     }
 
@@ -228,6 +232,8 @@ pub fn boot(cpus: usize, frames: u64, objects: usize) -> TestKernel {
     kernel
         .start(INIT, Frame::numbered(BUNDLE), BUNDLE_PAGES)
         .unwrap();
+    // Nobody else waits while the first program is made.
+    kernel.hardware.cleared = 0;
     kernel
 }
 
@@ -235,6 +241,7 @@ pub fn boot(cpus: usize, frames: u64, objects: usize) -> TestKernel {
 pub fn enter(kernel: &mut TestKernel, cpu: usize, event: Event) {
     kernel.hardware.active = cpu;
     kernel.hardware.told[cpu] = false;
+    kernel.hardware.cleared = 0;
     kernel.hardware.cpus[cpu].mode = Mode::Kernel;
     kernel.event(cpu, event);
 }
@@ -242,6 +249,13 @@ pub fn enter(kernel: &mut TestKernel, cpu: usize, event: Event) {
 /// Let a CPU follow the kernel's decision.
 pub fn resume(kernel: &mut TestKernel, cpu: usize) -> Next {
     let next = kernel.next(cpu);
+    // One step with the frames that lead to its pages, and what a call
+    // needs, such as the tables of a mapping.
+    let cleared = core::mem::take(&mut kernel.hardware.cleared);
+    assert!(
+        cleared <= STEP + 3 + 3,
+        "others waited for {cleared} frames"
+    );
     // A thread that could run never waits while a CPU has nothing to do,
     // unless one is on its way or this one looks again very soon.
     let idle = kernel.cpus.iter().any(|cpu| cpu.idle);

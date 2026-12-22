@@ -49,6 +49,9 @@ pub const SOURCES: usize = LINES + MESSAGES;
 pub const SHARE_TIME: u64 = 20_000;
 /// How long one thread runs before another of the same turn goes on.
 pub const SLICE: u64 = 5_000_000;
+/// How many pages one event clears at most. Every other CPU that needs the
+/// kernel waits for that long. The simulator interrupts smaller steps.
+pub const STEP: u64 = if cfg!(test) { 4 } else { 64 };
 /// How long a thread that was woken here waits for this CPU before an idle
 /// one takes it. Most wakers wait themselves soon, and changing CPUs costs
 /// more than a call and its answer.
@@ -135,6 +138,8 @@ pub struct Thread {
     /// had left of its slice.
     turn: Ref,
     slice: u64,
+    /// The memory that its last call still makes. It keeps that alive.
+    making: Ref,
 }
 
 /// Callers and signals on one side, receivers on the other. At most one
@@ -156,6 +161,9 @@ enum Backing {
 
 pub struct Memory {
     pages: u64,
+    /// Pages that have been cleared. The object gets a name only once that is
+    /// all of them.
+    ready: u64,
     backing: Backing,
     mappings: List,
     /// How many mappings can write and how many can execute. One of the
