@@ -73,16 +73,38 @@ impl<'a> Mapping<'a> {
     }
 
     pub fn copy_in(&self, offset: usize, bytes: &[u8]) {
-        for (index, &byte) in bytes.iter().enumerate() {
-            self.write(offset + index, byte);
+        let (first, rest) = bytes.split_at(before_words(offset, bytes.len()));
+        let (words, last) = rest.as_chunks::<WORD>();
+        let middle = offset + first.len();
+        let end = middle + words.len() * WORD;
+        for (at, &byte) in (offset..).zip(first).chain((end..).zip(last)) {
+            self.write(at, byte);
+        }
+        for (index, &word) in words.iter().enumerate() {
+            self.write(middle + index * WORD, u64::from_ne_bytes(word));
         }
     }
 
     pub fn copy_out(&self, offset: usize, bytes: &mut [u8]) {
-        for (index, byte) in bytes.iter_mut().enumerate() {
-            *byte = self.read(offset + index);
+        let (first, rest) = bytes.split_at_mut(before_words(offset, bytes.len()));
+        let (words, last) = rest.as_chunks_mut::<WORD>();
+        let middle = offset + first.len();
+        let end = middle + words.len() * WORD;
+        for (at, byte) in (offset..).zip(first).chain((end..).zip(last)) {
+            *byte = self.read(at);
+        }
+        for (index, word) in words.iter_mut().enumerate() {
+            *word = self.read::<u64>(middle + index * WORD).to_ne_bytes();
         }
     }
+}
+
+const WORD: usize = size_of::<u64>();
+
+/// How many of `bytes` from an offset on come before the first whole word.
+/// Copying words is several times faster than copying bytes.
+fn before_words(offset: usize, bytes: usize) -> usize {
+    (offset.wrapping_neg() % WORD).min(bytes)
 }
 
 /// Memory of this program's own together with its mapping, for a server that
@@ -211,4 +233,56 @@ pub unsafe fn immutable(space: &Space, memory: Memory) -> Result<&'static [u8]> 
     // SAFETY: The mapping covers these bytes and is never removed. The
     // caller guarantees that they never change.
     Ok(unsafe { core::slice::from_raw_parts(start.as_ptr(), bytes) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mem::ManuallyDrop;
+
+    const BYTES: usize = 5 * WORD;
+
+    /// Let `test` use these bytes like memory that is mapped here.
+    fn with_mapping(bytes: &mut [u64; 5], test: impl FnOnce(&Mapping<'_>)) {
+        // Neither is dropped, because there is no kernel to tell.
+        let space = ManuallyDrop::new(Space::from_raw(0));
+        test(&ManuallyDrop::new(Mapping {
+            space: &space,
+            start: NonNull::from(bytes).cast(),
+            bytes: BYTES,
+            writable: true,
+        }));
+    }
+
+    #[test]
+    fn a_copy_moves_exactly_its_bytes_at_any_alignment() {
+        let source: [u8; BYTES] = core::array::from_fn(|at| at as u8 + 1);
+        for offset in 0..BYTES {
+            for length in 0..=BYTES - offset {
+                for skipped in 0..=(BYTES - length).min(WORD) {
+                    let expected = &source[skipped..][..length];
+                    with_mapping(&mut [0; 5], |mapping| {
+                        mapping.copy_in(offset, expected);
+                        for at in 0..BYTES {
+                            let copied = at.checked_sub(offset).and_then(|at| expected.get(at));
+                            assert_eq!(mapping.read::<u8>(at), *copied.unwrap_or(&0));
+                        }
+                        let mut target = [0xff; BYTES];
+                        mapping.copy_out(offset, &mut target[skipped..][..length]);
+                        assert_eq!(&target[skipped..][..length], expected);
+                        assert!(target[..skipped].iter().all(|&byte| byte == 0xff));
+                        assert!(target[skipped + length..].iter().all(|&byte| byte == 0xff));
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn a_copy_never_leaves_the_mapping() {
+        with_mapping(&mut [0; 5], |mapping| {
+            mapping.copy_in(BYTES - WORD, &[1; WORD + 1]);
+        });
+    }
 }
