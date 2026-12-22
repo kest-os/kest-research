@@ -152,7 +152,7 @@ A contract says what clients of a service may rely on, whichever provider they t
 | --- | --- | --- |
 | [block](../user/kest/src/block.rs) | [check-block](../user/blocks/src/bin/check-block.rs) | [ramdisk](../user/blocks/src/bin/ramdisk.rs), [virtio-block](../user/blocks/src/bin/virtio-block.rs), [nvme](../user/nvme/src/main.rs) |
 | [net](../user/kest/src/net.rs) | [check-net](../user/net/src/bin/check-net.rs) | [virtio-net](../user/net/src/bin/virtio-net.rs) |
-| [files](../user/kest/src/files.rs) | [check-files](../user/files/src/bin/check-files.rs) | [treefs](../user/files/src/bin/treefs.rs) |
+| [files](../user/kest/src/files.rs) | [check-files](../user/files/src/bin/check-files/main.rs) | [treefs](../user/files/src/bin/treefs.rs) |
 | [random](../user/kest/src/random.rs) | [check-random](../user/random/src/bin/check-random.rs) | [virtio-random](../user/random/src/bin/virtio-random.rs) |
 
 The written promises are the contract. A test samples them, so passing it is necessary and [not yet sufficient](#known-gaps).
@@ -185,4 +185,4 @@ These parts of the [design](design.md) do not hold yet.
 - **Waiting.** A call has no deadline. If a service takes a request and never answers, only ending the service or the caller ends the wait.
 - **Clients.** A service learns nothing when a client ends and keeps the place it had. The file service shows every client the same files.
 - **Single points of failure.** The machine stops with init, the PCI service or the main program, which is the shell unless you name another.
-- **Evidence.** The contract tests miss some broken promises. An example is a file store that never flushes its disk. Nothing compares the speed of a component with that of the one it replaces.
+- **Evidence.** Only the files test is known to [reject providers that break a promise](testing.md#prove-that-the-tests-notice). The other contract tests may miss some. Nothing compares the speed of a component with that of the one it replaces.

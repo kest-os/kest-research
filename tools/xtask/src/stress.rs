@@ -2,14 +2,16 @@
 //! mistakes would be caught.
 //!
 //! Each mistake is made in a private copy under `target`, one at a time. The
-//! host tests of the copy must then fail for a stated reason. A test suite
-//! that passes on a broken kernel says nothing about a working one.
+//! tests of the copy must then fail for a stated reason. For the kernel those
+//! are its host tests, and for a provider the test of its contract. A test
+//! that passes on something broken says nothing about what works.
 
 use crate::{Result, cargo, execute, test};
 use std::env;
+use std::error::Error;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -24,6 +26,9 @@ struct Mistake {
     from: &'static str,
     to: &'static str,
 }
+
+/// Where the files of [`MISTAKES`] are.
+const KERNEL: &str = "kernel/core/src/kernel";
 
 const MISTAKES: &[Mistake] = &[
     Mistake {
@@ -280,41 +285,137 @@ const MISTAKES: &[Mistake] = &[
     },
 ];
 
+/// A mistake in a provider and the promise that it breaks.
+struct Broken {
+    mistake: Mistake,
+    scenario: &'static str,
+    promise: &'static str,
+}
+
+/// Their files are named from the root of the repository.
+const BROKEN: &[Broken] = &[
+    Broken {
+        mistake: Mistake {
+            what: "never flush the disk",
+            file: "user/files/src/bin/treefs.rs",
+            from: "        done(self.block.flush())",
+            to: "        Ok(())",
+        },
+        scenario: "files-treefs-virtio",
+        promise: "files: a store that stops keeps the last sync",
+    },
+    Broken {
+        mistake: Mistake {
+            what: "name a new state before it is on the disk",
+            file: "user/files/src/treefs.rs",
+            from: "        self.disk.flush()?;\n        let root = Root {",
+            to: "        let root = Root {",
+        },
+        scenario: "files-treefs-virtio",
+        promise: "files: an interrupted sync leaves one whole state",
+    },
+    Broken {
+        mistake: Mistake {
+            what: "take over a disk that holds something else",
+            file: "user/files/src/treefs.rs",
+            from: "None if !volume.is_blank()? => return",
+            to: "None if !volume.is_blank()? && false => return",
+        },
+        scenario: "files-treefs-virtio",
+        promise: "files: a disk that holds something else is left alone",
+    },
+    Broken {
+        mistake: Mistake {
+            what: "use the number of a file again",
+            file: "user/files/src/treefs.rs",
+            from: "        self.numbered += 1;",
+            to: "        self.numbered = 1;",
+        },
+        scenario: "files-treefs-virtio",
+        promise: "files: a listing names every file once",
+    },
+    Broken {
+        mistake: Mistake {
+            what: "fill a disk so full that a sync does not fit",
+            file: "user/files/src/treefs.rs",
+            from: "self.room(needed, FOR_SYNC + FOR_SHRINKING)",
+            to: "self.room(needed, 0)",
+        },
+        scenario: "files-treefs-virtio",
+        promise: "files: a full store loses nothing",
+    },
+    Broken {
+        mistake: Mistake {
+            what: "show old bytes behind the end of a file",
+            file: "user/files/src/treefs.rs",
+            from: "                bytes.fill(0);\n",
+            to: "",
+        },
+        scenario: "files-treefs-virtio",
+        promise: "files: a file holds what was written last",
+    },
+];
+
 pub fn run() -> Result<()> {
     let seed = env::var("KEST_SEED").map_or(Ok(1), |text| text.parse::<u64>())?;
     println!("Replay with KEST_SEED={seed} cargo xtask stress");
     test::run(None, None, None)?;
 
     println!("\nsimulate  from seed {seed}");
-    let simulate = |directory: &Path| {
-        let mut command = cargo();
-        command
-            .current_dir(directory)
-            .args(["test", "--quiet", "--package", "kest-kernel-core"]);
-        command
-    };
-    let root = env::current_dir()?;
-    let mut longer = simulate(&root);
+    let mut longer = simulate(&env::current_dir()?);
     longer.arg("random").env("KEST_SEED", seed.to_string());
     execute(longer.env("KEST_EVENTS", "250000"))?;
+    println!();
+    mistakes("")
+}
 
-    println!("\nmistakes  each must fail the host tests");
+/// The host tests of the kernel in a checkout.
+fn simulate(directory: &Path) -> Command {
+    let mut command = cargo();
+    command
+        .current_dir(directory)
+        .args(["test", "--quiet", "--package", "kest-kernel-core"]);
+    command
+}
+
+/// Make each mistake whose file or description contains `filter`.
+pub fn mistakes(filter: &str) -> Result<()> {
+    println!("mistakes  the tests must notice each");
+    let root = env::current_dir()?;
     let scratch = root
         .join("target/kest")
         .join(format!("stress-{}", std::process::id()));
     let next = AtomicUsize::new(0);
     let missed = Mutex::new(Vec::new());
+    let kernel = MISTAKES.iter().map(|mistake| (mistake, None));
+    let providers = BROKEN.iter().map(|broken| (&broken.mistake, Some(broken)));
+    let all: Vec<_> = kernel
+        .chain(providers)
+        .filter(|(mistake, _)| mistake.what.contains(filter) || mistake.file.contains(filter))
+        .collect();
+    if all.is_empty() {
+        return Err(format!("no mistake matches `{filter}`").into());
+    }
     thread::scope(|scope| -> Result<()> {
         let workers: Vec<_> = (0..WORKERS)
             .map(|worker| {
                 let (scratch, root) = (&scratch, &root);
-                let (next, missed) = (&next, &missed);
+                let (next, missed, all) = (&next, &missed, &all);
                 scope.spawn(move || -> Result<()> {
                     let copy = scratch.join(worker.to_string());
                     fs::create_dir_all(&copy)?;
                     test::copy_sources(root, &copy)?;
-                    while let Some(mistake) = MISTAKES.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        match mistake.caught(&copy, simulate(&copy))? {
+                    while let Some((mistake, broken)) =
+                        all.get(next.fetch_add(1, Ordering::Relaxed))
+                    {
+                        let caught = match broken {
+                            Some(broken) => mistake.make(&copy, || broken.caught(&copy))?,
+                            None => {
+                                let kernel = copy.join(KERNEL);
+                                mistake.make(&kernel, || mistake.caught(simulate(&copy)))?
+                            }
+                        };
+                        match caught {
                             Some(test) => println!("  caught  {:<54} {test}", mistake.what),
                             None => {
                                 println!("  MISSED  {}", mistake.what);
@@ -340,16 +441,21 @@ pub fn run() -> Result<()> {
 }
 
 impl Mistake {
-    /// Make this mistake in a private copy, run its tests and undo it.
-    /// Returns the test that failed, or `None` if all of them passed.
-    fn caught(&self, copy: &Path, mut tests: Command) -> Result<Option<String>> {
-        let path = copy.join("kernel/core/src/kernel").join(self.file);
+    /// Make this mistake in a copy of its file, run a test and undo it.
+    fn make<T>(&self, directory: &Path, test: impl FnOnce() -> Result<T>) -> Result<T> {
+        let path = directory.join(self.file);
         let source = fs::read_to_string(&path)?;
         let changed = mutate(&source, self.from, self.to)
             .ok_or_else(|| format!("expected one place to {}", self.what))?;
         fs::write(&path, changed)?;
-        let output = tests.output()?;
+        let result = test();
         fs::write(&path, source)?;
+        result
+    }
+
+    /// The host test that failed, or `None` if all of them passed.
+    fn caught(&self, mut tests: Command) -> Result<Option<String>> {
+        let output = tests.output()?;
         let text = String::from_utf8_lossy(&output.stdout);
         let reason = text.lines().find(|line| line.contains(" panicked at "));
         match (output.status.success(), reason) {
@@ -359,12 +465,32 @@ impl Mistake {
                 Ok(Some(test.into()))
             }
             // A copy that does not compile or that crashes proves nothing.
-            (false, None) => Err(format!(
-                "could not {}: {}",
-                self.what,
-                String::from_utf8_lossy(&output.stderr)
-            )
-            .into()),
+            (false, None) => Err(self.failed(&output)),
+        }
+    }
+
+    fn failed(&self, output: &Output) -> Box<dyn Error + Send + Sync> {
+        let [out, err] = [&output.stdout, &output.stderr].map(|text| String::from_utf8_lossy(text));
+        format!("could not {}: {out}{err}", self.what).into()
+    }
+}
+
+impl Broken {
+    /// The promise that did not hold, or `None` if the provider passed. It
+    /// must be the expected one.
+    fn caught(&self, copy: &Path) -> Result<Option<String>> {
+        let mut test = cargo();
+        test.current_dir(copy)
+            .args(["xtask", "test", "guest", self.scenario]);
+        let output = test.output()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let expected = format!("check {}: ", self.promise);
+        if output.status.success() {
+            Ok(None)
+        } else if text.lines().any(|line| line.contains(&expected)) {
+            Ok(Some(self.promise.into()))
+        } else {
+            Err(self.mistake.failed(&output))
         }
     }
 }
@@ -408,16 +534,26 @@ mod tests {
         assert!(mutate(from, from, from).is_none());
     }
 
-    #[test]
-    fn every_mistake_still_has_its_place_in_the_kernel() {
-        let kernel = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernel/core/src/kernel");
-        for mistake in MISTAKES {
-            let source = fs::read_to_string(kernel.join(mistake.file)).unwrap();
+    fn all_have_their_place<'a>(directory: &str, mistakes: impl Iterator<Item = &'a Mistake>) {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for mistake in mistakes {
+            let path = root.join(directory).join(mistake.file);
+            let source = fs::read_to_string(path).unwrap();
             assert!(
                 mutate(&source, mistake.from, mistake.to).is_some(),
                 "cannot {}",
                 mistake.what
             );
         }
+    }
+
+    #[test]
+    fn every_mistake_still_has_its_place_in_the_kernel() {
+        all_have_their_place(KERNEL, MISTAKES.iter());
+    }
+
+    #[test]
+    fn every_mistake_still_has_its_place_in_a_provider() {
+        all_have_their_place("", BROKEN.iter().map(|broken| &broken.mistake));
     }
 }

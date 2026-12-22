@@ -15,6 +15,9 @@
 //! answer QUESTION | TEXT            typed when a program asks this
 //! code NUMBER                       how the main program must end
 //! ```
+//!
+//! If the main program tests a contract, each line `check NAME ok` names a
+//! promise that held. Any other line that starts with `check ` is a failure.
 
 use crate::build::{self, Image};
 use crate::bundle::File;
@@ -392,6 +395,8 @@ impl Scenario {
                 let mut verified = Verified::default();
                 if let Some(program) = self.bundle.linux_check() {
                     verified.checks = linux_cases(program, text)?;
+                } else if text.lines().any(|line| line.starts_with("check ")) {
+                    verified = checks(text)?;
                 }
                 Ok(verified)
             }

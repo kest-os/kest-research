@@ -2,5 +2,5 @@
 main check-files treefs
 device virtio-disk
 service block virtio-block 00:05.0
-expect files: every promise held
+expect checks passed=
 code 0

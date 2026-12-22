@@ -34,7 +34,7 @@ The simulator cannot show what only a CPU does. It handles whole events and its 
 
 ## Prove that the tests notice
 
-`cargo xtask stress` runs the suite, simulates 250,000 events per number of CPUs and then makes each of a list of [deliberate mistakes](../tools/xtask/src/stress.rs) in a private copy. Each must fail the host tests. Set `KEST_SEED` to replay a run. When you add a rule to the kernel, add the mistake that would break it.
+`cargo xtask stress` runs the suite, simulates 250,000 events per number of CPUs and then makes each of a list of [deliberate mistakes](../tools/xtask/src/stress.rs) in a private copy. A mistake in the kernel must fail the host tests. One in a provider must fail the test of its contract for the promise that it breaks. Set `KEST_SEED` to replay a run. When you add a rule to the kernel or a promise to a contract, add the mistake that would break it. `cargo xtask stress user/files` makes only those in matching files.
 
 ## Boot scenarios
 
@@ -100,9 +100,9 @@ Extend [check-linux](../linux/src/bin/check-linux.rs), [check-linux-files](../li
    code 0
    ```
 
-4. Run it with `cargo xtask test guest NAME`. If the crate has a library, `cargo xtask test host` also runs its tests on the host.
+4. Run it with `cargo xtask test guest NAME`. If the crate has a library, `cargo xtask test host` also runs its tests on the host. A test that uses random requests prints a seed when it fails. Add the seed to the arguments of `check-files` to repeat them.
 
-Compare your provider with each promise in the contract as well, because the test [does not catch every broken one](architecture.md#known-gaps).
+Compare your provider with each promise in the contract as well, because the test [may not catch every broken one](architecture.md#known-gaps).
 
 Outside its own directory the change touches at most `Cargo.lock`. To have `cargo xtask run` start the service too, change [services.txt](../user/init/services.txt). That machine has a VirtIO disk and a device for random numbers. A device that the runner cannot attach yet is a change to the reference machine, so ask first. If anything else seems to be needed, the contract is missing something. Raise that instead of working around it.
 
