@@ -155,8 +155,13 @@ impl Disk for FakeDisk {
 type Open = Volume<'static, FakeDisk>;
 
 fn try_open(disk: &FakeDisk, blocks: u32) -> core::result::Result<Open, Unusable> {
+    open_with_bits(disk, blocks, blocks)
+}
+
+/// Open a disk with fewer bits than it has blocks.
+fn open_with_bits(disk: &FakeDisk, blocks: u32, bits: u32) -> core::result::Result<Open, Unusable> {
     // The tests are short-lived, and so is what they leak.
-    let bitmap = || vec![0; blocks.div_ceil(64) as usize].leak();
+    let bitmap = || vec![0; bits.div_ceil(64) as usize].leak();
     // Allocated piece by piece, because it is too large for a test's stack.
     let tables: Box<[Tables]> = (0..1).map(|_| Tables::EMPTY).collect();
     let tables = &mut Box::leak(tables)[0];
@@ -485,8 +490,27 @@ fn a_store_survives_a_failing_disk() {
 #[test]
 fn a_small_disk_holds_what_the_contract_asks_for() {
     let disk = FakeDisk::default();
-    let mut volume = open(&disk, MIN_BLOCKS);
-    let bytes = u64::from(MIN_BLOCKS) * BLOCK as u64;
+    holds_what_the_contract_asks_for(&disk, MIN_BLOCKS, MIN_BLOCKS);
+}
+
+/// The bits stand for the ones of the program, and the disk for the largest
+/// that they are enough for.
+#[test]
+fn the_largest_disk_holds_what_the_contract_asks_for() {
+    let bits = 1024;
+    let disk = FakeDisk::default();
+    holds_what_the_contract_asks_for(&disk, 2 * bits, bits);
+    // One block more would be promised and could not be kept.
+    let disk = FakeDisk::default();
+    let refused = open_with_bits(&disk, 2 * bits + 1, bits);
+    assert_eq!(refused.err(), Some(Unusable::TooLarge));
+    let state = disk.0.borrow();
+    assert!(state.durable.is_empty() && state.pending.is_empty());
+}
+
+fn holds_what_the_contract_asks_for(disk: &FakeDisk, blocks: u32, bits: u32) {
+    let mut volume = open_with_bits(disk, blocks, bits).expect("a store");
+    let bytes = u64::from(blocks) * BLOCK as u64;
     for index in 0..62 {
         let (file, _) = volume.find(name(&format!("{index}")), true).unwrap();
         write(&mut volume, file, 0, &[index]).unwrap();
@@ -500,7 +524,8 @@ fn a_small_disk_holds_what_the_contract_asks_for() {
     sync(&mut volume).unwrap();
     let before = contents(&mut volume);
     assert_eq!(before.len(), 64);
-    assert!(contents(&mut open(&disk, MIN_BLOCKS)) == before);
+    let mut volume = open_with_bits(disk, blocks, bits).expect("a store");
+    assert!(contents(&mut volume) == before);
 }
 
 /// Nothing but a sync gives the last commit's blocks back, so what frees

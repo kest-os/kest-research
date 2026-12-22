@@ -46,6 +46,8 @@ const FILES: usize = TABLES * RECORDS;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Unusable {
     TooSmall,
+    /// The files could not fill the part of it that the contract promises.
+    TooLarge,
     /// It is not blank, and what it holds is not from this store. It is left
     /// as it is.
     Foreign,
@@ -132,7 +134,8 @@ pub struct Volume<'a, D> {
 impl<'a, D: Disk> Volume<'a, D> {
     /// Open a disk of `blocks` blocks, or make it an empty store if it is
     /// blank. If the bitmaps have too few bits, the rest of the disk is
-    /// not used.
+    /// not used. They must cover half of it, so that a third is left for
+    /// files after the maps and what is set aside.
     pub fn open(
         disk: D,
         blocks: u64,
@@ -140,10 +143,14 @@ impl<'a, D: Disk> Volume<'a, D> {
         tables: &'a mut Tables,
     ) -> core::result::Result<Self, Unusable> {
         let bits = bitmaps[0].len().min(bitmaps[1].len()) as u64 * 64;
-        let blocks = blocks.min(bits).min(span(MAX_HEIGHT)) as u32;
-        if blocks < MIN_BLOCKS {
+        let used = blocks.min(bits).min(span(MAX_HEIGHT));
+        if used < u64::from(MIN_BLOCKS) {
             return Err(Unusable::TooSmall);
         }
+        if blocks > 2 * used {
+            return Err(Unusable::TooLarge);
+        }
+        let blocks = used as u32;
         tables.files.fill(None);
         tables.held.fill(None);
         let mut volume = Self {
