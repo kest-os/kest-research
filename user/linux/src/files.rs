@@ -921,7 +921,10 @@ impl Process<'_> {
         }
         let regions = &mut self.tables.regions;
         regions.keep(start, bytes)?;
-        regions.protect(start, bytes, access)
+        regions.protect(start, bytes, access)?;
+        // Nothing is there after the page with the end of the file.
+        let end = there.next_multiple_of(PAGE);
+        regions.protect(start + end, room - end, 0)
     }
 
     /// Whether [`Process::map_file`] can stand in for what is asked. A copy

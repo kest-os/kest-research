@@ -583,6 +583,21 @@ fn mapped() -> io::Result<()> {
         assert_eq!(last.read_volatile(), 107);
         assert_eq!(munmap(start, 1), 0);
 
+        // Nothing is there after the page with the end of the file.
+        let sink = File::create("sink")?;
+        for (offset, there) in [(PAGE, 1), (2 * PAGE, 0)] {
+            let start = mmap(0, 3 * PAGE, 1, 2, file.as_raw_fd(), offset as i64);
+            assert!(start as isize > 0);
+            for page in 0..3 {
+                let one = [[start + page * PAGE, 1]];
+                let written = writev(sink.as_raw_fd(), one.as_ptr(), 1);
+                assert_eq!(written, if page < there { 1 } else { -1 });
+            }
+            assert_eq!(munmap(start, 3 * PAGE), 0);
+        }
+        drop(sink);
+        fs::remove_file("sink")?;
+
         // Forgetting a change brings the file back, or is refused.
         let start = mmap(0, 2 * PAGE, 3, 2, file.as_raw_fd(), 0);
         assert!(start as isize > 0);
