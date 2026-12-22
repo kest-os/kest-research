@@ -1,7 +1,9 @@
 //! A Linux program: its threads and what they wait for.
 
+use crate::files::Descriptors;
 use crate::input::{ARRIVED, Input};
 use crate::machine::Kernel;
+use kest::files::Files;
 use kest::map::Buffer;
 use kest::object::{self, Channel, Message, Token};
 use kest::{FOREVER, PAGE, now, print, println, registers as at};
@@ -45,6 +47,7 @@ pub struct Tables {
     pub regions: Regions<Kernel, REGIONS>,
     pub threads: [Option<Thread>; THREADS],
     pub terminal: Terminal,
+    pub files: Descriptors,
 }
 
 impl Tables {
@@ -52,6 +55,7 @@ impl Tables {
         regions: Regions::new(Kernel::NONE),
         threads: [const { None }; THREADS],
         terminal: Terminal::NEW,
+        files: Descriptors::NEW,
     };
 }
 
@@ -94,12 +98,26 @@ pub struct Thread {
     pub alternate: Stack,
 }
 
+/// What this program itself works with.
+pub struct Services<'a> {
+    pub staging: Buffer<'a>,
+    pub saved: Buffer<'a>,
+    pub events: Channel,
+    pub input: Input,
+    /// Works through the staging memory.
+    pub files: Option<Files<'a>>,
+    /// The bundle.
+    pub programs: &'static [u8],
+}
+
 pub struct Process<'a> {
     pub tables: &'static mut Tables,
     pub staging: Buffer<'a>,
     pub saved: Buffer<'a>,
     events: Channel,
     pub input: Input,
+    pub files: Option<Files<'a>>,
+    pub programs: &'static [u8],
     pub verbose: bool,
     pub actions: [Action; signal::LAST as usize + 1],
     next_thread: u64,
@@ -111,20 +129,23 @@ pub struct Process<'a> {
 }
 
 impl<'a> Process<'a> {
-    pub fn new(
-        tables: &'static mut Tables,
-        staging: Buffer<'a>,
-        saved: Buffer<'a>,
-        events: Channel,
-        input: Input,
-        verbose: bool,
-    ) -> Self {
+    pub fn new(services: Services<'a>, tables: &'static mut Tables, verbose: bool) -> Self {
+        let Services {
+            staging,
+            saved,
+            events,
+            input,
+            files,
+            programs,
+        } = services;
         Self {
             tables,
             staging,
             saved,
             events,
             input,
+            files,
+            programs,
             verbose,
             actions: [Action::default(); signal::LAST as usize + 1],
             next_thread: FIRST_THREAD,

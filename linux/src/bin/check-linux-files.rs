@@ -1,0 +1,237 @@
+//! Checks what Rust's standard library needs from Linux to work with files.
+//!
+//! It works in the current directory, which must be empty and writable. The
+//! suite also runs it on the host, like `check-linux`.
+
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::panic::catch_unwind;
+
+type Check = fn() -> io::Result<()>;
+
+const CHECKS: &[(&str, Check)] = &[
+    ("contents-come-back", contents_come_back),
+    ("positions-move", positions_move),
+    ("appending-goes-to-the-end", appending),
+    ("files-shrink-and-grow", files_shrink_and_grow),
+    ("a-new-file-replaces-an-old-one", replace),
+    ("missing-files-are-reported", missing_files),
+    ("a-directory-lists-its-files", listing),
+    ("descriptors-can-share-a-position", shared_position),
+    ("large-files-work", large_files),
+    ("a-thread-can-write-while-another-reads", threads),
+];
+
+fn main() {
+    let mut failed = 0;
+    for (name, check) in CHECKS {
+        match catch_unwind(check) {
+            Ok(Ok(())) => println!("check {name} ok"),
+            Ok(Err(error)) => {
+                println!("check {name} failed: {error}");
+                failed += 1;
+            }
+            Err(_) => failed += 1,
+        }
+    }
+    println!(
+        "linux files: passed={} failed={failed}",
+        CHECKS.len() - failed
+    );
+    std::process::exit(failed as i32);
+}
+
+fn contents_come_back() -> io::Result<()> {
+    fs::write("first", "one\ntwo\n")?;
+    assert_eq!(fs::read_to_string("first")?, "one\ntwo\n");
+    let mut out = BufWriter::new(File::create("lines")?);
+    for number in 0..3000 {
+        writeln!(out, "line {number}")?;
+    }
+    out.into_inner()?.sync_all()?;
+    let lines = BufReader::new(File::open("lines")?).lines();
+    for (number, line) in lines.enumerate() {
+        assert_eq!(line?, format!("line {number}"));
+    }
+    assert_eq!(fs::copy("first", "copy")?, 8);
+    assert_eq!(fs::read("copy")?, b"one\ntwo\n");
+    fs::remove_file("first")?;
+    fs::remove_file("copy")?;
+    fs::remove_file("lines")
+}
+
+fn positions_move() -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    let mut file = options
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open("seek")?;
+    file.write_all(b"0123456789")?;
+    assert_eq!(file.stream_position()?, 10);
+    assert_eq!(file.seek(SeekFrom::End(-4))?, 6);
+    let mut part = [0; 3];
+    file.read_exact(&mut part)?;
+    assert_eq!(&part, b"678");
+    assert_eq!(file.seek(SeekFrom::Current(-2))?, 7);
+    file.write_all(b"X")?;
+    let error = file.seek(SeekFrom::Current(-100)).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    file.write_all_at(b"YZ", 1)?;
+    file.read_exact_at(&mut part, 0)?;
+    assert_eq!(&part, b"0YZ");
+    assert_eq!(file.stream_position()?, 8, "it stays where it was");
+    // Past the end there is nothing, and a gap reads as zero.
+    file.seek(SeekFrom::Start(20))?;
+    assert_eq!(file.read(&mut part)?, 0);
+    file.write_all(b"!")?;
+    drop(file);
+    assert_eq!(fs::read("seek")?, b"0YZ3456X89\0\0\0\0\0\0\0\0\0\0!");
+    fs::remove_file("seek")
+}
+
+fn appending() -> io::Result<()> {
+    fs::write("log", "a")?;
+    let mut first = OpenOptions::new().append(true).open("log")?;
+    let mut second = OpenOptions::new().append(true).open("log")?;
+    first.write_all(b"b")?;
+    second.write_all(b"c")?;
+    first.write_all(b"d")?;
+    drop((first, second));
+    assert_eq!(fs::read("log")?, b"abcd");
+    let error = File::open("log")?.write(b"x").unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(9), "opened to read");
+    fs::remove_file("log")
+}
+
+fn files_shrink_and_grow() -> io::Result<()> {
+    let file = File::create("size")?;
+    file.write_all_at(&[7; 5000], 0)?;
+    file.set_len(4)?;
+    file.set_len(6)?;
+    assert_eq!(file.metadata()?.len(), 6);
+    drop(file);
+    assert_eq!(fs::read("size")?, [7, 7, 7, 7, 0, 0]);
+    let facts = fs::metadata("size")?;
+    assert!(facts.is_file() && !facts.is_dir());
+    assert_eq!((facts.len(), facts.nlink()), (6, 1));
+    assert!(!facts.permissions().readonly());
+    File::create("size")?;
+    assert_eq!(fs::metadata("size")?.len(), 0, "opened to start again");
+    fs::remove_file("size")
+}
+
+fn replace() -> io::Result<()> {
+    fs::write("settings", "old")?;
+    let mut new = File::create("settings.new")?;
+    new.write_all(b"new")?;
+    new.sync_all()?;
+    fs::rename("settings.new", "settings")?;
+    // The open file keeps working under its new name.
+    new.write_all(b"er")?;
+    drop(new);
+    assert_eq!(fs::read("settings")?, b"newer");
+    assert!(!fs::exists("settings.new")?);
+    fs::remove_file("settings")
+}
+
+fn missing_files() -> io::Result<()> {
+    let kind = |result: io::Result<()>| result.unwrap_err().kind();
+    assert_eq!(kind(File::open("none").map(drop)), ErrorKind::NotFound);
+    assert_eq!(kind(File::open("none/x").map(drop)), ErrorKind::NotFound);
+    assert_eq!(kind(File::open("").map(drop)), ErrorKind::NotFound);
+    assert_eq!(kind(fs::remove_file("none")), ErrorKind::NotFound);
+    assert_eq!(kind(fs::rename("none", "other")), ErrorKind::NotFound);
+    assert!(!fs::exists("none")?);
+    fs::write("taken", "")?;
+    assert_eq!(
+        kind(File::create_new("taken").map(drop)),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(kind(File::create(".").map(drop)), ErrorKind::IsADirectory);
+    let long = "n".repeat(300);
+    assert_eq!(
+        kind(File::create(long).map(drop)),
+        ErrorKind::InvalidFilename
+    );
+    fs::remove_file("taken")
+}
+
+fn listing() -> io::Result<()> {
+    let names: BTreeSet<String> = (0..40).map(|n| format!("entry-{n}")).collect();
+    for name in &names {
+        fs::write(name, name)?;
+    }
+    let mut found = BTreeSet::new();
+    for entry in fs::read_dir(".")? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            let name = entry.file_name().into_string().unwrap();
+            assert_eq!(entry.metadata()?.len(), name.len() as u64);
+            assert!(found.insert(name), "listed twice");
+        }
+    }
+    assert_eq!(found, names);
+    for name in &names {
+        fs::remove_file(name)?;
+    }
+    Ok(())
+}
+
+fn shared_position() -> io::Result<()> {
+    fs::write("shared", "abcdef")?;
+    let mut first = File::open("shared")?;
+    let mut second = first.try_clone()?;
+    let mut alone = File::open("shared")?;
+    let mut part = [0; 2];
+    for (file, expected) in [
+        (&mut first, b"ab"),
+        (&mut second, b"cd"),
+        (&mut alone, b"ab"),
+    ] {
+        file.read_exact(&mut part)?;
+        assert_eq!(&part, expected);
+    }
+    drop(first);
+    second.read_exact(&mut part)?;
+    assert_eq!(&part, b"ef");
+    drop((second, alone));
+    fs::remove_file("shared")
+}
+
+fn large_files() -> io::Result<()> {
+    let content: Vec<u8> = (0..1_500_000_u32).map(|n| (n % 251) as u8).collect();
+    fs::write("large", &content)?;
+    assert!(fs::read("large")? == content);
+    let file = File::open("large")?;
+    let mut part = [0; 1000];
+    file.read_exact_at(&mut part, 1_234_567)?;
+    assert_eq!(part[..], content[1_234_567..][..1000]);
+    drop(file);
+    fs::remove_file("large")
+}
+
+fn threads() -> io::Result<()> {
+    let file = File::create("ring")?;
+    std::thread::scope(|scope| {
+        for index in 0..4_u64 {
+            let file = &file;
+            scope.spawn(move || {
+                for round in 0..50 {
+                    let block = [index as u8 + 1; 512];
+                    file.write_all_at(&block, (round * 4 + index) * 512)
+                        .unwrap();
+                }
+            });
+        }
+    });
+    drop(file);
+    let content = fs::read("ring")?;
+    assert_eq!(content.len(), 200 * 512);
+    for (number, block) in content.chunks(512).enumerate() {
+        assert!(block.iter().all(|&byte| byte as usize == number % 4 + 1));
+    }
+    fs::remove_file("ring")
+}

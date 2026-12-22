@@ -1,0 +1,710 @@
+//! Open files, and the calls that work with them.
+
+use crate::process::Process;
+use core::ops::ControlFlow;
+use kest::files::{Failure, Files, Name};
+use kest::{PAGE, bundle};
+use kest_linux::path::{self, LONGEST, Place};
+use kest_linux::record::{self, Facts, Kind};
+use kest_linux::regions::{self, READ, WRITE};
+use kest_linux::{Errno, Result};
+
+use crate::machine::STAGING;
+
+const DESCRIPTORS: usize = 256;
+const OPEN: usize = 128;
+
+/// The bytes that one call moves at most, as on Linux.
+pub const MOST: u64 = 0x7fff_f000;
+
+const WRITE_ONLY: u64 = 1;
+const READ_WRITE: u64 = 2;
+const ACCESS: u64 = 3;
+const CREATE: u64 = 0x40;
+const ONLY_NEW: u64 = 0x80;
+const EMPTY: u64 = 0x200;
+const APPEND: u64 = 0x400;
+const DIRECTORY: u64 = 0x1_0000;
+const NAMELESS: u64 = 0x40_0000;
+
+/// Numbers that tell files apart start here for each kind.
+const PROGRAMS: u64 = 0x100;
+const FILES: u64 = 0x1_0000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Open {
+    Terminal,
+    /// Reads nothing and takes everything.
+    Null,
+    Random,
+    File {
+        file: kest::files::File,
+        name: Name,
+    },
+    Program(&'static [u8], u64),
+    Root,
+    Programs,
+    Devices,
+    /// The provider of the file was replaced. Its number may now mean
+    /// something else, so nothing is possible but to close it.
+    Lost,
+}
+
+/// What several descriptors may share.
+#[derive(Clone, Copy)]
+struct Description {
+    open: Open,
+    position: u64,
+    flags: u64,
+    users: u32,
+}
+
+/// The open files of a program.
+pub struct Descriptors {
+    descriptors: [Option<u8>; DESCRIPTORS],
+    descriptions: [Option<Description>; OPEN],
+}
+
+impl Descriptors {
+    /// Input, output and errors, all on the terminal.
+    pub const NEW: Self = {
+        let mut descriptors = [None; DESCRIPTORS];
+        descriptors[0] = Some(0);
+        descriptors[1] = Some(0);
+        descriptors[2] = Some(0);
+        let mut descriptions = [None; OPEN];
+        descriptions[0] = Some(Description {
+            open: Open::Terminal,
+            position: 0,
+            flags: READ_WRITE,
+            users: 3,
+        });
+        Self {
+            descriptors,
+            descriptions,
+        }
+    };
+
+    fn get(&mut self, file: u64) -> Result<&mut Description> {
+        let index = usize::try_from(file).ok();
+        let slot = index.and_then(|index| *self.descriptors.get(index)?);
+        slot.and_then(|slot| self.descriptions[usize::from(slot)].as_mut())
+            .ok_or(Errno::BADF)
+    }
+
+    pub fn kind(&mut self, file: u64) -> Result<Open> {
+        Ok(self.get(file)?.open)
+    }
+
+    fn free(&self, first: u64) -> Result<usize> {
+        (usize::try_from(first).unwrap_or(DESCRIPTORS)..DESCRIPTORS)
+            .find(|&index| self.descriptors[index].is_none())
+            .ok_or(Errno::MFILE)
+    }
+
+    fn add(&mut self, open: Open, flags: u64) -> Result<u64> {
+        let index = self.free(0)?;
+        let slot = self.descriptions.iter().position(Option::is_none);
+        let slot = slot.ok_or(Errno::MFILE)?;
+        self.descriptions[slot] = Some(Description {
+            open,
+            position: 0,
+            flags,
+            users: 1,
+        });
+        self.descriptors[index] = Some(slot as u8);
+        Ok(index as u64)
+    }
+
+    fn close(&mut self, file: u64) -> Result<u64> {
+        let description = self.get(file)?;
+        description.users -= 1;
+        let last = description.users == 0;
+        if let Some(slot) = self.descriptors[file as usize].take()
+            && last
+        {
+            self.descriptions[usize::from(slot)] = None;
+        }
+        Ok(0)
+    }
+
+    /// Another descriptor for the same open file, the first free one from
+    /// `first` on.
+    fn duplicate(&mut self, file: u64, first: u64) -> Result<u64> {
+        self.get(file)?;
+        if first >= DESCRIPTORS as u64 {
+            return Err(Errno::INVAL);
+        }
+        let index = self.free(first)?;
+        self.get(file)?.users += 1;
+        self.descriptors[index] = self.descriptors[file as usize];
+        Ok(index as u64)
+    }
+
+    fn replace(&mut self, file: u64, target: u64) -> Result<u64> {
+        self.get(file)?;
+        if target >= DESCRIPTORS as u64 {
+            return Err(Errno::BADF);
+        }
+        if file != target {
+            let _ = self.close(target);
+            self.get(file)?.users += 1;
+            self.descriptors[target as usize] = self.descriptors[file as usize];
+        }
+        Ok(target)
+    }
+
+    /// All open files of the file service.
+    fn files(&mut self) -> impl Iterator<Item = &mut Open> {
+        let all = self.descriptions.iter_mut().flatten();
+        all.map(|description| &mut description.open)
+            .filter(|open| matches!(open, Open::File { .. }))
+    }
+}
+
+fn errno(failure: Failure) -> Errno {
+    match failure {
+        Failure::Invalid => Errno::INVAL,
+        Failure::NotFound => Errno::NOENT,
+        Failure::NoSpace => Errno::NOSPC,
+        Failure::Busy => Errno::AGAIN,
+        _ => Errno::IO,
+    }
+}
+
+/// A path, copied from the program.
+pub struct Path {
+    bytes: [u8; LONGEST],
+    length: usize,
+}
+
+impl Path {
+    pub fn is_empty(&self) -> bool {
+        self.length == 0
+    }
+
+    pub fn place(&self) -> Place<'_> {
+        path::resolve(&self.bytes[..self.length])
+    }
+
+    fn push(&mut self, byte: u8) -> Result<()> {
+        *self.bytes.get_mut(self.length).ok_or(Errno::NAMETOOLONG)? = byte;
+        self.length += 1;
+        Ok(())
+    }
+}
+
+impl Process<'_> {
+    /// Read the path at `address`, which starts at the open directory
+    /// `base` or at the root.
+    pub fn path(&mut self, base: u64, address: u64) -> Result<Path> {
+        /// The directory of the program, which is always the root.
+        const CURRENT: u32 = -100_i32 as u32;
+        let mut path = Path {
+            bytes: [0; LONGEST],
+            length: 0,
+        };
+        let mut at = address;
+        loop {
+            // Do not touch the next page, which need not exist.
+            let mut part = [0; 64];
+            let count = (PAGE - at % PAGE).min(part.len() as u64) as usize;
+            self.load(at, &mut part[..count])?;
+            for &byte in &part[..count] {
+                if byte == 0 {
+                    return self.based(base as u32 == CURRENT, base, path);
+                }
+                path.push(byte)?;
+            }
+            at += count as u64;
+        }
+    }
+
+    fn based(&mut self, current: bool, base: u64, path: Path) -> Result<Path> {
+        if current || path.bytes[0] == b'/' {
+            return Ok(path);
+        }
+        let start: &[u8] = match self.tables.files.kind(base)? {
+            Open::Root => b"/",
+            Open::Programs => b"/bin/",
+            Open::Devices => b"/dev/",
+            _ => return Err(Errno::NOTDIR),
+        };
+        let mut whole = Path {
+            bytes: [0; LONGEST],
+            length: 0,
+        };
+        for &byte in start.iter().chain(&path.bytes[..path.length]) {
+            whole.push(byte)?;
+        }
+        Ok(whole)
+    }
+
+    /// Ask the file service. If its provider was replaced, every open file
+    /// is lost, and the next request reaches the new one.
+    fn ask<T>(&mut self, request: impl Fn(&Files<'_>) -> kest::files::Result<T>) -> Result<T> {
+        let files = self.files.as_ref().ok_or(Errno::ROFS)?;
+        let result = request(files);
+        if matches!(
+            result,
+            Err(Failure::Lost | Failure::Gone | Failure::NotAttached)
+        ) {
+            for open in self.tables.files.files() {
+                *open = Open::Lost;
+            }
+            let _ = files.attach(&self.staging.memory);
+        }
+        result.map_err(errno)
+    }
+
+    /// The same for a request that names no open file. The new provider can
+    /// answer it as well as the old one.
+    fn ask_again<T>(
+        &mut self,
+        request: impl Fn(&Files<'_>) -> kest::files::Result<T>,
+    ) -> Result<T> {
+        match self.ask(&request) {
+            Err(Errno::IO) => self.ask(request),
+            other => other,
+        }
+    }
+
+    fn find(&mut self, name: &[u8], create: bool) -> Result<(Open, u64)> {
+        let name = Name::new(name).ok_or(Errno::NAMETOOLONG)?;
+        if self.files.is_none() && !create {
+            return Err(Errno::NOENT);
+        }
+        let (file, size) = self.ask_again(|files| files.find(name.as_bytes(), create))?;
+        Ok((Open::File { file, name }, size))
+    }
+
+    fn program(&self, name: &[u8]) -> Result<Open> {
+        let mut files = (PROGRAMS..).zip(bundle::files(self.programs));
+        let found = files.find(|(_, file)| file.name.as_bytes() == name);
+        let (number, file) = found.ok_or(Errno::NOENT)?;
+        Ok(Open::Program(file.bytes, number))
+    }
+
+    /// What is at a place now.
+    fn visit(&mut self, place: Place<'_>) -> Result<Open> {
+        match place {
+            Place::Root => Ok(Open::Root),
+            Place::Programs => Ok(Open::Programs),
+            Place::Devices => Ok(Open::Devices),
+            Place::File(name) => Ok(self.find(name, false)?.0),
+            Place::Program(name) => self.program(name),
+            Place::Device(b"null") => Ok(Open::Null),
+            Place::Device(b"random" | b"urandom") => Ok(Open::Random),
+            Place::Device(b"tty") => Ok(Open::Terminal),
+            Place::Device(_) | Place::Nowhere => Err(Errno::NOENT),
+        }
+    }
+
+    pub fn open(&mut self, path: &Path, flags: u64) -> Result<u64> {
+        if flags & NAMELESS != 0 {
+            return Err(Errno::OPNOTSUPP);
+        }
+        let writes = flags & ACCESS != 0 || flags & (EMPTY | CREATE) != 0;
+        let found = self.visit(path.place());
+        let open = match (found, path.place()) {
+            (Ok(_), _) if flags & CREATE != 0 && flags & ONLY_NEW != 0 => {
+                return Err(Errno::EXIST);
+            }
+            (Err(Errno::NOENT), Place::File(name)) if flags & CREATE != 0 => {
+                self.find(name, true)?.0
+            }
+            (Err(Errno::NOENT), Place::Program(_) | Place::Device(_)) if flags & CREATE != 0 => {
+                return Err(Errno::ACCES);
+            }
+            (found, _) => found?,
+        };
+        match open {
+            Open::Root | Open::Programs | Open::Devices if writes => return Err(Errno::ISDIR),
+            Open::Program(..) if flags & ACCESS != 0 => return Err(Errno::ACCES),
+            Open::Root | Open::Programs | Open::Devices => {}
+            _ if flags & DIRECTORY != 0 => return Err(Errno::NOTDIR),
+            Open::File { file, .. } if flags & EMPTY != 0 => {
+                self.ask(|files| files.resize(file, 0))?;
+            }
+            _ => {}
+        }
+        self.tables.files.add(open, flags & (ACCESS | APPEND))
+    }
+
+    pub fn close(&mut self, file: u64) -> Result<u64> {
+        self.tables.files.close(file)
+    }
+
+    pub fn duplicate(&mut self, file: u64, first: u64) -> Result<u64> {
+        self.tables.files.duplicate(file, first)
+    }
+
+    pub fn replace(&mut self, file: u64, target: u64) -> Result<u64> {
+        self.tables.files.replace(file, target)
+    }
+
+    /// The size of an open file. The service tells it only by name, and
+    /// someone else may have changed that.
+    fn size(&mut self, open: Open) -> Result<u64> {
+        let Open::File { file, name } = open else {
+            return Ok(match open {
+                Open::Program(bytes, _) => bytes.len() as u64,
+                _ => 0,
+            });
+        };
+        match self.ask(|files| files.find(name.as_bytes(), false)) {
+            Ok((found, size)) if found == file => return Ok(size),
+            Ok(_) | Err(Errno::NOENT) => {}
+            Err(error) => return Err(error),
+        }
+        for index in 0.. {
+            let (found, size, _) = self.ask(|files| files.list(index))?;
+            if found == file {
+                return Ok(size);
+            }
+        }
+        Err(Errno::NOENT)
+    }
+
+    fn facts(&mut self, open: Open) -> Result<Facts> {
+        let (kind, number, writable) = match open {
+            Open::Root => (Kind::Directory, 1, true),
+            Open::Programs => (Kind::Directory, 2, false),
+            Open::Devices => (Kind::Directory, 3, false),
+            Open::Terminal => (Kind::Stream, 4, true),
+            Open::Null => (Kind::Stream, 5, true),
+            Open::Random => (Kind::Stream, 6, true),
+            Open::Program(_, number) => (Kind::File, number, false),
+            Open::File { file, .. } => (Kind::File, FILES.wrapping_add(file.0), true),
+            Open::Lost => return Err(Errno::IO),
+        };
+        Ok(Facts {
+            kind,
+            number,
+            size: self.size(open)?,
+            writable,
+        })
+    }
+
+    pub fn facts_at(&mut self, path: &Path) -> Result<Facts> {
+        let open = self.visit(path.place())?;
+        self.facts(open)
+    }
+
+    pub fn facts_of(&mut self, file: u64) -> Result<Facts> {
+        let open = self.tables.files.kind(file)?;
+        self.facts(open)
+    }
+
+    /// Read from something other than the terminal. Without a position,
+    /// go on where the last call stopped.
+    pub fn read_file(
+        &mut self,
+        file: u64,
+        position: Option<u64>,
+        buffer: u64,
+        bytes: u64,
+    ) -> Result<u64> {
+        let description = *self.tables.files.get(file)?;
+        if description.flags & ACCESS == WRITE_ONLY {
+            return Err(Errno::BADF);
+        }
+        let start = position.unwrap_or(description.position);
+        let bytes = bytes.min(MOST);
+        let done = self.fetch(description.open, start, buffer, bytes)?;
+        if position.is_none() {
+            self.tables.files.get(file)?.position = start + done;
+        }
+        Ok(done)
+    }
+
+    fn fetch(&mut self, open: Open, start: u64, buffer: u64, bytes: u64) -> Result<u64> {
+        let mut done = 0;
+        while done < bytes {
+            let at = start.checked_add(done).ok_or(Errno::INVAL)?;
+            let to = buffer.checked_add(done).ok_or(Errno::FAULT)?;
+            let wanted = (bytes - done).min(STAGING as u64) as usize;
+            let count = match open {
+                Open::File { file, .. } => {
+                    let count = self.ask(|files| files.read(file, at, wanted))?;
+                    self.unstage(to, count).map(|()| count)
+                }
+                Open::Program(content, _) => {
+                    let from = usize::try_from(at).unwrap_or(usize::MAX);
+                    let rest = content.get(from..).unwrap_or(&[]);
+                    let part = &rest[..rest.len().min(wanted)];
+                    self.store(to, part).map(|()| part.len())
+                }
+                Open::Random => {
+                    let mut part = [0; 256];
+                    let part = &mut part[..wanted.min(256)];
+                    self.random(part)?;
+                    self.store(to, part).map(|()| part.len())
+                }
+                Open::Null => Ok(0),
+                Open::Root | Open::Programs | Open::Devices => return Err(Errno::ISDIR),
+                Open::Terminal => return Err(Errno::SPIPE),
+                Open::Lost => return Err(Errno::IO),
+            };
+            match count {
+                Ok(0) => break,
+                Ok(count) => done += count as u64,
+                Err(error) if done == 0 => return Err(error),
+                Err(_) => break,
+            }
+        }
+        Ok(done)
+    }
+
+    /// Write to something other than the terminal.
+    pub fn write_file(
+        &mut self,
+        file: u64,
+        position: Option<u64>,
+        buffer: u64,
+        bytes: u64,
+    ) -> Result<u64> {
+        let description = *self.tables.files.get(file)?;
+        if description.flags & ACCESS == 0 {
+            return Err(Errno::BADF);
+        }
+        let bytes = bytes.min(MOST);
+        let file_number = match description.open {
+            Open::File { file, .. } => file,
+            Open::Null | Open::Random => return Ok(bytes),
+            Open::Lost => return Err(Errno::IO),
+            _ => return Err(Errno::INVAL),
+        };
+        let start = if description.flags & APPEND != 0 {
+            self.size(description.open)?
+        } else {
+            position.unwrap_or(description.position)
+        };
+        start.checked_add(bytes).ok_or(Errno::INVAL)?;
+        let mut done = 0;
+        while done < bytes {
+            let count = (bytes - done).min(STAGING as u64) as usize;
+            let from = buffer.checked_add(done).ok_or(Errno::FAULT)?;
+            let result = self
+                .stage(from, count)
+                .and_then(|()| self.ask(|files| files.write(file_number, start + done, count)));
+            match result {
+                Ok(()) => done += count as u64,
+                Err(error) if done == 0 => return Err(error),
+                Err(_) => break,
+            }
+        }
+        if position.is_none() {
+            self.tables.files.get(file)?.position = start + done;
+        }
+        Ok(done)
+    }
+
+    pub fn seek(&mut self, file: u64, offset: u64, from: u64) -> Result<u64> {
+        const START: u64 = 0;
+        const HERE: u64 = 1;
+        const END: u64 = 2;
+        let description = *self.tables.files.get(file)?;
+        if description.open == Open::Terminal {
+            return Err(Errno::SPIPE);
+        }
+        let base = match from {
+            START => 0,
+            HERE => description.position,
+            END => self.size(description.open)?,
+            _ => return Err(Errno::INVAL),
+        };
+        let position = base.checked_add_signed(offset as i64);
+        let position = position.filter(|&position| i64::try_from(position).is_ok());
+        let position = position.ok_or(Errno::INVAL)?;
+        self.tables.files.get(file)?.position = position;
+        Ok(position)
+    }
+
+    pub fn resize(&mut self, file: u64, size: u64) -> Result<u64> {
+        let description = *self.tables.files.get(file)?;
+        match description.open {
+            Open::File { file, .. } if description.flags & ACCESS != 0 => {
+                self.ask(|files| files.resize(file, size)).map(|()| 0)
+            }
+            Open::Lost => Err(Errno::IO),
+            _ => Err(Errno::INVAL),
+        }
+    }
+
+    pub fn resize_at(&mut self, path: &Path, size: u64) -> Result<u64> {
+        match self.visit(path.place())? {
+            Open::File { file, .. } => self.ask(|files| files.resize(file, size)).map(|()| 0),
+            Open::Program(..) => Err(Errno::ACCES),
+            _ => Err(Errno::ISDIR),
+        }
+    }
+
+    pub fn rename(&mut self, from: &Path, to: &Path) -> Result<u64> {
+        let Open::File { file, name } = self.visit(from.place())? else {
+            return Err(Errno::ACCES);
+        };
+        let Place::File(target) = to.place() else {
+            return Err(Errno::ACCES);
+        };
+        let target = Name::new(target).ok_or(Errno::NAMETOOLONG)?;
+        if target == name {
+            return Ok(0);
+        }
+        self.ask(|files| files.rename(file, target.as_bytes()))?;
+        for open in self.tables.files.files() {
+            if let Open::File {
+                file: other,
+                name: known,
+            } = open
+                && *other == file
+            {
+                *known = target;
+            }
+        }
+        Ok(0)
+    }
+
+    /// Linux keeps a removed file until it is closed. The file service does
+    /// not, so refuse instead of failing later.
+    pub fn unlink(&mut self, path: &Path) -> Result<u64> {
+        let file = match self.visit(path.place())? {
+            Open::File { file, .. } => file,
+            Open::Root | Open::Programs | Open::Devices => return Err(Errno::ISDIR),
+            _ => return Err(Errno::ACCES),
+        };
+        let same =
+            |open: &mut Open| matches!(open, Open::File { file: other, .. } if *other == file);
+        let open = self.tables.files.files().any(same);
+        if open {
+            return Err(Errno::BUSY);
+        }
+        self.ask(|files| files.remove(file)).map(|()| 0)
+    }
+
+    pub fn sync(&mut self, file: Option<u64>) -> Result<u64> {
+        match file.map(|file| self.tables.files.kind(file)).transpose()? {
+            Some(Open::Lost) => Err(Errno::IO),
+            Some(Open::File { .. } | Open::Root) => self.ask(|files| files.sync()).map(|()| 0),
+            None if self.files.is_some() => self.ask(|files| files.sync()).map(|()| 0),
+            None => Ok(0),
+            Some(_) => Err(Errno::INVAL),
+        }
+    }
+
+    /// List an open directory. The position counts entries.
+    pub fn list(&mut self, file: u64, buffer: u64, bytes: u64) -> Result<u64> {
+        let description = *self.tables.files.get(file)?;
+        let mut listing = [0; 1024];
+        let length = (bytes.min(listing.len() as u64)) as usize;
+        let mut used = 0;
+        let mut position = description.position;
+        loop {
+            let next = self.nth(description.open, position)?;
+            let ControlFlow::Continue((number, kind, name)) = next else {
+                break;
+            };
+            let room = &mut listing[used..length];
+            let entry = record::entry(room, number, position + 1, kind, name.as_bytes());
+            let Some(count) = entry else {
+                if used == 0 {
+                    return Err(Errno::INVAL);
+                }
+                break;
+            };
+            used += count;
+            position += 1;
+        }
+        self.store(buffer, &listing[..used])?;
+        self.tables.files.get(file)?.position = position;
+        Ok(used as u64)
+    }
+
+    /// One entry of a directory, or the end.
+    fn nth(&mut self, open: Open, index: u64) -> Result<ControlFlow<(), (u64, Kind, Name)>> {
+        const DIRECTORIES: [&[u8]; 4] = [b".", b"..", b"bin", b"dev"];
+        const DEVICES: [&[u8]; 4] = [b"null", b"random", b"tty", b"urandom"];
+        // The root comes first and is its own parent.
+        const ROOT: usize = 4;
+        const OTHER: usize = 2;
+        let own = if open == Open::Root { ROOT } else { OTHER };
+        let position = usize::try_from(index).map_err(|_| Errno::INVAL)?;
+        let entry = |number, kind, name| {
+            let name = Name::new(name).ok_or(Errno::IO)?;
+            Ok(ControlFlow::Continue((number, kind, name)))
+        };
+        if !matches!(open, Open::Root | Open::Programs | Open::Devices) {
+            return Err(Errno::NOTDIR);
+        }
+        if position < own {
+            return entry(1, Kind::Directory, DIRECTORIES[position]);
+        }
+        let position = position - own;
+        match open {
+            Open::Root if self.files.is_some() => {
+                match self.ask(|files| files.list(position as u64)) {
+                    Ok((file, _, name)) => {
+                        let number = FILES.wrapping_add(file.0);
+                        Ok(ControlFlow::Continue((number, Kind::File, name)))
+                    }
+                    Err(Errno::NOENT) => Ok(ControlFlow::Break(())),
+                    Err(error) => Err(error),
+                }
+            }
+            Open::Programs => match bundle::files(self.programs).nth(position) {
+                Some(file) => entry(PROGRAMS + position as u64, Kind::File, file.name.as_bytes()),
+                None => Ok(ControlFlow::Break(())),
+            },
+            Open::Devices if position < DEVICES.len() => entry(5, Kind::Stream, DEVICES[position]),
+            _ => Ok(ControlFlow::Break(())),
+        }
+    }
+
+    /// Map a file. Kest has no memory that follows a file, so this copies.
+    pub fn map_file(
+        &mut self,
+        file: u64,
+        start: u64,
+        bytes: u64,
+        offset: u64,
+        access: u8,
+    ) -> Result<()> {
+        let open = self.tables.files.kind(file)?;
+        let regions = &mut self.tables.regions;
+        regions.protect(start, bytes, READ | WRITE)?;
+        self.fetch(open, offset, start, bytes)?;
+        self.tables.regions.protect(start, bytes, access)
+    }
+
+    /// Whether [`Process::map_file`] can stand in for what is asked.
+    pub fn can_map(&mut self, file: u64, shared: bool, access: u8) -> Result<()> {
+        match self.tables.files.kind(file)? {
+            Open::File { .. } | Open::Program(..) if !shared || access & regions::WRITE == 0 => {
+                Ok(())
+            }
+            _ => Err(Errno::NODEV),
+        }
+    }
+
+    pub fn control_file(&mut self, file: u64, command: u64, argument: u64) -> Result<u64> {
+        const DUPLICATE: u64 = 0;
+        const GET: u64 = 1;
+        const SET: u64 = 2;
+        const GET_STATUS: u64 = 3;
+        const SET_STATUS: u64 = 4;
+        const DUPLICATE_CLOSED: u64 = 1030;
+        let description = self.tables.files.get(file)?;
+        match command {
+            DUPLICATE | DUPLICATE_CLOSED => self.duplicate(file, argument),
+            // Nothing closes files by itself, because no program can start
+            // another in its place.
+            GET | SET => Ok(0),
+            GET_STATUS => Ok(description.flags),
+            SET_STATUS => {
+                description.flags = description.flags & !APPEND | argument & APPEND;
+                Ok(0)
+            }
+            _ => Err(Errno::INVAL),
+        }
+    }
+}

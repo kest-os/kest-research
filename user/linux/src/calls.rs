@@ -1,20 +1,19 @@
 //! The calls of a Linux program.
 
 use crate::clock::{self, Clock};
+use crate::files::{MOST, Open, Path};
 use crate::process::{FIRST_THREAD, Process, Wait};
 use kest::console::{CHUNK, Console, NAME};
 use kest::object::Channel;
 use kest::startup::{self, Own};
 use kest::{FOREVER, PAGE, now, println, random, registers as at};
-use kest_linux::regions::{READ, WRITE};
+use kest_linux::path::Place;
+use kest_linux::record::Facts;
+use kest_linux::regions::{self, READ, WRITE};
 use kest_linux::{Errno, Result, number};
 
-const INPUT: u64 = 0;
-/// Output and errors both go to the console.
-const OUTPUT: core::ops::RangeInclusive<u64> = 1..=2;
-
-/// The bytes that one call reads or writes at most, like on Linux.
-const MOST: u64 = 0x7fff_f000;
+/// Paths start at the root for calls that name no directory.
+const CURRENT: u64 = -100_i64 as u64;
 const VECTORS: u64 = 1024;
 
 impl Process<'_> {
@@ -62,7 +61,107 @@ impl Process<'_> {
             }
             number::POLL => return self.poll(index, a, b, c),
             number::IOCTL => self.control(a, b, c)?,
-            number::FCNTL => descriptor_flags(a, b)?,
+            number::FCNTL => self.control_file(a, b, c)?,
+            number::OPEN => {
+                let path = self.path(CURRENT, a)?;
+                self.open(&path, b)?
+            }
+            number::OPENAT => {
+                let path = self.path(a, b)?;
+                self.open(&path, c)?
+            }
+            number::CLOSE => self.close(a)?,
+            number::DUP => self.duplicate(a, 0)?,
+            number::DUP3 if a == b => return Err(Errno::INVAL),
+            number::DUP2 | number::DUP3 => self.replace(a, b)?,
+            number::LSEEK => self.seek(a, b, c)?,
+            number::PREAD64 => {
+                let position = self.more(index)?[0];
+                self.read_file(a, Some(position), b, c)?
+            }
+            number::PWRITE64 => {
+                let position = self.more(index)?[0];
+                self.write_file(a, Some(position), b, c)?
+            }
+            number::FSTAT => {
+                let facts = self.facts_of(a)?;
+                self.store_words(b, &facts.stat()).map(|()| 0)?
+            }
+            // There are no links, so both are the same.
+            number::STAT | number::LSTAT => {
+                let path = self.path(CURRENT, a)?;
+                let facts = self.facts_at(&path)?;
+                self.store_words(b, &facts.stat()).map(|()| 0)?
+            }
+            number::NEWFSTATAT => {
+                let flags = self.more(index)?[0];
+                let facts = self.facts_by(a, b, flags)?;
+                self.store_words(c, &facts.stat()).map(|()| 0)?
+            }
+            number::STATX => {
+                let [_, buffer, _] = self.more(index)?;
+                let facts = self.facts_by(a, b, c)?;
+                self.store_words(buffer, &facts.statx()).map(|()| 0)?
+            }
+            number::ACCESS => {
+                let path = self.path(CURRENT, a)?;
+                self.may(&path, b)?
+            }
+            number::FACCESSAT | number::FACCESSAT2 => {
+                let path = self.path(a, b)?;
+                self.may(&path, c)?
+            }
+            number::GETDENTS64 => self.list(a, b, c)?,
+            number::TRUNCATE => {
+                let path = self.path(CURRENT, a)?;
+                self.resize_at(&path, b)?
+            }
+            number::FTRUNCATE => self.resize(a, b)?,
+            number::RENAME => {
+                let (from, to) = (self.path(CURRENT, a)?, self.path(CURRENT, b)?);
+                self.rename(&from, &to)?
+            }
+            number::RENAMEAT | number::RENAMEAT2 => {
+                let [to, flags, _] = self.more(index)?;
+                if number == number::RENAMEAT2 && flags != 0 {
+                    return Err(Errno::INVAL);
+                }
+                let (from, to) = (self.path(a, b)?, self.path(c, to)?);
+                self.rename(&from, &to)?
+            }
+            number::UNLINK => {
+                let path = self.path(CURRENT, a)?;
+                self.unlink(&path)?
+            }
+            number::UNLINKAT => {
+                const DIRECTORY: u64 = 0x200;
+                let path = self.path(a, b)?;
+                if c & DIRECTORY != 0 {
+                    return Err(Errno::PERM);
+                }
+                self.unlink(&path)?
+            }
+            // The directories are what they are.
+            number::MKDIR | number::MKDIRAT | number::RMDIR => return Err(Errno::PERM),
+            number::CHDIR => match self.path(CURRENT, a)?.place() {
+                Place::Root => 0,
+                _ => return Err(Errno::ACCES),
+            },
+            number::READLINK => {
+                let path = self.path(CURRENT, a)?;
+                self.facts_at(&path)?;
+                return Err(Errno::INVAL);
+            }
+            number::READLINKAT => {
+                let path = self.path(a, b)?;
+                self.facts_at(&path)?;
+                return Err(Errno::INVAL);
+            }
+            number::FSYNC | number::FDATASYNC => self.sync(Some(a))?,
+            number::SYNC => self.sync(None)?,
+            // Nobody else could hold the lock, and files have no permissions.
+            number::FLOCK | number::FCHMOD | number::CHMOD => 0,
+            number::UMASK => 0o022,
             number::MMAP => self.map(index, arguments)?,
             number::MPROTECT => {
                 let access = protection(c)?;
@@ -215,8 +314,8 @@ impl Process<'_> {
     }
 
     fn write(&mut self, file: u64, address: u64, bytes: u64) -> Result<u64> {
-        if !OUTPUT.contains(&file) {
-            return Err(Errno::BADF);
+        if self.tables.files.kind(file)? != Open::Terminal {
+            return self.write_file(file, None, address, bytes);
         }
         let console = Own::new(Console::new(Channel::from_raw(startup::require(NAME))));
         let bytes = bytes.min(MOST);
@@ -237,8 +336,8 @@ impl Process<'_> {
     }
 
     fn read(&mut self, index: usize, file: u64, buffer: u64, bytes: u64) -> Result<Option<u64>> {
-        if file != INPUT {
-            return Err(Errno::BADF);
+        if self.tables.files.kind(file)? != Open::Terminal {
+            return self.read_file(file, None, buffer, bytes).map(Some);
         }
         let length = bytes.min(MOST) as usize;
         let count = self.read_input(buffer, length)?;
@@ -270,12 +369,11 @@ impl Process<'_> {
             let at = list + entry * 8;
             let [word] = self.load_words(at)?;
             let (file, wanted) = (word as u32 as i32, (word >> 32) as u16);
-            let found = match file {
-                ..0 => 0,
-                0 if self.tables.terminal.is_ready() => wanted & READABLE,
-                0 => 0,
-                1 | 2 => wanted & WRITABLE,
-                _ => UNKNOWN,
+            let found = match (file, self.tables.files.kind(file as u64)) {
+                (..0, _) => 0,
+                (_, Err(_)) => UNKNOWN,
+                (_, Ok(Open::Terminal)) if !self.tables.terminal.is_ready() => wanted & WRITABLE,
+                _ => wanted & (READABLE | WRITABLE),
             };
             let word = word & 0xffff_ffff_ffff | u64::from(found) << 48;
             self.store_words(at, &[word])?;
@@ -307,8 +405,8 @@ impl Process<'_> {
     fn control(&mut self, file: u64, request: u64, argument: u64) -> Result<u64> {
         const GET_ATTRIBUTES: u64 = 0x5401;
         const GET_SIZE: u64 = 0x5413;
-        if file != INPUT && !OUTPUT.contains(&file) {
-            return Err(Errno::BADF);
+        if self.tables.files.kind(file)? != Open::Terminal {
+            return Err(Errno::NOTTY);
         }
         match request {
             GET_ATTRIBUTES => {
@@ -330,31 +428,65 @@ impl Process<'_> {
     }
 
     fn map(&mut self, index: usize, [address, bytes, access]: [u64; 3]) -> Result<u64> {
+        const SHARED: u64 = 1;
         const FIXED: u64 = 0x10;
         const ANONYMOUS: u64 = 0x20;
         const KEEP: u64 = 0x10_0000;
         let access = protection(access)?;
-        let flags = self.more(index)?[0];
+        let [flags, file, offset] = self.more(index)?;
         if flags & ANONYMOUS == 0 {
-            return Err(Errno::BADF);
+            self.can_map(file, flags & SHARED != 0, access)?;
         }
         let regions = &mut self.tables.regions;
         let free = regions.is_free(address, bytes);
         if flags & KEEP != 0 && !free {
             return Err(Errno::EXIST);
         }
-        if flags & (FIXED | KEEP) != 0 || free && address >= kest_linux::regions::FIRST {
+        let start = if flags & (FIXED | KEEP) != 0 || free && address >= regions::FIRST {
             regions.place(address, bytes, access)?;
-            return Ok(address);
+            address
+        } else {
+            regions.reserve(bytes, access)?
+        };
+        if flags & ANONYMOUS == 0
+            && let Err(error) = self.map_file(file, start, bytes, offset, access)
+        {
+            self.tables.regions.remove(start, bytes)?;
+            return Err(error);
         }
-        regions.reserve(bytes, access)
+        Ok(start)
+    }
+
+    /// Facts about a path, or about the open file `base` if the path is
+    /// empty and `flags` allow that.
+    fn facts_by(&mut self, base: u64, path: u64, flags: u64) -> Result<Facts> {
+        const EMPTY: u64 = 0x1000;
+        let path = if path == 0 && flags & EMPTY != 0 {
+            None
+        } else {
+            Some(self.path(base, path)?)
+        };
+        match path {
+            Some(path) if flags & EMPTY == 0 || !path.is_empty() => self.facts_at(&path),
+            _ => self.facts_of(base),
+        }
+    }
+
+    /// Whether a program may use a file in this way.
+    fn may(&mut self, path: &Path, wanted: u64) -> Result<u64> {
+        const WRITE: u64 = 2;
+        let facts = self.facts_at(path)?;
+        if wanted & WRITE != 0 && !facts.writable {
+            return Err(Errno::ACCES);
+        }
+        Ok(0)
     }
 
     /// Returns the end of the heap, which stays where it was if the program
     /// asks for something impossible.
     fn set_heap(&mut self, end: u64) -> u64 {
         let mapped = |end: u64| end.next_multiple_of(PAGE);
-        if end < self.heap || end > kest_linux::regions::END {
+        if end < self.heap || end > regions::END {
             return self.heap_end;
         }
         let (old, new) = (mapped(self.heap_end), mapped(end));
@@ -531,20 +663,4 @@ fn vectors(count: u64) -> Result<u64> {
 
 fn protection(bits: u64) -> Result<u8> {
     u8::try_from(bits).map_err(|_| Errno::INVAL)
-}
-
-fn descriptor_flags(file: u64, command: u64) -> Result<u64> {
-    const GET: u64 = 1;
-    const SET: u64 = 2;
-    const GET_STATUS: u64 = 3;
-    const SET_STATUS: u64 = 4;
-    const READ_WRITE: u64 = 2;
-    if file != INPUT && !OUTPUT.contains(&file) {
-        return Err(Errno::BADF);
-    }
-    match command {
-        GET | SET | SET_STATUS => Ok(0),
-        GET_STATUS => Ok(READ_WRITE),
-        _ => Err(Errno::INVAL),
-    }
 }

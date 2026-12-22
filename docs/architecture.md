@@ -53,13 +53,14 @@ A space can be created as foreign. Its threads cannot call the kernel. When one 
 
 ### Linux programs
 
-[`linux`](../user/linux/src/main.rs) runs executables built for Linux on x86-64 that need no shared libraries. It is an ordinary program that gets a console, the bundle and the [random service](#contracts). It never passes these on, so a Linux program can only reach what a [call](../user/linux/src/calls.rs) allows.
+[`linux`](../user/linux/src/main.rs) runs executables built for Linux on x86-64 that need no shared libraries. It is an ordinary program that gets a console, the bundle and the [random service](#contracts), and the file service if its programs may keep files. It never passes these on, so a Linux program can only reach what a [call](../user/linux/src/calls.rs) allows.
 
 - **Memory** is taken when a program first touches it, 256 KiB at a time. The [table of regions](../user/linux/src/regions.rs) is the truth and the kernel's mappings are a cache of it. No page is ever writable and executable.
 - **Threads** are kernel threads. The server answers one call at a time, which makes sleeping on a value and waking others safe without further locks.
 - **Signals** reach a thread at its next call or fault. A thread that only computes cannot be interrupted.
+- **Files** in `/` are those of the [file service](#contracts), so what a program syncs survives whatever ends afterwards. `/bin` shows the bundle. If the store is replaced, open files fail with an I/O error, because nobody can tell which writes were lost.
 
-It does not provide files, networks, a second process or the date. Such calls fail as they would on a Linux kernel built without them.
+It does not provide directories, networks, a second process or the date. Removing an open file is refused. Such calls fail as they would on a Linux kernel built without them.
 
 ## Core and the image
 
