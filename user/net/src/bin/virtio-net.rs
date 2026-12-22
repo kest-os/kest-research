@@ -7,7 +7,7 @@
 #![no_std]
 #![no_main]
 
-use kest::map::Mapping;
+use kest::map::Lent;
 use kest::net::{Card, Description, Failure, HEADER, serve};
 use kest::object::{Channel, Space};
 use kest::pci::{self, Buffer, Function};
@@ -44,7 +44,7 @@ fn main() -> u64 {
     let listen = Channel::from_raw(startup::require("listen"));
     let space = startup::space();
     let error = match VirtioNet::open(&function, &space, &listen) {
-        Ok(mut card) => serve(&listen, &space, &mut card),
+        Ok(mut card) => serve(&listen, &mut card),
         Err(error) => error,
     };
     error as u64
@@ -163,22 +163,17 @@ impl Card for VirtioNet<'_> {
         }
     }
 
-    fn send(
-        &mut self,
-        memory: &Mapping<'_>,
-        offset: usize,
-        length: usize,
-    ) -> kest::net::Result<()> {
+    fn send(&mut self, memory: &Lent, offset: usize, length: usize) -> kest::net::Result<()> {
         // Do not depend on the interrupt having been heard already.
         self.signal();
         if self.idle == 0 {
             return Err(Failure::Busy);
         }
         let slot = self.idle.trailing_zeros() as usize;
-        self.idle &= !(1 << slot);
+        // The slot stays idle if the client has taken its memory away.
         let to = slot * SLOT + FRAME;
-        let buffer = &self.sending.buffer.mapping;
-        buffer.copy_from(to, memory, offset, length);
+        memory.get(offset, &self.sending.buffer.memory, to, length)?;
+        self.idle &= !(1 << slot);
         self.sending.hand_over(&self.device, slot, length, false);
         Ok(())
     }
@@ -197,15 +192,17 @@ impl Card for VirtioNet<'_> {
         self.oldest.map(|(_, length)| length)
     }
 
-    fn take(&mut self, into: Option<(&Mapping<'_>, usize)>) {
+    fn take(&mut self, into: Option<(&Lent, usize)>) -> kest::net::Result<()> {
         let Some((slot, length)) = self.oldest.take() else {
-            return;
+            return Ok(());
         };
-        if let Some((memory, offset)) = into {
+        let copied = into.map_or(Ok(()), |(memory, offset)| {
             let from = slot * SLOT + FRAME;
-            memory.copy_from(offset, &self.receiving.buffer.mapping, from, length);
-        }
+            memory.put(offset, &self.receiving.buffer.memory, from, length)
+        });
+        // The card gets its buffer back whatever became of the copy.
         self.offer(slot);
+        Ok(copied?)
     }
 
     fn signal(&mut self) {

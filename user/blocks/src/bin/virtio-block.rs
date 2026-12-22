@@ -7,7 +7,7 @@
 #![no_main]
 
 use kest::block::{self, Description, Disk, Failure, SECTOR, Transfer};
-use kest::map::Mapping;
+use kest::map::Lent;
 use kest::object::{Channel, Space};
 use kest::pci::{self, Buffer, Function};
 use kest::virtio::{Device, FIRST_DEVICE, Piece, Queue, VENDOR};
@@ -71,7 +71,7 @@ fn main() -> u64 {
     let listen = Channel::from_raw(startup::require("listen"));
     let space = startup::space();
     match VirtioDisk::open(&function, &space) {
-        Ok(mut disk) => block::serve(&listen, &space, &mut disk) as u64,
+        Ok(mut disk) => block::serve(&listen, &mut disk) as u64,
         Err(error) => error as u64,
     }
 }
@@ -99,6 +99,7 @@ impl<'a> VirtioDisk<'a> {
         let description = Description {
             sectors: u64::from(low?) | u64::from(high?) << 32,
             read_only: has(READ_ONLY),
+            volatile: false,
         };
 
         let events = startup::budget().channel()?;
@@ -191,17 +192,17 @@ impl Disk for VirtioDisk<'_> {
         self.description
     }
 
-    fn read(&mut self, transfer: Transfer, memory: &Mapping<'_>) -> block::Result<()> {
+    fn read(&mut self, transfer: Transfer, memory: &Lent) -> block::Result<()> {
         for (sector, offset, bytes) in self.requests(transfer) {
             self.request(FROM_DEVICE, sector, bytes)?;
-            memory.copy_from(offset, &self.buffer.mapping, DATA, bytes);
+            memory.put(offset, &self.buffer.memory, DATA, bytes)?;
         }
         Ok(())
     }
 
-    fn write(&mut self, transfer: Transfer, memory: &Mapping<'_>) -> block::Result<()> {
+    fn write(&mut self, transfer: Transfer, memory: &Lent) -> block::Result<()> {
         for (sector, offset, bytes) in self.requests(transfer) {
-            self.buffer.mapping.copy_from(DATA, memory, offset, bytes);
+            memory.get(offset, &self.buffer.memory, DATA, bytes)?;
             self.request(TO_DEVICE, sector, bytes)?;
         }
         Ok(())

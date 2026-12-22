@@ -11,7 +11,7 @@
 
 use core::sync::atomic::{Ordering, fence};
 use kest::block::{Description, Disk, Failure, Result, SECTOR, Transfer, serve};
-use kest::map::Mapping;
+use kest::map::{Lent, Mapping};
 use kest::object::{Channel, Interrupt, Space, sleep};
 use kest::pci::{self, Buffer, Function};
 use kest::{Error, now, println, startup};
@@ -114,7 +114,7 @@ fn main() -> u64 {
     let text = core::str::from_utf8(startup::arguments()).unwrap_or("");
     let pages = text.trim().parse().unwrap_or(DATA_PAGES);
     match Nvme::open(&function, &space, pages.clamp(1, DATA_PAGES)) {
-        Ok(mut disk) => serve(&listen, &space, &mut disk) as u64,
+        Ok(mut disk) => serve(&listen, &mut disk) as u64,
         Err(Reason(reason)) => {
             println!("nvme: {reason}");
             1
@@ -212,6 +212,7 @@ impl<'a> Nvme<'a> {
             description: Description {
                 sectors: 0,
                 read_only: false,
+                volatile: false,
             },
         };
         disk.identify()?;
@@ -252,6 +253,7 @@ impl<'a> Nvme<'a> {
         self.description = Description {
             sectors: data.read(DATA),
             read_only: data.read::<u8>(DATA + 99) & 1 != 0,
+            volatile: false,
         };
         Ok(())
     }
@@ -370,18 +372,17 @@ impl Disk for Nvme<'_> {
         self.description
     }
 
-    fn read(&mut self, transfer: Transfer, memory: &Mapping<'_>) -> Result<()> {
+    fn read(&mut self, transfer: Transfer, memory: &Lent) -> Result<()> {
         for (sector, sectors, place) in self.parts(transfer) {
             self.transfer(READ, sector, sectors)?;
-            memory.copy_from(place, &self.buffer.mapping, DATA, sectors * SECTOR);
+            memory.put(place, &self.buffer.memory, DATA, sectors * SECTOR)?;
         }
         Ok(())
     }
 
-    fn write(&mut self, transfer: Transfer, memory: &Mapping<'_>) -> Result<()> {
+    fn write(&mut self, transfer: Transfer, memory: &Lent) -> Result<()> {
         for (sector, sectors, place) in self.parts(transfer) {
-            let data = &self.buffer.mapping;
-            data.copy_from(DATA, memory, place, sectors * SECTOR);
+            memory.get(place, &self.buffer.memory, DATA, sectors * SECTOR)?;
             self.transfer(WRITE, sector, sectors)?;
         }
         Ok(())

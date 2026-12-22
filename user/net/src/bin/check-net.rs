@@ -7,7 +7,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use kest::net::{Failure, HEADER, NAME, Net, RECEIVE};
-use kest::object::{Budget, Channel, Space, sleep};
+use kest::object::{Budget, Channel, Memory, Space, sleep};
 use kest::{Error, PAGE, now, println, rights, startup, thread};
 
 kest::main!(main);
@@ -58,7 +58,6 @@ extern "C" fn watch(timer: u64) -> ! {
 }
 
 struct Tester<'a> {
-    // The only wrappers of these two handles. Dropping another closes them.
     space: &'a Space,
     budget: &'a Budget,
     net: Net<'a>,
@@ -115,6 +114,7 @@ fn run() -> Outcome {
     tester.refusals(card.largest)?;
     // Attaching again ends a receive that still waits, and all goes on.
     tester.replacement(&memory)?;
+    tester.hostile_memory(&memory)?;
     tester.ping(999, 64)
 }
 
@@ -316,7 +316,42 @@ impl Tester<'_> {
         self.ping(3001, 200)
     }
 
-    fn replacement(&self, memory: &kest::object::Memory) -> Outcome {
+    /// Lend memory and take it away before a frame arrives. Only the
+    /// requests may fail.
+    fn hostile_memory(&self, memory: &Memory) -> Outcome {
+        const REQUEST: usize = 60;
+        // Leaves the bytes of a request where frames are sent from.
+        self.resolve()?;
+        let short = self.budget.create(2, 4).map_err(|_| "no memory")?;
+        let lent = short.memory(1).map_err(|_| "no memory")?;
+        lent.copy_from(0, memory, SENDING, REQUEST)
+            .map_err(|_| "a copy failed")?;
+        self.net
+            .attach(&lent)
+            .map_err(|_| "attaching again failed")?;
+        self.net.send(0, REQUEST).map_err(|_| "a send failed")?;
+        short.destroy().map_err(|_| "no memory")?;
+        DEADLINE.store(now() + PATIENCE, Ordering::Relaxed);
+        for result in [
+            self.net.receive(0, PAGE as usize).map(|_| ()),
+            self.net.send(0, REQUEST),
+        ] {
+            ensure(
+                result != Err(Failure::Lost),
+                "taking memory away ended the provider",
+            )?;
+            ensure(
+                result == Err(Failure::NotAttached),
+                "memory that is gone was used",
+            )?;
+        }
+        DEADLINE.store(u64::MAX, Ordering::Relaxed);
+        self.net
+            .attach(memory)
+            .map_err(|_| "attaching again failed")
+    }
+
+    fn replacement(&self, memory: &Memory) -> Outcome {
         static RESULT: AtomicU64 = AtomicU64::new(0);
         extern "C" fn wait(service: u64) -> ! {
             let service = Channel::from_raw(service);
