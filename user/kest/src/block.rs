@@ -15,7 +15,9 @@
 //! - Each client, told apart by its badge, has its own memory. Attaching
 //!   again replaces it. A request without memory is refused with
 //!   [`Failure::NotAttached`]. Memory is attached to one provider only, so a
-//!   client whose provider was replaced attaches again.
+//!   client whose provider was replaced attaches again. A flush is refused
+//!   as well, so nobody is told that writes are safe which another provider
+//!   may have lost.
 //! - Nothing that a client does to its memory can harm the provider or
 //!   another client.
 //! - A read or write covers whole sectors, at least one and at most what the
@@ -292,6 +294,9 @@ pub fn serve(listen: &Channel, disk: &mut impl Disk) -> Error {
                 }
                 Ok([0; 3])
             }),
+            // Without memory the client's writes went to another provider,
+            // which may have lost them.
+            FLUSH if memory.is_none() => Err(Failure::NotAttached),
             FLUSH => disk.flush().map(|()| [0; 3]),
             _ => Err(Failure::Invalid),
         };

@@ -135,7 +135,7 @@ A contract says what clients of a service may rely on. It comes with a client, a
 | --- | --- | --- |
 | [block](../user/kest/src/block.rs) | [check-block](../user/blocks/src/bin/check-block.rs) | [ramdisk](../user/blocks/src/bin/ramdisk.rs), [virtio-block](../user/blocks/src/bin/virtio-block.rs), [nvme](../user/nvme/src/main.rs) |
 | [net](../user/kest/src/net.rs) | [check-net](../user/net/src/bin/check-net.rs) | [virtio-net](../user/net/src/bin/virtio-net.rs) |
-| [files](../user/kest/src/files.rs) | [check-files](../user/files/src/bin/check-files.rs) | |
+| [files](../user/kest/src/files.rs) | [check-files](../user/files/src/bin/check-files.rs) | [treefs](../user/files/src/bin/treefs.rs) |
 | [random](../user/kest/src/random.rs) | [check-random](../user/random/src/bin/check-random.rs) | [virtio-random](../user/random/src/bin/virtio-random.rs) |
 
 A provider that passes is as good as any other. Its clients cannot tell which one they talk to.

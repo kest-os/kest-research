@@ -22,9 +22,14 @@ kest::main!(main);
 const FILES: usize = 10;
 /// The model keeps this many bytes of each file. No file grows further.
 const MOST: usize = 48 * 1024;
+/// The model's files and one of a quarter of the disk must fit into the
+/// third that every store can fill.
+const SMALLEST_DISK: u64 = 12 * (FILES * MOST) as u64;
 const MEMORY_PAGES: u64 = 4;
 const STEPS: usize = 1500;
 const CRASHES: usize = 24;
+/// Nanoseconds that a sync may run before the store is stopped.
+const LONGEST_WAIT: usize = 4_000_000;
 
 type Outcome = Result<(), &'static str>;
 
@@ -156,6 +161,10 @@ fn run(seed: u64) -> Outcome {
         contents: Mapping::new(&space, &contents, true).map_err(resource)?,
     };
 
+    ensure(
+        tester.disk_bytes()? >= SMALLEST_DISK,
+        "the disk is too small for this test",
+    )?;
     let mut store = tester.start()?;
     let files = tester.connect(&store)?;
     ensure(
@@ -207,6 +216,13 @@ extern "C" fn sync_elsewhere(_: u64) -> ! {
 }
 
 impl<'a> Tester<'a> {
+    fn disk_bytes(&self) -> Result<u64, &'static str> {
+        let disk = self.disk.client(8).map_err(|_| "no handle")?;
+        let description = disk.call([block::DESCRIBE, 0, 0, 0]);
+        let [_, sectors, ..] = description.map_err(|_| "no description")?;
+        Ok(sectors * block::SECTOR as u64)
+    }
+
     fn start(&self) -> Result<Running, &'static str> {
         let own = startup::budget();
         let failed = |_| "cannot start the store";
@@ -451,7 +467,10 @@ impl<'a> Tester<'a> {
         SERVICE.store(service.into_raw(), Ordering::Release);
         let own = startup::budget();
         thread::spawn(self.space, &own, sync_elsewhere, 0).map_err(|_| "no thread")?;
-        sleep(&self.timer, self.random.below(1_500_000) as u64);
+        // How long a sync takes depends on the store and the disk. Trying
+        // several magnitudes stops many of them half-way.
+        let longest = LONGEST_WAIT >> self.random.below(7);
+        sleep(&self.timer, self.random.below(longest) as u64);
         store
             .budget
             .destroy()
@@ -519,9 +538,26 @@ impl<'a> Tester<'a> {
         files.remove(file).map_err(|_| "removing failed")
     }
 
+    /// Create a file and write the memory to it until nothing more fits.
+    fn fill(&self, files: &Files<'_>, name: &[u8]) -> Result<(File, u64), &'static str> {
+        let (file, _) = files.find(name, true).map_err(|_| "no file")?;
+        let mut length = files.memory.len();
+        let mut written = 0;
+        while length > 0 {
+            match files.write(file, written, length) {
+                Ok(()) => written += length as u64,
+                Err(Failure::NoSpace) => length /= 2,
+                Err(_) => return Err("a write failed"),
+            }
+        }
+        Ok((file, written))
+    }
+
     /// Many files and a full disk, without harm to what is there.
     fn capacity(&self, files: &Files<'_>, model: &Model<'_>) -> Outcome {
-        let mut made = [None; 64 - FILES];
+        // With the two below and those of the model there are never more
+        // than the 64 files that every store must hold.
+        let mut made = [None; 64 - FILES - 2];
         for (index, slot) in made.iter_mut().enumerate() {
             let name = [b'z', b'0' + (index / 10) as u8, b'0' + (index % 10) as u8];
             let (file, _) = files
@@ -531,25 +567,22 @@ impl<'a> Tester<'a> {
             files.write(file, 0, 1).map_err(|_| "a write failed")?;
             *slot = Some(file);
         }
-        let (big, _) = files.find(b"big", true).map_err(|_| "no file")?;
-        let length = files.memory.len();
-        for index in 0..length {
+        let bytes = self.disk_bytes()?;
+        for index in 0..files.memory.len() {
             files.memory.write(index, 0x5a_u8);
         }
-        let mut written = 0;
-        loop {
-            match files.write(big, written, length) {
-                Ok(()) => written += length as u64,
-                Err(Failure::NoSpace) => break,
-                Err(_) => return Err("a write failed"),
-            }
-        }
-        let disk = self.disk.client(8).map_err(|_| "no handle")?;
-        let description = disk.call([block::DESCRIBE, 0, 0, 0]);
-        let [_, sectors, ..] = description.map_err(|_| "no description")?;
+        // The first may end at the largest size of a file, the second only
+        // when the disk is full.
+        let (big, first) = self.fill(files, b"big")?;
         ensure(
-            written >= sectors * block::SECTOR as u64 / 4,
+            first >= bytes / 4,
             "a file cannot fill a quarter of the disk",
+        )?;
+        let (rest, second) = self.fill(files, b"rest")?;
+        let small = made.len() + model.now.sizes.iter().sum::<usize>();
+        ensure(
+            first + second + small as u64 >= bytes / 3,
+            "the files cannot fill a third of the disk",
         )?;
         files.sync().map_err(|_| "a full store cannot sync")?;
         for (index, file) in made.into_iter().flatten().enumerate() {
@@ -560,7 +593,9 @@ impl<'a> Tester<'a> {
             )?;
             files.remove(file).map_err(|_| "removing failed")?;
         }
-        files.remove(big).map_err(|_| "removing failed")?;
+        for file in [big, rest] {
+            files.remove(file).map_err(|_| "removing failed")?;
+        }
         self.compare(files, model).map(|_| ())
     }
 }

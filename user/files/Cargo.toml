@@ -7,6 +7,15 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+# Programs cannot be linked for the host. Only the library has tests there.
+[[bin]]
+name = "check-files"
+test = false
+
+[[bin]]
+name = "treefs"
+test = false
+
 [dependencies]
 kest = { path = "../kest" }
 

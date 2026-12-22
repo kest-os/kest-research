@@ -1,0 +1,6 @@
+# The store keeps its promises on an NVMe disk as well.
+main check-files treefs
+device nvme-disk
+service block nvme 00:06.0
+expect files: every promise held
+code 0
