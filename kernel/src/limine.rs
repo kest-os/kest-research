@@ -39,6 +39,7 @@ pub(crate) unsafe fn handoff(
             modules: (&raw const REQUESTS.modules.response).read_volatile(),
             executable_address: (&raw const REQUESTS.executable_address.response).read_volatile(),
             memory_map: (&raw const REQUESTS.memory_map.response).read_volatile(),
+            cpus: (&raw const REQUESTS.cpus.response).read_volatile(),
         }
     };
     let machine = Machine {

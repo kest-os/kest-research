@@ -172,10 +172,24 @@ impl<H: Hardware> Kernel<'_, H> {
         self.cancel_timer(index);
         self.enqueue(index, false);
         self.cpus[self.cpu].hint = self.slots.reference(index);
+        self.cpus[self.cpu].patience = self.hardware.now() + PATIENCE;
         self.woke = true;
-        if let Some(cpu) = (0..CPUS).find(|&cpu| cpu != self.cpu && self.cpus[cpu].idle) {
+    }
+
+    /// Ask an idle CPU to take a thread that this one leaves waiting. It
+    /// asks the next one if there are more.
+    fn share(&mut self) {
+        if let Some(cpu) = (0..CPUS).find(|&cpu| self.cpus[cpu].idle) {
             self.cpus[cpu].idle = false;
             self.hardware.wake(cpu);
+        }
+    }
+
+    /// Whether the thread that this CPU woke last is the only one waiting.
+    fn only_hint_waits(&self, cpu: usize) -> bool {
+        self.ring.first != NONE && self.ring.first == self.ring.last && {
+            let List { first, last } = self.slots.budget(self.ring.first).runnable;
+            first == last && self.slots.resolve(self.cpus[cpu].hint) == Some(first)
         }
     }
 
@@ -278,6 +292,12 @@ impl<H: Hardware> Kernel<'_, H> {
                 deadline: self.first_deadline(),
             };
         }
+        let mut deadline = self.cpus[cpu].slice_end.min(self.first_deadline());
+        if now < self.cpus[cpu].patience && self.only_hint_waits(cpu) {
+            deadline = deadline.min(self.cpus[cpu].patience);
+        } else if self.ring.first != NONE {
+            self.share();
+        }
         self.cpus[cpu].since = now;
         let thread = self.slots.thread_mut(chosen);
         thread.state = State::Running(cpu);
@@ -285,7 +305,7 @@ impl<H: Hardware> Kernel<'_, H> {
         Next::Run {
             context,
             root: self.slots.space(space).root,
-            deadline: self.cpus[cpu].slice_end.min(self.first_deadline()),
+            deadline,
         }
     }
 

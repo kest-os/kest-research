@@ -30,7 +30,7 @@ KEST_SEED=1234 KEST_EVENTS=1 cargo test -p kest-kernel-core random
 KEST_SEED=5000 KEST_EVENTS=1000000 cargo test -p kest-kernel-core random
 ```
 
-The simulator cannot show what only a CPU does. It does not model weakly ordered memory, the entry code or real devices.
+The simulator cannot show what only a CPU does. It handles whole events, so it does not model the kernel's lock, weakly ordered memory, the entry code or real devices.
 
 ## Prove that the tests notice
 
@@ -42,7 +42,7 @@ The simulator cannot show what only a CPU does. It does not model weakly ordered
 
 Filter by name with `cargo xtask test guest recovery`. The logs of the last run are in `target/kest/guests/NAME`.
 
-- `checks` runs [a program](../user/check/src/bin/check.rs) that tests what only a real CPU can show: that forbidden actions fault, that registers survive interruption and that time passes. It also prints how long common operations take.
+- `checks` runs [a program](../user/check/src/bin/check.rs) that tests what only a real CPU can show: that forbidden actions fault, that memory taken away is gone on every CPU, that registers survive interruption and that time passes. It also prints how long common operations take. `one-cpu` runs the same checks on a machine with a single CPU.
 - `fault-*` scenarios boot the test image. It announces one [fatal report](architecture.md#fatal-reports) and then [causes it](../kernel/src/selftest/faults.rs) in the kernel.
 
 Pull requests run `cargo xtask test --against DIR`, which also requires every test, check and scenario of the base by name.

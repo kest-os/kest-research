@@ -5,7 +5,7 @@
 //! being written halts silently, so a fault inside the fatal path can never
 //! loop or interleave a second message.
 
-use crate::arch::{halt, image, serial};
+use crate::arch::{cpus, halt, image, serial};
 use core::panic::{Location, PanicInfo};
 use core::sync::atomic::{AtomicU8, Ordering, compiler_fence};
 
@@ -39,6 +39,7 @@ pub(crate) fn enter(phase: Phase) {
 
 /// Start the report. `previous` is the phase value the caller swapped out
 /// when it claimed the reporter. If the reporter was already taken, halt.
+/// Every other CPU halts as well.
 pub(crate) fn begin(previous: u8) -> serial::Record {
     let phase: &[u8] = match previous {
         0 => b"entry",
@@ -46,6 +47,7 @@ pub(crate) fn begin(previous: u8) -> serial::Record {
         2 => b"ready",
         _ => halt(),
     };
+    cpus::stop_others();
     let mut line = serial::record();
     // Start on a fresh line in case the fault interrupted another record.
     line.bytes(b"\r\nkest: fatal build=");

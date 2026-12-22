@@ -4,7 +4,7 @@
 //! stock of memory, sets aside room for the kernel's own tables and builds
 //! a complete address space. Nothing it returns depends on loader memory.
 
-use crate::arch::{self, apic, image};
+use crate::arch::{self, apic, cpus, image};
 use crate::limine;
 use core::ops::Range;
 use core::ptr::{
@@ -16,7 +16,7 @@ use kest_kernel_core::inventory::{
     self, ByteSpan, Extent, LOADER_RECLAIMABLE, MAX_EXTENTS, MAX_MAP_ENTRIES, MapEntry, PAGE_SIZE,
 };
 use kest_kernel_core::kernel::{MAX_SLOTS, Slot};
-use kest_kernel_core::layout::{DIRECT_MAP, IMAGE, IO_APIC, LOCAL_APIC, tail};
+use kest_kernel_core::layout::{self, DIRECT_MAP, IMAGE, IO_APIC, LOCAL_APIC, tail};
 use kest_kernel_core::limine::Handoff;
 use kest_kernel_core::reject::Reject;
 use kest_kernel_core::tables::{self, ENTRIES, LARGE_BYTES};
@@ -59,6 +59,8 @@ pub(crate) struct Prepared {
     pub bundle_pages: u64,
     pub managed: u64,
     pub reserved: u64,
+    /// How many CPUs will run programs.
+    pub cpus: usize,
 }
 
 /// Frames reached through the loader's mapping of RAM, while it lasts.
@@ -145,16 +147,19 @@ pub(crate) unsafe fn prepare(flags: u64, root: u64) -> Result<&'static mut Prepa
     let extents = &mut extents[..used];
     let total: u64 = extents.iter().map(|e| e.end - e.first).sum();
 
-    // Set aside one run for the tables, the bitmap and the objects. Each
-    // separate range needs at most two last-level and two middle tables of
-    // its own, plus one middle table for every GiB it spans.
-    let ranges = used as u64 + 4;
+    // Set aside one run for the tables, the bitmap, the objects and the
+    // stacks of the other CPUs. Each separate range needs at most two
+    // last-level and two middle tables of its own, plus one middle table for
+    // every GiB it spans.
+    let ranges = used as u64 + 5;
     let spanned = (extents.last().map_or(0, |e| e.end) * PAGE_SIZE) >> 30;
     let table_frames = 4 * ranges + spanned + 16;
     let bitmap_frames = (frames::words(extents) as u64 * 8).div_ceil(PAGE_SIZE);
     let objects = (total * PAGE_SIZE / BYTES_PER_OBJECT).clamp(FEWEST_OBJECTS, MAX_SLOTS as u64);
     let object_frames = (objects * size_of::<Slot>() as u64).div_ceil(PAGE_SIZE);
-    let aside = table_frames + bitmap_frames + object_frames;
+    let others = handoff.cpus.others().len();
+    let stack_frames = others as u64 * tail::stack_pages().count() as u64;
+    let aside = table_frames + bitmap_frames + object_frames + stack_frames;
     let first = inventory::carve(extents, aside).ok_or(Reject::Memory)?;
     let bitmap = first + table_frames..first + table_frames + bitmap_frames;
     let object_range = bitmap.end..bitmap.end + object_frames;
@@ -170,6 +175,9 @@ pub(crate) unsafe fn prepare(flags: u64, root: u64) -> Result<&'static mut Prepa
     builder
         .build(new_root, &handoff, extents, first..first + aside)
         .ok_or(Reject::AddressSpace)?;
+    builder
+        .stacks(new_root, others, object_range.end)
+        .ok_or(Reject::AddressSpace)?;
     if !agrees(&view, entries, &handoff, Frame::at(root), new_root) {
         return Err(Reject::AddressSpace);
     }
@@ -183,6 +191,10 @@ pub(crate) unsafe fn prepare(flags: u64, root: u64) -> Result<&'static mut Prepa
         // else, and the loader's mapping makes it writable.
         unsafe { write_volatile(byte, 0) };
     }
+
+    // SAFETY: The loader's tables are still active, and core checked that
+    // these records are its own. The caller calls this function only once.
+    unsafe { cpus::take_over(&handoff.cpus, root) };
 
     let prepared = &raw mut PREPARED;
     // SAFETY: First and only use of the static.
@@ -199,6 +211,7 @@ pub(crate) unsafe fn prepare(flags: u64, root: u64) -> Result<&'static mut Prepa
         bundle_pages,
         managed: total - aside,
         reserved: reserved + aside,
+        cpus: 1 + others,
     }))
 }
 
@@ -264,6 +277,20 @@ impl Builder<'_> {
         self.direct(root, bundle, tables::KERNEL_CONSTANT)?;
         // Every space copies the upper half of this root, so later changes
         // must happen below entries that already exist. There are none.
+        Some(())
+    }
+
+    /// Map the stacks of the other CPUs, whose frames begin at `first`. The
+    /// pages between them stay unmapped.
+    fn stacks(&mut self, root: Frame, others: usize, first: u64) -> Option<()> {
+        let mut frames = first..;
+        for cpu in 1..=others {
+            for (page, frame) in tail::stack_pages().zip(&mut frames) {
+                let address = layout::stacks(cpu) + page * PAGE_SIZE;
+                let physical = frame * PAGE_SIZE;
+                self.map(root, address, physical, tables::KERNEL_DATA, false)?;
+            }
+        }
         Some(())
     }
 

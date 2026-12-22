@@ -6,7 +6,8 @@
 #![no_main]
 
 use core::arch::asm;
-use kest::object::{Channel, Message};
+use kest::map::Mapping;
+use kest::object::{Channel, Memory, Message};
 use kest::{FOREVER, startup};
 
 kest::main!(main);
@@ -81,6 +82,7 @@ fn main() -> u64 {
         b"serve" => return serve(),
         b"strange-flags" => return strange_flags(),
         b"no-stack" => no_stack(),
+        b"scribble" => scribble(),
         b"spin" => loop {
             core::hint::spin_loop();
         },
@@ -91,6 +93,20 @@ fn main() -> u64 {
 
 fn kest_startup() -> u64 {
     startup::arguments().as_ptr().addr() as u64 & !(kest::PAGE - 1)
+}
+
+/// Write to borrowed memory until it is taken away.
+fn scribble() -> ! {
+    let space = startup::space();
+    let memory = Memory::from_raw(startup::require("memory"));
+    let Ok(mapping) = Mapping::new(&space, &memory, true) else {
+        kest::exit(1);
+    };
+    loop {
+        for offset in (0..mapping.len()).step_by(8) {
+            mapping.write(offset, u64::MAX);
+        }
+    }
 }
 
 /// Take one call and end without answering it.

@@ -1,6 +1,6 @@
 //! Booting an image on the reference machine.
 //!
-//! The reference machine is QEMU's `q35` board with one emulated CPU, 256
+//! The reference machine is QEMU's `q35` board with four emulated CPUs, 256
 //! MiB of RAM, UEFI firmware and a serial port. This file is its
 //! definition. Every boot starts from a fresh run directory: a new copy of
 //! the firmware variables and a boot partition that QEMU synthesises from
@@ -19,6 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const MEMORY_MIB: u32 = 256;
+pub const CPUS: u32 = 4;
 const QEMU: &str = "qemu-system-x86_64";
 /// How long a scripted session may take.
 const DEADLINE: Duration = Duration::from_secs(40);
@@ -53,6 +54,7 @@ pub struct Guest<'a> {
     /// The bundle, or `None` to boot without a module.
     pub bundle: Option<&'a [u8]>,
     pub memory_mib: u32,
+    pub cpus: u32,
     /// A fault for the test image to trigger.
     pub fault: Option<&'a str>,
     /// Run on the host's CPU instead of an emulated one.
@@ -119,9 +121,9 @@ impl Device {
 /// How a boot ended.
 #[derive(Debug, Eq, PartialEq)]
 pub enum End {
-    /// The kernel wrote a final record and the CPU is halted.
+    /// The kernel wrote a final record and its CPUs are halted.
     Halted,
-    /// The kernel wrote a final record but the CPU kept running.
+    /// The kernel wrote a final record but a CPU kept running.
     Running,
     /// QEMU exited on its own, as it does when the guest resets.
     Exited,
@@ -226,7 +228,8 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
     } else {
         ["-machine", "q35,accel=tcg", "-cpu", "Nehalem-v1,+nx"]
     })
-    .args(["-smp", "1", "-m", &format!("{}M", guest.memory_mib)])
+    .args(["-smp", &guest.cpus.to_string()])
+    .args(["-m", &format!("{}M", guest.memory_mib)])
     .args(["-nodefaults", "-no-user-config", "-no-reboot"])
     .args(["-display", "none", "-nic", "none", "-monitor", "none"])
     .arg("-drive")
@@ -343,11 +346,14 @@ pub fn is_final(text: &str) -> bool {
 }
 
 /// Boot `guest` and play `script` against its console until its final
-/// record, its exit or the deadline. `inspect` sees the halted machine.
+/// record, its exit or the deadline. The first `used` CPUs must then halt.
+/// The kernel leaves the others in the loader, where they wait for good.
+/// `inspect` sees the halted machine, with the registers of each CPU.
 pub fn boot(
     guest: &Guest<'_>,
     script: &[Step],
-    inspect: impl FnOnce(&mut Monitor, &str, &str) -> Result<()>,
+    used: usize,
+    inspect: impl FnOnce(&mut Monitor, &[&str]) -> Result<()>,
 ) -> Result<Outcome> {
     let control = socket("qmp");
     let mut machine = start(guest, |qemu| {
@@ -388,9 +394,10 @@ pub fn boot(
             break Err(error.into());
         }
         if is_final(&text) {
-            break confirm_halt(&mut machine.child, &control, |monitor, dump| {
-                fs::write(machine.directory.join("registers.json"), dump)?;
-                inspect(monitor, dump, &text)
+            let cpus = (guest.cpus as usize, used);
+            break confirm_halt(&mut machine.child, &control, cpus, |monitor, cpus| {
+                fs::write(machine.directory.join("registers.json"), cpus.concat())?;
+                inspect(monitor, cpus)
             });
         }
     };
@@ -418,11 +425,12 @@ pub fn boot(
     })
 }
 
-/// Ask the emulator, not the kernel, whether the CPU has stopped.
+/// Ask the emulator, not the kernel, whether the first CPUs have stopped.
 fn confirm_halt(
     child: &mut Child,
     control: &Path,
-    inspect: impl FnOnce(&mut Monitor, &str) -> Result<()>,
+    (all, used): (usize, usize),
+    inspect: impl FnOnce(&mut Monitor, &[&str]) -> Result<()>,
 ) -> Result<End> {
     let started = Instant::now();
     let mut monitor = match Monitor::connect(control) {
@@ -433,11 +441,22 @@ fn confirm_halt(
     };
     while started.elapsed() < HALT_DEADLINE {
         match monitor.registers() {
-            Ok(dump) if crate::observe::register(&dump, "HLT")? == 1 => {
-                inspect(&mut monitor, &dump)?;
-                return Ok(End::Halted);
+            Ok(dump) => {
+                // The text before the first number belongs to no CPU.
+                let each: Vec<&str> = dump.split("CPU#").skip(1).collect();
+                if each.len() != all {
+                    return Err(format!("the emulator listed {} CPUs", each.len()).into());
+                }
+                let mut halted = true;
+                for cpu in each.iter().take(used) {
+                    halted &= crate::observe::register(cpu, "HLT")? == 1;
+                }
+                if halted {
+                    inspect(&mut monitor, &each)?;
+                    return Ok(End::Halted);
+                }
+                thread::sleep(Duration::from_millis(10));
             }
-            Ok(_) => thread::sleep(Duration::from_millis(10)),
             Err(_) if child.try_wait()?.is_some() => return Ok(End::Exited),
             Err(error) => return Err(format!("the emulator's monitor failed: {error}").into()),
         }
@@ -485,7 +504,7 @@ impl Monitor {
         // QMP reports a halted CPU as "running". The human monitor's register
         // dump is what exposes the HLT=1 flag.
         self.execute(
-            r#"{"execute":"human-monitor-command","arguments":{"command-line":"info registers"}}"#,
+            r#"{"execute":"human-monitor-command","arguments":{"command-line":"info registers -a"}}"#,
         )
     }
 
@@ -548,6 +567,7 @@ pub fn debug(kernel: &Path, bundle: &[u8]) -> Result<()> {
         kernel,
         bundle: Some(bundle),
         memory_mib: MEMORY_MIB,
+        cpus: CPUS,
         fault: None,
         accelerated: false,
         devices: &[],

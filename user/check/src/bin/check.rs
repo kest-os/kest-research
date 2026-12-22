@@ -28,6 +28,10 @@ const CHECKS: &[(&str, Check)] = &[
     ("a-limit-holds-at-the-last-frame", a_limit_holds),
     ("shared-memory-is-shared", shared_memory),
     ("a-revoked-mapping-is-gone", a_revoked_mapping_is_gone),
+    (
+        "memory-is-gone-while-it-is-in-use",
+        memory_is_gone_while_in_use,
+    ),
     ("registers-survive-interruption", registers_survive),
     (
         "a-busy-program-can-be-stopped",
@@ -140,7 +144,7 @@ impl World {
         budget: &Budget,
         events: &Channel,
         action: &str,
-        listen: Option<Channel>,
+        grant: Option<(&str, u64)>,
     ) -> Result<()> {
         let supervisor = events.client(1)?;
         let launch = Launch {
@@ -154,8 +158,8 @@ impl World {
         // The console handle stays open for this program's own output.
         console.into_raw();
         let output = (NAME, output?.into_raw());
-        match listen {
-            Some(listen) => launch.start(self.probe, [output, ("listen", listen.into_raw())])?,
+        match grant {
+            Some(grant) => launch.start(self.probe, [output, grant])?,
             None => launch.start(self.probe, [output])?,
         };
         Ok(())
@@ -294,11 +298,52 @@ fn a_revoked_mapping_is_gone(world: &World) -> core::result::Result<(), Failure>
     Ok(())
 }
 
-static ROUNDS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+fn memory_is_gone_while_in_use(world: &World) -> core::result::Result<(), Failure> {
+    const PAGES: u64 = 16;
+    for _ in 0..10 {
+        let events = world.budget.channel()?;
+        let program = world.budget.create(256, 64)?;
+        let owner = world.budget.create(PAGES + 1, 4)?;
+        let memory = owner.memory(PAGES)?;
+        let lent = memory.duplicate(rights::READ | rights::WRITE)?;
+        let lent = ("memory", lent.into_raw());
+        world.launch(&program, &events, "scribble", Some(lent))?;
+        let mapping = Mapping::new(&world.space, &memory, false)?;
+        let end = now() + 1_000_000_000;
+        while mapping.read::<u64>(mapping.len() - 8) == 0 {
+            ensure(now() < end, "nobody wrote", 0)?;
+            kest::sys::yield_now();
+        }
+        drop(mapping);
+        // The program may be writing on another CPU at this moment. The
+        // next owner gets the same frames.
+        owner.destroy()?;
+        let memory = world.budget.memory(PAGES)?;
+        let mapping = Mapping::new(&world.space, &memory, true)?;
+        for _ in 0..20 {
+            for offset in (0..mapping.len()).step_by(8) {
+                let found: u64 = mapping.read(offset);
+                ensure(found == 0, "written by the old user", found)?;
+            }
+        }
+        let end = events.receive(FOREVER)?;
+        ensure(
+            matches!(end, Message::Fault { vector: 14, .. }),
+            "the write went on",
+            0,
+        )?;
+        program.destroy()?;
+    }
+    Ok(())
+}
+
+/// More than there are CPUs, so that each thread moves between them.
+const HOLDERS: usize = 6;
+static ROUNDS: [AtomicU64; HOLDERS] = [const { AtomicU64::new(0) }; HOLDERS];
 static DAMAGE: AtomicU64 = AtomicU64::new(0);
 
-/// Keep distinct values in every register for as long as another thread
-/// does the same, and count how often they were all still there.
+/// Keep distinct values in every register for as long as other threads do
+/// the same, and count how often they were all still there.
 extern "C" fn hold_registers(seed: u64) -> ! {
     let end = now() + 60_000_000;
     while now() < end {
@@ -360,23 +405,72 @@ extern "C" fn hold_registers(seed: u64) -> ! {
     kest::end_thread()
 }
 
+static SLEEPS: AtomicU64 = AtomicU64::new(0);
+static TIMER: AtomicU64 = AtomicU64::new(0);
+
+/// Sleep with values in the vector registers. The CPU has nothing else to
+/// do, and another one may wake the thread.
+extern "C" fn sleep_with_registers(seed: u64) -> ! {
+    for round in 0..40 {
+        // An old copy of the registers must not pass for the right one.
+        let value = seed << 32 | round;
+        let damaged: u64;
+        // SAFETY: Every register that the block or the call changes is
+        // declared.
+        unsafe {
+            asm!(
+                "movq xmm3, {value}",
+                "movq xmm12, {value}",
+                "syscall",
+                "movq rax, xmm3",
+                "movq rcx, xmm12",
+                "xor rax, {value}",
+                "xor rcx, {value}",
+                "or rax, rcx",
+                value = in(reg) value,
+                inout("rax") kest::Call::Receive as u64 => damaged,
+                inout("rdi") TIMER.load(Ordering::Relaxed) => _,
+                inout("rsi") now() + 1_000_000 => _,
+                out("rdx") _, out("rcx") _, out("r8") _, out("r9") _,
+                out("r10") _, out("r11") _, out("r12") _, out("r13") _,
+                out("xmm3") _, out("xmm12") _,
+                options(nostack),
+            );
+        }
+        DAMAGE.fetch_or(damaged, Ordering::Relaxed);
+        SLEEPS.fetch_add(1, Ordering::Relaxed);
+    }
+    kest::end_thread()
+}
+
 fn start_thread(world: &World, function: extern "C" fn(u64) -> !, argument: u64) -> Result<()> {
     thread::spawn(&world.space, &world.budget, function, argument).map(|_| ())
 }
 
 fn registers_survive(world: &World) -> core::result::Result<(), Failure> {
-    start_thread(world, hold_registers, 1 << 32)?;
-    start_thread(world, hold_registers, 2 << 32)?;
+    for holder in 1..=HOLDERS as u64 {
+        start_thread(world, hold_registers, holder << 32)?;
+    }
     let timer = world.budget.channel()?;
     sleep(&timer, 150_000_000);
-    let rounds = ROUNDS.each_ref().map(|count| count.load(Ordering::Relaxed));
-    ensure(
-        rounds[0] > 0 && rounds[1] > 0,
-        "a thread never ran",
-        rounds[0],
-    )?;
+    for (holder, rounds) in (0..).zip(&ROUNDS) {
+        let rounds = rounds.load(Ordering::Relaxed);
+        ensure(rounds > 0, "a thread never ran", holder)?;
+    }
     let damage = DAMAGE.load(Ordering::Relaxed);
-    ensure(damage == 0, "a register changed", damage)
+    ensure(damage == 0, "a register changed", damage)?;
+
+    TIMER.store(timer.raw(), Ordering::Relaxed);
+    for seed in 1..=3 {
+        start_thread(world, sleep_with_registers, seed)?;
+    }
+    let end = now() + 2_000_000_000;
+    while SLEEPS.load(Ordering::Relaxed) < 3 * 40 {
+        ensure(now() < end, "a thread never woke", 0)?;
+        sleep(&timer, 5_000_000);
+    }
+    let damage = DAMAGE.load(Ordering::Relaxed);
+    ensure(damage == 0, "a register changed in its sleep", damage)
 }
 
 fn a_busy_program_can_be_stopped(world: &World) -> core::result::Result<(), Failure> {
@@ -398,6 +492,7 @@ fn a_lost_call_is_reported(world: &World) -> core::result::Result<(), Failure> {
     let events = world.budget.channel()?;
     let service = world.budget.channel()?;
     let listen = service.duplicate(rights::RECEIVE)?;
+    let listen = ("listen", listen.into_raw());
     world.launch(&budget, &events, "serve", Some(listen))?;
     // The probe takes the call and ends. Its space goes with it.
     let answer = service.call([1, 2, 3, 4]);

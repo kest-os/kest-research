@@ -1,6 +1,6 @@
 //! Descriptor tables, the entry code in `entry.s` and running a thread.
 
-use super::{image, read_msr, write_msr};
+use super::{cpus, read_msr, write_msr};
 use crate::arch::{apic, halt};
 use crate::fatal;
 use crate::machine::Machine;
@@ -14,7 +14,8 @@ use kest_kernel_core::descriptors::{
 };
 use kest_kernel_core::frames::Frame;
 use kest_kernel_core::hardware::Hardware;
-use kest_kernel_core::kernel::{Event, LINES, MESSAGES};
+use kest_kernel_core::kernel::{CPUS, Event, LINES, MESSAGES};
+use kest_kernel_core::layout::tail;
 
 const STAR: u32 = 0xc000_0081;
 const LSTAR: u32 = 0xc000_0082;
@@ -28,8 +29,9 @@ const EFER_SYSCALL: u64 = 1;
 /// check flags are clear on entry.
 const ENTRY_FLAG_MASK: u64 = 0x4_7700;
 
-/// What the entry code finds through GS.
-#[repr(C)]
+/// What the entry code finds through GS. CPUs write to theirs all the time,
+/// so no two share a cache line.
+#[repr(C, align(64))]
 struct Local {
     kernel_stack: u64,
     context_top: u64,
@@ -69,23 +71,29 @@ const _: () = {
 #[repr(C, align(16))]
 struct InterruptTable([[u64; 2]; IDT_ENTRIES]);
 
-// The CPU and the entry code use these for as long as the kernel runs. Only
-// the boot CPU writes them, and no Rust reference to them ever exists.
-static mut LOCAL: Local = Local {
-    kernel_stack: 0,
-    context_top: 0,
-    scratch: 0,
-};
-static mut TASK_STATE_SEGMENT: AlignedTaskState = AlignedTaskState(TaskState {
-    reserved: 0,
-    rsp0: 0,
-    unused_ring_stacks: [0; 24],
-    double_fault_stack: 0,
-    nmi_stack: 0,
-    unused_interrupt_stacks: [0; 50],
-    io_map: TASK_STATE_BYTES as u16,
-});
-static mut DESCRIPTOR_TABLE: [u64; GDT_ENTRIES] = [0; GDT_ENTRIES];
+// The CPUs and the entry code use these for as long as the kernel runs. Each
+// CPU has its own element and writes no other. The first CPU writes the
+// interrupt table before the others start. No Rust reference to any of them
+// ever exists.
+static mut LOCAL: [Local; CPUS] = [const {
+    Local {
+        kernel_stack: 0,
+        context_top: 0,
+        scratch: 0,
+    }
+}; CPUS];
+static mut TASK_STATES: [AlignedTaskState; CPUS] = [const {
+    AlignedTaskState(TaskState {
+        reserved: 0,
+        rsp0: 0,
+        unused_ring_stacks: [0; 24],
+        double_fault_stack: 0,
+        nmi_stack: 0,
+        unused_interrupt_stacks: [0; 50],
+        io_map: TASK_STATE_BYTES as u16,
+    })
+}; CPUS];
+static mut DESCRIPTOR_TABLES: [[u64; GDT_ENTRIES]; CPUS] = [[0; GDT_ENTRIES]; CPUS];
 static mut INTERRUPT_TABLE: InterruptTable = InterruptTable([[0; 2]; IDT_ENTRIES]);
 
 // SAFETY: The assembly emits one address per vector, in order, and the
@@ -139,31 +147,45 @@ struct TablePointer {
 /// Install the kernel's segments, task state and interrupt handlers.
 ///
 /// # Safety
-/// Call once on the boot CPU at CPL 0 with interrupts masked. The image must
+/// Call once on each CPU at CPL 0 with interrupts masked, with the number of
+/// that CPU. The first must be done before another starts. The image must
 /// stay mapped at its linked address.
-pub(crate) unsafe fn install() {
-    let task_state = (&raw const TASK_STATE_SEGMENT).addr() as u64;
+pub(crate) unsafe fn install(cpu: usize) {
+    assert!(cpu < CPUS);
+    let task_state = task_state(cpu);
+    // SAFETY: The assertion keeps both inside their arrays.
+    let (table, local) = unsafe {
+        (
+            (&raw mut DESCRIPTOR_TABLES)
+                .cast::<[u64; GDT_ENTRIES]>()
+                .add(cpu),
+            (&raw mut LOCAL).cast::<Local>().add(cpu),
+        )
+    };
     let descriptors = TablePointer {
         limit: (size_of::<[u64; GDT_ENTRIES]>() - 1) as u16,
-        base: (&raw const DESCRIPTOR_TABLE).cast(),
+        base: table.cast_const().cast(),
     };
     let interrupts = TablePointer {
         limit: (size_of::<InterruptTable>() - 1) as u16,
         base: (&raw const INTERRUPT_TABLE).cast(),
     };
+    let double_fault_stack = cpus::stack(cpu, tail::DOUBLE_FAULT_STACK).end;
+    let nmi_stack = cpus::stack(cpu, tail::NMI_STACK).end;
     // SAFETY: Exclusive first initialisation. Each stack grows down from the
     // end of its range. Both tables are complete before they are loaded, and
     // every selector loaded afterwards comes from the new table.
     unsafe {
-        (&raw mut TASK_STATE_SEGMENT.0.double_fault_stack)
-            .write_unaligned(image::double_fault_stack().end);
-        (&raw mut TASK_STATE_SEGMENT.0.nmi_stack).write_unaligned(image::nmi_stack().end);
-        (&raw mut DESCRIPTOR_TABLE).write(descriptors::descriptor_table(task_state));
-        let gates = (&raw mut INTERRUPT_TABLE).cast::<[u64; 2]>();
-        for (vector, &handler) in KEST_VECTORS.iter().enumerate() {
-            gates
-                .add(vector)
-                .write(descriptors::interrupt_gate(vector as u32, handler));
+        (&raw mut (*task_state).double_fault_stack).write_unaligned(double_fault_stack);
+        (&raw mut (*task_state).nmi_stack).write_unaligned(nmi_stack);
+        table.write(descriptors::descriptor_table(task_state.addr() as u64));
+        if cpu == 0 {
+            let gates = (&raw mut INTERRUPT_TABLE).cast::<[u64; 2]>();
+            for (vector, &handler) in KEST_VECTORS.iter().enumerate() {
+                gates
+                    .add(vector)
+                    .write(descriptors::interrupt_gate(vector as u32, handler));
+            }
         }
         asm!(
             "lgdt [{gdt}]",
@@ -187,9 +209,17 @@ pub(crate) unsafe fn install() {
             zero = in(reg) 0,
             scratch = out(reg) _,
         );
-        write_msr(GS_BASE, (&raw const LOCAL).addr() as u64);
+        write_msr(GS_BASE, local.addr() as u64);
         write_msr(KERNEL_GS_BASE, 0);
     }
+}
+
+/// The task state that only `cpu` uses.
+fn task_state(cpu: usize) -> *mut TaskState {
+    assert!(cpu < CPUS);
+    // SAFETY: The assertion keeps this inside the array. The alignment comes
+    // from a wrapper with a single field.
+    unsafe { (&raw mut TASK_STATES).cast::<AlignedTaskState>().add(cpu) }.cast()
 }
 
 /// Let programs enter the kernel with `syscall`.
@@ -208,17 +238,26 @@ pub(crate) unsafe fn enable_calls() {
     }
 }
 
-/// Run the thread in `context` until it needs the kernel.
-///
-/// # Safety
-/// Core chose this context and root for this CPU, so both are complete and
-/// exclusively held until the next event.
-pub(crate) unsafe fn run(
+/// Why a CPU entered the kernel. This is read before the CPU waits for its
+/// turn, while nobody can take the thread's context away.
+pub(crate) enum Trap {
+    Call,
+    Fault {
+        vector: u64,
+        address: u64,
+        error: u64,
+    },
+    Interrupt(u64),
+}
+
+/// Make this CPU ready to run the thread in `context`, and return the
+/// address of its registers for [`enter`].
+pub(crate) fn prepare(
     machine: &mut Machine,
     context: Frame,
     root: Frame,
     deadline: u64,
-) -> Event {
+) -> *mut u64 {
     machine.load_root(root);
     if machine.adopt(context) {
         // A selector that a program loaded would outlive its thread.
@@ -236,50 +275,83 @@ pub(crate) unsafe fn run(
                 options(nostack, preserves_flags),
             );
         }
-        machine.thread_pointer = None;
     }
     let pointer = machine.load(context, context::FS_BASE);
-    if machine.thread_pointer.replace(pointer) != Some(pointer) {
+    if machine.change_thread_pointer(pointer) {
         // SAFETY: Core only stores user addresses here.
         unsafe { write_msr(FS_BASE, pointer) };
     }
     machine.arm(deadline);
     let registers = machine.pointer(context, 0);
     let top = registers.addr() + context::SAVED * 8;
-    // SAFETY: The caller vouches for the context. RSP0 lies inside the
-    // task state that only this CPU uses.
-    unsafe {
-        (&raw mut TASK_STATE_SEGMENT.0.rsp0).write_unaligned(top as u64);
-        kest_enter(registers);
-    }
-    let vector = machine.load(context, context::VECTOR);
+    // SAFETY: RSP0 lies inside the task state that only this CPU uses.
+    unsafe { (&raw mut (*task_state(machine.cpu)).rsp0).write_unaligned(top as u64) };
+    registers
+}
+
+/// Run a thread until something needs the kernel.
+///
+/// # Safety
+/// `registers` must come from [`prepare`] on this CPU, for a thread and a
+/// root that core chose for it and with nothing in between but the release
+/// of the kernel's lock. Both stay allocated until this CPU has left the
+/// thread's root, because core quiesces it before it frees them.
+pub(crate) unsafe fn enter(registers: *mut u64) -> Trap {
+    // SAFETY: Guaranteed by the caller.
+    let word = |index: usize| unsafe { registers.add(index).read_volatile() };
+    // SAFETY: Guaranteed by the caller.
+    unsafe { kest_enter(registers) };
+    let vector = word(context::VECTOR);
     if vector == u64::from(CALL_VECTOR) {
-        return Event::Call;
+        return Trap::Call;
     }
     if vector >= VECTORS as u64 {
-        return interrupt(machine, vector);
+        return Trap::Interrupt(vector);
     }
-    let address = if vector == u64::from(PAGE_FAULT) {
-        super::fault_address()
-    } else {
-        0
-    };
-    Event::Fault {
+    Trap::Fault {
         vector,
-        address,
-        error: machine.load(context, context::ERROR),
+        address: if vector == u64::from(PAGE_FAULT) {
+            super::fault_address()
+        } else {
+            0
+        },
+        error: word(context::ERROR),
     }
 }
 
-/// Wait for something to happen.
-pub(crate) fn idle(machine: &mut Machine, deadline: u64) -> Event {
-    // An idle CPU must not keep using tables that may be freed.
-    machine.quiesce();
+/// Make this CPU ready to [`wait`] until `deadline`.
+pub(crate) fn rest(machine: &mut Machine, deadline: u64) {
+    // An idle CPU must not keep using tables that may be freed. The thread
+    // that ran here may continue elsewhere.
+    cpus::leave_program(machine.cpu);
+    machine.save_vectors();
     machine.arm(deadline);
+}
+
+/// Wait for something to happen.
+pub(crate) fn wait() -> Trap {
     // SAFETY: Interrupts are masked, and the controllers only deliver
     // vectors that have a gate.
-    let vector = unsafe { kest_idle() };
-    interrupt(machine, vector)
+    Trap::Interrupt(unsafe { kest_idle() })
+}
+
+impl Trap {
+    /// What this means to core. Acknowledges an interrupt.
+    pub(crate) fn event(self, machine: &mut Machine) -> Event {
+        match self {
+            Self::Call => Event::Call,
+            Self::Fault {
+                vector,
+                address,
+                error,
+            } => Event::Fault {
+                vector,
+                address,
+                error,
+            },
+            Self::Interrupt(vector) => interrupt(machine, vector),
+        }
+    }
 }
 
 fn interrupt(machine: &mut Machine, vector: u64) -> Event {

@@ -2,14 +2,16 @@
 //! page tables, special registers, ports and the final halt.
 
 pub(crate) mod apic;
+pub(crate) mod cpus;
 pub(crate) mod image;
 pub(crate) mod serial;
 mod traps;
 
-pub(crate) use traps::{enable_calls, idle, install as install_traps, run};
+pub(crate) use traps::{enable_calls, enter, install as install_traps, prepare, rest, wait};
 
 use core::arch::x86_64::__cpuid;
 use core::arch::{asm, naked_asm};
+use kest_kernel_core::layout::tail;
 use kest_kernel_core::machine::{self, Cpu, RUNNING_CR0, RUNNING_CR4};
 
 /// Model-specific register (MSR) holding long-mode and no-execute bits.
@@ -72,12 +74,12 @@ pub(crate) unsafe extern "C" fn switch(
     )
 }
 
-/// Panic unless the CPU runs on `root` and the boot stack, in the same
+/// Panic unless this CPU runs on `root` and its own stack, in the same
 /// state the address space was planned for.
-pub(crate) fn assert_switched(root: u64) {
+pub(crate) fn assert_switched(number: usize, root: u64) {
     let cpu = sample();
     assert!(cpu.cr3 == root && cpu.controls_ready() && cpu.write_back() && cpu.flags_quiet());
-    assert!(image::boot_stack().contains(&cpu.rsp));
+    assert!(cpus::stack(number, tail::BOOT_STACK).contains(&cpu.rsp));
 }
 
 /// Let programs use floating-point and vector registers.

@@ -4,7 +4,8 @@ use crate::context;
 use crate::frames::{Frame, Pool};
 use crate::hardware::Hardware;
 use crate::inventory::Extent;
-use crate::kernel::{Event, Kernel, Next, SOURCES, Slot};
+use crate::kernel::slots::NONE;
+use crate::kernel::{CPUS, Event, Kernel, Next, PATIENCE, SOURCES, Slot};
 use crate::tables::{self, ENTRIES, PRESENT, USER, WRITE};
 use kest_abi::PAGE;
 use kest_abi::bundle::Init;
@@ -57,6 +58,8 @@ pub struct Machine {
     pub enabled: [bool; SOURCES],
     pub ports: HashMap<u16, u32>,
     pub quiesced: u64,
+    /// CPUs that were woken and have not entered the kernel yet.
+    pub told: [bool; CPUS],
 }
 
 impl Machine {
@@ -76,6 +79,7 @@ impl Machine {
             enabled: [false; SOURCES],
             ports: HashMap::new(),
             quiesced: 0,
+            told: [false; CPUS],
         }
     }
 
@@ -164,6 +168,7 @@ impl Hardware for Machine {
 
     fn wake(&mut self, cpu: usize) {
         assert_eq!(self.cpus[cpu].mode, Mode::Idle);
+        self.told[cpu] = true;
     }
 
     fn is_device(&self, first: u64, _count: u64) -> bool {
@@ -229,6 +234,7 @@ pub fn boot(cpus: usize, frames: u64, objects: usize) -> TestKernel {
 /// Take a CPU into the kernel.
 pub fn enter(kernel: &mut TestKernel, cpu: usize, event: Event) {
     kernel.hardware.active = cpu;
+    kernel.hardware.told[cpu] = false;
     kernel.hardware.cpus[cpu].mode = Mode::Kernel;
     kernel.event(cpu, event);
 }
@@ -236,6 +242,14 @@ pub fn enter(kernel: &mut TestKernel, cpu: usize, event: Event) {
 /// Let a CPU follow the kernel's decision.
 pub fn resume(kernel: &mut TestKernel, cpu: usize) -> Next {
     let next = kernel.next(cpu);
+    // A thread that could run never waits while a CPU has nothing to do,
+    // unless one is on its way or this one looks again very soon.
+    let idle = kernel.cpus.iter().any(|cpu| cpu.idle);
+    let coming = kernel.hardware.told.contains(&true);
+    let soon = kernel.hardware.time + PATIENCE;
+    let soon = matches!(next, Next::Run { deadline, .. } if deadline <= soon);
+    let waits = kernel.ring.first != NONE;
+    assert!(!waits || !idle || coming || soon, "a CPU sleeps");
     let state = &mut kernel.hardware.cpus[cpu];
     let root = match next {
         Next::Run { root, .. } => Some(root),
