@@ -1,0 +1,6 @@
+# The store keeps every promise while it is stopped again and again, also in
+# the middle of a sync.
+main check-files treefs
+service block ramdisk - 16384
+expect files: every promise held
+code 0

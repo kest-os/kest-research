@@ -1,0 +1,6 @@
+# The store keeps its promises on a VirtIO disk as well.
+main check-files treefs
+device virtio-disk
+service block virtio-block 00:05.0
+expect files: every promise held
+code 0
