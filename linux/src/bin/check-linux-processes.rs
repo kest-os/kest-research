@@ -97,6 +97,8 @@ const IGNORE: usize = 1;
 /// An option of `waitpid`.
 const ONLY_LOOK: i32 = 1;
 const KILL: i32 = 9;
+/// The code of a program that a thread of the one before has ended.
+const OUTLIVED: i32 = 77;
 const USER: i32 = 10;
 const PIPE: i32 = 13;
 const TERMINATE: i32 = 15;
@@ -118,6 +120,7 @@ unsafe extern "C" {
     fn pthread_sigmask(how: i32, set: *const [u64; 16], old: *mut [u64; 16]) -> i32;
     fn syscall(number: i64, ...) -> i64;
     fn close(file: i32) -> i32;
+    fn _exit(code: i32) -> !;
     fn poll(list: *mut Watch, count: u64, time: i32) -> i32;
 }
 
@@ -342,9 +345,14 @@ fn play(role: &str, arguments: &[String]) -> ! {
                     }
                 });
             }
-            thread::spawn(|| {
-                thread::sleep(Duration::from_millis(30));
-                println!("still here");
+            // Input comes only once the new program runs. If this thread is
+            // still there, it takes some and ends that program, which needs
+            // none of the memory that is gone.
+            begin(|| {
+                if !matches!(borrowed(0).read(&mut [0]), Ok(0)) {
+                    // SAFETY: It ends the program at once.
+                    unsafe { _exit(OUTLIVED) };
+                }
             });
             say(format!("{}\n", std::process::id()));
             let error = match arguments {
@@ -359,7 +367,9 @@ fn play(role: &str, arguments: &[String]) -> ! {
         "replaced" => {
             assert_eq!(std::process::id(), first_number());
             say(format!("{}\n", std::process::id()));
-            thread::sleep(Duration::from_millis(60));
+            while borrowed(0).read(&mut [0]).unwrap() == 1 {
+                say("replaced\n".into());
+            }
             say(format!("{}\n", on_signal(USER, DEFAULT)));
             say(format!("{}\n", on_signal(TERMINATE, DEFAULT)));
         }
@@ -711,12 +721,19 @@ fn replaced() {
         if by_thread {
             command.arg("thread");
         }
-        let output = command.output().unwrap();
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let old = first_line(&mut child);
+        // From here on the new program runs, however long that took.
+        assert_eq!(first_line(&mut child), old, "the number stays");
+        // An old thread already waits, so it would soon be the one that reads.
+        for _ in 0..20 {
+            child.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+            assert_eq!(first_line(&mut child), "replaced");
+        }
+        let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
-        let text = String::from_utf8(output.stdout).unwrap();
-        let lines: Vec<_> = text.lines().collect();
-        assert_eq!(lines.len(), 4, "{text}");
-        assert_eq!(lines[0], lines[1], "the number stays");
+        assert_eq!(output.stdout.split(|&byte| byte == b'\n').count(), 3);
     }
 }
 

@@ -434,6 +434,16 @@ const BROKEN: &[Broken] = &[
         scenario: "block-ramdisk",
         promise: "block: a read returns the last write and nothing else",
     },
+    Broken {
+        mistake: Mistake {
+            what: "let threads outlive the program that they ran",
+            file: "user/linux/src/process.rs",
+            from: "        self.end_threads(Some(index));\n",
+            to: "",
+        },
+        scenario: "linux-processes",
+        promise: "a program replaces itself",
+    },
 ];
 
 pub fn run() -> Result<()> {
@@ -564,15 +574,21 @@ impl Broken {
             .args(["xtask", "test", "guest", self.scenario]);
         let output = test.output()?;
         let text = String::from_utf8_lossy(&output.stdout);
-        let expected = format!("check {}: ", self.promise);
         if output.status.success() {
             Ok(None)
-        } else if text.lines().any(|line| line.contains(&expected)) {
+        } else if text.lines().any(|line| fails(line, self.promise)) {
             Ok(Some(self.promise.into()))
         } else {
             Err(self.mistake.failed(&output))
         }
     }
+}
+
+/// Whether a line in the log of a scenario says that a promise did not hold.
+fn fails(line: &str, promise: &str) -> bool {
+    line.split_once("check ")
+        .and_then(|(_, check)| check.strip_prefix(promise))
+        .is_some_and(|rest| rest.starts_with(": ") || rest.starts_with(" failed: "))
 }
 
 /// Replace the one place that matches `from`. Indentation may differ.
@@ -612,6 +628,20 @@ mod tests {
         assert!(mutate("a();\n  b();\na();\n  b();", from, to).is_none());
         assert!(mutate("a();\n  c();", from, to).is_none());
         assert!(mutate(from, from, from).is_none());
+    }
+
+    #[test]
+    fn only_the_named_promise_counts() {
+        for line in ["| check a b: why (seed 1)", "| check a b failed: why"] {
+            assert!(fails(line, "a b"));
+        }
+        for line in [
+            "| check a b ok",
+            "| check a b c: why",
+            "| check a b c failed: a b: x",
+        ] {
+            assert!(!fails(line, "a b"), "{line}");
+        }
     }
 
     fn all_have_their_place<'a>(directory: &str, mistakes: impl Iterator<Item = &'a Mistake>) {
