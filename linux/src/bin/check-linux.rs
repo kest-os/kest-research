@@ -24,6 +24,7 @@ const CHECKS: &[(&str, Check)] = &[
     ("messages-arrive-in-order", messages_arrive_in_order),
     ("waiting-can-time-out", waiting_can_time_out),
     ("many-threads-come-and-go", many_threads_come_and_go),
+    ("a-thread-starts-without-telling-its-number", untold_number),
     ("sleep-lasts-as-long-as-asked", sleep_lasts),
     ("each-thread-has-its-own-values", own_values),
     ("a-panic-can-be-caught", a_panic_can_be_caught),
@@ -174,6 +175,55 @@ fn many_threads_come_and_go() {
     for round in 0..300_u64 {
         let result = thread::spawn(move || round * 2).join().unwrap();
         assert_eq!(result, round * 2);
+    }
+}
+
+/// Start a thread that only sets `ran`, and have its number written to
+/// `told`. Returns the number, or an error below zero.
+fn start_bare(told: *mut u32, ran: &'static AtomicU64) -> i64 {
+    // Share everything, and tell both threads the number.
+    const FLAGS: u64 = 0x15_0f00 | 0x100_0000;
+    let result: i64;
+    // SAFETY: The new thread shares the stack but never touches it. It writes
+    // to `ran`, which lives forever, and ends. Linux checks `told` itself.
+    unsafe {
+        std::arch::asm!(
+            "syscall",
+            "test rax, rax",
+            "jnz 2f",
+            "mov qword ptr [{ran}], 1",
+            "xor edi, edi",
+            "mov eax, 60",
+            "syscall",
+            "2:",
+            ran = in(reg) ran.as_ptr(),
+            inlateout("rax") 56_i64 => result,
+            in("rdi") FLAGS,
+            in("rsi") 0,
+            in("rdx") told,
+            in("r10") told,
+            in("r8") 0,
+            out("rcx") _,
+            out("r11") _,
+        );
+    }
+    result
+}
+
+fn untold_number() {
+    static RAN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let mut told = 0;
+    let nowhere = std::ptr::without_provenance_mut(8);
+    for (told, ran) in [&raw mut told, nowhere].into_iter().zip(&RAN) {
+        let number = start_bare(told, ran);
+        assert!(number > 0, "refused with {number}");
+        if told != nowhere {
+            // SAFETY: It points to the variable above.
+            assert_eq!(i64::from(unsafe { told.read_volatile() }), number);
+        }
+        while ran.load(Ordering::Acquire) == 0 {
+            thread::yield_now();
+        }
     }
 }
 
