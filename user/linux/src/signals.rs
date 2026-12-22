@@ -3,23 +3,29 @@
 //! A signal reaches a thread that is stopped here, for a call or a fault.
 //! One that only computes learns about it with its next call.
 
+use crate::clock;
 use crate::process::{Process, Wait};
-use kest::registers as at;
+use kest::{now, registers as at};
 use kest_linux::signal::{self, Action, BLOCKABLE, Cause, Effect, Registers, Stack};
 use kest_linux::{Errno, Result};
 
 const SET_BYTES: u64 = 8;
 
 impl Process<'_> {
-    /// The next signal that a thread has to deal with.
-    pub fn pending(&mut self, index: usize) -> Option<u8> {
-        let thread = self.thread(index)?;
-        let open = thread.pending & !thread.mask;
-        if open == 0 {
-            return None;
+    /// The next signal that a thread has to deal with, and why it has it.
+    pub fn pending(&mut self, index: usize) -> Option<(u8, i32)> {
+        let thread = self.tables.threads.get_mut(index)?.as_mut()?;
+        for (set, reason) in [
+            (&mut thread.pending, signal::FROM_THREAD),
+            (&mut self.pending, signal::FROM_PROGRAM),
+        ] {
+            let open = *set & !thread.mask;
+            if open != 0 {
+                *set &= !(1 << open.trailing_zeros());
+                return Some((open.trailing_zeros() as u8 + 1, reason));
+            }
         }
-        thread.pending &= !(1 << open.trailing_zeros());
-        Some(open.trailing_zeros() as u8 + 1)
+        None
     }
 
     /// Do what the program asked for when this signal arrives. If the thread
@@ -79,46 +85,70 @@ impl Process<'_> {
         Ok(registers[at::RAX])
     }
 
-    /// Send a signal to one thread, or to any if `target` is `None`.
-    pub fn send(&mut self, target: Option<u64>, number: u64) -> Result<u64> {
+    /// Send a signal to one thread, or to the whole program if `target` is
+    /// `None`. Then the first thread that does not block it takes it.
+    pub fn send(&mut self, sender: usize, target: Option<u64>, number: u64) -> Result<u64> {
         let number = u8::try_from(number).map_err(|_| Errno::INVAL)?;
         if number > signal::LAST {
             return Err(Errno::INVAL);
         }
-        let threads = self.tables.threads.iter().flatten();
-        let fits = |thread: &&crate::process::Thread| target.is_none_or(|t| t == thread.number);
-        let bit = if number == 0 { 0 } else { signal::bit(number) };
-        let mut found = threads.filter(fits);
-        let first = found.next().ok_or(Errno::SRCH)?;
-        let open = core::iter::once(first)
-            .chain(found)
-            .find(|t| t.mask & bit == 0);
-        let chosen = open.unwrap_or(first).number;
+        let threads = self.tables.threads.iter_mut().enumerate();
+        let mut found = threads
+            .filter_map(|(index, thread)| Some((index, thread.as_mut()?)))
+            .filter(|(_, thread)| target.is_none_or(|number| number == thread.number))
+            .peekable();
+        if found.peek().is_none() {
+            return Err(Errno::SRCH);
+        }
         if number == 0 {
             return Ok(0);
         }
-        match self.actions[usize::from(number)].effect(number) {
-            Effect::Nothing => return Ok(0),
-            Effect::End if open.is_some() => {
-                self.end_by(number, 0, 0);
-                return Ok(0);
-            }
-            _ => {}
+        let effect = self.actions[usize::from(number)].effect(number);
+        if effect == Effect::Nothing {
+            return Ok(0);
         }
-        let threads = &mut self.tables.threads;
-        let index = threads
-            .iter()
-            .position(|t| t.as_ref().is_some_and(|t| t.number == chosen))
-            .ok_or(Errno::SRCH)?;
-        let thread = threads[index].as_mut().ok_or(Errno::SRCH)?;
-        thread.pending |= bit;
-        let interrupted = thread.mask & bit == 0
-            && !matches!(thread.wait, Wait::Nothing | Wait::Start)
-            && thread.token.is_some();
-        if interrupted {
-            self.finish(index, Err(Errno::INTR));
+        let bit = signal::bit(number);
+        if target.is_none() {
+            self.pending |= bit;
+        }
+        let (mut open, mut waits) = (None, None);
+        for (index, thread) in found {
+            if target.is_some() {
+                thread.pending |= bit;
+            }
+            if thread.mask & bit == 0 {
+                // The sender takes it when this call ends.
+                if open.is_none() || index == sender {
+                    open = Some(index);
+                }
+                if thread.is_waiting() {
+                    waits = waits.or(Some(index));
+                }
+            }
+        }
+        if open.is_some() && effect == Effect::End {
+            self.end_by(number, 0, 0);
+        } else if open != Some(sender)
+            && let Some(index) = waits
+        {
+            self.interrupt(index);
         }
         Ok(0)
+    }
+
+    /// End the wait of a thread early.
+    fn interrupt(&mut self, index: usize) {
+        let mut result = Err(Errno::INTR);
+        if let Some(thread) = self.thread(index)
+            && let Wait::Time { left } = thread.wait
+            && left != 0
+        {
+            let rest = thread.deadline.saturating_sub(now());
+            if let Err(error) = self.store_words(left, &clock::split(rest)) {
+                result = Err(error);
+            }
+        }
+        self.finish(index, result);
     }
 
     pub fn set_action(&mut self, [number, new, old]: [u64; 3], bytes: u64) -> Result<u64> {

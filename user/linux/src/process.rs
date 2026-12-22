@@ -66,7 +66,11 @@ pub enum Wait {
         address: u64,
         bits: u32,
     },
-    Time,
+    /// Until its deadline. If a signal ends that early, the rest of the time
+    /// goes to this address unless it is zero.
+    Time {
+        left: u64,
+    },
     Input {
         buffer: u64,
         length: usize,
@@ -94,6 +98,13 @@ pub struct Thread {
     pub alternate: Stack,
 }
 
+impl Thread {
+    /// Whether it sleeps in a call that a signal can end.
+    pub fn is_waiting(&self) -> bool {
+        !matches!(self.wait, Wait::Nothing | Wait::Start) && self.token.is_some()
+    }
+}
+
 pub struct Process<'a> {
     pub tables: &'static mut Tables,
     pub staging: Buffer<'a>,
@@ -102,6 +113,8 @@ pub struct Process<'a> {
     pub input: Input,
     pub verbose: bool,
     pub actions: [Action; signal::LAST as usize + 1],
+    /// Signals for the whole program that no thread has taken yet.
+    pub pending: u64,
     next_thread: u64,
     waits: u64,
     pub heap: u64,
@@ -127,6 +140,7 @@ impl<'a> Process<'a> {
             input,
             verbose,
             actions: [Action::default(); signal::LAST as usize + 1],
+            pending: 0,
             next_thread: FIRST_THREAD,
             waits: 0,
             heap: 0,
@@ -327,10 +341,10 @@ impl<'a> Process<'a> {
         thread.wait = Wait::Nothing;
         thread.deadline = FOREVER;
         let mut value = encode(result);
-        while let Some(number) = self.pending(index) {
+        while let Some((number, code)) = self.pending(index) {
             let cause = Cause {
                 number,
-                code: signal::FROM_THREAD,
+                code,
                 detail: FIRST_THREAD,
                 vector: 0,
                 error: 0,

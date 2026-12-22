@@ -26,6 +26,7 @@ const ONCE: u64 = 0x8000_0000;
 
 // Reasons, as `si_code` gives them.
 pub const FROM_THREAD: i32 = -6;
+pub const FROM_PROGRAM: i32 = 0;
 pub const NOT_MAPPED: i32 = 1;
 pub const NOT_ALLOWED: i32 = 2;
 pub const FROM_CPU: i32 = 128;

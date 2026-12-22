@@ -104,11 +104,12 @@ impl Process<'_> {
                 self.store_words(c, &[1])?;
                 8
             }
-            number::NANOSLEEP => return self.sleep(index, false, a),
+            number::NANOSLEEP => return self.sleep(index, a, false, b),
             number::CLOCK_NANOSLEEP => {
                 const ABSOLUTE: u64 = 1;
                 clock::named(a)?;
-                return self.sleep(index, b & ABSOLUTE != 0, c);
+                let left = self.more(index)?[0];
+                return self.sleep(index, c, b & ABSOLUTE != 0, left);
             }
             number::CLOCK_GETTIME => {
                 let time = match clock::named(a)? {
@@ -137,10 +138,10 @@ impl Process<'_> {
             }
             number::RT_SIGRETURN => self.leave(index)?,
             number::SIGALTSTACK => self.set_stack(index, arguments)?,
-            number::KILL if a == FIRST_THREAD || a == 0 => self.send(None, b)?,
+            number::KILL if a == FIRST_THREAD || a == 0 => self.send(index, None, b)?,
             number::KILL => return Err(Errno::SRCH),
-            number::TKILL => self.send(Some(a), b)?,
-            number::TGKILL if a == FIRST_THREAD => self.send(Some(b), c)?,
+            number::TKILL => self.send(index, Some(a), b)?,
+            number::TGKILL if a == FIRST_THREAD => self.send(index, Some(b), c)?,
             number::TGKILL => return Err(Errno::SRCH),
             number::GETPID => FIRST_THREAD,
             number::GETPPID => FIRST_THREAD - 1,
@@ -422,7 +423,7 @@ impl Process<'_> {
         Ok(number)
     }
 
-    fn sleep(&mut self, index: usize, absolute: bool, time: u64) -> Result<Option<u64>> {
+    fn sleep(&mut self, index: usize, time: u64, absolute: bool, left: u64) -> Result<Option<u64>> {
         let time = clock::join(self.load_words(time)?)?;
         let deadline = if absolute {
             time
@@ -432,7 +433,9 @@ impl Process<'_> {
         if deadline <= now() {
             return Ok(Some(0));
         }
-        self.wait(index, Wait::Time, deadline);
+        // Someone who waits for a point in time knows how long is left.
+        let left = if absolute { 0 } else { left };
+        self.wait(index, Wait::Time { left }, deadline);
         Ok(None)
     }
 
