@@ -112,7 +112,9 @@ impl World {
             .map(|child| {
                 let share = make(Call::BudgetCreate, &[budget, 40, 28]);
                 let supervisor = make(Call::Duplicate, &[channels[0], rights::ALL, 50 + child]);
-                let space = make(Call::SpaceCreate, &[share, supervisor]);
+                // The last one never reaches the kernel by itself.
+                let foreign = u64::from(child == 3);
+                let space = make(Call::SpaceCreate, &[share, supervisor, foreign]);
                 for (object, rights, badge) in [
                     (share, rights::ALL, 0),
                     (space, rights::ALL, 0),
@@ -252,7 +254,7 @@ impl World {
                 [
                     self.handle(thread, budget, rights::USE),
                     supervisor,
-                    0,
+                    self.random.below(2),
                     0,
                     0,
                     0,
@@ -304,7 +306,7 @@ impl World {
                     0x1000,
                     stack,
                     0,
-                    0,
+                    id,
                     0,
                 ]
             }
@@ -341,13 +343,7 @@ impl World {
                 ]
             }
             Call::Reply => {
-                // Prefer the newest tokens. Old ones must be refused.
-                let recent = self.tokens.len().saturating_sub(6);
-                let token = if self.random.chance(85) {
-                    self.random.pick(&self.tokens[recent..])
-                } else {
-                    self.random.pick(&self.tokens)
-                };
+                let token = self.token(thread);
                 let carried = if self.random.chance(30) {
                     self.handle(thread, any, 0)
                 } else {
@@ -355,7 +351,7 @@ impl World {
                 };
                 let first = self.random.below(3);
                 [
-                    token.unwrap_or(id),
+                    token,
                     carried,
                     first,
                     id,
@@ -407,6 +403,12 @@ impl World {
                 let (a, b, bytes) = (offset(), offset(), offset());
                 [to, a, from, b, bytes, 0]
             }
+            Call::RegistersRead | Call::RegistersWrite => {
+                let token = self.token(thread);
+                let memory = self.handle(thread, memory, rights::READ | rights::WRITE);
+                let offset = self.random.below(2 * PAGE / 8) * 8 + self.random.below(20) / 19;
+                [token, memory, offset, 0, 0, 0]
+            }
             Call::DeviceMemoryCreate => {
                 let physical = (0xf_fff8 + self.random.below(16)) * PAGE;
                 [
@@ -419,6 +421,31 @@ impl World {
                 ]
             }
         }
+    }
+
+    /// Usually one that this thread's space can use, or one of the newest.
+    /// Old ones must be refused.
+    fn token(&mut self, thread: Index) -> u64 {
+        let slots = &self.kernel.slots;
+        let owed = slots.space(slots.thread(thread).space).owed;
+        let owed: Vec<u64> = slots
+            .iter(owed, crate::kernel::slots::Role::Queue)
+            // Calls are followed from the thread that received them.
+            .filter(|&index| slots.thread(index).outgoing.stopped())
+            .map(|index| crate::kernel::slots::pack(index, slots[index].sequence))
+            .collect();
+        if self.random.chance(50)
+            && let Some(token) = self.random.pick(&owed)
+        {
+            return token;
+        }
+        let recent = self.tokens.len().saturating_sub(6);
+        let token = if self.random.chance(85) {
+            self.random.pick(&self.tokens[recent..])
+        } else {
+            self.random.pick(&self.tokens)
+        };
+        token.unwrap_or_else(|| self.random.next())
     }
 
     fn choose(&mut self) -> Call {
@@ -465,7 +492,11 @@ impl World {
             .space(self.kernel.slots.thread(thread).space)
             .owed;
         if owes.first != NONE && self.random.chance(25) {
-            call = Call::Reply;
+            call = match self.random.below(4) {
+                0 => Call::RegistersRead,
+                1 => Call::RegistersWrite,
+                _ => Call::Reply,
+            };
         } else if self.random.chance(25) {
             // Too many callers and nobody is left to listen.
             call = if self.random.chance(20) {
@@ -484,6 +515,17 @@ impl World {
 
     /// Follow one call into the kernel and check what came of it.
     fn submit(&mut self, cpu: usize, thread: Index, call: Call, arguments: [u64; 6]) {
+        let slots = &self.kernel.slots;
+        if slots.space(slots.thread(thread).space).foreign {
+            // The kernel must not act on this itself.
+            let before = self.ledger();
+            enter(&mut self.kernel, cpu, Event::Call);
+            self.collect(cpu);
+            // At most the thread itself is gone, for want of a supervisor.
+            let after = self.ledger();
+            assert!(after.len() <= before.len(), "a foreign call made something");
+            return;
+        }
         let name = self.name(thread);
         let before = self.ledger();
         let badge = self
@@ -610,6 +652,10 @@ impl World {
                 None if self.kernel.register(thread, R13) == Message::Fault as u64 => {
                     assert_eq!(self.kernel.register(thread, RDX), 14);
                     assert_eq!(self.kernel.register(thread, R10), 0xbad0);
+                    self.tokens.push(self.kernel.register(thread, R12));
+                }
+                None if self.kernel.register(thread, R13) == Message::Foreign as u64 => {
+                    assert!(Call::from_raw(words[0]).is_some(), "{words:x?}");
                     self.tokens.push(self.kernel.register(thread, R12));
                 }
                 None | Some(Error::TimedOut | Error::Gone) => {}

@@ -25,7 +25,7 @@ pub mod system;
 pub mod thread;
 pub mod virtio;
 
-pub use kest_abi::{Call, Error, FOREVER, PAGE, bundle, rights};
+pub use kest_abi::{Call, Error, FOREVER, PAGE, bundle, registers, rights};
 
 pub type Result<T> = core::result::Result<T, Error>;
 

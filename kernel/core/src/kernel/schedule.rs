@@ -14,12 +14,14 @@ impl<H: Hardware> Kernel<'_, H> {
         entry: u64,
         stack: u64,
         argument: u64,
+        badge: u64,
     ) -> Result<Index, Error> {
         let budget = self.slots[space].budget;
         self.charge(budget, 1, 0)?;
         let context = self.take_frame();
         let thread = Thread {
             space,
+            badge,
             context,
             state: State::Ready,
             outgoing: Outgoing {

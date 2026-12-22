@@ -7,14 +7,20 @@ use crate::descriptors::{USER_CODE, USER_DATA};
 use crate::frames::Frame;
 use crate::hardware::Hardware;
 
+pub const R15: usize = 0;
+pub const R14: usize = 1;
 pub const R13: usize = 2;
 pub const R12: usize = 3;
+pub const R11: usize = 4;
 pub const R10: usize = 5;
 pub const R9: usize = 6;
 pub const R8: usize = 7;
+pub const RBP: usize = 8;
 pub const RDI: usize = 9;
 pub const RSI: usize = 10;
 pub const RDX: usize = 11;
+pub const RCX: usize = 12;
+pub const RBX: usize = 13;
 pub const RAX: usize = 14;
 pub const VECTOR: usize = 15;
 pub const ERROR: usize = 16;
@@ -32,6 +38,13 @@ pub const FLOAT: usize = 64;
 /// The registers of a message, in argument order.
 pub const WORDS: [usize; 4] = [RDX, R10, R8, R9];
 pub const ARGUMENTS: [usize; 6] = [RDI, RSI, RDX, R10, R8, R9];
+
+/// The registers that other programs may see, in the order of
+/// [`kest_abi::registers`].
+pub const PUBLISHED: [usize; kest_abi::registers::FLOAT] = [
+    RAX, RBX, RCX, RDX, RSI, RDI, RBP, RSP, R8, R9, R10, R11, R12, R13, R14, R15, RIP, FLAGS,
+    FS_BASE,
+];
 
 /// Interrupts enabled, everything else clear.
 const INITIAL_FLAGS: u64 = 0x202;

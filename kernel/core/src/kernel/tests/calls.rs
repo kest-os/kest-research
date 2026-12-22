@@ -369,6 +369,186 @@ fn a_supervisor_hears_how_each_thread_ended() {
     assert_eq!(rig.numbers(child.space)[0], 0);
 }
 
+/// A foreign space with one thread, and the channel of its supervisor.
+fn foreign(rig: &mut Rig) -> (u64, Index) {
+    let channel = rig.make(Call::ChannelCreate, &[rig.budget]);
+    let client = rig.make(Call::Duplicate, &[channel, rights::ALL, 11]);
+    let space = rig.make(Call::SpaceCreate, &[rig.budget, client, 1]);
+    let thread = rig.make(Call::ThreadCreate, &[space, 0x1000, 0x2000, 7, 33]);
+    let handle = crate::kernel::slots::unpack(thread);
+    (channel, rig.kernel.slots.handle(handle).object.index)
+}
+
+#[test]
+fn a_foreign_call_reaches_the_supervisor_and_nobody_else() {
+    let mut rig = Rig::new();
+    let alone = [rig.budget, 0, 1];
+    let refused = rig.call(rig.init, Call::SpaceCreate, &alone);
+    assert_eq!(refused, Err(Error::Invalid));
+    let (channel, thread) = foreign(&mut rig);
+    // To the kernel this would be the end of the whole space.
+    rig.start(thread, Call::Exit, &[21, 1, 23]);
+    let r = rig.call(rig.init, Call::Receive, &[channel, 0]).unwrap();
+    assert_eq!((r[R13], r[RDI]), (Message::Foreign as u64, 11));
+    assert_eq!(r[RSI], 33, "which thread it was");
+    assert_eq!([r[RDX], r[R10], r[R8], r[R9]], [0, 21, 1, 23]);
+
+    rig.call(rig.init, Call::Reply, &[r[R12], 0, 1, 99])
+        .unwrap();
+    rig.schedule(thread);
+    assert_eq!(rig.kernel.register(thread, RAX), 99);
+    assert_eq!(rig.kernel.register(thread, RDI), 21, "nothing else changes");
+
+    rig.start(thread, Call::Yield, &[]);
+    let r = rig.call(rig.init, Call::Receive, &[channel, 0]).unwrap();
+    rig.call(rig.init, Call::Reply, &[r[R12], 0, 0]).unwrap();
+    assert!(
+        rig.kernel
+            .slots
+            .get(thread)
+            .is_none_or(|slot| { !matches!(slot.node, Node::Thread(_)) })
+    );
+}
+
+#[test]
+fn a_supervisor_reads_and_sets_the_registers_of_a_stopped_thread() {
+    use kest_abi::registers::{BYTES, FLAGS, FLOAT, FS_BASE, RAX as FIRST, RIP, RSP, WORDS};
+    let mut rig = Rig::new();
+    let (channel, thread) = foreign(&mut rig);
+    let memory = rig.make(Call::MemoryCreate, &[rig.budget, 2]);
+    let object = {
+        let handle = crate::kernel::slots::unpack(memory);
+        rig.kernel.slots.handle(handle).object.index
+    };
+    // The registers cross into the second page.
+    let offset = PAGE - 80;
+    let word = |rig: &Rig, index: usize| {
+        let at = offset + index as u64 * 8;
+        let frame = rig.kernel.page(object, at / PAGE);
+        (frame, (at % PAGE / 8) as usize)
+    };
+    rig.schedule(thread);
+    let context = rig.kernel.slots.thread(thread).context;
+    for (index, place) in context::PUBLISHED.into_iter().enumerate() {
+        if ![context::RIP, context::FLAGS].contains(&place) {
+            let value = 0x100 + index as u64;
+            rig.kernel.hardware.store(context, place, value);
+        }
+    }
+    enter(&mut rig.kernel, 0, Event::Call);
+    let r = rig.call(rig.init, Call::Receive, &[channel, 0]).unwrap();
+    let token = r[R12];
+    let read = [token, memory, offset];
+    rig.call(rig.init, Call::RegistersRead, &read).unwrap();
+    for index in 0..FLOAT {
+        let (frame, at) = word(&rig, index);
+        let expected = match index {
+            RIP => 0x1000,
+            FLAGS => 0x202,
+            _ => 0x100 + index as u64,
+        };
+        assert_eq!(rig.kernel.hardware.load(frame, at), expected, "{index}");
+    }
+
+    // Whatever would stop the kernel when it loads it is cleared.
+    for index in 0..WORDS {
+        let (frame, at) = word(&rig, index);
+        let value = match index {
+            RIP | FS_BASE => 0x7000,
+            _ => u64::MAX,
+        };
+        rig.kernel.hardware.store(frame, at, value);
+    }
+    let write = |rig: &mut Rig| rig.call(rig.init, Call::RegistersWrite, &read);
+    write(&mut rig).unwrap();
+    let load = |rig: &Rig, place| rig.kernel.hardware.load(context, place);
+    assert_eq!(load(&rig, context::FLAGS), 0x24_0fd7);
+    assert_eq!(load(&rig, context::FLOAT + 3), 0xffbf);
+    assert_eq!(load(&rig, context::FLOAT + 63), u64::MAX);
+    assert_eq!(load(&rig, context::RSP), u64::MAX);
+    assert_eq!(
+        load(&rig, context::CS),
+        crate::descriptors::USER_CODE.into()
+    );
+
+    for index in [RIP, FS_BASE] {
+        let (frame, at) = word(&rig, index);
+        rig.kernel.hardware.store(frame, at, kest_abi::USER_END);
+        assert_eq!(write(&mut rig), Err(Error::Invalid));
+        rig.kernel.hardware.store(frame, at, 0x7000);
+    }
+    let (frame, at) = word(&rig, FIRST);
+    rig.kernel.hardware.store(frame, at, 5);
+    let (frame, at) = word(&rig, RSP);
+    rig.kernel.hardware.store(frame, at, 0x3000);
+
+    let read_only = rig.make(Call::Duplicate, &[memory, rights::READ, 0]);
+    let last = 2 * PAGE - BYTES as u64;
+    for (call, arguments, error) in [
+        (Call::RegistersRead, [token, read_only, 0], Error::Denied),
+        (
+            Call::RegistersRead,
+            [token, memory, last + 8],
+            Error::Invalid,
+        ),
+        (Call::RegistersRead, [token, memory, 4], Error::Invalid),
+        (
+            Call::RegistersRead,
+            [token, memory, u64::MAX - 7],
+            Error::Invalid,
+        ),
+        (
+            Call::RegistersRead,
+            [token, rig.budget, 0],
+            Error::WrongKind,
+        ),
+        (
+            Call::RegistersRead,
+            [token + 1, memory, 0],
+            Error::BadHandle,
+        ),
+        (
+            Call::RegistersWrite,
+            [token, memory, last + 8],
+            Error::Invalid,
+        ),
+        (
+            Call::RegistersWrite,
+            [token + 1, memory, 0],
+            Error::BadHandle,
+        ),
+    ] {
+        let result = rig.call(rig.init, call, &arguments);
+        assert_eq!(result, Err(error), "{call:?} {arguments:?}");
+    }
+    write(&mut rig).unwrap();
+    let last = [token, memory, last];
+    rig.call(rig.init, Call::RegistersRead, &last).unwrap();
+
+    // The thread continues with the new registers, and its token is spent.
+    rig.call(rig.init, Call::Reply, &[token, 0, 1, 6]).unwrap();
+    assert_eq!(write(&mut rig), Err(Error::BadHandle));
+    rig.schedule(thread);
+    assert_eq!(rig.kernel.register(thread, RAX), 6);
+    assert_eq!(rig.kernel.register(thread, context::RSP), 0x3000);
+}
+
+#[test]
+fn only_a_stopped_thread_shows_its_registers() {
+    let mut rig = Rig::new();
+    let channel = rig.make(Call::ChannelCreate, &[rig.budget]);
+    let child = rig.child(0);
+    let port = rig.give(&child, channel, rights::CALL, 1);
+    let memory = rig.make(Call::MemoryCreate, &[rig.budget, 1]);
+    rig.start(child.thread, Call::Call, &[port, 0, 1, 2, 3, 4]);
+    let r = rig.call(rig.init, Call::Receive, &[channel, 0]).unwrap();
+    for call in [Call::RegistersRead, Call::RegistersWrite] {
+        let result = rig.call(rig.init, call, &[r[R12], memory, 0]);
+        assert_eq!(result, Err(Error::WrongKind));
+    }
+    rig.call(rig.init, Call::Reply, &[r[R12]]).unwrap();
+}
+
 #[test]
 fn a_thread_never_returns_to_an_address_outside_the_user_half() {
     for address in [0x8000_0000_0000, 1 << 63, u64::MAX, kest_abi::USER_END] {

@@ -20,6 +20,10 @@ impl<H: Hardware> Kernel<'_, H> {
         let name = self.slots.reference(index);
         let number = self.register(index, RAX);
         let arguments = ARGUMENTS.map(|register| self.register(index, register));
+        if self.slots.space(self.slots.thread(index).space).foreign {
+            let [a, b, c, ..] = arguments;
+            return self.report(index, Message::Foreign, [number, a, b, c]);
+        }
         let result = match Call::from_raw(number) {
             Some(call) => self.perform(index, call, arguments),
             None => Err(Error::UnknownCall),
@@ -143,7 +147,11 @@ impl<H: Hardware> Kernel<'_, H> {
                     let (_, handle) = self.resolve(space, b, Kind::Channel, rights::CALL)?;
                     (handle.object, handle.badge)
                 };
-                let object = self.create_space(budget, supervisor, badge)?;
+                // Without a supervisor its first call would end it.
+                if c != 0 && b == 0 {
+                    return Err(Error::Invalid);
+                }
+                let object = self.create_space(budget, supervisor, badge, c != 0)?;
                 self.publish(thread, object)?;
             }
             Call::Map => {
@@ -163,7 +171,7 @@ impl<H: Hardware> Kernel<'_, H> {
             Call::ThreadCreate => {
                 let (target, _) = self.resolve(space, a, Kind::Space, rights::USE)?;
                 let (entry, stack) = (user_address(b)?, user_address(c)?);
-                let object = self.create_thread(target, entry, stack, d)?;
+                let object = self.create_thread(target, entry, stack, d, e)?;
                 self.publish(thread, object)?;
             }
             Call::ChannelCreate => {
@@ -290,6 +298,16 @@ impl<H: Hardware> Kernel<'_, H> {
                 let (to, _) = self.resolve(space, a, Kind::Memory, rights::WRITE)?;
                 let (from, _) = self.resolve(space, c, Kind::Memory, rights::READ)?;
                 self.copy(to, b, from, d, e)?;
+            }
+            Call::RegistersRead => {
+                let stopped = self.stopped(space, a)?;
+                let (memory, _) = self.resolve(space, b, Kind::Memory, rights::WRITE)?;
+                self.read_registers(stopped, memory, c)?;
+            }
+            Call::RegistersWrite => {
+                let stopped = self.stopped(space, a)?;
+                let (memory, _) = self.resolve(space, b, Kind::Memory, rights::READ)?;
+                self.write_registers(stopped, memory, c)?;
             }
             Call::Shutdown => {
                 self.resolve(space, a, Kind::Machine, rights::USE)?;
