@@ -103,18 +103,37 @@ pub fn image(root: &Path, image: Image, environment: &[(&str, &str)]) -> Result<
     Ok(published)
 }
 
-/// The directories in `user` that hold programs.
-fn program_crates(root: &Path) -> Result<Vec<PathBuf>> {
-    let mut crates = Vec::new();
+/// Where programs come from. One is built or fetched as a whole.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Component {
+    /// A crate in `user`, by its package name.
+    User(String),
+    /// The programs in `linux`, and those that others have built.
+    Linux,
+}
+
+/// Every component with the names of its programs, without building any.
+pub fn components(root: &Path) -> Result<Vec<(Component, Vec<String>)>> {
+    let mut components = Vec::new();
     for entry in fs::read_dir(root.join("user"))? {
         let path = entry?.path();
         let source = path.join("src");
-        if source.join("main.rs").is_file() || source.join("bin").is_dir() {
-            crates.push(path);
+        let mut names = binaries(&source)?;
+        let directory = path.file_name().and_then(|name| name.to_str());
+        let directory = directory.ok_or("crate names must be UTF-8")?;
+        if source.join("main.rs").is_file() {
+            names.push(directory.into());
+        }
+        if !names.is_empty() {
+            components.push((Component::User(format!("kest-{directory}")), names));
         }
     }
-    crates.sort();
-    Ok(crates)
+    components.sort_by(|(_, a), (_, b)| a.cmp(b));
+    let mut linux = binaries(&root.join("linux/src"))?;
+    let list = foreign_list(root)?;
+    linux.extend(foreign(&list)?.into_iter().map(|[name, ..]| name.into()));
+    components.push((Component::Linux, linux));
+    Ok(components)
 }
 
 /// Where Cargo leaves the Linux programs.
@@ -156,12 +175,7 @@ pub fn linux_programs(root: &Path, environment: &[(&str, &str)]) -> Result<Vec<P
 /// The Linux programs that others have built. Only tests use them, so they
 /// are not part of the bundle that `cargo xtask build` makes.
 pub fn foreign_programs(root: &Path) -> Result<Vec<Packed>> {
-    let path = root.join("linux/foreign.txt");
-    // An older checkout has none.
-    if !path.try_exists()? {
-        return Ok(Vec::new());
-    }
-    let list = fs::read_to_string(path)?;
+    let list = foreign_list(root)?;
     let cache = download::cache()?;
     foreign(&list)?
         .into_iter()
@@ -171,6 +185,15 @@ pub fn foreign_programs(root: &Path) -> Result<Vec<Packed>> {
             Ok(Packed { name, bytes })
         })
         .collect()
+}
+
+fn foreign_list(root: &Path) -> Result<String> {
+    let path = root.join("linux/foreign.txt");
+    // An older checkout has none.
+    if !path.try_exists()? {
+        return Ok(String::new());
+    }
+    Ok(fs::read_to_string(path)?)
 }
 
 /// The name, digest and address on each line of the list.
@@ -199,36 +222,66 @@ fn binaries(source: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// Build every program that goes into the bundle.
-pub fn programs(root: &Path, environment: &[(&str, &str)]) -> Result<Vec<Packed>> {
-    let mut programs = user_programs(root, environment)?;
-    programs.extend(linux_programs(root, environment)?);
-    Ok(programs)
+/// Programs that belong together, and where they come from.
+pub type Built = Vec<(Component, Vec<Packed>)>;
+
+/// Build the programs of these components.
+pub fn programs(
+    root: &Path,
+    components: &[Component],
+    environment: &[(&str, &str)],
+) -> Result<Built> {
+    let mut built = user_programs(root, components, environment)?;
+    if components.contains(&Component::Linux) {
+        built.push((Component::Linux, linux_programs(root, environment)?));
+    }
+    Ok(built)
 }
 
-/// Build every user program. Returns each name with its stripped file.
+/// Build every program in this repository.
+pub fn all_programs(root: &Path, environment: &[(&str, &str)]) -> Result<Built> {
+    let components = components(root)?.into_iter();
+    let components: Vec<_> = components.map(|(component, _)| component).collect();
+    programs(root, &components, environment)
+}
+
+/// What someone at the console can start: all but the tests, for which the
+/// bundle has no room, and everything beside the program that runs first.
+pub fn everyday(programs: Built, first: Option<&str>) -> Vec<Packed> {
+    let mut all = Vec::new();
+    for (_, mut files) in programs {
+        if !files.iter().any(|file| Some(&file.name[..]) == first) {
+            files.retain(|file| !file.name.starts_with("check"));
+        }
+        all.extend(files);
+    }
+    all
+}
+
+/// Build user programs. Returns each with its stripped file.
 ///
 /// The programs have a target directory of their own, because they link
 /// differently from the kernel and Cargo would otherwise rebuild both.
-fn user_programs(root: &Path, environment: &[(&str, &str)]) -> Result<Vec<Packed>> {
+fn user_programs(root: &Path, wanted: &[Component], environment: &[(&str, &str)]) -> Result<Built> {
     let (_, _lock) = lock_output(root)?;
     let target = root.join("target/user");
     let link = [
         "-Clink-arg=-Tuser/program.ld",
         "-Clink-arg=-zmax-page-size=4096",
     ];
-    let crates = program_crates(root)?;
-    let package = |path: &Path| -> Result<String> {
-        let name = path.file_name().and_then(|name| name.to_str());
-        Ok(format!("kest-{}", name.ok_or("crate names must be UTF-8")?))
-    };
     let mut build = optimized();
     build
         .current_dir(root)
         .args(["--config", &flags(root, TARGET, &link)?, "build", "--quiet"]);
-    for path in &crates {
-        build.args(["--package", &package(path)?]);
-    }
+    let mut components = components(root)?;
+    components.retain(|(component, _)| wanted.contains(component));
+    components.retain(|(component, _)| {
+        let Component::User(package) = component else {
+            return false;
+        };
+        build.args(["--package", package]);
+        true
+    });
     build
         .arg("--target-dir")
         .arg(&target)
@@ -236,26 +289,28 @@ fn user_programs(root: &Path, environment: &[(&str, &str)]) -> Result<Vec<Packed
     execute(build.envs(environment.iter().copied()))?;
 
     let output = target.join(TARGET).join("user");
-    let mut names: Vec<String> = Vec::new();
-    for path in crates {
-        let source = path.join("src");
-        if source.join("main.rs").is_file() {
-            names.push(package(&path)?);
-        }
-        names.extend(binaries(&source)?);
-    }
-    names.sort();
-    names
+    components
         .into_iter()
-        .map(|name| {
-            let bytes = elf::strip(&fs::read(output.join(&name))?)?;
-            let name = name.trim_start_matches("kest-").into();
-            Ok(Packed { name, bytes })
+        .map(|(component, names)| {
+            let Component::User(package) = &component else {
+                unreachable!("only user programs are left");
+            };
+            let directory = package.trim_start_matches("kest-");
+            let main = root.join("user").join(directory).join("src/main.rs");
+            let files = names.into_iter().map(|name| -> Result<Packed> {
+                // The program of a `main.rs` has the name of its package.
+                let own = name == directory && main.is_file();
+                let file = output.join(if own { package } else { &name });
+                let bytes = elf::strip(&fs::read(file)?)?;
+                Ok(Packed { name, bytes })
+            });
+            let files = files.collect::<Result<_>>()?;
+            Ok((component, files))
         })
         .collect()
 }
 
-/// Pack every program and the sample file. `main` runs instead of the shell
+/// Pack programs and the sample file. `main` runs instead of the shell
 /// and `services` is what `user/init` starts.
 pub fn bundle(programs: &[Packed], main: Option<&str>, services: &str) -> Result<Vec<u8>> {
     let text = |name: &str, text: &str| Packed {
@@ -315,7 +370,7 @@ pub fn all() -> Result<()> {
         eprintln!("{}", Layout::read(&bytes)?.footprint(name));
         println!("{}  {OUTPUT}/{name}", sha256::of_bytes(&bytes));
     }
-    let programs = programs(&root, &[])?;
+    let programs = everyday(all_programs(&root, &[])?, None);
     let bytes = bundle(&programs, None, "")?;
     let path = format!("{OUTPUT}/bundle.bin");
     fs::write(&path, &bytes)?;

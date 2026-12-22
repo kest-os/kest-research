@@ -18,8 +18,13 @@
 //!
 //! If the main program tests a contract, each line `check NAME ok` names a
 //! promise that held. Any other line that starts with `check ` is a failure.
+//!
+//! The bundle holds only the components whose programs a scenario names in
+//! one of these lines, each with all of its programs. So a test that starts
+//! others finds them if they live beside it, and a component that does not
+//! build stops only the scenarios that need it.
 
-use crate::build::{self, Image};
+use crate::build::{self, Component, Image};
 use crate::bundle::File;
 use crate::observe;
 use crate::qemu::{self, CPUS, Device, End, Guest, MEMORY_MIB, Outcome, Step};
@@ -40,7 +45,7 @@ pub struct Scenario {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Bundle {
-    /// Every program.
+    /// Every program of the components that the scenario names.
     Programs {
         main: Option<String>,
         services: String,
@@ -198,9 +203,10 @@ pub fn all() -> Vec<Scenario> {
     ]
 }
 
-/// The scenarios that components bring along.
+/// The scenarios that components bring along, if their names contain this.
 pub fn beside_programs(
     root: &Path,
+    filter: &str,
 ) -> Result<Vec<Scenario>, Box<dyn std::error::Error + Send + Sync>> {
     let mut scenarios = Vec::new();
     for component in fs::read_dir(root.join("user"))? {
@@ -210,7 +216,11 @@ pub fn beside_programs(
         for file in files {
             let path = file?.path();
             let name = path.file_stem().and_then(|name| name.to_str());
-            let scenario = parse(name.unwrap_or_default(), &fs::read_to_string(&path)?)
+            let name = name.unwrap_or_default();
+            if !name.contains(filter) {
+                continue;
+            }
+            let scenario = parse(name, &fs::read_to_string(&path)?)
                 .map_err(|reason| format!("{}: {reason}", path.display()))?;
             scenarios.push(scenario);
         }
@@ -309,6 +319,22 @@ impl Bundle {
         program.starts_with("check-").then_some(program)
     }
 
+    /// Words that can name a program.
+    fn words(&self) -> String {
+        let Self::Programs { main, services } = self else {
+            return "init".into();
+        };
+        let main = main.as_deref().unwrap_or("shell");
+        // The program after the name of a service drives this function.
+        let drives = |line: &str| line.split(' ').nth(2).is_some_and(|word| word != "-");
+        let pci = if services.lines().any(drives) {
+            "pci"
+        } else {
+            ""
+        };
+        format!("init console {pci} {main} {services}")
+    }
+
     fn pack(&self, programs: &[File]) -> crate::Result<Option<Vec<u8>>> {
         Ok(match self {
             Self::Programs { main, services } => {
@@ -326,6 +352,20 @@ impl Bundle {
 }
 
 impl Scenario {
+    /// The components that hold a program which this scenario names, whether
+    /// it runs it, starts it as a service or types its name.
+    pub fn components(&self, all: &[(Component, Vec<String>)]) -> Vec<Component> {
+        let typed = self.script.iter().map(|(_, text)| &text[..]);
+        let words = typed.fold(self.bundle.words(), |words, text| words + " " + text);
+        let is_part = |c: char| c.is_ascii_alphanumeric() || c == '-';
+        let words: Vec<&str> = words.split(|c| !is_part(c)).collect();
+        let named = |names: &Vec<String>| names.iter().any(|name| words.contains(&&name[..]));
+        all.iter()
+            .filter(|(_, names)| named(names))
+            .map(|(component, _)| component.clone())
+            .collect()
+    }
+
     pub fn run(
         &self,
         kernel: &Path,
@@ -512,6 +552,43 @@ fn fault(text: &str, name: &str, build_id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scenario_needs_only_the_components_that_it_names() {
+        let user = |name: &str| Component::User(name.into());
+        let all: Vec<_> = [
+            ("block", "ramdisk check-block"),
+            ("console", "console talk"),
+            ("demos", "hello ram"),
+            ("init", "init"),
+            ("pci", "pci"),
+            ("shell", "shell"),
+        ]
+        .map(|(name, programs)| (user(name), programs.split(' ').map(Into::into).collect()))
+        .into_iter()
+        .chain([(Component::Linux, vec!["check-linux".into()])])
+        .collect();
+        let needs = |text: &str| parse("x", text).unwrap().components(&all);
+        let base = ["console", "init"].map(user);
+        let with = |more: &[&str]| {
+            let mut names: Vec<_> = more
+                .iter()
+                .map(|name| user(name))
+                .chain(base.clone())
+                .collect();
+            names.sort_by_key(|name| all.iter().position(|(other, _)| other == name));
+            names
+        };
+        let end = "\nexpect x\ncode 0\n";
+        let text = format!("# hello\nmain check-block 7\nservice block ramdisk - 9{end}");
+        assert_eq!(needs(&text), with(&["block"]));
+        let text = format!("main nothing\nservice block ramdisk 00:05.0{end}");
+        assert_eq!(needs(&text), with(&["block", "pci"]));
+        let text = format!("type \u{3}hello <x{end}");
+        assert_eq!(needs(&text), with(&["demos", "shell"]));
+        let linux = needs(&format!("main linux check-linux{end}"));
+        assert_eq!(linux.last(), Some(&Component::Linux));
+    }
 
     const GOOD: &str = "kest: boot\nhi\n\nkest: stop code=0 held frames=0 objects=0\nkest: halt\n";
 
