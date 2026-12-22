@@ -1,0 +1,9 @@
+# The unmodified shell of BusyBox runs scripts as it does on Linux.
+main linux check-linux-shell
+device virtio-random
+device virtio-disk
+service random virtio-random 00:04.0
+service block virtio-block 00:05.0
+service files treefs -
+expect linux shell: passed=8 failed=0
+code 0

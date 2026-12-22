@@ -55,6 +55,7 @@ const CHECKS: &[(&str, fn())] = &[
     ("a pipe stays open while it is used", closed_while_used),
     ("a signal does not end a wait", interrupted_wait),
     ("a signal stays with its program", held_signal),
+    ("a program waits for a signal", awaited_signals),
     ("programs do not wake each other", separate_sleepers),
     ("many children come and go", many_children),
     ("careless parents leave nothing", careless_parents),
@@ -110,6 +111,7 @@ unsafe extern "C" {
     fn kill(process: i32, number: i32) -> i32;
     fn waitpid(process: i32, status: *mut i32, options: i32) -> i32;
     fn getppid() -> i32;
+    fn sigsuspend(set: *const [u64; 16]) -> i32;
     fn fcntl(file: i32, command: i32, ...) -> i32;
     fn pthread_self() -> usize;
     fn pthread_kill(thread: usize, number: i32) -> i32;
@@ -1026,6 +1028,67 @@ fn held_signal() {
         thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(child.wait().unwrap().code(), Some(0));
+}
+
+fn awaited_signals() {
+    const INTERRUPTED: i32 = 4;
+    let handled = || HANDLED.load(Ordering::SeqCst);
+    // Wait with these signals blocked, whatever is blocked otherwise.
+    let suspend = |blocked: u64| {
+        let mut set = [0; 16];
+        set[0] = blocked;
+        // SAFETY: The set is as large as the library expects.
+        let result = unsafe { sigsuspend(&set) };
+        let error = io::Error::last_os_error().raw_os_error();
+        assert_eq!((result, error), (-1, Some(INTERRUPTED)));
+    };
+    on_signal(USER, counting());
+    on_signal(TERMINATE, counting());
+    block(USER, true);
+    let before = handled();
+
+    // One that waits already is enough.
+    let own = std::process::id();
+    send(own, USER).unwrap();
+    assert_eq!(handled(), before);
+    suspend(0);
+    assert_eq!(handled(), before + 1);
+    // It is blocked again.
+    send(own, USER).unwrap();
+    assert_eq!(handled(), before + 1);
+    // A blocked one does not end the wait, but another one does.
+    let sender = thread::spawn(move || {
+        block(TERMINATE, true);
+        thread::sleep(Duration::from_millis(30));
+        send(own, TERMINATE).unwrap();
+    });
+    suspend(1 << (USER - 1));
+    assert_eq!(handled(), before + 2);
+    sender.join().unwrap();
+    block(USER, false);
+    assert_eq!(handled(), before + 3);
+    // Nothing of the wait is left.
+    send(own, USER).unwrap();
+    assert_eq!(handled(), before + 4);
+
+    // This is how a shell waits for what it started.
+    on_signal(CHILD, counting());
+    block(CHILD, true);
+    let mut children = [1, 2].map(|code| child("exit").arg(code.to_string()).spawn().unwrap());
+    let mut codes = Vec::new();
+    while codes.len() < children.len() {
+        match wait_for(-1, ONLY_LOOK).unwrap() {
+            (0, _) => suspend(0),
+            (_, status) => codes.push(status >> 8),
+        }
+    }
+    codes.sort();
+    assert_eq!(codes, [1, 2]);
+    assert!(children[0].try_wait().is_err());
+    block(CHILD, false);
+    for number in [USER, TERMINATE, CHILD] {
+        on_signal(number, DEFAULT);
+    }
 }
 
 fn separate_sleepers() {

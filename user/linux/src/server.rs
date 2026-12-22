@@ -101,6 +101,8 @@ pub enum Wait {
         list: u64,
         count: usize,
     },
+    /// Until a signal arrives.
+    Signal,
 }
 
 impl Wait {
@@ -128,6 +130,8 @@ pub struct Thread {
     /// Cleared when the thread ends, for those who wait for that.
     pub clear: u64,
     pub mask: u64,
+    /// The mask that comes back after a signal that the thread waits for.
+    pub usual_mask: Option<u64>,
     pub pending: u64,
     pub alternate: Stack,
 }
@@ -237,6 +241,7 @@ impl<'a> Server<'a> {
             order: 0,
             clear,
             mask,
+            usual_mask: None,
             pending: 0,
             alternate: Stack::default(),
         }))

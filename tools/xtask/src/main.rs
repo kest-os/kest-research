@@ -6,6 +6,7 @@
 mod build;
 mod bundle;
 mod check;
+mod download;
 mod elf;
 mod limine;
 mod locate;

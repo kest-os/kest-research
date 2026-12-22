@@ -49,7 +49,7 @@ Kest has no third-party dependencies in Cargo.
 - [kernel/core](kernel/core) makes every kernel decision in safe code. It runs on the host against a [simulated machine](kernel/core/src/kernel/tests/machine.rs) with several CPUs.
 - [kernel](kernel/src) carries those decisions out on the real machine.
 - [user](user) holds the [runtime library](user/kest/src/lib.rs), the [first program](user/init/src/main.rs), the [shell](user/shell/src/main.rs), the drivers and [services](docs/architecture.md#contracts), the [server for Linux programs](docs/architecture.md#linux-programs) and small programs to try.
-- [linux](linux) holds programs for Linux that Kest runs unchanged.
+- [linux](linux) holds programs for Linux that Kest runs unchanged, and [names others](linux/foreign.txt) that only the tests download.
 - [tools/xtask](tools/xtask) builds everything, boots it in QEMU and checks the result.
 
 Read the [architecture](docs/architecture.md) to follow a boot or the [engineering guide](AGENTS.md) to build, test and debug.

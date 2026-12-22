@@ -12,11 +12,18 @@ use kest::{FOREVER, PAGE, now, println, random, registers as at};
 use kest_linux::path::{Directory, Place};
 use kest_linux::record::Facts;
 use kest_linux::regions::{self, READ, WRITE};
+use kest_linux::terminal::ATTRIBUTES;
 use kest_linux::{Errno, Result, number, signal};
 
 /// Paths start at the root for calls that name no directory.
 const CURRENT: u64 = files::CURRENT as u64;
 const VECTORS: u64 = 1024;
+
+// Ways to start a process, as `clone` names them.
+/// Share nothing, and get a signal when it ends.
+const COPY: u64 = signal::CHLD as u64;
+/// Also share memory until the other has its own, and wait for that.
+const LEND: u64 = 0x100 | 0x4000 | COPY;
 
 impl Server<'_> {
     pub fn serve(&mut self, index: usize, number: u64, arguments: [u64; 3]) {
@@ -260,7 +267,8 @@ impl Server<'_> {
             }
             number::BRK => self.set_heap(a),
             number::CLONE => return self.clone(index, arguments),
-            number::FORK => return self.clone(index, [signal::CHLD.into(), 0, 0]),
+            number::FORK => return self.clone(index, [COPY, 0, 0]),
+            number::VFORK => return self.clone(index, [LEND, 0, 0]),
             number::EXECVE => return self.execute(index, arguments).map(|()| None),
             number::WAIT4 => return self.wait_for_child(index, arguments),
             number::EXIT => {
@@ -313,6 +321,7 @@ impl Server<'_> {
                 let bytes = self.more(index)?[0];
                 self.set_mask(index, arguments, bytes)?
             }
+            number::RT_SIGSUSPEND => return self.suspend(index, a, b).map(|()| None),
             number::RT_SIGRETURN => self.leave(index)?,
             number::SIGALTSTACK => self.set_stack(index, arguments)?,
             number::KILL => self.kill(index, a, b)?,
@@ -508,6 +517,9 @@ impl Server<'_> {
 
     fn control(&mut self, file: u64, request: u64, argument: u64) -> Result<u64> {
         const GET_ATTRIBUTES: u64 = 0x5401;
+        const SET_ATTRIBUTES: u64 = 0x5402;
+        const SET_AFTER_TEXT: u64 = 0x5403;
+        const SET_AND_DISCARD: u64 = 0x5404;
         const GET_SIZE: u64 = 0x5413;
         const SET_IMPATIENT: u64 = 0x5421;
         if request == SET_IMPATIENT {
@@ -520,13 +532,17 @@ impl Server<'_> {
         }
         match request {
             GET_ATTRIBUTES => {
-                // A terminal that hands over whole lines and shows what is
-                // typed, turns carriage returns into new lines and back.
-                let mut attributes = [0; 36];
-                for (field, value) in [0x100_u32, 5, 0xbf, 0x8a3b].iter().enumerate() {
-                    attributes[field * 4..][..4].copy_from_slice(&value.to_le_bytes());
-                }
+                let attributes = self.tables.terminal.attributes();
                 self.store(argument, &attributes)?;
+            }
+            // Text is shown at once, so there is none to wait for.
+            SET_ATTRIBUTES | SET_AFTER_TEXT | SET_AND_DISCARD => {
+                let mut attributes = [0; ATTRIBUTES];
+                self.load(argument, &mut attributes)?;
+                if request == SET_AND_DISCARD {
+                    self.tables.terminal.discard();
+                }
+                self.tables.terminal.set_attributes(&attributes);
             }
             GET_SIZE => {
                 let [rows, columns] = [24_u64, 80];
@@ -668,11 +684,6 @@ impl Server<'_> {
     /// Start a thread, or a process that borrows this one's memory or has a
     /// copy of it.
     fn clone(&mut self, index: usize, [flags, stack, parent]: [u64; 3]) -> Result<Option<u64>> {
-        /// Share memory until the other has its own, wait for that, and get
-        /// a signal when it ends.
-        const LEND: u64 = 0x100 | 0x4000 | COPY;
-        /// Share nothing, and get the signal.
-        const COPY: u64 = signal::CHLD as u64;
         /// Share memory, files, handlers and everything else.
         const THREAD: u64 = 0x100 | 0x200 | 0x400 | 0x800 | 0x1_0000;
         const POINTER: u64 = 0x8_0000;
