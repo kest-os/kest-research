@@ -772,25 +772,35 @@ impl<'a> Tester<'a> {
         for index in 0..files.memory.len() {
             files.memory.write(index, name[0]);
         }
-        let mut length = files.memory.len();
         let mut written = 0;
-        while length >= SECTOR {
-            if written % PAGE as u64 == 0 {
-                for at in (0..length).step_by(PAGE) {
-                    files.memory.write(at, written + at as u64);
-                }
+        for pages in 0..MEMORY_PAGES {
+            // Unless the file is new, there is now room for a part of the
+            // next write, but not for all of it.
+            let less = (written / PAGE as u64).saturating_sub(pages) * PAGE as u64;
+            match files.resize(file, less) {
+                Ok(()) => written = less,
+                Err(Failure::NoSpace) => {}
+                Err(_) => return Err("resizing failed"),
             }
-            match files.write(file, written, length) {
-                Ok(()) => written += length as u64,
-                Err(Failure::NoSpace) => {
-                    if files.find(name, false) != Ok((file, written)) {
-                        self.parts += 1;
+            let mut length = files.memory.len();
+            while length >= SECTOR {
+                if written % PAGE as u64 == 0 {
+                    for at in (0..length).step_by(PAGE) {
+                        files.memory.write(at, written + at as u64);
                     }
-                    // The name went through the memory.
-                    files.memory.copy_in(0, &[name[0]; NAME_BYTES]);
-                    length /= 2;
                 }
-                Err(_) => return Err("a write failed"),
+                match files.write(file, written, length) {
+                    Ok(()) => written += length as u64,
+                    Err(Failure::NoSpace) => {
+                        if files.find(name, false) != Ok((file, written)) {
+                            self.parts += 1;
+                        }
+                        // The name went through the memory.
+                        files.memory.copy_in(0, &[name[0]; NAME_BYTES]);
+                        length /= 2;
+                    }
+                    Err(_) => return Err("a write failed"),
+                }
             }
         }
         Ok(written)
