@@ -7,13 +7,13 @@ SECTIONS {
     ASSERT(SIZEOF(.workspace) <= 1024, "search workspace too large")
 }
 
-/* These symbols belong to modes outside -Fl. */
+/* Trap calls outside the selected modes. wc supplies its own printf. */
 abort = unsupported;
 enprintf = unsupported;
 enregcomp = unsupported;
 eprintf = unsupported;
 exit = unsupported;
-printf = unsupported;
+PROVIDE(printf = unsupported);
 regexec = unsupported;
 snprintf = unsupported;
 strcasecmp = unsupported;

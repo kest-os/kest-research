@@ -160,9 +160,14 @@ pub fn example(root: &Path, kind: Example, environment: &[(&str, &str)]) -> Resu
 
 /// Keep all C state in the two existing user pages. The optional
 /// source port also reserves the bottom of its stack for zeroed data.
+pub enum Port<'a> {
+    Grep(&'a Path),
+    Wc(&'a Path),
+}
+
 pub fn search(
     root: &Path,
-    upstream: Option<&Path>,
+    upstream: Option<Port<'_>>,
     environment: &[(&str, &str)],
 ) -> Result<PathBuf> {
     let (output, _lock) = lock_output(root)?;
@@ -189,13 +194,24 @@ pub fn search(
             "-Wl,--oformat=binary,--build-id=none,--orphan-handling=error",
             "user/search/start.s",
         ]);
-    let name = if let Some(source) = upstream {
-        cc.args(["-Wl,-T,user/search/port.ld", "user/search/port.c", "-I"])
-            .arg(source);
-        "search-port.kex"
-    } else {
-        cc.args(["-Wl,-T,user/kex.ld", "user/search/native.c"]);
-        "search.kex"
+    let name = match upstream {
+        None => {
+            cc.args(["-Wl,-T,user/kex.ld", "user/search/native.c"]);
+            "search.kex"
+        }
+        Some(Port::Grep(source)) => {
+            cc.args(["-Wl,-T,user/search/port.ld", "user/search/port.c", "-I"])
+                .arg(source);
+            "search-port.kex"
+        }
+        Some(Port::Wc(source)) => {
+            cc.args(["-Wl,-T,user/search/port.ld", "user/search/count.c", "-I"])
+                .arg(source);
+            for file in ["rune.c", "isspacerune.c", "runetype.c"] {
+                cc.arg(source.join("libutf").join(file));
+            }
+            "wc-port.kex"
+        }
     };
     let path = output.join(name);
     execute(cc.arg("-o").arg(&path))?;

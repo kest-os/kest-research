@@ -1,8 +1,12 @@
-/* The runner appends one pattern and up to three input names.
- * Each is a zero-terminated string in an eight-byte slot. */
-extern char arguments[][8];
+/* The runner appends these bytes to the read-only program. Only the
+ * named grant supplies data. Its padded reply cannot identify EOF. */
+extern struct {
+    char pattern[8], paths[3][8];
+    unsigned char lengths[3];
+} arguments;
 extern long fetch(unsigned long key, char *destination);
-extern void emit(unsigned byte);
+extern long append(unsigned byte);
+static void emit(unsigned byte);
 
 static long
 load(const char *path, char data[65])
@@ -26,9 +30,10 @@ write_text(const char *s, unsigned tag)
 }
 
 static void
-error(const char *path, long result)
+error(const char *name, const char *path, long result)
 {
-    write_text("grep: fopen ", 128);
+    write_text(name, 128);
+    write_text(": fopen ", 128);
     write_text(path, 128);
     write_text(result == -5 ? ": No such file or directory\n" : ": Permission denied\n", 128);
 }

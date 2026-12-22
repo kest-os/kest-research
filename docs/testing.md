@@ -290,13 +290,20 @@ Fixed cases also check denied grants, truncated diagnostics, malformed inputs an
 
 ## Compare search programs
 
-To compare the native program with [sbase grep](https://dl.suckless.org/sbase/) on Linux and its [source port](architecture.md#search-comparison) in the test image, install `make` and use these commands. The optional comparison needs a writable temporary directory that permits running programs.
+To compare [sbase](https://dl.suckless.org/sbase/) grep and wc on Linux with their [source ports](architecture.md#search-comparison) in the test image, install `make` and use these commands. The optional comparison needs a writable temporary directory that permits running programs.
 
 ```sh
 mkdir -p target
 curl -fL https://dl.suckless.org/sbase/sbase-0.1.tar.gz -o target/sbase-0.1.tar.gz
 cargo xtask search target/sbase-0.1.tar.gz
 ```
+
+The runner builds each program once. Linux uses `LC_ALL=C` and real files. When running as root the runner drops privileges for both commands so the mode-000 file remains unreadable. The [cases](../tools/xtask/src/guest/search.rs) check stdout, stderr and exit status against independent expectations. Linux timings include process launch and collection. Kest timings include firmware, boot and verification, so they cannot establish relative command speed.
+
+* Seven `grep -Fl` cases also run on the native Kest search program.
+* Eight `wc -lw` cases check counts, repeated operands, open errors and totals. With `t/a.c` followed by a missing name, changing that name from `x.c` to `xx.c` to `xxx.c` takes combined output from 63 to 64 to 65 bytes. The first two must match Linux exactly. For the last the runner checks the full Linux output, the exact 64 bytes accepted on Kest, the refused final newline and exit 3.
+
+Each Linux child must be reaped. Each Kest boot checks the register trace, output, cleared stack, mappings and return of all six private frames.
 
 ## Compare frame searches
 

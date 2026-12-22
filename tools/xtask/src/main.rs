@@ -57,7 +57,7 @@ Usage: cargo xtask <command>
   frames replay TRACE     Check both searches against one saved workload
   frames reduce TRACE     Print a shorter trace with the same ownership failure
   tinycc ARCHIVE          Compile and inspect tick on Kest, then link and test it on Linux
-  search ARCHIVE          Compare native search with sbase-0.1.tar.gz on Linux and Kest
+  search ARCHIVE          Compare sbase grep and wc on Linux and Kest
   stress                  Repeat the suite with varied bundles and deliberate regressions
   debug                   Boot the kernel paused and wait for GDB";
 

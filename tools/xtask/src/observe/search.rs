@@ -7,14 +7,14 @@ use super::{
 
 pub enum Call {
     Read(u64, std::result::Result<[u8; 64], u64>),
-    Append(u8),
+    Append(u8, u64),
 }
 
 impl Call {
     fn vector(&self) -> u32 {
         match self {
             Self::Read(..) => 0x82,
-            Self::Append(_) => 0x81,
+            Self::Append(..) => 0x81,
         }
     }
 }
@@ -48,9 +48,9 @@ pub fn verify(
                 output::preserved(turn.dump, &next.entry)?;
                 (11, *key, *reason)
             }
-            Call::Append(byte) => {
+            Call::Append(byte, reply) => {
                 output::preserved(turn.dump, &next.entry)?;
-                (1, u64::from(*byte), 0)
+                (1, u64::from(*byte), *reply)
             }
         };
         let ip = register(turn.dump, "RIP")?;
