@@ -280,16 +280,15 @@ impl System {
         core::array::from_fn(|index| {
             let line = lines.next()?;
             let mut words = line.splitn(4, ' ');
-            let (name, program, function) = (words.next()?, words.next()?, words.next()?);
+            let mut word = || words.next().unwrap_or("");
+            let (name, program, function) = (word(), word(), word());
             let function = match function {
-                "-" => 0,
-                address => match pci::parse_address(address) {
-                    Some(badge) => badge,
-                    None => {
-                        self.log.line(format_args!("ignored `{line}`"));
-                        return None;
-                    }
-                },
+                "-" => Some(0),
+                address => pci::parse_address(address),
+            };
+            let Some(function) = function else {
+                self.log.line(format_args!("ignored `{line}`"));
+                return None;
             };
             // Two drivers would undo each other's work.
             if function != 0 && taken.contains(&function) {

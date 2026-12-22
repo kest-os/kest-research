@@ -1,4 +1,4 @@
-//! One behaviour at a time, on one CPU.
+//! One behaviour at a time, on one CPU unless it needs another.
 
 use super::audit::audit;
 use super::machine::{self, BUNDLE, INIT, Mode, TestKernel, enter, resume};
@@ -6,7 +6,7 @@ use crate::context::{self, ARGUMENTS, R8, R9, R10, R12, R13, RAX, RDI, RDX, RSI}
 use crate::frames::Frame;
 use crate::hardware::Hardware;
 use crate::kernel::slots::{Index, Node, Role};
-use crate::kernel::{Event, LINES, MESSAGES, Next, SLICE, State};
+use crate::kernel::{Event, LINES, MESSAGES, Next, PATIENCE, SLICE, State};
 use kest_abi::bundle::{INIT_CODE, INIT_DATA, INIT_STACK_TOP};
 use kest_abi::{Call, Error, FOREVER, Kind, MESSAGE, Message, PAGE, rights};
 use std::vec::Vec;
@@ -39,7 +39,11 @@ impl Rig {
     }
 
     fn with(frames: u64, objects: usize) -> Self {
-        let mut kernel = machine::boot(1, frames, objects);
+        Self::on(1, frames, objects)
+    }
+
+    fn on(cpus: usize, frames: u64, objects: usize) -> Self {
+        let mut kernel = machine::boot(cpus, frames, objects);
         assert!(matches!(resume(&mut kernel, 0), Next::Run { .. }));
         let init = kernel.cpus[0].current;
         let handles = [RDI, RSI, RDX, R10].map(|register| kernel.register(init, register));
@@ -965,6 +969,35 @@ fn two_programs_that_talk_cannot_starve_a_third() {
         "the worker had {turns} of 4000 turns"
     );
     enter(&mut rig.kernel, 0, Event::Tick);
+}
+
+#[test]
+fn a_woken_thread_moves_to_an_idle_cpu_only_if_this_one_stays_busy() {
+    let mut rig = Rig::on(2, 400, 200);
+    let child = rig.child(0);
+    let channel = rig.make(Call::ChannelCreate, &[rig.budget]);
+    let port = rig.give(&child, channel, rights::RECEIVE, 0);
+    rig.start(child.thread, Call::Receive, &[port, FOREVER]);
+    rig.schedule(rig.init);
+    assert!(matches!(resume(&mut rig.kernel, 1), Next::Idle { .. }));
+    rig.kernel.hardware.told = Default::default();
+
+    rig.call(rig.init, Call::Signal, &[channel, 1]).unwrap();
+    let look = rig.kernel.hardware.time + PATIENCE;
+    let next = resume(&mut rig.kernel, 0);
+    assert!(matches!(next, Next::Run { deadline, .. } if deadline <= look));
+    assert_eq!(rig.kernel.cpus[0].current, rig.init);
+    assert!(!rig.kernel.hardware.told[1]);
+
+    rig.kernel.hardware.time = look;
+    enter(&mut rig.kernel, 0, Event::Tick);
+    resume(&mut rig.kernel, 0);
+    assert_eq!(rig.kernel.cpus[0].current, rig.init);
+    assert!(rig.kernel.hardware.told[1]);
+    enter(&mut rig.kernel, 1, Event::Tick);
+    resume(&mut rig.kernel, 1);
+    assert_eq!(rig.kernel.cpus[1].current, child.thread);
+    enter(&mut rig.kernel, 1, Event::Tick);
 }
 
 #[test]

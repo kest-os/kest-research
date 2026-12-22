@@ -103,6 +103,7 @@ fn boot(program: Option<&str>, accelerated: bool) -> Result<()> {
         kernel: &kernel,
         bundle: Some(&bundle),
         memory_mib: qemu::MEMORY_MIB,
+        cpus: qemu::CPUS,
         fault: None,
         accelerated,
         devices: &[],

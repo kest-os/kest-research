@@ -1,6 +1,6 @@
 # Architecture
 
-Kest boots on one CPU. The kernel owns memory, page tables, interrupts and the choice of who runs. Everything else happens in programs.
+The kernel owns memory, page tables, interrupts and the choice of who runs. Everything else happens in programs.
 
 ## Objects
 
@@ -45,6 +45,8 @@ One call copies between two memory objects without mapping either. Services use 
 
 Budgets with runnable threads take [turns](../kernel/core/src/kernel/schedule.rs) of 5 ms, however many threads each has. A caller hands the rest of its turn to the receiver. A thread woken by an interrupt runs at once within the current turn. There are no priorities or limits on CPU time yet.
 
+Any CPU may run any thread. One that leaves threads waiting wakes an idle CPU, which wakes the next while more are left. A thread that was just woken first waits [a few microseconds](../kernel/core/src/kernel.rs) for the CPU that woke it, because a client and its service usually take turns and changing CPUs costs more than a call.
+
 ## Core and the image
 
 [Core](../kernel/core/src/kernel.rs) is a state machine in safe code. The image reports what happened on a CPU, asks what to do next and does it.
@@ -57,11 +59,13 @@ Next::Stop   -> nothing will ever run again
 
 Core reaches the machine only through the [hardware interface](../kernel/core/src/hardware.rs): load and store a word of a frame, clear a frame, read the clock, control interrupt lines and use ports. The image implements it with [real memory](../kernel/src/machine.rs). The host tests implement it with a [simulated machine](../kernel/core/src/kernel/tests/machine.rs). Both run the same decisions.
 
-One event is handled at a time. The kernel runs with interrupts masked and never blocks. Creating or destroying a large object is one event, so nothing else runs until it is done. Every core function takes a CPU number, and the simulator runs up to five CPUs. The image starts only the first.
+One event is handled at a time. The kernel runs with interrupts masked and never blocks. Every core function takes a CPU number.
+
+A [lock](../kernel/src/lock.rs) lets one CPU at a time into core, in the order they arrive. Programs run outside it. Creating or destroying a large object is one event, so until it is done every other CPU that needs the kernel waits. The kernel uses up to 32 CPUs.
 
 ### Reusing a frame
 
-A CPU can hold a translation after its table entry is gone. Before core gives back any frame, it asks the hardware to quiesce: every CPU leaves user page tables, forgets their translations and stays in the kernel until the event ends. On one CPU that means loading the kernel's own root. The simulator keeps stale translations until then and fails if one is ever still in use.
+A CPU can hold a translation after its table entry is gone. Before core gives back any frame, it asks the hardware to quiesce: every CPU leaves user page tables, forgets their translations and stays in the kernel until the event ends. The image [interrupts](../kernel/src/arch/x86_64/cpus.rs) each CPU that uses a program's root. That CPU loads the kernel's own root and then waits for the lock. The simulator keeps stale translations until then and fails if one is ever still in use.
 
 ## Boot
 
@@ -72,8 +76,9 @@ At `_start` the loader's stack and page tables are active. [`enter`](../kernel/s
 3. Set aside one run of frames for page tables, the pool's bitmap and the object table. The table has room for one object per 16 KiB of RAM.
 4. Build the kernel's page tables. Check that both roots back every page of the image with the same frame.
 5. Clear the rest of the bundle's last page.
+6. Take the other CPUs from the loader. They wait for the kernel's root.
 
-The switch moves execution onto the kernel's own stack and root. [`run`](../kernel/src/main.rs) measures the clocks, gives every remaining frame to the root budget and starts the first program.
+The switch moves execution onto the kernel's own stack and root. [`run`](../kernel/src/main.rs) measures the clocks, gives every remaining frame to the root budget, starts the first program and then lets the other CPUs in. Each sets up its own tables, interrupt controller and stacks. The kernel refuses to go on if one does not arrive. CPUs past the thirty-second stay in the loader's memory, which the kernel never uses.
 
 ### The first program
 
@@ -97,15 +102,16 @@ The lower half of each address space belongs to the program. The upper half is t
 | --- | --- |
 | `0xffff800000000000` | The direct map: every managed frame, writable and never executable. The bundle appears read-only. |
 | `0xffffffff00000000` | Uncached registers of the two interrupt controllers. |
+| `0xffffffff00200000` | The stacks of every CPU but the first. |
 | `0xffffffff80000000` | The image, with separate code, constants and data. |
 
-The [direct map](../kernel/core/src/layout.rs) leaves out the image and the memory the loader used, so it is no second way to reach the kernel. The image's [tail](../kernel/src/arch/x86_64/kernel.ld) holds three stacks with unmapped guards on both sides: one for ordinary work, one for double faults and one for non-maskable interrupts and machine checks.
+The [direct map](../kernel/core/src/layout.rs) leaves out the image and the memory the loader used, so it is no second way to reach the kernel. The image's [tail](../kernel/src/arch/x86_64/kernel.ld) holds the first CPU's three stacks with unmapped guards on both sides: one for ordinary work, one for double faults and one for non-maskable interrupts and machine checks. Every other CPU has the same three.
 
 ## Entering and leaving the kernel
 
 While a thread runs, the CPU's entry stack points at the end of the register area in that thread's own frame. An interrupt, a fault or a `syscall` therefore saves the registers [directly into it](../kernel/src/arch/x86_64/entry.s), and the kernel continues on its own stack as if a function had returned. [Core reads arguments](../kernel/core/src/context.rs) from that frame and writes results to it.
 
-Floating-point and vector registers move only when a different thread runs. Loading a selector has no lasting effect: the kernel clears the data selectors on such a switch.
+Floating-point and vector registers move only when a different thread runs or the CPU has nothing to do, because the thread may continue on another CPU. Loading a selector has no lasting effect: the kernel clears the data selectors on such a switch.
 
 A fault in a program goes to its supervisor, which can end the thread or let it retry. A program without a supervisor ends. A fault in the kernel is [fatal](#fatal-reports).
 
@@ -136,7 +142,7 @@ A provider that passes is as good as any other. Its clients cannot tell which on
 
 ## The reference machine
 
-The [runner](../tools/xtask/src/qemu.rs) starts QEMU's `q35` board under software emulation with one x86-64 CPU, 256 MiB of RAM, UEFI firmware and a serial port. The kernel checks the [CPU state](../kernel/core/src/machine.rs), the [loader handoff](../kernel/core/src/limine.rs) and the [interrupt controllers](../kernel/src/arch/x86_64/apic.rs) it relies on. `cargo xtask run --kvm` uses the host's CPU instead. No physical machine has been booted.
+The [runner](../tools/xtask/src/qemu.rs) starts QEMU's `q35` board under software emulation with four x86-64 CPUs, 256 MiB of RAM, UEFI firmware and a serial port. The kernel checks the [CPU state](../kernel/core/src/machine.rs), the [loader handoff](../kernel/core/src/limine.rs) and the [interrupt controllers](../kernel/src/arch/x86_64/apic.rs) it relies on. `cargo xtask run --kvm` uses the host's CPU instead. No physical machine has been booted.
 
 ## Records
 
@@ -150,4 +156,4 @@ If the loader's handoff or the machine does not match what the kernel supports, 
 
 ### Fatal reports
 
-A panic or exception in the kernel ends in [one report](../kernel/src/fatal.rs) with the image's build ID, then halts. An atomic exchange lets only the first caller report. A panic reports its location and never its message. A saved instruction address lets the runner [find the source line](testing.md#locate-a-fatal-report).
+A panic or exception in the kernel ends in [one report](../kernel/src/fatal.rs) with the image's build ID, then halts. An atomic exchange lets only the first caller report. It then halts every other CPU with a non-maskable interrupt. A panic reports its location and never its message. A saved instruction address lets the runner [find the source line](testing.md#locate-a-fatal-report).

@@ -33,6 +33,9 @@ pub enum Reject {
     /// One entry of the memory map is unreadable.
     MapEntry(usize),
     Inventory(inventory::Error),
+    /// The list of CPUs is unreadable or contradicts itself, or a CPU did
+    /// not start.
+    Cpus,
     /// The kernel address space could not be built, or failed a check.
     AddressSpace,
     /// No run of free frames is long enough for the kernel's own tables.
@@ -69,6 +72,7 @@ impl Reject {
             Self::Inventory(Error::OutsideRam(_)) => "map-beyond-ram",
             Self::Inventory(Error::EntryOverlap(_)) => "map-overlap",
             Self::Inventory(Error::LiveConflict(_)) => "live-conflict",
+            Self::Cpus => "cpus",
             Self::AddressSpace => "address-space",
             Self::Memory => "memory",
             Self::Bundle => "bundle",
@@ -117,7 +121,7 @@ mod tests {
     use super::Reject;
     use crate::inventory::Error;
 
-    const ALL: [Reject; 30] = [
+    const ALL: [Reject; 31] = [
         Reject::Revision,
         Reject::Machine,
         Reject::PhysicalWidth,
@@ -131,6 +135,7 @@ mod tests {
         Reject::Map,
         Reject::MapCapacity(300),
         Reject::MapEntry(7),
+        Reject::Cpus,
         Reject::AddressSpace,
         Reject::Memory,
         Reject::Bundle,

@@ -1,0 +1,8 @@
+# Programs on different CPUs print at the same time.
+main talk
+service talk talk -
+expect the program says line 2 of 30, all in one piece
+expect the program says line 9 of 30, all in one piece
+expect the program says line 16 of 30, all in one piece
+expect the program says line 23 of 30, all in one piece
+code 0
