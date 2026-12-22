@@ -77,7 +77,7 @@ The switch moves execution onto the kernel's own stack and root. [`run`](../kern
 
 The [bundle](../abi/src/bundle.rs) is one file that the loader places in memory next to the kernel. Its first page describes the first program and lists the other files. The kernel maps that program directly from the bundle and copies only its initial data. It understands no other executable format.
 
-[init](../user/init/src/main.rs) receives handles to its space, the root budget, the machine and the bundle. It gives the [console driver](../user/console/src/main.rs) the serial port, its interrupt and the receiving end of the console channel, and nothing else. If the driver ends, init starts another one on the same channel. The [shell](../user/shell/src/main.rs) receives a console, the bundle and most of the memory. When it ends, init stops the machine with its exit code.
+[init](../user/init/src/main.rs) receives handles to its space, the root budget, the machine and the bundle. It gives the [console driver](../user/console/src/main.rs) the serial port, its interrupt and the receiving end of the console channel, and nothing else. If the driver ends, init starts another one on the same channel. The driver keeps nothing that a client could not ask for again. The [shell](../user/shell/src/main.rs) receives a console, the bundle and most of the memory. When it ends, init stops the machine with its exit code.
 
 A program finds its handles by name in a read-only [startup page](../abi/src/startup.rs). What is not listed there was not granted.
 

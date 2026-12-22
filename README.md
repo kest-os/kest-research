@@ -29,6 +29,7 @@ Your terminal becomes the console. Try these at the prompt.
 | `hello` | A program prints a line and ends. |
 | `crash` | A program reads memory it was never given. Only that program ends. |
 | `spin`, then Ctrl-C | A program that never yields is stopped anyway. |
+| `spin`, then Ctrl-\ and Ctrl-C | The console driver itself ends. Another one takes over, and Ctrl-C still works. |
 | `greedy` | A program takes all the memory it can get. Its budget runs out and nobody else notices. |
 | `lines < sample` | A program counts the lines, words and bytes of the one file it was handed. |
 | `exit` | The machine stops and reports that every frame and object was given back. |

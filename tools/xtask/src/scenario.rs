@@ -125,6 +125,25 @@ pub fn all() -> Vec<Scenario> {
                 },
             )
         },
+        // The console driver ends while a program runs. The next one still
+        // stops the program, and a Ctrl-C at the prompt stops nothing.
+        Scenario {
+            script: &[
+                (PROMPT, "spin\r"),
+                ("Spinning. Press Ctrl-C.\n", "\u{1c}"),
+                ("init: restarted the console\n", "\u{3}"),
+                (PROMPT, "\u{3}hello\r"),
+                (PROMPT, "exit\r"),
+            ],
+            ..scenario(
+                "console-restart",
+                Bundle::Shell,
+                Expect::Stops {
+                    code: 0,
+                    texts: &["spin: stopped\n", "Hello from user space.\n"],
+                },
+            )
+        },
         // Type ahead, faster than any program reads.
         Scenario {
             script: &[(PROMPT, "hello a\rhello b\rhello c\rexit 3\r")],

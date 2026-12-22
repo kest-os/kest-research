@@ -4,22 +4,22 @@
 //! | --- | --- | --- |
 //! | [`WRITE`] | operation, length, 16 bytes | zero |
 //! | [`READ`] | operation | length, 16 bytes. Waits for at least one byte. |
-//! | [`WATCH`] | operation, and a channel that can be signalled | zero |
+//! | [`INTERRUPT`] | operation | zero. Waits until someone presses Ctrl-C. |
 //!
-//! After [`WATCH`] the service signals [`INTERRUPTED`] on that channel each
-//! time someone presses Ctrl-C, which then does not appear as input.
+//! Ctrl-C does not appear as input. The service remembers nothing about its
+//! clients between calls. If its driver is replaced, those who wait learn
+//! that their call was lost and simply ask again.
 
 use crate::object::Channel;
-use crate::{Error, Result, rights, startup};
+use crate::{Error, Result, startup};
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const WRITE: u64 = 1;
 pub const READ: u64 = 2;
-pub const WATCH: u64 = 3;
+pub const INTERRUPT: u64 = 3;
 /// Bytes in one message.
 pub const CHUNK: usize = 16;
-pub const INTERRUPTED: u64 = 1 << 63;
 /// The name under which programs receive the service.
 pub const NAME: &str = "console";
 
@@ -65,10 +65,9 @@ impl Console {
         Ok((length as usize).min(CHUNK))
     }
 
-    /// Hear about Ctrl-C on `channel`.
-    pub fn watch(&self, channel: &Channel) -> Result<()> {
-        let signal = channel.duplicate(rights::SIGNAL)?.into_raw();
-        self.0.call_with(signal, [WATCH, 0, 0, 0]).map(|_| ())
+    /// Wait until someone presses Ctrl-C.
+    pub fn interrupt(&self) -> Result<()> {
+        self.0.call([INTERRUPT, 0, 0, 0]).map(|_| ())
     }
 }
 

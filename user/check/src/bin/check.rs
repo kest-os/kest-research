@@ -14,7 +14,7 @@ use kest::console::NAME;
 use kest::launch::Launch;
 use kest::map::Mapping;
 use kest::object::{Budget, Channel, Memory, Message, Space, sleep};
-use kest::{Error, FOREVER, PAGE, Result, now, println, rights, startup};
+use kest::{Error, FOREVER, PAGE, Result, now, println, rights, startup, thread};
 
 kest::main!(main);
 
@@ -360,20 +360,7 @@ extern "C" fn hold_registers(seed: u64) -> ! {
 }
 
 fn start_thread(world: &World, function: extern "C" fn(u64) -> !, argument: u64) -> Result<()> {
-    let stack = world.budget.memory(4)?;
-    let mapping = Mapping::new(&world.space, &stack, true)?;
-    let end = mapping.end();
-    // The stack must outlive the thread, which only ends with the check.
-    core::mem::forget(mapping);
-    // SAFETY: The function never returns, so the missing return address
-    // only matters for alignment: a function expects RSP to be eight below
-    // a 16-byte boundary.
-    unsafe {
-        world
-            .space
-            .start(function as *const () as u64, end - 8, argument)?
-    };
-    Ok(())
+    thread::spawn(&world.space, &world.budget, function, argument).map(|_| ())
 }
 
 fn registers_survive(world: &World) -> core::result::Result<(), Failure> {

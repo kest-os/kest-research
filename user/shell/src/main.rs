@@ -6,18 +6,21 @@
 #![no_std]
 #![no_main]
 
+use core::sync::atomic::{AtomicU64, Ordering};
 use kest::bundle;
-use kest::console::{CHUNK, Console, INTERRUPTED, NAME};
+use kest::console::{CHUNK, Console, NAME};
 use kest::launch::Launch;
 use kest::map::Mapping;
 use kest::object::{Budget, Channel, Memory, Message, Space};
-use kest::{Error, FOREVER, PAGE, Result, print, println, startup};
+use kest::{Error, FOREVER, PAGE, Result, print, println, rights, startup, thread};
 
 kest::main!(main);
 
 const PROGRAM_FRAMES: u64 = 4096;
 const PROGRAM_OBJECTS: u64 = 256;
 const LINE: usize = 256;
+/// The bit that says someone pressed Ctrl-C.
+const INTERRUPTED: u64 = 1;
 
 const HELP: &str = "\
 Type the name of a program to run it, with `< FILE` to give it a file.
@@ -26,7 +29,9 @@ Ctrl-C stops a running program.
   ls      list the programs and files in the bundle
   free    show what this shell may still use
   help    show this text
-  exit    stop the machine";
+  exit    stop the machine
+
+Ctrl-\\ ends the console driver itself. Another one takes over.";
 
 struct Shell {
     space: Space,
@@ -63,7 +68,7 @@ fn main() -> u64 {
         unread: 0..0,
         launched: 0,
     };
-    if shell.console.watch(&shell.events).is_err() {
+    if shell.listen_for_interrupts().is_err() {
         return 1;
     }
     println!("Kest. Type `help` for help.");
@@ -109,7 +114,33 @@ fn main() -> u64 {
     }
 }
 
+/// What the second thread needs, by handle value.
+static CONSOLE: AtomicU64 = AtomicU64::new(0);
+
+/// Turn every Ctrl-C into a signal, so that the first thread can wait for it
+/// and for a program at the same time.
+extern "C" fn forward_interrupts(events: u64) -> ! {
+    let events = Channel::from_raw(events);
+    let console = Console::new(Channel::from_raw(CONSOLE.load(Ordering::Relaxed)));
+    loop {
+        match console.interrupt() {
+            Ok(()) if events.signal(INTERRUPTED).is_ok() => {}
+            // The driver was replaced. Ask the new one.
+            Err(Error::Lost) => {}
+            _ => kest::end_thread(),
+        }
+    }
+}
+
 impl Shell {
+    fn listen_for_interrupts(&self) -> Result<()> {
+        let console = self.console.channel().duplicate(rights::CALL)?;
+        CONSOLE.store(console.into_raw(), Ordering::Relaxed);
+        let events = self.events.duplicate(rights::SIGNAL)?.into_raw();
+        thread::spawn(&self.space, &self.budget, forward_interrupts, events)?;
+        Ok(())
+    }
+
     fn file(&self, name: &str) -> Result<&'static [u8]> {
         bundle::files(self.files)
             .find(|file| file.name == name)
@@ -157,6 +188,8 @@ impl Shell {
         self.launched += 1;
         let badge = self.launched;
         let budget = self.budget.create(PROGRAM_FRAMES, PROGRAM_OBJECTS)?;
+        // A Ctrl-C at the prompt was not meant for this program.
+        while self.events.receive(0).is_ok() {}
         let started = self.start(&budget, badge, program, arguments, input);
         if let Err(error) = started {
             let _ = budget.destroy();
@@ -202,7 +235,7 @@ impl Shell {
             supervisor: Some(&supervisor),
             arguments: arguments.as_bytes(),
         };
-        let console = self.console.channel().duplicate(kest::rights::CALL)?;
+        let console = self.console.channel().duplicate(rights::CALL)?;
         match input {
             None => launch.start(program, [(NAME, console.into_raw())])?,
             Some(bytes) => {
@@ -214,7 +247,7 @@ impl Shell {
                     mapping.write(0, bytes.len() as u64);
                     mapping.copy_in(8, bytes);
                 }
-                let input = memory.duplicate(kest::rights::READ)?;
+                let input = memory.duplicate(rights::READ)?;
                 launch.start(
                     program,
                     [(NAME, console.into_raw()), ("input", input.into_raw())],

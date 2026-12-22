@@ -16,6 +16,7 @@ pub mod map;
 pub mod object;
 pub mod startup;
 pub mod sys;
+pub mod thread;
 
 pub use kest_abi::{Call, Error, FOREVER, PAGE, bundle, rights};
 

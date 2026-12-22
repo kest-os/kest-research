@@ -4,7 +4,7 @@
 #![no_std]
 #![no_main]
 
-use kest::console::{CHUNK, INTERRUPTED, READ, WATCH, WRITE, pack, unpack};
+use kest::console::{CHUNK, INTERRUPT, READ, WRITE, pack, unpack};
 use kest::object::{Channel, Interrupt, Message, Ports, Token};
 use kest::{Error, FOREVER, Result, startup};
 
@@ -31,8 +31,11 @@ const READY: u8 = 0x0b;
 /// Bytes typed ahead of any reader. More are dropped.
 const QUEUE: usize = 1024;
 const READERS: usize = 8;
-const WATCHERS: usize = 8;
+const WAITING: usize = 8;
 const CTRL_C: u8 = 3;
+/// Ends this driver, to show that another takes over.
+const CTRL_BACKSLASH: u8 = 0x1c;
+const ASKED_TO_END: u64 = 1;
 
 struct Driver {
     ports: Ports,
@@ -40,8 +43,10 @@ struct Driver {
     queue: [u8; QUEUE],
     first: usize,
     length: usize,
+    ending: bool,
     readers: [Option<Token>; READERS],
-    watchers: [Option<Channel>; WATCHERS],
+    /// Those who wait for Ctrl-C.
+    waiting: [Option<Token>; WAITING],
 }
 
 fn main() -> u64 {
@@ -52,12 +57,23 @@ fn main() -> u64 {
         queue: [0; QUEUE],
         first: 0,
         length: 0,
+        ending: false,
         readers: [const { None }; READERS],
-        watchers: [const { None }; WATCHERS],
+        waiting: [const { None }; WAITING],
     };
     match driver.serve(&listen) {
-        Ok(()) => 0,
+        Ok(()) => ASKED_TO_END,
         Err(error) => error as u64,
+    }
+}
+
+/// Remember who asked, or refuse if there are too many.
+fn keep(slots: &mut [Option<Token>], token: Token) {
+    match slots.iter_mut().find(|slot| slot.is_none()) {
+        Some(slot) => *slot = Some(token),
+        None => {
+            let _ = token.reply([Error::Limit as u64, 0, 0, 0]);
+        }
     }
 }
 
@@ -70,7 +86,7 @@ impl Driver {
         self.ports.write(INTERRUPTS, RECEIVED)?;
         // Input may have arrived before the interrupt was enabled.
         self.collect()?;
-        loop {
+        while !self.ending {
             match listen.receive(FOREVER)? {
                 Message::Signal(_) => {
                     self.collect()?;
@@ -79,12 +95,7 @@ impl Driver {
                     // between the two steps above.
                     self.collect()?;
                 }
-                Message::Call {
-                    words,
-                    handle,
-                    token,
-                    ..
-                } => match words[0] {
+                Message::Call { words, token, .. } => match words[0] {
                     WRITE => {
                         let length = (words[1] as usize).min(CHUNK);
                         for &byte in &unpack([words[2], words[3]])[..length] {
@@ -96,21 +107,10 @@ impl Driver {
                         let _ = token.reply([0; 4]);
                     }
                     READ => {
-                        match self.readers.iter_mut().find(|slot| slot.is_none()) {
-                            Some(slot) => *slot = Some(token),
-                            None => {
-                                let _ = token.reply([0; 4]);
-                            }
-                        }
+                        keep(&mut self.readers, token);
                         self.answer();
                     }
-                    WATCH => {
-                        let slot = self.watchers.iter_mut().find(|slot| slot.is_none());
-                        if let (Some(slot), Some(handle)) = (slot, handle) {
-                            *slot = Some(Channel::from_raw(handle.into_raw()));
-                        }
-                        let _ = token.reply([0; 4]);
-                    }
+                    INTERRUPT => keep(&mut self.waiting, token),
                     _ => {
                         let _ = token.reply([Error::UnknownCall as u64, 0, 0, 0]);
                     }
@@ -118,6 +118,7 @@ impl Driver {
                 _ => {}
             }
         }
+        Ok(())
     }
 
     fn send(&self, byte: u8) -> Result<()> {
@@ -131,17 +132,18 @@ impl Driver {
     fn collect(&mut self) -> Result<()> {
         while self.ports.read(LINE_STATUS)? & RECEIVED != 0 {
             let byte = self.ports.read(DATA)?;
-            if byte == CTRL_C {
-                for slot in &mut self.watchers {
-                    if let Some(watcher) = slot
-                        && watcher.signal(INTERRUPTED).is_err()
-                    {
-                        *slot = None;
+            match byte {
+                CTRL_C => {
+                    for token in self.waiting.iter_mut().filter_map(Option::take) {
+                        let _ = token.reply([0; 4]);
                     }
                 }
-            } else if self.length < QUEUE {
-                self.queue[(self.first + self.length) % QUEUE] = byte;
-                self.length += 1;
+                CTRL_BACKSLASH => self.ending = true,
+                _ if self.length < QUEUE => {
+                    self.queue[(self.first + self.length) % QUEUE] = byte;
+                    self.length += 1;
+                }
+                _ => {}
             }
         }
         self.answer();
