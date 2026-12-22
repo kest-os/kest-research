@@ -215,14 +215,44 @@ const MISTAKES: &[Mistake] = &[
     Mistake {
         what: "wake a sleeper before its deadline",
         file: "schedule.rs",
-        from: "while self.first_deadline() <= now {",
-        to: "while self.first_deadline() <= now + 1 {",
+        from: "        self.first_deadline() <= now",
+        to: "        self.first_deadline() <= now + 1",
     },
     Mistake {
         what: "let two programs that talk keep the CPU",
         file: "schedule.rs",
-        from: "                self.dequeue(index);\n                chosen = index;",
-        to: "                self.dequeue(index);\n                chosen = index;\n                self.cpus[cpu].slice_end = now + SLICE;",
+        from: "                if !state.lent {\n                    self.begin_turn(budget, now);",
+        to: "                if state.lent {\n                    self.cpus[cpu].turn_end = now + TURN;",
+    },
+    Mistake {
+        what: "start an interrupted turn from its beginning",
+        file: "schedule.rs",
+        from: "        cpu.turn_end = now + left;",
+        to: "        cpu.turn_end = now + TURN;",
+    },
+    Mistake {
+        what: "let an interrupt give a budget more than its turn",
+        file: "schedule.rs",
+        from: "self.enqueue(index, self.time_left(budget) > 0);",
+        to: "self.enqueue(index, true);",
+    },
+    Mistake {
+        what: "give every interrupted thread a new turn",
+        file: "schedule.rs",
+        from: "            budget.left = budget.left.min(left);",
+        to: "",
+    },
+    Mistake {
+        what: "take the rest of a turn from a budget's other threads",
+        file: "schedule.rs",
+        from: "if budget.left > 0 && budget.runnable.first != NONE {",
+        to: "if false {",
+    },
+    Mistake {
+        what: "let a client spend the turn of its server",
+        file: "schedule.rs",
+        from: ".lent = self.slots.resolve(turn) != Some(own);",
+        to: ".lent = true;",
     },
     Mistake {
         what: "favour a budget with many threads",
@@ -231,10 +261,16 @@ const MISTAKES: &[Mistake] = &[
         to: "",
     },
     Mistake {
+        what: "favour a budget whose threads wake each other",
+        file: "schedule.rs",
+        from: "    fn begin_turn(&mut self, budget: Index, now: u64) {\n        self.go_last(budget);",
+        to: "    fn begin_turn(&mut self, budget: Index, now: u64) {",
+    },
+    Mistake {
         what: "run a thread on two CPUs",
         file: "schedule.rs",
-        from: "                self.dequeue(index);\n                chosen = index;",
-        to: "                chosen = index;",
+        from: "                self.dequeue(index);\n                if !state.lent {",
+        to: "                if !state.lent {",
     },
     Mistake {
         what: "keep a program alive because it knows itself",

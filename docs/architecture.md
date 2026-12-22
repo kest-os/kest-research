@@ -43,7 +43,7 @@ One call copies between two memory objects without mapping either. Services use 
 
 ### Time
 
-Budgets with runnable threads take [turns](../kernel/core/src/kernel/schedule.rs), however many threads each has. A caller hands the rest of its turn to the receiver. A thread woken by an interrupt runs at once within the current turn. There are no priorities, and no budget is [promised a share](#known-gaps) of CPU time.
+Budgets with runnable threads take [turns](../kernel/core/src/kernel/schedule.rs) of 5 ms, however many threads each has. Each has one turn before any has another. It can use the turn in pieces, so an interrupted thread later gets the rest of it. A thread woken by an interrupt or the clock runs at once on the turn of its own budget, or waits for the next one if that is used up. A caller lends its turn to the receiver until the answer comes. There are no priorities, and no budget is [promised a share](#known-gaps) of CPU time.
 
 Any CPU may run any thread. One that leaves threads waiting wakes an idle CPU, which wakes the next while more are left. A thread that was just woken first waits [up to 20 microseconds](../kernel/core/src/kernel.rs) for the CPU that woke it, because a client and its service usually take turns and changing CPUs costs more than a call.
 

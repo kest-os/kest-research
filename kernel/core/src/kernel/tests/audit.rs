@@ -4,8 +4,8 @@ use super::machine::{Mode, TestKernel};
 use crate::frames::Frame;
 use crate::hardware::Hardware;
 use crate::inventory::PAGE_SIZE;
-use crate::kernel::slots::{Index, List, NONE, Node, Role};
-use crate::kernel::{Backing, CPUS, Device, State, spaces};
+use crate::kernel::slots::{Index, List, NONE, Node, Ref, Role};
+use crate::kernel::{Backing, CPUS, Device, State, TURN, spaces};
 use crate::tables::{self, ENTRIES, PRESENT, USER_ENTRIES};
 use kest_abi::rights;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -75,6 +75,7 @@ pub fn audit(kernel: &TestKernel) {
         frames: BTreeMap::new(),
     };
     assert_eq!(kernel.doomed, List::default());
+    assert!(!kernel.interrupting);
 
     // Who refers to what, according to the referring objects.
     let mut references: HashMap<Index, u32> = HashMap::new();
@@ -160,6 +161,7 @@ pub fn audit(kernel: &TestKernel) {
                 assert!(frames <= budget.frame_limit && objects <= budget.object_limit);
                 let useful = expected > 0 || objects > 0 || index == kernel.root_budget;
                 assert!(useful, "an empty budget has no name");
+                assert!(budget.lap <= kernel.lap && budget.left <= TURN);
                 let ring = members(kernel, kernel.ring, Role::Queue);
                 assert_eq!(ring.contains(&index), budget.runnable != List::default());
                 for thread in members(kernel, budget.runnable, Role::Queue) {
@@ -192,6 +194,8 @@ pub fn audit(kernel: &TestKernel) {
                 assert!(listed.contains(&index));
                 let timers = members(kernel, kernel.timers, Role::Timer);
                 assert_eq!(timers.contains(&index), thread.timed);
+                let paused = thread.turn != Ref::default();
+                assert!(!paused || thread.state == State::Ready);
                 if thread.timed {
                     assert!(matches!(thread.state, State::Receiving(_)));
                 }

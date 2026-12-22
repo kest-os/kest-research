@@ -6,17 +6,17 @@ use crate::context::{self, ARGUMENTS, R8, R9, R10, R12, R13, RAX, RDI, RDX, RSI}
 use crate::frames::Frame;
 use crate::hardware::Hardware;
 use crate::kernel::slots::{Index, Node, Role};
-use crate::kernel::{Event, LINES, MESSAGES, Next, PATIENCE, SLICE, State};
+use crate::kernel::{Event, LINES, MESSAGES, Next, PATIENCE, State, TURN};
 use kest_abi::bundle::{INIT_CODE, INIT_DATA, INIT_STACK_TOP};
 use kest_abi::{Call, Error, FOREVER, Kind, MESSAGE, Message, PAGE, rights};
 use std::vec::Vec;
 
-struct Rig {
-    kernel: TestKernel,
-    init: Index,
+pub(super) struct Rig {
+    pub kernel: TestKernel,
+    pub init: Index,
     space: u64,
-    budget: u64,
-    machine: u64,
+    pub budget: u64,
+    pub machine: u64,
     bundle: u64,
 }
 
@@ -34,11 +34,11 @@ impl Drop for Rig {
 type Registers = [u64; crate::tables::ENTRIES];
 
 impl Rig {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self::with(400, 200)
     }
 
-    fn with(frames: u64, objects: usize) -> Self {
+    pub fn with(frames: u64, objects: usize) -> Self {
         Self::on(1, frames, objects)
     }
 
@@ -59,7 +59,7 @@ impl Rig {
     }
 
     /// Give the CPU to `thread`. Any other thread yields.
-    fn schedule(&mut self, thread: Index) {
+    pub fn schedule(&mut self, thread: Index) {
         for _ in 0..1000 {
             if !matches!(resume(&mut self.kernel, 0), Next::Run { .. }) {
                 break;
@@ -75,7 +75,7 @@ impl Rig {
     }
 
     /// Make a call and leave its results in the thread's registers.
-    fn start(&mut self, thread: Index, call: Call, arguments: &[u64]) {
+    pub fn start(&mut self, thread: Index, call: Call, arguments: &[u64]) {
         self.schedule(thread);
         self.kernel.set_register(thread, RAX, call as u64);
         for (index, register) in ARGUMENTS.into_iter().enumerate() {
@@ -87,7 +87,7 @@ impl Rig {
     }
 
     /// The result of a call that has finished.
-    fn result(&self, thread: Index) -> Result<Registers, Error> {
+    pub fn result(&self, thread: Index) -> Result<Registers, Error> {
         let state = self.kernel.slots.thread(thread).state;
         assert!(
             matches!(state, State::Ready | State::Running(_)),
@@ -105,7 +105,7 @@ impl Rig {
     }
 
     /// A call by the first program that returns a handle.
-    fn make(&mut self, call: Call, arguments: &[u64]) -> u64 {
+    pub fn make(&mut self, call: Call, arguments: &[u64]) -> u64 {
         self.call(self.init, call, arguments).unwrap()[RDI]
     }
 
@@ -115,7 +115,7 @@ impl Rig {
     }
 
     /// A program with one thread in a budget of its own.
-    fn child(&mut self, supervisor: u64) -> Child {
+    pub fn child(&mut self, supervisor: u64) -> Child {
         let budget = self.make(Call::BudgetCreate, &[self.budget, 40, 40]);
         let space = self.make(Call::SpaceCreate, &[budget, supervisor]);
         let thread = self.make(Call::ThreadCreate, &[space, 0x1000, 0x2000, 7]);
@@ -131,16 +131,16 @@ impl Rig {
     }
 
     /// Copy a handle into a child with chosen rights and badge.
-    fn give(&mut self, child: &Child, handle: u64, rights: u64, badge: u64) -> u64 {
+    pub fn give(&mut self, child: &Child, handle: u64, rights: u64, badge: u64) -> u64 {
         let copy = self.make(Call::Duplicate, &[handle, rights, badge]);
         self.make(Call::Grant, &[child.space, copy])
     }
 }
 
-struct Child {
-    budget: u64,
-    space: u64,
-    thread: Index,
+pub(super) struct Child {
+    pub budget: u64,
+    pub space: u64,
+    pub thread: Index,
 }
 
 #[test]
@@ -1101,8 +1101,8 @@ fn budgets_share_the_cpu_whatever_their_number_of_threads() {
         1,
     );
     let spent = [many.budget, one.budget].map(|b| rig.numbers(b)[4]);
-    assert_eq!(spent[0] - start[0], 20 * SLICE);
-    assert_eq!(spent[1] - start[1], 20 * SLICE);
+    assert_eq!(spent[0] - start[0], 20 * TURN);
+    assert_eq!(spent[1] - start[1], 20 * TURN);
     order.sort();
     order.dedup();
     assert_eq!(order.len(), 9, "every thread had a turn");
@@ -1119,7 +1119,7 @@ fn two_programs_that_talk_cannot_starve_a_third() {
     for _ in 0..4000 {
         assert!(matches!(resume(&mut rig.kernel, 0), Next::Run { .. }));
         let current = rig.kernel.cpus[0].current;
-        rig.kernel.hardware.time += SLICE / 100;
+        rig.kernel.hardware.time += TURN / 100;
         if current == worker.thread {
             turns += 1;
             enter(&mut rig.kernel, 0, Event::Tick);
@@ -1143,7 +1143,7 @@ fn two_programs_that_talk_cannot_starve_a_third() {
         }
     }
     // Three budgets have work, but the two that talk never both at once.
-    // They share their slices, and the worker gets half of all time.
+    // They share their turns, and the worker gets half of all time.
     assert!(
         (1800..2200).contains(&turns),
         "the worker had {turns} of 4000 turns"
