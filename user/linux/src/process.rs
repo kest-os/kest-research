@@ -576,7 +576,7 @@ impl<'a> Process<'a> {
         let threads = self.tables.threads.iter().flatten();
         if threads
             .into_iter()
-            .any(|thread| matches!(thread.wait, Wait::Input { .. } | Wait::Poll { .. }))
+            .any(|thread| matches!(thread.wait, Wait::Input { .. }))
         {
             self.input.want();
         }

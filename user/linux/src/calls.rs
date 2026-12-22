@@ -391,10 +391,11 @@ impl Process<'_> {
         let length = bytes.min(MOST) as usize;
         let count = self.read_input(buffer, length)?;
         if count.is_none() {
+            // Also for those who do not wait, or nothing would ever arrive.
+            self.input.want();
             if !self.is_patient(file)? {
                 return Err(Errno::AGAIN);
             }
-            self.input.want();
             self.wait(index, Wait::Input { buffer, length }, FOREVER);
         }
         Ok(count)
@@ -424,7 +425,12 @@ impl Process<'_> {
             let found = match (file, self.tables.files.kind(file as u64)) {
                 (..0, _) => 0,
                 (_, Err(_)) => UNKNOWN,
-                (_, Ok(Open::Terminal)) if !self.tables.terminal.is_ready() => wanted & WRITABLE,
+                (_, Ok(Open::Terminal)) if !self.tables.terminal.is_ready() => {
+                    if wanted & READABLE != 0 {
+                        self.input.want();
+                    }
+                    wanted & WRITABLE
+                }
                 _ => wanted & (READABLE | WRITABLE),
             };
             let word = word & 0xffff_ffff_ffff | u64::from(found) << 48;
@@ -449,7 +455,6 @@ impl Process<'_> {
         if ready != 0 {
             return Ok(Some(ready));
         }
-        self.input.want();
         self.wait(index, Wait::Poll { list, count }, deadline);
         Ok(None)
     }

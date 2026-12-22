@@ -1,9 +1,14 @@
 //! Greets whoever answers. An ordinary Linux program.
 //!
 //! With the argument `overflow` a thread uses up its stack instead. With
-//! `slow` it waits a while without looking at the input.
+//! `slow` it waits a while without looking at the input, and with `eager` it
+//! looks all the time and never waits.
 
-use std::io::{BufRead, IsTerminal, Write};
+use std::fs::OpenOptions;
+use std::io::{BufRead, ErrorKind, IsTerminal, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::time::Duration;
 
 unsafe extern "C" {
     fn poll(list: *mut u8, count: u64, milliseconds: i32) -> i32;
@@ -22,6 +27,9 @@ fn main() -> std::io::Result<()> {
         println!("typed: {:?}", reader.join().unwrap().unwrap()?);
         return Ok(());
     }
+    if std::env::args().nth(1).as_deref() == Some("eager") {
+        return eager();
+    }
     if std::env::args().nth(1).as_deref() == Some("overflow") {
         let thread = std::thread::Builder::new().name("deep".into());
         let result = thread.spawn(|| deep(1))?.join();
@@ -37,6 +45,35 @@ fn main() -> std::io::Result<()> {
         println!("Hello {}, this is Linux.", name.trim());
     }
     println!("terminal: {}", input.is_terminal());
+    Ok(())
+}
+
+fn eager() -> std::io::Result<()> {
+    const DO_NOT_WAIT: i32 = 0x800;
+    const READABLE: u64 = 1;
+    let pause = || std::thread::sleep(Duration::from_millis(5));
+    let mut options = OpenOptions::new();
+    let mut terminal = options
+        .read(true)
+        .custom_flags(DO_NOT_WAIT)
+        .open("/dev/tty")?;
+    let mut bytes = [0; 64];
+    println!("Read this.");
+    let count = loop {
+        match terminal.read(&mut bytes) {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => pause(),
+            result => break result?,
+        }
+    };
+    println!("read: {}", bytes[..count].escape_ascii());
+    println!("Look for this.");
+    let mut entry = (terminal.as_raw_fd() as u64 | READABLE << 32).to_le_bytes();
+    // SAFETY: The list has one entry.
+    while unsafe { poll(entry.as_mut_ptr(), 1, 0) } == 0 {
+        pause();
+    }
+    let count = terminal.read(&mut bytes)?;
+    println!("found: {}", bytes[..count].escape_ascii());
     Ok(())
 }
 
