@@ -446,10 +446,13 @@ impl<'a, D: Disk> Volume<'a, D> {
         Ok((File(number), 0))
     }
 
-    pub fn list(&self, index: u64) -> Result<(File, u64, Name)> {
-        let index = usize::try_from(index).unwrap_or(usize::MAX);
-        let entry = self.tables.files.iter().flatten().nth(index);
-        entry
+    /// A file never changes its place, and its number tells the place even
+    /// after it is gone.
+    pub fn list(&self, after: Option<File>) -> Result<(File, u64, Name)> {
+        let first = after.map_or(0, |file| (file.0 % FILES as u64) as usize + 1);
+        let rest = self.tables.files[first..].iter();
+        rest.flatten()
+            .next()
             .map(|entry| (File(entry.number), entry.record.size, entry.record.name))
             .ok_or(Failure::NotFound)
     }

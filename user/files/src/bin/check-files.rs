@@ -168,10 +168,11 @@ fn run(seed: u64) -> Outcome {
     let mut store = tester.start()?;
     let files = tester.connect(&store)?;
     ensure(
-        files.list(0) == Err(Failure::NotFound),
+        files.list(None) == Err(Failure::NotFound),
         "a new store is not empty",
     )?;
     tester.refusals(&files)?;
+    tester.listing(&files)?;
     drop(files);
 
     for crash in 0..CRASHES {
@@ -279,17 +280,19 @@ impl<'a> Tester<'a> {
         let state = &model.now;
         let mut numbers = [None; FILES];
         let expected = state.names.iter().flatten().count();
-        for index in 0..=expected as u64 {
-            match files.list(index) {
+        let mut last = None;
+        for index in 0..=expected {
+            match files.list(last) {
                 Ok((number, size, name)) => {
                     let at = state.names.iter().position(|known| *known == Some(name));
                     let at = at.ok_or("a file exists that should not")?;
                     ensure(numbers[at].is_none(), "a file was listed twice")?;
                     ensure(size == state.sizes[at] as u64, "a file has the wrong size")?;
                     numbers[at] = Some(number);
+                    last = Some(number);
                 }
                 Err(Failure::NotFound) => {
-                    ensure(index == expected as u64, "a file is missing")?;
+                    ensure(index == expected, "a file is missing")?;
                 }
                 Err(_) => return Err("listing failed"),
             }
@@ -520,8 +523,7 @@ impl<'a> Tester<'a> {
             ([WRITE, !file.0, 0, 1], Failure::NotFound),
             ([RESIZE, !file.0, 0, 0], Failure::NotFound),
             ([REMOVE, !file.0, 0, 0], Failure::NotFound),
-            ([LIST, 1, 0, 0], Failure::NotFound),
-            ([LIST, u64::MAX, 0, 0], Failure::NotFound),
+            ([LIST, file.0, 0, 0], Failure::NotFound),
             ([99, 0, 0, 0], Failure::Invalid),
         ] {
             files.memory.copy_in(0, b"a name");
@@ -530,12 +532,44 @@ impl<'a> Tester<'a> {
                 return Err("a request that breaks a rule was not refused");
             }
         }
-        let listed = files.list(0).map_err(|_| "listing failed")?;
+        let listed = files.list(None).map_err(|_| "listing failed")?;
         ensure(
             listed.0 == file && listed.1 == 0 && listed.2.as_bytes() == b"rules",
             "a refused request changed something",
         )?;
         files.remove(file).map_err(|_| "removing failed")
+    }
+
+    /// Remove files while they are being listed. The others must all appear,
+    /// each of them once.
+    fn listing(&self, files: &Files<'_>) -> Outcome {
+        const COUNT: usize = 40;
+        let name = |at: usize| [b'0' + (at / 10) as u8, b'0' + (at % 10) as u8];
+        let mut numbers = [File(0); COUNT];
+        for (at, number) in numbers.iter_mut().enumerate() {
+            (*number, _) = files.find(&name(at), true).map_err(|_| "no file")?;
+            ensure(number.0 != 0, "a file has the number zero")?;
+        }
+        let mut left = COUNT;
+        let mut seen = [false; COUNT];
+        let mut last = None;
+        while let Ok((file, _, found)) = files.list(last) {
+            let at = numbers.iter().position(|&number| number == file);
+            let at = at.ok_or("an unknown file was listed")?;
+            ensure(!seen[at], "a file was listed twice")?;
+            ensure(found.as_bytes() == name(at), "a file has the wrong name")?;
+            seen[at] = true;
+            last = Some(file);
+            // The one just listed, and now and then one that is yet to come.
+            let other = (0..COUNT).find(|&other| !seen[other] && other % 5 == 0);
+            for at in [Some(at), other].into_iter().flatten() {
+                files.remove(numbers[at]).map_err(|_| "removing failed")?;
+                seen[at] = true;
+                left -= 1;
+            }
+        }
+        ensure(left == 0, "a file was not listed")?;
+        ensure(files.list(None) == Err(Failure::NotFound), "a file is left")
     }
 
     /// Create a file and write the memory to it until nothing more fits.

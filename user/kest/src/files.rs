@@ -13,7 +13,7 @@
 //! | [`RESIZE`] | file, size | |
 //! | [`RENAME`] | file, length of the new name | |
 //! | [`REMOVE`] | file | |
-//! | [`LIST`] | index | file, size, and length of the name |
+//! | [`LIST`] | the file listed before, or zero | file, size, and length of the name |
 //! | [`SYNC`] | | |
 //!
 //! The first word of every answer is zero or a [`Failure`].
@@ -33,8 +33,10 @@
 //! - A write past the end first fills the gap with zeroes. So does growing a
 //!   file. Bytes that were cut off never come back.
 //! - Renaming to a name that exists removes the other file in the same step.
-//! - Listing the indices from zero until [`Failure::NotFound`] names every
-//!   file once, if nothing is created, renamed or removed meanwhile.
+//! - Listing starts with zero, goes on after the file that was named last
+//!   and ends with [`Failure::NotFound`]. It names every file once that
+//!   exists all the time, whatever happens to the others, even to the last
+//!   one. Zero is never the number of a file.
 //! - A request that breaks a rule is refused with [`Failure::Invalid`]. One
 //!   that does not fit is refused with [`Failure::NoSpace`]. Either changes
 //!   nothing.
@@ -224,8 +226,10 @@ impl<'a> Files<'a> {
         self.ask([REMOVE, file.0, 0, 0]).map(|_| ())
     }
 
-    pub fn list(&self, index: u64) -> Result<(File, u64, Name)> {
-        let [file, size, length] = self.ask([LIST, index, 0, 0])?;
+    /// The next file after the one that was listed before.
+    pub fn list(&self, after: Option<File>) -> Result<(File, u64, Name)> {
+        let after = after.map_or(0, |file| file.0);
+        let [file, size, length] = self.ask([LIST, after, 0, 0])?;
         let mut name = [0; NAME_BYTES];
         let length = (length as usize).min(NAME_BYTES);
         self.memory.copy_out(0, &mut name[..length]);
@@ -262,7 +266,8 @@ pub trait Store {
     fn resize(&mut self, file: File, size: u64) -> Result<()>;
     fn rename(&mut self, file: File, name: Name) -> Result<()>;
     fn remove(&mut self, file: File) -> Result<()>;
-    fn list(&mut self, index: u64) -> Result<(File, u64, Name)>;
+    /// The first file, or the next one after a file that may be gone.
+    fn list(&mut self, after: Option<File>) -> Result<(File, u64, Name)>;
     fn sync(&mut self) -> Result<()>;
 }
 
@@ -355,7 +360,7 @@ fn perform(
         RENAME => store.rename(file, name(b)?).map(|()| [0; 3]),
         REMOVE => store.remove(file).map(|()| [0; 3]),
         LIST => {
-            let (file, size, name) = store.list(a)?;
+            let (file, size, name) = store.list((a != 0).then_some(file))?;
             scratch.mapping.copy_in(0, name.as_bytes());
             memory.put(0, &scratch.memory, 0, name.as_bytes().len())?;
             Ok([file.0, size, name.as_bytes().len() as u64])

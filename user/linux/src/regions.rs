@@ -71,6 +71,8 @@ struct Region<M> {
     /// The memory and its first page that belongs here.
     memory: Option<(M, u64)>,
     mapped: bool,
+    /// The memory holds what cannot be had again.
+    kept: bool,
 }
 
 impl<M> Region<M> {
@@ -156,6 +158,7 @@ impl<B: Backing, const N: usize> Regions<B, N> {
             access: region.access,
             memory,
             mapped: false,
+            kept: region.kept,
         };
         region.pages = front;
         self.list.insert(index + 1, rest).map_err(|_| Errno::NOMEM)
@@ -176,6 +179,7 @@ impl<B: Backing, const N: usize> Regions<B, N> {
             && before.end() == start
             && before.access == access
             && before.memory.is_none()
+            && !before.kept
         {
             before.pages += pages;
             return Ok(());
@@ -186,6 +190,7 @@ impl<B: Backing, const N: usize> Regions<B, N> {
             access,
             memory: None,
             mapped: false,
+            kept: false,
         };
         self.list.insert(index, region).map_err(|_| Errno::NOMEM)
     }
@@ -273,8 +278,22 @@ impl<B: Backing, const N: usize> Regions<B, N> {
         Ok(())
     }
 
+    /// Go on keeping the contents of these regions when a program says that
+    /// it can do without the memory.
+    pub fn keep(&mut self, start: u64, bytes: u64) -> Result<()> {
+        let (end, _) = range(start, bytes)?;
+        self.split(start)?;
+        self.split(end)?;
+        let mut index = self.after(start);
+        while let Some(region) = self.list.get_mut(index).filter(|r| r.start < end) {
+            region.kept = true;
+            index += 1;
+        }
+        Ok(())
+    }
+
     /// Give memory back without giving up the addresses. It reads as zero
-    /// from then on.
+    /// from then on, unless [`Regions::keep`] was asked for.
     pub fn forget(&mut self, start: u64, bytes: u64) -> Result<()> {
         if bytes == 0 {
             return Ok(());
@@ -287,9 +306,11 @@ impl<B: Backing, const N: usize> Regions<B, N> {
         self.split(end)?;
         let mut index = self.after(start);
         while self.list.get(index).is_some_and(|r| r.start < end) {
-            self.hide(index);
-            if let Some(region) = self.list.get_mut(index) {
-                region.memory = None;
+            if self.list.get(index).is_some_and(|region| !region.kept) {
+                self.hide(index);
+                if let Some(region) = self.list.get_mut(index) {
+                    region.memory = None;
+                }
             }
             index += 1;
         }
@@ -355,11 +376,13 @@ impl<B: Backing, const N: usize> Regions<B, N> {
             return index;
         };
         let (mut start, mut pages, access) = (region.start, region.pages, region.access);
+        let kept = region.kept;
         let mut first = index;
         while let Some(before) = first.checked_sub(1).and_then(|at| self.list.get(at))
             && before.end() == start
             && before.access == access
             && before.memory.is_some()
+            && before.kept == kept
             && before.pages <= pages
             && before.pages + pages <= CHUNK
         {

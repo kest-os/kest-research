@@ -163,10 +163,15 @@ impl Process<'_> {
                 self.facts_at(&path)?;
                 return Err(Errno::INVAL);
             }
-            number::FSYNC | number::FDATASYNC => self.sync(Some(a))?,
-            number::SYNC => self.sync(None)?,
+            number::FSYNC | number::FDATASYNC => self.sync(a)?,
+            // It cannot fail.
+            number::SYNC => self.sync_all().unwrap_or(0),
             // Nobody else could hold the lock, and files have no permissions.
-            number::FLOCK | number::FCHMOD | number::CHMOD => 0,
+            number::FLOCK | number::FCHMOD => self.tables.files.kind(a).map(|_| 0)?,
+            number::CHMOD => {
+                let path = self.path(CURRENT, a)?;
+                self.facts_at(&path).map(|_| 0)?
+            }
             number::UMASK => 0o022,
             number::MMAP => self.map(index, arguments)?,
             number::MPROTECT => {
@@ -349,6 +354,9 @@ impl Process<'_> {
         let length = bytes.min(MOST) as usize;
         let count = self.read_input(buffer, length)?;
         if count.is_none() {
+            if !self.is_patient(file)? {
+                return Err(Errno::AGAIN);
+            }
             self.input.want();
             self.wait(index, Wait::Input { buffer, length }, FOREVER);
         }

@@ -6,7 +6,8 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::panic::catch_unwind;
 
 type Check = fn() -> io::Result<()>;
@@ -19,6 +20,13 @@ const CHECKS: &[(&str, Check)] = &[
     ("a-new-file-replaces-an-old-one", replace),
     ("missing-files-are-reported", missing_files),
     ("a-directory-lists-its-files", listing),
+    ("files-can-go-while-they-are-listed", shrinking_listing),
+    ("a-refused-open-changes-nothing", too_many_open),
+    ("a-reader-keeps-its-file", readers_keep_files),
+    ("a-slash-does-not-name-a-file", slashes),
+    ("a-short-write-ends-there", short_writes),
+    ("a-descriptor-tells-about-its-file", facts_by_descriptor),
+    ("a-mapped-file-keeps-its-contents", mapped),
     ("descriptors-can-share-a-position", shared_position),
     ("large-files-work", large_files),
     ("a-thread-can-write-while-another-reads", threads),
@@ -144,6 +152,11 @@ fn missing_files() -> io::Result<()> {
     assert_eq!(kind(File::open("").map(drop)), ErrorKind::NotFound);
     assert_eq!(kind(fs::remove_file("none")), ErrorKind::NotFound);
     assert_eq!(kind(fs::rename("none", "other")), ErrorKind::NotFound);
+    let anyone = fs::Permissions::from_mode(0o777);
+    assert_eq!(
+        kind(fs::set_permissions("none", anyone)),
+        ErrorKind::NotFound
+    );
     assert!(!fs::exists("none")?);
     fs::write("taken", "")?;
     assert_eq!(
@@ -178,6 +191,169 @@ fn listing() -> io::Result<()> {
         fs::remove_file(name)?;
     }
     Ok(())
+}
+
+fn shrinking_listing() -> io::Result<()> {
+    const COUNT: usize = 50;
+    for number in 0..COUNT {
+        fs::write(format!("going-{number}"), "")?;
+    }
+    let mut found = 0;
+    for entry in fs::read_dir(".")? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            fs::remove_file(entry.file_name())?;
+            found += 1;
+        }
+    }
+    assert_eq!(found, COUNT);
+    let mut left = fs::read_dir(".")?.filter_map(Result::ok);
+    assert!(!left.any(|entry| entry.file_type().unwrap().is_file()));
+    Ok(())
+}
+
+fn too_many_open() -> io::Result<()> {
+    const FILES: i32 = 7;
+    const TOO_MANY: Option<i32> = Some(24);
+    let mut limits = [0_u64; 2];
+    // SAFETY: Both point to two numbers. A system may refuse to lower the
+    // limit, and then has one that is low enough.
+    unsafe {
+        getrlimit(FILES, &mut limits);
+        limits[0] = limits[0].min(200);
+        setrlimit(FILES, &limits);
+    }
+    fs::write("keep", "contents")?;
+    let mut open = Vec::new();
+    let error = loop {
+        match File::open("keep") {
+            Ok(file) => open.push(file),
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(error.raw_os_error(), TOO_MANY);
+    for name in ["keep", "new"] {
+        let error = File::create(name).unwrap_err();
+        assert_eq!(error.raw_os_error(), TOO_MANY);
+    }
+    drop(open);
+    assert_eq!(fs::read("keep")?, b"contents");
+    assert!(!fs::exists("new")?);
+    fs::remove_file("keep")
+}
+
+/// Linux keeps a file for those who have it open. A system that cannot do
+/// that must refuse to take it away.
+fn readers_keep_files() -> io::Result<()> {
+    fs::write("keep", "old")?;
+    fs::write("new", "new")?;
+    let mut reader = File::open("keep")?;
+    let expected = match fs::rename("new", "keep") {
+        Ok(()) => "new",
+        Err(error) => {
+            assert_eq!(error.kind(), ErrorKind::ResourceBusy);
+            fs::remove_file("new")?;
+            "old"
+        }
+    };
+    assert_eq!(fs::read_to_string("keep")?, expected);
+    let mut found = String::new();
+    reader.read_to_string(&mut found)?;
+    assert_eq!(found, "old");
+    assert_eq!(reader.metadata()?.len(), 3);
+    drop(reader);
+    fs::remove_file("keep")
+}
+
+fn slashes() -> io::Result<()> {
+    fs::write("keep", "old")?;
+    fs::write("new", "new")?;
+    let kind = |result: io::Result<()>| result.unwrap_err().kind();
+    assert_eq!(
+        kind(fs::metadata("keep/").map(drop)),
+        ErrorKind::NotADirectory
+    );
+    assert_eq!(kind(fs::rename("new", "keep/")), ErrorKind::NotADirectory);
+    assert_eq!(kind(fs::rename("new/", "keep")), ErrorKind::NotADirectory);
+    assert_eq!(kind(fs::remove_file("keep/")), ErrorKind::NotADirectory);
+    assert!(File::create("keep/").is_err());
+    assert!(File::create("none/").is_err());
+    assert_eq!(fs::read("keep")?, b"old");
+    assert_eq!(fs::read("new")?, b"new");
+    assert!(!fs::exists("none")?);
+    fs::remove_file("new")?;
+    fs::remove_file("keep")
+}
+
+unsafe extern "C" {
+    fn getrlimit(kind: i32, limits: *mut [u64; 2]) -> i32;
+    fn setrlimit(kind: i32, limits: *const [u64; 2]) -> i32;
+    fn syscall(number: i64, ...) -> i64;
+    fn writev(file: i32, vectors: *const [usize; 2], count: i32) -> isize;
+    fn mmap(at: usize, bytes: usize, access: i32, flags: i32, file: i32, offset: i64) -> usize;
+    fn munmap(at: usize, bytes: usize) -> i32;
+    fn madvise(at: usize, bytes: usize, advice: i32) -> i32;
+}
+
+fn short_writes() -> io::Result<()> {
+    const HALF: usize = 1 << 16;
+    let file = File::create("vectors")?;
+    let tail = *b"tail";
+    // SAFETY: Nobody else uses the memory. Its second half is gone when
+    // `writev` looks, which Linux reports instead of faulting.
+    let written = unsafe {
+        let start = mmap(0, 2 * HALF, 3, 0x22, -1, 0);
+        assert_eq!(munmap(start + HALF, HALF), 0);
+        let vectors = [[start, 2 * HALF], [tail.as_ptr().addr(), tail.len()]];
+        let written = writev(file.as_raw_fd(), vectors.as_ptr(), 2);
+        assert_eq!(munmap(start, HALF), 0);
+        written
+    };
+    drop(file);
+    assert_eq!(written, HALF as isize, "only what comes before the hole");
+    assert!(fs::read("vectors")? == [0; HALF]);
+    fs::remove_file("vectors")
+}
+
+fn facts_by_descriptor() -> io::Result<()> {
+    const NEWFSTATAT: i64 = 262;
+    const EMPTY_PATH: i32 = 0x1000;
+    fs::write("sized", "12345")?;
+    let file = File::open("sized")?;
+    let mut facts = [0_u64; 18];
+    // SAFETY: The path is empty, and there is room for the facts.
+    let result = unsafe {
+        syscall(
+            NEWFSTATAT,
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            facts.as_mut_ptr(),
+            EMPTY_PATH,
+        )
+    };
+    assert_eq!(result, 0, "{}", io::Error::last_os_error());
+    assert_eq!(facts[6], 5, "its size");
+    drop(file);
+    fs::remove_file("sized")
+}
+
+fn mapped() -> io::Result<()> {
+    const PAGE: usize = 4096;
+    const NOT_NEEDED: i32 = 4;
+    fs::write("mapped", [107; 2 * PAGE])?;
+    let file = File::open("mapped")?;
+    // SAFETY: The file does not change, and nobody else uses the memory.
+    unsafe {
+        let start = mmap(0, 2 * PAGE, 1, 2, file.as_raw_fd(), 0);
+        assert!(start as isize > 0);
+        let last = std::ptr::with_exposed_provenance::<u8>(start + 2 * PAGE - 1);
+        assert_eq!(last.read_volatile(), 107);
+        assert_eq!(madvise(start, 2 * PAGE, NOT_NEEDED), 0);
+        assert_eq!(last.read_volatile(), 107);
+        assert_eq!(munmap(start, 2 * PAGE), 0);
+    }
+    drop(file);
+    fs::remove_file("mapped")
 }
 
 fn shared_position() -> io::Result<()> {

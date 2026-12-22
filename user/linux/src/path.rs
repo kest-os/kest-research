@@ -16,6 +16,8 @@ pub enum Place<'a> {
     /// A file of the bundle.
     Program(&'a [u8]),
     Device(&'a [u8]),
+    /// Something in this file of the root, as if it were a directory.
+    Below(&'a [u8]),
     /// Inside a directory that does not exist, or below a file.
     Nowhere,
 }
@@ -41,14 +43,17 @@ pub fn resolve(path: &[u8]) -> Place<'_> {
             }
         }
     }
+    // This also asks for a directory if the last name is not one.
+    let inside = path.ends_with(b"/") || path.ends_with(b"/.");
     match (depth, names) {
         (0, _) => Place::Root,
         (1, [b"bin", _]) => Place::Programs,
         (1, [b"dev", _]) => Place::Devices,
-        (1, [name, _]) => Place::File(name),
-        (2, [b"bin", name]) => Place::Program(name),
-        (2, [b"dev", name]) => Place::Device(name),
-        _ => Place::Nowhere,
+        (1, [name, _]) if !inside => Place::File(name),
+        (2, [b"bin", name]) if !inside => Place::Program(name),
+        (2, [b"dev", name]) if !inside => Place::Device(name),
+        (_, [b"bin" | b"dev", _]) => Place::Nowhere,
+        (_, [name, _]) => Place::Below(name),
     }
 }
 
@@ -67,7 +72,10 @@ fn paths_lead_where_linux_would_go() {
         (b"bin/shell", Place::Program(b"shell")),
         (b"/dev/./null", Place::Device(b"null")),
         (b"/dev", Place::Devices),
-        (b"/etc/passwd", Place::Nowhere),
+        (b"/etc/passwd", Place::Below(b"etc")),
+        (b"notes/", Place::Below(b"notes")),
+        (b"notes/.", Place::Below(b"notes")),
+        (b"/bin/shell/", Place::Nowhere),
         (b"/bin/a/b", Place::Nowhere),
         (b"/bin/a/..", Place::Programs),
         (b"/a/b/c/..", Place::Nowhere),

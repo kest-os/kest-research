@@ -5,6 +5,7 @@ use super::*;
 use kest::block::SECTOR;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::iter::successors;
 use std::rc::Rc;
 use std::vec::Vec;
 use std::{boxed::Box, format, vec};
@@ -263,8 +264,9 @@ type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
 fn contents(volume: &mut Open) -> Model {
     let mut found = Model::new();
-    for index in 0.. {
-        let (file, size, name) = match volume.list(index) {
+    let mut last = None;
+    loop {
+        let (file, size, name) = match volume.list(last) {
             Ok(listed) => listed,
             Err(failure) => {
                 assert_eq!(failure, Failure::NotFound);
@@ -276,6 +278,7 @@ fn contents(volume: &mut Open) -> Model {
         assert_eq!(volume.find(name, false), Ok((file, size)));
         let twice = found.insert(name.as_bytes().to_vec(), bytes);
         assert!(twice.is_none(), "a name was listed twice");
+        last = Some(file);
     }
     found
 }
@@ -602,7 +605,7 @@ fn there_is_room_for_many_files_and_no_number_is_used_twice() {
     let another = name("another");
     assert_eq!(volume.find(another, true), Err(Failure::NoSpace));
     sync(&mut volume).unwrap();
-    let (first, ..) = volume.list(0).unwrap();
+    let (first, ..) = volume.list(None).unwrap();
     volume.remove(first).unwrap();
     let (file, _) = volume.find(another, true).unwrap();
     assert!(numbers.insert(file.0));
@@ -631,7 +634,7 @@ fn only_a_blank_disk_is_taken() {
     }
     let disk = FakeDisk::default();
     let mut volume = open(&disk, 300);
-    assert_eq!(volume.list(0), Err(Failure::NotFound));
+    assert_eq!(volume.list(None), Err(Failure::NotFound));
     let (file, _) = volume.find(name("a"), true).unwrap();
     write(&mut volume, file, 0, b"kept").unwrap();
     sync(&mut volume).unwrap();
@@ -764,7 +767,8 @@ fn no_disk_makes_the_store_panic() {
             continue;
         };
         opened += 1;
-        let files: Vec<_> = (0..).map_while(|at| volume.list(at).ok()).collect();
+        let next = |last: &(File, u64, Name)| volume.list(Some(last.0)).ok();
+        let files: Vec<_> = successors(volume.list(None).ok(), next).collect();
         for (file, size, _) in files {
             for at in [0, size / 2, size.saturating_sub(1)] {
                 let _ = read(&mut volume, file, at, 5000);

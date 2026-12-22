@@ -10,6 +10,7 @@ extern crate std;
 
 pub mod image;
 pub mod list;
+pub mod losses;
 pub mod number;
 pub mod path;
 pub mod record;
