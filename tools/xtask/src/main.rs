@@ -94,12 +94,17 @@ const SERVICES: &str = "user/init/services.txt";
 
 fn prepare(program: Option<&str>) -> Result<(std::path::PathBuf, Vec<u8>)> {
     let root = env::current_dir()?;
-    let programs = build::programs(&root, &[])?;
+    let programs = build::everyday(build::all_programs(&root, &[])?, program);
     if let Some(name) = program
         && !programs.iter().any(|file| file.name == name)
     {
         let names: Vec<&str> = programs.iter().map(|file| &file.name[..]).collect();
-        return Err(format!("no program `{name}`. There are {}", names.join(", ")).into());
+        let tests = "and the tests, whose names start with `check`";
+        return Err(format!(
+            "no program `{name}`. There are {}, {tests}",
+            names.join(", ")
+        )
+        .into());
     }
     let bundle = build::bundle(
         &programs,

@@ -9,7 +9,7 @@
 //!
 //! Nothing is ever skipped. A missing tool or a timeout is a failure.
 
-use crate::build::{self, Image};
+use crate::build::{self, Component, Image};
 use crate::scenario::{self, Failure, Scenario, Verified};
 use crate::{Result, cargo, check, limine, locate, observe::Layout, qemu, sha256};
 use std::collections::BTreeSet;
@@ -270,18 +270,6 @@ struct Tally {
 fn guests(filter: Option<&str>) -> Result<Names> {
     heading("guest", &format!("scenarios on {}", qemu::version()?));
     let root = env::current_dir()?;
-    // Everything the machines share is prepared once, before any starts.
-    limine::loader()?;
-    let images = Image::ALL.map(|kind| -> Result<_> {
-        let path = build::image(&root, kind, &[])?;
-        let layout = Layout::read(&fs::read(&path)?)?;
-        let build_id = build::build_id(&path)?;
-        Ok((path, layout, build_id))
-    });
-    let [kernel, test_image] = images;
-    let (kernel, test_image) = (kernel?, test_image?);
-    let mut programs = build::programs(&root, &[])?;
-    programs.extend(build::foreign_programs(&root)?);
     let table = fs::read_to_string("kernel/src/selftest/faults.rs")?;
     let faults = fault_names(&table);
     if faults.is_empty() {
@@ -289,25 +277,56 @@ fn guests(filter: Option<&str>) -> Result<Names> {
     }
     let scenarios: Vec<Scenario> = scenario::all()
         .into_iter()
-        .chain(scenario::beside_programs(&root)?)
+        .chain(scenario::beside_programs(
+            &root,
+            filter.unwrap_or_default(),
+        )?)
         .chain(scenario::faults(&faults))
         .filter(|scenario| filter.is_none_or(|filter| scenario.name.contains(filter)))
         .collect();
     if scenarios.is_empty() {
         return Err(format!("no scenario matches `{}`", filter.unwrap_or_default()).into());
     }
+    // Everything the machines share is prepared once, before any starts.
+    limine::loader()?;
+    let prepare = |kind| -> Result<_> {
+        let path = build::image(&root, kind, &[])?;
+        let layout = Layout::read(&fs::read(&path)?)?;
+        let build_id = build::build_id(&path)?;
+        Ok((path, layout, build_id))
+    };
+    let kernel = prepare(Image::Kernel)?;
+    let faulty = scenarios.iter().any(|s| s.image == Image::TestImage);
+    let test_image = faulty.then(|| prepare(Image::TestImage)).transpose()?;
+    let components = build::components(&root)?;
+    let needs: Vec<_> = scenarios
+        .iter()
+        .flat_map(|scenario| scenario.components(&components))
+        .collect();
+    let mut programs = build::programs(&root, &needs, &[])?;
+    if needs.contains(&Component::Linux) {
+        programs.push((Component::Linux, build::foreign_programs(&root)?));
+    }
     let tally = run_all(&scenarios, |scenario| {
         let (path, layout, build_id) = match scenario.image {
             Image::Kernel => &kernel,
-            Image::TestImage => &test_image,
+            Image::TestImage => test_image.as_ref().expect("a scenario needs it"),
         };
+        let needs = scenario.components(&components);
+        let programs: Vec<_> = programs
+            .iter()
+            .filter(|(component, _)| needs.contains(component))
+            .flat_map(|(_, files)| files.iter().cloned())
+            .collect();
         scenario.run(path, layout, build_id, &programs)
     });
     if tally.failed != 0 {
         let total = scenarios.len();
         return Err(format!("{} of {total} guest scenarios failed", tally.failed).into());
     }
-    if tally.names.contains("scenario fault-invalid-opcode") {
+    if let Some(test_image) = test_image
+        && tally.names.contains("scenario fault-invalid-opcode")
+    {
         locates_a_fault(&root, &test_image.0, &kernel.0)?;
     }
     Ok(tally.names)
@@ -439,15 +458,17 @@ fn reproducible() -> Result<()> {
             compare(kind.file_name(), &original, &rebuilt)?;
             println!("{}", Layout::read(&original)?.footprint(kind.file_name()));
         }
-        let programs = |root: &Path, environment: &[(&str, &str)]| -> Result<Vec<u8>> {
-            let programs = build::programs(root, environment)?;
-            build::bundle(&programs, None, "")
+        let original = build::all_programs(&root, &[])?;
+        let rebuilt = build::all_programs(&copy, &environment)?;
+        let bytes = |programs: &build::Built| -> Vec<u8> {
+            let files = programs.iter().flat_map(|(_, files)| files);
+            files
+                .flat_map(|file| [file.name.as_bytes(), &file.bytes].concat())
+                .collect()
         };
-        compare(
-            "bundle.bin",
-            &programs(&root, &[])?,
-            &programs(&copy, &environment)?,
-        )?;
+        compare("every program", &bytes(&original), &bytes(&rebuilt))?;
+        let bundle = |programs| build::bundle(&build::everyday(programs, None), None, "");
+        compare("bundle.bin", &bundle(original)?, &bundle(rebuilt)?)?;
         Ok(())
     })();
     let _ = fs::remove_dir_all(scratch);

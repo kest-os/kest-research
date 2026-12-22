@@ -40,7 +40,7 @@ The simulator cannot show what only a CPU does. It handles whole events and its 
 
 [Scenarios](../tools/xtask/src/scenario.rs) boot an image, type at its console and check what appears. After each orderly end the runner requires that no frame or object is still held. It then [walks the page tables](../tools/xtask/src/observe.rs) of the halted machine and compares every mapping with the ELF file, independently of core.
 
-Filter by name with `cargo xtask test guest recovery`. The logs of the last run are in `target/kest/guests/NAME`.
+Filter by name with `cargo xtask test guest recovery`. That builds only the components which these scenarios name, so it works while others are broken. The logs of the last run are in `target/kest/guests/NAME`.
 
 - `checks` runs [a program](../user/check/src/bin/check.rs) that tests what only a real CPU can show: that forbidden actions fault, that memory taken away is gone on every CPU, that registers survive interruption and that time passes. It also prints how long common operations take. `one-cpu` runs the same checks on a machine with a single CPU.
 - `fault-*` scenarios boot the test image. It announces one [fatal report](architecture.md#fatal-reports) and then [causes it](../kernel/src/selftest/faults.rs) in the kernel.
@@ -72,7 +72,7 @@ Disk scenarios can append `4k` or `flush-error` to `device virtio-disk` or `devi
 
 2. Run `cargo xtask run` and type `count 5`, or run it in place of the shell with `cargo xtask run count`.
 
-Neither the kernel nor the runner changes. The bundle holds at most [48 files](../abi/src/bundle.rs). The [runtime library](../user/kest/src/lib.rs) wraps every kernel object. The [`lines` program](../user/demos/src/bin/lines.rs) shows how to use a granted file and the [console driver](../user/console/src/main.rs) how to serve clients.
+Neither the kernel nor the runner changes. `cargo xtask run` offers every program but the tests, which are those whose names start with `check`. A bundle holds at most [48 files](../abi/src/bundle.rs). The [runtime library](../user/kest/src/lib.rs) wraps every kernel object. The [`lines` program](../user/demos/src/bin/lines.rs) shows how to use a granted file and the [console driver](../user/console/src/main.rs) how to serve clients.
 
 ## Run a Linux program
 
