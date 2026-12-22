@@ -77,7 +77,7 @@ type Names = BTreeSet<String>;
 fn host(root: &Path) -> Result<Names> {
     heading("host", "unit tests on this machine");
     let mut names = Names::new();
-    for package in ["kest-abi", "kest-kernel-core", "kest", "xtask"] {
+    for package in &packages(root)? {
         let output = cargo()
             .current_dir(root)
             .args([
@@ -99,6 +99,27 @@ fn host(root: &Path) -> Result<Names> {
         names.extend(passed.iter().map(|name| format!("{package} {name}")));
     }
     Ok(names)
+}
+
+/// The crates with tests for this machine. A user crate has some if it has a
+/// library, so that a new component brings its tests along by itself.
+fn packages(root: &Path) -> Result<Vec<String>> {
+    let mut packages: Vec<String> = ["kest-abi", "kest-kernel-core", "xtask"]
+        .map(Into::into)
+        .into();
+    for entry in fs::read_dir(root.join("user"))? {
+        let path = entry?.path();
+        if path.join("src/lib.rs").is_file() {
+            let name = path.file_name().and_then(|name| name.to_str());
+            let name = name.ok_or("crate names must be UTF-8")?;
+            packages.push(match name {
+                "kest" => name.into(),
+                _ => format!("kest-{name}"),
+            });
+        }
+    }
+    packages.sort();
+    Ok(packages)
 }
 
 /// Account for each named result as well as every test binary's summary.
@@ -390,7 +411,7 @@ pub fn copy_sources(from: &Path, to: &Path) -> Result<()> {
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name == "target" || name == ".git" {
+        if crate::is_separate(&name) {
             continue;
         }
         let destination = to.join(&name);

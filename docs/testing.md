@@ -88,7 +88,7 @@ Neither the kernel nor the runner changes. The [runtime library](../user/kest/sr
    code 0
    ```
 
-4. Run it with `cargo xtask test guest NAME`.
+4. Run it with `cargo xtask test guest NAME`. If the crate has a library, `cargo xtask test host` also runs its tests on the host.
 
 This never changes the kernel, the runner or another component. If it seems to, the contract is missing something. Raise that instead of working around it.
 

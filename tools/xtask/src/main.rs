@@ -109,6 +109,14 @@ fn boot(program: Option<&str>, accelerated: bool) -> Result<()> {
     })
 }
 
+/// Directories in a checkout that hold no sources of it. Coding agents keep
+/// checkouts of their own below `.claude`.
+fn is_separate(name: &std::ffi::OsStr) -> bool {
+    ["target", ".git", ".claude"]
+        .iter()
+        .any(|other| name == *other)
+}
+
 fn cargo() -> Command {
     let mut cargo = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     cargo.arg("--frozen");

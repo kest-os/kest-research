@@ -18,7 +18,7 @@ fn sources(directory: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
         let entry = entry?;
         let path = entry.path();
         if entry.file_type()?.is_dir() {
-            if entry.file_name() != "target" && entry.file_name() != ".git" {
+            if !crate::is_separate(&entry.file_name()) {
                 sources(&path, paths)?;
             }
         } else if path
