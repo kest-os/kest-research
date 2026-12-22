@@ -420,13 +420,20 @@ impl<H: Hardware> Kernel<'_, H> {
 
     /// The first thread of the first budget begins or continues a turn.
     fn take_turn(&mut self, now: u64) -> Index {
-        let budget = self.ring.first;
-        let index = self.slots.budget(budget).runnable.first;
-        let paused = self.slots.resolve(self.slots.thread(index).turn);
-        self.dequeue(index);
-        self.go_last(budget);
-        let turn = paused.filter(|&turn| self.time_left(turn) > 0);
-        self.begin_turn(turn.unwrap_or(budget), now);
-        index
+        loop {
+            let budget = self.ring.first;
+            let index = self.slots.budget(budget).runnable.first;
+            let paused = self.slots.resolve(self.slots.thread(index).turn);
+            self.dequeue(index);
+            self.go_last(budget);
+            let turn = paused.unwrap_or(budget);
+            if turn == budget || self.time_left(turn) > 0 {
+                self.begin_turn(turn, now);
+                return index;
+            }
+            // Others have used up the turn that it was lent. It has lost its
+            // place in front, but not its own turn.
+            self.enqueue(index, false);
+        }
     }
 }

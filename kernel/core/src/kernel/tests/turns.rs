@@ -269,6 +269,48 @@ fn a_client_cannot_spend_the_turn_of_its_server() {
     enter(&mut rig.kernel, 0, Event::Tick);
 }
 
+#[test]
+fn a_lent_turn_that_is_used_up_leads_to_no_other() {
+    let mut rig = Rig::new();
+    let (server, client, one) = (rig.child(0), rig.child(0), rig.child(0));
+    let _busy = rig.another(&server);
+    let driver = rig.another(&client);
+    let calls = rig.make(Call::ChannelCreate, &[rig.budget]);
+    let port = rig.give(&server, calls, rights::RECEIVE, 0);
+    let service = rig.give(&client, calls, rights::CALL, 1);
+    let line = rig.make(Call::ChannelCreate, &[rig.budget]);
+    rig.make(Call::InterruptCreate, &[rig.machine, 4, line, 1]);
+    let events = rig.give(&client, line, rights::RECEIVE, 0);
+    rig.start(server.thread, Call::Receive, &[port, FOREVER]);
+    rig.start(driver, Call::Receive, &[events, FOREVER]);
+    rig.schedule(client.thread);
+    let quiet = rig.make(Call::ChannelCreate, &[rig.budget]);
+    rig.start(rig.init, Call::Receive, &[quiet, FOREVER]);
+    let next = |rig: &mut Rig, wait: bool| {
+        let Next::Run { deadline, .. } = resume(&mut rig.kernel, 0) else {
+            panic!("programs compute");
+        };
+        if wait {
+            rig.kernel.hardware.time = deadline;
+            enter(&mut rig.kernel, 0, Event::Tick);
+        }
+        rig.kernel.cpus[0].current
+    };
+    // Wait for a lap in which the server's budget has had its own turn.
+    while next(&mut rig, false) != client.thread {
+        next(&mut rig, true);
+    }
+    // The client lends its turn, which its own driver then uses up.
+    rig.start(client.thread, Call::Call, &[service, 0]);
+    assert_eq!(next(&mut rig, false), server.thread);
+    enter(&mut rig.kernel, 0, Event::Line(4));
+    assert_eq!(next(&mut rig, false), driver);
+    next(&mut rig, true);
+    // The server waits for its next turn like everyone else.
+    assert_eq!(next(&mut rig, false), one.thread);
+    enter(&mut rig.kernel, 0, Event::Tick);
+}
+
 /// A thread that does something at random between spells of computing, or
 /// that only computes.
 struct Actor {
