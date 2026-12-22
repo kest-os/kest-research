@@ -588,7 +588,7 @@ mod tests {
             services: "block ram - 9 x\n".into(),
         };
         assert_eq!(scenario.bundle, bundle);
-        assert_eq!(scenario.devices, [Device::NvmeDisk]);
+        assert_eq!(scenario.devices, [Device::NvmeDisk(qemu::Disk::Fresh)]);
         let script = [
             (PROMPT.into(), "hello\r".into()),
             ("Who?".into(), "me\r".into()),
@@ -604,6 +604,9 @@ mod tests {
             ("x", text.replace("code 3\n", "")),
             ("x", text.replace("expect", "suspect")),
             ("x", text.replace("nvme-disk", "floppy")),
+            ("x", text.replace("nvme-disk", "virtio-disk kept")),
+            ("x", text.replace("nvme-disk", "virtio-random 4k")),
+            ("x", text.replace("nvme-disk", "nvme-disk read-only")),
             ("x", text.replace(" | me", "")),
             ("x", text.replace("code 3", "code three")),
             ("x", format!("{text}main other\n")),

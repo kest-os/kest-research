@@ -1,0 +1,6 @@
+# Reads work and a refused write changes neither the disk nor the buffer.
+main check-block read-only
+device virtio-disk read-only
+service block virtio-block 00:05.0
+expect block: read-only disk unchanged
+code 0

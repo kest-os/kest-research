@@ -1,0 +1,6 @@
+# Ordinary writes work, but the disk refuses to make them durable.
+main check-block flush-error
+device virtio-disk flush-error
+service block virtio-block 00:05.0
+expect block: flush failed as expected
+code 0

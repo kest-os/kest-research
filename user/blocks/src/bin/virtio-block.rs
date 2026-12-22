@@ -21,12 +21,14 @@ const PAGE: usize = kest::PAGE as usize;
 const SIZE_MAX: u64 = 1 << 1;
 const SEG_MAX: u64 = 1 << 2;
 const READ_ONLY: u64 = 1 << 5;
+const BLOCK_SIZE: u64 = 1 << 6;
 const FLUSH: u64 = 1 << 9;
 
 // Offsets in the device's own configuration.
 const CAPACITY: usize = 0;
 const PIECE_BYTES: usize = 8;
 const PIECES: usize = 12;
+const BLOCK_BYTES: usize = 20;
 
 // Kinds of requests.
 const FROM_DEVICE: u32 = 0;
@@ -81,9 +83,17 @@ impl<'a> VirtioDisk<'a> {
             function,
             space,
             BLOCK,
-            SIZE_MAX | SEG_MAX | READ_ONLY | FLUSH,
+            SIZE_MAX | SEG_MAX | READ_ONLY | BLOCK_SIZE | FLUSH,
         )?;
         let has = |feature| device.features & feature != 0;
+        // Clients can ask for a single sector at any sector boundary.
+        if has(BLOCK_SIZE) {
+            let bytes = device.specific::<u32>(BLOCK_BYTES)?;
+            if bytes != SECTOR as u32 {
+                kest::println!("virtio-block: logical block size {bytes} is unsupported");
+                return Err(Error::Invalid);
+            }
+        }
         // Every piece of data is a page or the start of one.
         if has(SIZE_MAX) && device.specific::<u32>(PIECE_BYTES)? < PAGE as u32 {
             return Err(Error::Invalid);
