@@ -38,7 +38,7 @@ const MEMORY_PAGES: u64 = 4;
 const PAGE: usize = kest::PAGE as usize;
 /// Random requests between two crashes.
 const STEPS: usize = 60;
-const CRASHES: usize = 12;
+const CRASHES: usize = 15;
 /// Every store has room for this many files.
 const ROOM: usize = 64;
 /// Files that this test creates beside those of the model and two large
@@ -59,6 +59,7 @@ const CROWD: &str = "there is room for 32 clients";
 const CONTENTS: &str = "a file holds what was written last";
 const STOPPED: &str = "a store that stops keeps the last sync";
 const INTERRUPTED: &str = "an interrupted sync leaves one whole state";
+const REFUSED: &str = "a write that does not fit changes nothing";
 const CAPACITY: &str = "64 files and a third of the disk fit";
 const FULL: &str = "a full store loses nothing";
 
@@ -153,6 +154,8 @@ struct Tester<'a> {
     /// Requests to the disk that the longest sync took.
     longest: usize,
     interrupted: usize,
+    /// Writes that were refused and changed the file all the same.
+    parts: usize,
 }
 
 fn main() -> u64 {
@@ -207,6 +210,13 @@ fn run(store: &str, seed: u64, report: &mut Report) -> Result<(), Broken> {
                 Some(next) => store = next,
                 None => break,
             }
+            if let Fate::Cached = fate {
+                // What the store found may still be lost by the disk, but
+                // from now on it counts as synced.
+                report.still(CONTENTS, tester.steps(&store, model, STEPS / 10))?;
+                let power = [Fate::Lost, Fate::Reordered, Fate::Mixed][requests % 3];
+                store = report.still(INTERRUPTED, tester.stop(model, power))?;
+            }
         }
     }
     report.holds(CONTENTS, Ok(()))?;
@@ -215,6 +225,8 @@ fn run(store: &str, seed: u64, report: &mut Report) -> Result<(), Broken> {
     report.holds(INTERRUPTED, interrupted)?;
 
     let sizes = report.holds(CAPACITY, tester.fill(&store, model))?;
+    let whole = ensure(tester.parts == 0, "a part of it was written");
+    report.holds(REFUSED, whole)?;
     report.holds(FULL, tester.empty(&store, model, sizes))
 }
 
@@ -245,6 +257,7 @@ impl<'a> Tester<'a> {
             numbered: 0,
             longest: 1,
             interrupted: 0,
+            parts: 0,
         };
         let large = tester.disk_bytes()? >= SMALLEST_DISK;
         ensure(large, "the disk is too small")?;
@@ -769,7 +782,14 @@ impl<'a> Tester<'a> {
             }
             match files.write(file, written, length) {
                 Ok(()) => written += length as u64,
-                Err(Failure::NoSpace) => length /= 2,
+                Err(Failure::NoSpace) => {
+                    if files.find(name, false) != Ok((file, written)) {
+                        self.parts += 1;
+                    }
+                    // The name went through the memory.
+                    files.memory.copy_in(0, &[name[0]; NAME_BYTES]);
+                    length /= 2;
+                }
                 Err(_) => return Err("a write failed"),
             }
         }

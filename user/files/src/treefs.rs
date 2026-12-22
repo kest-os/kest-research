@@ -182,7 +182,12 @@ impl<'a, D: Disk> Volume<'a, D> {
             }
         }
         match newest {
-            Some(root) => volume.load_files(root)?,
+            Some(root) => {
+                // The last store may have ended before it flushed this root.
+                // The state before it is overwritten from now on.
+                volume.disk.flush().map_err(|_| Unusable::Device)?;
+                volume.load_files(root)?;
+            }
             None if damaged => return Err(Unusable::Damaged),
             None if !volume.is_blank()? => return Err(Unusable::Foreign),
             None => volume.sync().map_err(|_| Unusable::Device)?,
