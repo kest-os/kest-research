@@ -266,6 +266,12 @@ const MISTAKES: &[Mistake] = &[
         to: "",
     },
     Mistake {
+        what: "let a thread keep its place without a turn",
+        file: "schedule.rs",
+        from: "            if turn == budget || self.time_left(turn) > 0 {",
+        to: "            if true {",
+    },
+    Mistake {
         what: "favour a budget whose threads wake each other",
         file: "schedule.rs",
         from: "    fn begin_turn(&mut self, budget: Index, now: u64) {\n        self.go_last(budget);",
