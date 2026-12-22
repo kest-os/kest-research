@@ -290,6 +290,22 @@ pub struct Verified {
 }
 
 impl Bundle {
+    fn linux_check(&self) -> Option<&str> {
+        let Self::Programs {
+            main: Some(main), ..
+        } = self
+        else {
+            return None;
+        };
+        let mut args = main
+            .strip_prefix("linux ")?
+            .split(' ')
+            .filter(|arg| !arg.is_empty());
+        let first = args.next()?;
+        let program = if first == "-v" { args.next()? } else { first };
+        program.starts_with("check-").then_some(program)
+    }
+
     fn pack(&self, programs: &[File]) -> crate::Result<Option<Vec<u8>>> {
         Ok(match self {
             Self::Programs { main, services } => {
@@ -373,7 +389,11 @@ impl Scenario {
                     rest = &rest[at + expected.len()..];
                 }
                 stopped(text, *code)?;
-                Ok(Verified::default())
+                let mut verified = Verified::default();
+                if let Some(program) = self.bundle.linux_check() {
+                    verified.checks = linux_cases(program, text)?;
+                }
+                Ok(verified)
             }
             Expect::Checks(least) => {
                 let verified = checks(text)?;
@@ -415,6 +435,31 @@ fn stopped(text: &str, code: u64) -> Result<(), String> {
             expected.trim().replace('\n', "`, `")
         ))
     }
+}
+
+/// Both runs of a Linux check program must account for every case in its
+/// summary. Different programs may use the same case name.
+pub fn linux_cases(program: &str, text: &str) -> Result<Vec<String>, String> {
+    let mut cases = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for check in text.lines().filter_map(|line| line.strip_prefix("check ")) {
+        let Some(name) = check.strip_suffix(" ok") else {
+            return Err(format!("{program}: {check}"));
+        };
+        if name.trim().is_empty() || !seen.insert(name) {
+            return Err(format!("{program}: empty or repeated check in `{check}`"));
+        }
+        cases.push(format!("linux {program} {name}"));
+    }
+    let summaries = text.lines().filter_map(|line| {
+        let (_, counts) = line.strip_prefix("linux")?.split_once(": passed=")?;
+        Some(counts)
+    });
+    let expected = format!("{} failed=0", cases.len());
+    if cases.is_empty() || !summaries.eq([expected.as_str()]) {
+        return Err(format!("{program}: the summary does not match the checks"));
+    }
+    Ok(cases)
 }
 
 fn checks(text: &str) -> Result<Verified, String> {
@@ -464,6 +509,38 @@ mod tests {
     use super::*;
 
     const GOOD: &str = "kest: boot\nhi\n\nkest: stop code=0 held frames=0 objects=0\nkest: halt\n";
+
+    #[test]
+    fn a_linux_scenario_keeps_each_case_with_its_program() {
+        let scenario = parse(
+            "example",
+            "main linux check-example arg\nexpect linux: passed=2 failed=0\ncode 0",
+        )
+        .unwrap();
+        let verify =
+            |cases: &str| scenario.verify(&format!("{cases}linux: passed=2 failed=0\n{GOOD}"), "");
+        let cases = "check one ok\ncheck another case ok\n";
+        assert_eq!(
+            running(Some("linux -v check-example")).linux_check(),
+            Some("check-example")
+        );
+        assert_eq!(
+            verify(cases).unwrap().checks,
+            [
+                "linux check-example one",
+                "linux check-example another case"
+            ]
+        );
+        for bad in [
+            "check one ok\n",
+            "check one ok\ncheck one ok\n",
+            "check one ok\ncheck  ok\n",
+            "check one ok\ncheck two failed\n",
+            "check one ok\ncheck two ok\nlinux: passed=2 failed=0\n",
+        ] {
+            assert!(verify(bad).is_err(), "accepted {bad}");
+        }
+    }
 
     #[test]
     fn a_leak_a_wrong_code_or_later_output_fails_the_run() {
