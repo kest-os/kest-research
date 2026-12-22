@@ -5,10 +5,10 @@
 //! ```
 //!
 //! The program is a file in the bundle: an executable for Linux on x86-64
-//! that needs no shared libraries. It runs in a foreign space, so each of
-//! its system calls and faults arrives here as a message. This program has
-//! no special rights and passes on none. With `-v` it reports calls that it
-//! does not know.
+//! that needs no shared libraries. It can start others. Each runs in a
+//! foreign space, so its system calls and faults arrive here as messages.
+//! This program has no special rights and passes on none. With `-v` it
+//! reports calls that it does not know.
 #![no_std]
 #![no_main]
 
@@ -17,7 +17,9 @@ mod clock;
 mod files;
 mod input;
 mod machine;
+mod pipes;
 mod process;
+mod server;
 mod signals;
 
 use core::cell::UnsafeCell;
@@ -26,8 +28,7 @@ use kest::files::Files;
 use kest::map::Buffer;
 use kest::object::{Channel, Memory, Space};
 use kest::{Error, PAGE, Result, bundle, println, startup};
-use machine::Kernel;
-use process::{Process, Services, Tables};
+use server::{CANNOT_RUN, Server, Services, Tables};
 
 kest::main!(main);
 
@@ -38,8 +39,7 @@ unsafe impl Sync for Once {}
 /// Too large for the stack.
 static TABLES: Once = Once(UnsafeCell::new(Tables::EMPTY));
 
-/// The codes that a Linux shell uses.
-const CANNOT_RUN: u64 = 126;
+/// The code that a Linux shell uses, like [`CANNOT_RUN`].
 const NOT_FOUND: u64 = 127;
 
 /// What this program keeps for its own mappings.
@@ -72,19 +72,18 @@ fn main() -> u64 {
     };
     // SAFETY: Nothing else uses the tables, and `main` runs once.
     let tables = unsafe { &mut *TABLES.0.get() };
-    let process = prepare(&space, tables, files, verbose);
-    let mut process = match process {
-        Ok(process) => process,
+    let mut server = match prepare(&space, tables, files, verbose) {
+        Ok(server) => server,
         Err(error) => {
             println!("linux: cannot start: {error:?}");
             return CANNOT_RUN;
         }
     };
-    if process.start(file.bytes, arguments).is_none() {
+    if server.start(file.bytes, arguments).is_err() {
         println!("linux: {shown} is not a program that can run here");
         return CANNOT_RUN;
     }
-    process.run()
+    server.run()
 }
 
 /// Set up everything but the program itself.
@@ -93,10 +92,10 @@ fn prepare<'a>(
     tables: &'static mut Tables,
     programs: &'static [u8],
     verbose: bool,
-) -> Result<Process<'a>> {
+) -> Result<Server<'a>> {
     let own = startup::budget();
     let staging = Buffer::new(space, own.memory(machine::STAGING as u64 / PAGE)?)?;
-    let saved = Buffer::new(space, own.memory(process::SAVED_PAGES)?)?;
+    let saved = Buffer::new(space, own.memory(server::SAVED_PAGES)?)?;
     let events = own.channel()?;
     let input = Input::start(space, &own, &events)?;
     // Without the service the only files are those of the bundle.
@@ -109,13 +108,10 @@ fn prepare<'a>(
         // This program holds a handle to every piece of the other's memory.
         (usage.object_limit - usage.objects) / 2,
     )?;
-    let foreign = budget.foreign_space(&events.client(0)?)?;
-    tables.regions.backing = Kernel {
-        budget,
-        space: foreign,
-    };
-    Ok(Process::new(
+    Server::new(
         Services {
+            space,
+            budget,
             staging,
             saved,
             events,
@@ -125,5 +121,5 @@ fn prepare<'a>(
         },
         tables,
         verbose,
-    ))
+    )
 }

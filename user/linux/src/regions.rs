@@ -1,4 +1,4 @@
-//! The memory of one Linux program.
+//! The memory of one Linux process.
 //!
 //! Linux programs reserve far more than they touch, and change and cut up
 //! mappings at will. A region therefore gets memory only when someone
@@ -64,7 +64,8 @@ pub trait Backing {
     fn unmap(&mut self, address: u64);
 }
 
-struct Region<M> {
+/// A range of addresses and what is there.
+pub struct Region<M> {
     start: u64,
     pages: u64,
     access: u8,
@@ -98,10 +99,10 @@ pub struct Piece<'a, M> {
     pub length: usize,
 }
 
-pub struct Regions<B: Backing, const N: usize> {
+pub struct Regions<B: Backing<Memory: 'static>> {
     pub backing: B,
     /// Sorted, and never overlapping.
-    list: List<Region<B::Memory>, N>,
+    list: List<Region<B::Memory>>,
 }
 
 /// A range that a program may ask for.
@@ -118,12 +119,24 @@ fn range(start: u64, bytes: u64) -> Result<(u64, u64)> {
     Ok((end, pages))
 }
 
-impl<B: Backing, const N: usize> Regions<B, N> {
-    pub const fn new(backing: B) -> Self {
+impl<B: Backing<Memory: 'static>> Regions<B> {
+    /// `places` limit how many regions there can be.
+    pub const fn new(backing: B, places: &'static mut [Option<Region<B::Memory>>]) -> Self {
         Self {
             backing,
-            list: List::EMPTY,
+            list: List::new(places),
         }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.list.capacity()
+    }
+
+    /// Start over with nothing in a new place. The mappings must go away
+    /// with the old one.
+    pub fn clear(&mut self, backing: B) {
+        self.backing = backing;
+        self.list.clear();
     }
 
     /// The first region that ends after `address`.

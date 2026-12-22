@@ -1,6 +1,6 @@
 //! The other program's memory, made of kernel objects.
 
-use crate::process::Process;
+use crate::server::Server;
 use kest::object::{Budget, Memory, Space};
 use kest::{Error, rights};
 use kest_linux::regions::{Backing, EXECUTE, READ, Refusal, WRITE};
@@ -71,7 +71,7 @@ impl Backing for Kernel {
     }
 }
 
-impl Process<'_> {
+impl Server<'_> {
     /// Copy up to [`STAGING`] bytes from the other program to the staging
     /// memory. Returns how many come before the first that cannot be read,
     /// or an error if there are none.
@@ -104,7 +104,12 @@ impl Process<'_> {
         access: u8,
     ) -> Result<usize> {
         let at = address.checked_add(done as u64).ok_or(Errno::FAULT)?;
-        let piece = self.tables.regions.piece(at, bytes, access)?;
+        let piece = self
+            .tables
+            .processes
+            .memory()
+            .regions
+            .piece(at, bytes, access)?;
         let staging = &self.staging.memory;
         let result = if access == WRITE {
             let (to, from) = (piece.offset, done);
@@ -124,7 +129,7 @@ impl Process<'_> {
         whole(self.unstage_some(address, bytes)?, bytes)
     }
 
-    /// Like [`Process::load`], but stops where [`Process::stage_some`] does.
+    /// Like [`Server::load`], but stops where [`Server::stage_some`] does.
     pub fn load_some(&mut self, address: u64, bytes: &mut [u8]) -> Result<usize> {
         let most = bytes.len().min(STAGING);
         let count = self.stage_some(address, most)?;
@@ -132,7 +137,7 @@ impl Process<'_> {
         Ok(count)
     }
 
-    /// Like [`Process::store`], but stops where [`Process::unstage_some`]
+    /// Like [`Server::store`], but stops where [`Server::unstage_some`]
     /// does.
     pub fn store_some(&mut self, address: u64, bytes: &[u8]) -> Result<usize> {
         let bytes = &bytes[..bytes.len().min(STAGING)];

@@ -78,7 +78,7 @@ Neither the kernel nor the runner changes. The [runtime library](../user/kest/sr
 
 `linux` holds ordinary Rust programs that the runner builds for Linux and puts into the bundle. Run `cargo xtask run` and type `with bundle,random linux hello-linux`. `with` names what the shell passes on. After `linux -v` the server reports every call that it does not know.
 
-A program named `check-*` also runs on the host during `cargo xtask test host`. What it expects of Kest must therefore be true of Linux. Extend [check-linux](../linux/src/bin/check-linux.rs) or [check-linux-files](../linux/src/bin/check-linux-files.rs) when you add a call, and see it pass on the host first.
+A program named `check-*` also runs on the host during `cargo xtask test host`. What it expects of Kest must therefore be true of Linux. Extend [check-linux](../linux/src/bin/check-linux.rs), [check-linux-files](../linux/src/bin/check-linux-files.rs) or [check-linux-processes](../linux/src/bin/check-linux-processes.rs) when you add a call, and see it pass on the host first.
 
 `cargo xtask run` keeps its disk in `target/kest/disk.raw`. Delete that file to start with an empty one. Tests always use fresh disks.
 

@@ -1,8 +1,10 @@
-//! The calls of a Linux program.
+//! The calls of Linux programs.
 
 use crate::clock::{self, Clock};
-use crate::files::{self, MOST, Open, Path};
-use crate::process::{FIRST_THREAD, Process, Wait};
+use crate::files::{self, CLOSE_LATER, MOST, Open, Path};
+use crate::pipes::{READABLE, Text, WRITABLE};
+use crate::process::End;
+use crate::server::{Server, Wait};
 use kest::console::{CHUNK, Console, NAME};
 use kest::object::Channel;
 use kest::startup::{self, Own};
@@ -10,24 +12,23 @@ use kest::{FOREVER, PAGE, now, println, random, registers as at};
 use kest_linux::path::{Directory, Place};
 use kest_linux::record::Facts;
 use kest_linux::regions::{self, READ, WRITE};
-use kest_linux::{Errno, Result, number};
+use kest_linux::{Errno, Result, number, signal};
 
 /// Paths start at the root for calls that name no directory.
 const CURRENT: u64 = files::CURRENT as u64;
 const VECTORS: u64 = 1024;
 
-impl Process<'_> {
+impl Server<'_> {
     pub fn serve(&mut self, index: usize, number: u64, arguments: [u64; 3]) {
         match self.call(index, number, arguments) {
             Ok(None) => self.interrupt_if_signalled(index),
             Ok(Some(value)) => self.finish(index, Ok(value)),
             Err(error) => self.finish(index, Err(error)),
         }
-        self.pass_locks_on();
     }
 
     /// The fourth to the sixth argument.
-    fn more(&mut self, index: usize) -> Result<[u64; 3]> {
+    pub fn more(&mut self, index: usize) -> Result<[u64; 3]> {
         let registers = self.registers(index)?;
         Ok([registers[at::R10], registers[at::R8], registers[at::R9]])
     }
@@ -52,6 +53,18 @@ impl Process<'_> {
         let [a, b, c] = arguments;
         let done = match number {
             number::READ => return self.read(index, a, b, c),
+            number::WRITE | number::WRITEV if let Some(pipe) = self.pipe_of(a) => {
+                self.tables.files.writable(a)?;
+                let text = if number == number::WRITEV {
+                    let count = self.vectors(b, c)?;
+                    Text::Many { list: b, count }
+                } else {
+                    let bytes = c.min(MOST);
+                    Text::One { address: b, bytes }
+                };
+                let patient = self.is_patient(a)?;
+                return self.write_pipe(index, pipe, text, patient);
+            }
             number::WRITE => self.write(a, b, c)?,
             number::READV => {
                 // Reading less than there is room for is allowed.
@@ -93,16 +106,17 @@ impl Process<'_> {
                 self.open(&path, c)?
             }
             number::CLOSE => self.close(a)?,
-            number::DUP => self.duplicate(a, 0)?,
-            number::DUP2 => self.replace(a, b)?,
+            number::DUP => self.duplicate(a, 0, false)?,
+            number::DUP2 => self.replace(a, b, false)?,
             number::DUP3 => {
-                const CLOSE_LATER: u64 = 0x8_0000;
                 only(c, CLOSE_LATER)?;
                 if a == b {
                     return Err(Errno::INVAL);
                 }
-                self.replace(a, b)?
+                self.replace(a, b, c != 0)?
             }
+            number::PIPE => self.pipe(a, 0)?,
+            number::PIPE2 => self.pipe(a, b)?,
             number::LSEEK => self.seek(a, b, c)?,
             number::PREAD64 => {
                 let position = self.more(index)?[0];
@@ -206,21 +220,36 @@ impl Process<'_> {
             number::MMAP => self.map(index, arguments)?,
             number::MPROTECT => {
                 let access = protection(c)?;
-                self.tables.regions.protect(a, b, access).map(|()| 0)?
+                self.tables
+                    .processes
+                    .memory()
+                    .regions
+                    .protect(a, b, access)
+                    .map(|()| 0)?
             }
-            number::MUNMAP => self.tables.regions.remove(a, b).map(|()| 0)?,
+            number::MUNMAP => self
+                .tables
+                .processes
+                .memory()
+                .regions
+                .remove(a, b)
+                .map(|()| 0)?,
             number::MREMAP => {
                 const MAY_MOVE: u64 = 1;
                 let flags = self.more(index)?[0];
                 if flags & !MAY_MOVE != 0 {
                     return Err(Errno::INVAL);
                 }
-                self.tables.regions.resize(a, b, c, flags != 0)?
+                self.tables
+                    .processes
+                    .memory()
+                    .regions
+                    .resize(a, b, c, flags != 0)?
             }
             number::MADVISE => {
                 const FORGET: u64 = 4;
                 match c {
-                    FORGET => self.tables.regions.forget(a, b)?,
+                    FORGET => self.tables.processes.memory().regions.forget(a, b)?,
                     // How memory will be used, and what to do with it when
                     // the program forks or crashes, which it cannot survive.
                     0..=3 | 8 | 10..=17 | 20 | 21 => {}
@@ -229,13 +258,15 @@ impl Process<'_> {
                 0
             }
             number::BRK => self.set_heap(a),
-            number::CLONE => self.clone(index, arguments)?,
+            number::CLONE => return self.clone(index, arguments),
+            number::EXECVE => return self.execute(index, arguments).map(|()| None),
+            number::WAIT4 => return self.wait_for_child(index, arguments),
             number::EXIT => {
-                self.exit(index, a & 0xff);
+                self.exit(index, a as u8);
                 return Ok(None);
             }
             number::EXIT_GROUP => {
-                self.ended = Some(a & 0xff);
+                self.end(End::Exit(a as u8));
                 return Ok(None);
             }
             number::FUTEX => return self.futex(index, arguments),
@@ -261,10 +292,7 @@ impl Process<'_> {
             number::CLOCK_GETTIME => {
                 let time = match clock::named(a)? {
                     Clock::SinceBoot => now(),
-                    Clock::Cpu => {
-                        let budget = &self.tables.regions.backing.budget;
-                        budget.usage().map_err(|_| Errno::INVAL)?.cpu_time
-                    }
+                    Clock::Cpu => self.budget.usage().map_err(|_| Errno::INVAL)?.cpu_time,
                 };
                 self.store_words(b, &clock::split(time)).map(|()| 0)?
             }
@@ -285,13 +313,14 @@ impl Process<'_> {
             }
             number::RT_SIGRETURN => self.leave(index)?,
             number::SIGALTSTACK => self.set_stack(index, arguments)?,
-            number::KILL if a == FIRST_THREAD || a == 0 => self.send(index, None, b)?,
-            number::KILL => return Err(Errno::SRCH),
-            number::TKILL => self.send(index, Some(a), b)?,
-            number::TGKILL if a == FIRST_THREAD => self.send(index, Some(b), c)?,
+            number::KILL => self.kill(index, a, b)?,
+            number::TKILL => self.send_to_thread(index, a, signal::number(b)?)?,
+            number::TGKILL if a == self.tables.processes.own().number => {
+                self.send_to_thread(index, b, signal::number(c)?)?
+            }
             number::TGKILL => return Err(Errno::SRCH),
-            number::GETPID => FIRST_THREAD,
-            number::GETPPID => FIRST_THREAD - 1,
+            number::GETPID => self.tables.processes.own().number,
+            number::GETPPID => self.tables.processes.own().parent,
             number::GETTID => self.thread(index).ok_or(Errno::SRCH)?.number,
             number::SET_TID_ADDRESS => {
                 let thread = self.thread(index).ok_or(Errno::SRCH)?;
@@ -385,8 +414,25 @@ impl Process<'_> {
     }
 
     fn read(&mut self, index: usize, file: u64, buffer: u64, bytes: u64) -> Result<Option<u64>> {
-        if self.tables.files.readable(file)? != Open::Terminal {
-            return self.read_file(file, None, buffer, bytes).map(Some);
+        match self.tables.files.readable(file)? {
+            Open::Terminal => {}
+            Open::Pipe(pipe, _) => {
+                let bytes = bytes.min(MOST);
+                let count = self.read_pipe(pipe, buffer, bytes)?;
+                if count.is_none() {
+                    if !self.is_patient(file)? {
+                        return Err(Errno::AGAIN);
+                    }
+                    let wait = Wait::Read {
+                        pipe,
+                        buffer,
+                        bytes,
+                    };
+                    self.wait(index, wait, FOREVER);
+                }
+                return Ok(count);
+            }
+            _ => return self.read_file(file, None, buffer, bytes).map(Some),
         }
         let length = bytes.min(MOST) as usize;
         let count = self.read_input(buffer, length)?;
@@ -414,8 +460,6 @@ impl Process<'_> {
 
     /// Note which descriptors are ready. Returns how many.
     pub fn look(&mut self, list: u64, count: usize) -> Result<u64> {
-        const READABLE: u16 = 1;
-        const WRITABLE: u16 = 4;
         const UNKNOWN: u16 = 0x20;
         let mut ready = 0;
         for entry in 0..count as u64 {
@@ -431,6 +475,7 @@ impl Process<'_> {
                     }
                     wanted & WRITABLE
                 }
+                (_, Ok(Open::Pipe(pipe, side))) => self.watch_pipe(pipe, side, wanted),
                 _ => wanted & (READABLE | WRITABLE),
             };
             let word = word & 0xffff_ffff_ffff | u64::from(found) << 48;
@@ -462,6 +507,12 @@ impl Process<'_> {
     fn control(&mut self, file: u64, request: u64, argument: u64) -> Result<u64> {
         const GET_ATTRIBUTES: u64 = 0x5401;
         const GET_SIZE: u64 = 0x5413;
+        const SET_IMPATIENT: u64 = 0x5421;
+        if request == SET_IMPATIENT {
+            let mut wanted = [0; 4];
+            self.load(argument, &mut wanted)?;
+            return self.set_patient(file, wanted == [0; 4]);
+        }
         if self.tables.files.kind(file)? != Open::Terminal {
             return Err(Errno::NOTTY);
         }
@@ -501,7 +552,7 @@ impl Process<'_> {
         if flags & ANONYMOUS == 0 {
             self.can_map(file, flags & SHARED != 0)?;
         }
-        let regions = &mut self.tables.regions;
+        let regions = &mut self.tables.processes.memory().regions;
         let free = regions.is_free(address, bytes);
         if flags & KEEP != 0 && !free {
             return Err(Errno::EXIST);
@@ -523,11 +574,20 @@ impl Process<'_> {
         let result = self
             .map_file(file, start, bytes, offset, access)
             .and_then(|()| match fixed {
-                true => self.tables.regions.replace(address, bytes, start),
+                true => self
+                    .tables
+                    .processes
+                    .memory()
+                    .regions
+                    .replace(address, bytes, start),
                 false => Ok(()),
             });
         if let Err(error) = result {
-            self.tables.regions.remove(start, bytes)?;
+            self.tables
+                .processes
+                .memory()
+                .regions
+                .remove(start, bytes)?;
             return Err(error);
         }
         Ok(if fixed { address } else { start })
@@ -567,11 +627,12 @@ impl Process<'_> {
     /// asks for something impossible.
     fn set_heap(&mut self, end: u64) -> u64 {
         let mapped = |end: u64| end.next_multiple_of(PAGE);
-        if end < self.heap || end > regions::END {
-            return self.heap_end;
+        let memory = self.tables.processes.memory();
+        if end < memory.heap || end > regions::END {
+            return memory.heap_end;
         }
-        let (old, new) = (mapped(self.heap_end), mapped(end));
-        let regions = &mut self.tables.regions;
+        let (old, new) = (mapped(memory.heap_end), mapped(end));
+        let regions = &mut memory.regions;
         let done = match new.cmp(&old) {
             core::cmp::Ordering::Greater if regions.is_free(old, new - old) => {
                 regions.place(old, new - old, READ | WRITE)
@@ -581,9 +642,9 @@ impl Process<'_> {
             core::cmp::Ordering::Equal => Ok(()),
         };
         if done.is_ok() {
-            self.heap_end = end;
+            memory.heap_end = end;
         }
-        self.heap_end
+        memory.heap_end
     }
 
     fn set_pointer(&mut self, index: usize, code: u64, address: u64) -> Result<u64> {
@@ -602,8 +663,12 @@ impl Process<'_> {
         Ok(0)
     }
 
-    /// Start a thread. A second program is refused.
-    fn clone(&mut self, index: usize, [flags, stack, parent]: [u64; 3]) -> Result<u64> {
+    /// Start a thread, or a process that borrows this one's memory. One with
+    /// a copy of it is refused.
+    fn clone(&mut self, index: usize, [flags, stack, parent]: [u64; 3]) -> Result<Option<u64>> {
+        /// Share memory until the other has its own, wait for that, and get
+        /// a signal when it ends.
+        const LEND: u64 = 0x100 | 0x4000 | signal::CHLD as u64;
         /// Share memory, files, handlers and everything else.
         const THREAD: u64 = 0x100 | 0x200 | 0x400 | 0x800 | 0x1_0000;
         const POINTER: u64 = 0x8_0000;
@@ -612,6 +677,9 @@ impl Process<'_> {
         const TELL_CHILD: u64 = 0x100_0000;
         /// The signal for the end of a process, and two without effect here.
         const IGNORED: u64 = 0xff | 0x4_0000 | 0x40_0000;
+        if flags == LEND {
+            return self.lend(index, stack).map(|()| None);
+        }
         if flags & THREAD != THREAD {
             return Err(Errno::NOSYS);
         }
@@ -630,7 +698,8 @@ impl Process<'_> {
         }
         let clear = if flags & CLEAR != 0 { child } else { 0 };
         let mask = self.thread(index).ok_or(Errno::SRCH)?.mask;
-        let number = self.create(&registers, clear, mask)?;
+        let process = self.tables.processes.current();
+        let number = self.create(process, &registers, clear, mask)?.number;
         for (flag, address) in [(TELL_PARENT, parent), (TELL_CHILD, child)] {
             if flags & flag != 0 {
                 // The thread runs by now. Like Linux, do not take that back
@@ -638,7 +707,7 @@ impl Process<'_> {
                 let _ = self.store(address, &(number as u32).to_le_bytes());
             }
         }
-        Ok(number)
+        Ok(Some(number))
     }
 
     fn sleep(&mut self, index: usize, time: u64, absolute: bool, left: u64) -> Result<Option<u64>> {

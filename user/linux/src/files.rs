@@ -1,20 +1,25 @@
 //! Open files, and the calls that work with them.
 
 use crate::calls::only;
-use crate::process::{Process, Wait};
+use crate::pipes::{PIPES, Pipe, Side};
+use crate::process::PROCESSES;
+use crate::server::{Server, Wait};
 use core::ops::ControlFlow;
 use kest::files::{Failure, Files, Name};
 use kest::{FOREVER, PAGE, bundle};
 use kest_linux::losses::Losses;
 use kest_linux::path::{self, Directory, LONGEST, Place};
+use kest_linux::pipe::Ring;
 use kest_linux::record::{self, Facts, Kind};
 use kest_linux::regions::{READ, Source, WRITE};
 use kest_linux::{Errno, Result};
 
 use crate::machine::STAGING;
 
+/// Of each process.
 const DESCRIPTORS: usize = 256;
-const OPEN: usize = 128;
+/// Of all processes together.
+const OPEN: usize = 256;
 
 /// The bytes that one call moves at most, as on Linux.
 pub const MOST: u64 = 0x7fff_f000;
@@ -26,17 +31,19 @@ const CREATE: u64 = 0x40;
 const ONLY_NEW: u64 = 0x80;
 const EMPTY: u64 = 0x200;
 const APPEND: u64 = 0x400;
-const IMPATIENT: u64 = 0x800;
+pub const IMPATIENT: u64 = 0x800;
 /// What was written lasts when the call returns.
 const LASTING: u64 = 0x1000;
 /// Facts about the file, such as its times, last as well.
 const WHOLLY: u64 = 0x10_0000;
+/// Close the descriptor when another program replaces this one.
+pub const CLOSE_LATER: u64 = 0x8_0000;
 /// The directory of the program, which is always the root.
 pub const CURRENT: u32 = -100_i32 as u32;
 const DIRECTORY: u64 = 0x1_0000;
 const NAMELESS: u64 = 0x40_0000;
 /// Those above, and some that change nothing here. They are about terminals,
-/// large files, links, times and starting other programs.
+/// large files, links and times.
 const KNOWN: u64 = ACCESS
     | CREATE
     | ONLY_NEW
@@ -46,14 +53,15 @@ const KNOWN: u64 = ACCESS
     | LASTING
     | WHOLLY
     | DIRECTORY
+    | CLOSE_LATER
     | 0x100
     | 0x8000
     | 0x2_0000
-    | 0x4_0000
-    | 0x8_0000;
+    | 0x4_0000;
 
 /// Numbers that tell files apart start here for each kind.
-const PROGRAMS: u64 = 0x100;
+const PIPE: u64 = 0x80;
+const PROGRAMS: u64 = PIPE + PIPES as u64;
 const FILES: u64 = 0x1_0000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -70,6 +78,8 @@ pub enum Open {
     Root,
     Programs,
     Devices,
+    /// One side of a pipe, by its place in the table.
+    Pipe(usize, Side),
     /// The provider of the file was replaced. Its number may now mean
     /// something else, so nothing is possible but to close it.
     Lost,
@@ -96,13 +106,26 @@ pub enum Lock {
     Exclusive,
 }
 
-/// The open files of a program.
+/// Refers to an open file.
+#[derive(Clone, Copy)]
+struct Descriptor {
+    slot: u8,
+    /// Close it when another program replaces this one.
+    marked: bool,
+}
+
+/// The open files of all processes.
 pub struct Descriptors {
-    descriptors: [Option<u8>; DESCRIPTORS],
+    descriptors: [[Option<Descriptor>; DESCRIPTORS]; PROCESSES],
+    /// The process that is being served.
+    current: usize,
     descriptions: [Option<Description>; OPEN],
     losses: Losses,
     /// Someone gave up a lock, so those who wait can try again.
-    unlocked: bool,
+    pub unlocked: bool,
+    pub pipes: [Option<Pipe>; PIPES],
+    /// Something happened to a pipe, so those who wait can try again.
+    pub changed: bool,
     /// How many files were opened so far.
     opened: u64,
 }
@@ -110,10 +133,14 @@ pub struct Descriptors {
 impl Descriptors {
     /// Input, output and errors, all on the terminal.
     pub const NEW: Self = {
-        let mut descriptors = [None; DESCRIPTORS];
-        descriptors[0] = Some(0);
-        descriptors[1] = Some(0);
-        descriptors[2] = Some(0);
+        let terminal = Some(Descriptor {
+            slot: 0,
+            marked: false,
+        });
+        let mut descriptors = [[None; DESCRIPTORS]; PROCESSES];
+        descriptors[0][0] = terminal;
+        descriptors[0][1] = terminal;
+        descriptors[0][2] = terminal;
         let mut descriptions = [None; OPEN];
         descriptions[0] = Some(Description {
             number: 0,
@@ -126,18 +153,83 @@ impl Descriptors {
         });
         Self {
             descriptors,
+            current: 0,
             descriptions,
             losses: Losses::NONE,
             unlocked: false,
+            pipes: [const { None }; PIPES],
+            changed: false,
             opened: 0,
         }
     };
 
+    pub fn switch(&mut self, process: usize) {
+        self.current = process;
+    }
+
+    fn own(&mut self, file: u64) -> Result<&mut Descriptor> {
+        let index = usize::try_from(file).map_err(|_| Errno::BADF)?;
+        let descriptor = self.descriptors[self.current].get_mut(index);
+        descriptor.and_then(Option::as_mut).ok_or(Errno::BADF)
+    }
+
     fn get(&mut self, file: u64) -> Result<&mut Description> {
-        let index = usize::try_from(file).ok();
-        let slot = index.and_then(|index| *self.descriptors.get(index)?);
-        slot.and_then(|slot| self.descriptions[usize::from(slot)].as_mut())
-            .ok_or(Errno::BADF)
+        let slot = usize::from(self.own(file)?.slot);
+        self.descriptions[slot].as_mut().ok_or(Errno::BADF)
+    }
+
+    /// Give a new process descriptors for everything that this one has open.
+    pub fn share(&mut self, process: usize) {
+        self.descriptors[process] = self.descriptors[self.current];
+        for descriptor in self.descriptors[process].iter().flatten() {
+            if let Some(description) = &mut self.descriptions[usize::from(descriptor.slot)] {
+                description.users += 1;
+            }
+        }
+    }
+
+    pub fn close_all(&mut self) {
+        for file in 0..DESCRIPTORS as u64 {
+            let _ = self.close(file);
+        }
+    }
+
+    pub fn close_marked(&mut self) {
+        for file in 0..DESCRIPTORS as u64 {
+            if self.own(file).is_ok_and(|descriptor| descriptor.marked) {
+                let _ = self.close(file);
+            }
+        }
+    }
+
+    /// Whether anyone has a descriptor for this side of a pipe.
+    pub fn has_side(&self, slot: usize, side: Side) -> bool {
+        let mut all = self.descriptions.iter().flatten();
+        all.any(|description| description.open == Open::Pipe(slot, side))
+    }
+
+    pub fn change_pipe(&mut self, slot: usize, change: impl FnOnce(&mut Ring)) {
+        if let Some(pipe) = &mut self.pipes[slot] {
+            change(&mut pipe.ring);
+            self.changed = true;
+        }
+    }
+
+    /// Returns descriptors for reading and for writing.
+    pub fn add_pipe(&mut self, pipe: Pipe, flags: u64) -> Result<[u64; 2]> {
+        let slot = self.pipes.iter().position(Option::is_none);
+        let slot = slot.ok_or(Errno::MFILE)?;
+        let read = self.add(Open::Pipe(slot, Side::Read), flags)?;
+        match self.add(Open::Pipe(slot, Side::Write), flags | WRITE_ONLY) {
+            Ok(write) => {
+                self.pipes[slot] = Some(pipe);
+                Ok([read, write])
+            }
+            Err(error) => {
+                let _ = self.close(read);
+                Err(error)
+            }
+        }
     }
 
     pub fn kind(&mut self, file: u64) -> Result<Open> {
@@ -164,7 +256,7 @@ impl Descriptors {
 
     fn free(&self, first: u64) -> Result<usize> {
         (usize::try_from(first).unwrap_or(DESCRIPTORS)..DESCRIPTORS)
-            .find(|&index| self.descriptors[index].is_none())
+            .find(|&index| self.descriptors[self.current][index].is_none())
             .ok_or(Errno::MFILE)
     }
 
@@ -174,6 +266,7 @@ impl Descriptors {
         Ok((self.free(0)?, slot.ok_or(Errno::MFILE)?))
     }
 
+    /// `flags` are those of the open file and [`CLOSE_LATER`].
     fn add(&mut self, open: Open, flags: u64) -> Result<u64> {
         let (index, slot) = self.room()?;
         self.opened += 1;
@@ -181,12 +274,15 @@ impl Descriptors {
             number: self.opened,
             open,
             position: 0,
-            flags,
+            flags: flags & !CLOSE_LATER,
             users: 1,
             losses: self.losses.known(),
             lock: None,
         });
-        self.descriptors[index] = Some(slot as u8);
+        self.descriptors[self.current][index] = Some(Descriptor {
+            slot: slot as u8,
+            marked: flags & CLOSE_LATER != 0,
+        });
         Ok(index as u64)
     }
 
@@ -196,36 +292,38 @@ impl Descriptors {
         let last = description.users == 0;
         // This also ends the wait of those who want a lock on this one.
         self.unlocked |= last;
-        if let Some(slot) = self.descriptors[file as usize].take()
+        if let Some(Descriptor { slot, .. }) = self.descriptors[self.current][file as usize].take()
             && last
+            && let Some(description) = self.descriptions[usize::from(slot)].take()
+            && let Open::Pipe(..) = description.open
         {
-            self.descriptions[usize::from(slot)] = None;
+            self.changed = true;
         }
         Ok(0)
     }
 
     /// Another descriptor for the same open file, the first free one from
     /// `first` on.
-    fn duplicate(&mut self, file: u64, first: u64) -> Result<u64> {
-        self.get(file)?;
+    fn duplicate(&mut self, file: u64, first: u64, marked: bool) -> Result<u64> {
+        let slot = self.own(file)?.slot;
         if first >= DESCRIPTORS as u64 {
             return Err(Errno::INVAL);
         }
         let index = self.free(first)?;
         self.get(file)?.users += 1;
-        self.descriptors[index] = self.descriptors[file as usize];
+        self.descriptors[self.current][index] = Some(Descriptor { slot, marked });
         Ok(index as u64)
     }
 
-    fn replace(&mut self, file: u64, target: u64) -> Result<u64> {
-        self.get(file)?;
+    fn replace(&mut self, file: u64, target: u64, marked: bool) -> Result<u64> {
+        let slot = self.own(file)?.slot;
         if target >= DESCRIPTORS as u64 {
             return Err(Errno::BADF);
         }
         if file != target {
             let _ = self.close(target);
             self.get(file)?.users += 1;
-            self.descriptors[target as usize] = self.descriptors[file as usize];
+            self.descriptors[self.current][target as usize] = Some(Descriptor { slot, marked });
         }
         Ok(target)
     }
@@ -305,7 +403,7 @@ impl Path {
     }
 }
 
-impl Process<'_> {
+impl Server<'_> {
     /// Read the path at `address`, which starts at the open directory
     /// `base` or at the root.
     pub fn path(&mut self, base: u64, address: u64) -> Result<Path> {
@@ -421,7 +519,7 @@ impl Process<'_> {
     }
 
     /// What is at a place now.
-    fn visit(&mut self, place: Place<'_>) -> Result<Open> {
+    pub fn visit(&mut self, place: Place<'_>) -> Result<Open> {
         match place {
             Place::Directory(Directory::Root) => Ok(Open::Root),
             Place::Directory(Directory::Programs) => Ok(Open::Programs),
@@ -476,7 +574,7 @@ impl Process<'_> {
             }
             _ => {}
         }
-        let flags = flags & (ACCESS | APPEND | IMPATIENT | LASTING | WHOLLY);
+        let flags = flags & (ACCESS | APPEND | IMPATIENT | LASTING | WHOLLY | CLOSE_LATER);
         self.tables.files.add(open, flags)
     }
 
@@ -484,12 +582,12 @@ impl Process<'_> {
         self.tables.files.close(file)
     }
 
-    pub fn duplicate(&mut self, file: u64, first: u64) -> Result<u64> {
-        self.tables.files.duplicate(file, first)
+    pub fn duplicate(&mut self, file: u64, first: u64, marked: bool) -> Result<u64> {
+        self.tables.files.duplicate(file, first, marked)
     }
 
-    pub fn replace(&mut self, file: u64, target: u64) -> Result<u64> {
-        self.tables.files.replace(file, target)
+    pub fn replace(&mut self, file: u64, target: u64, marked: bool) -> Result<u64> {
+        self.tables.files.replace(file, target, marked)
     }
 
     /// The size of an open file. The service tells it only by name, and
@@ -526,6 +624,7 @@ impl Process<'_> {
             Open::Random => (Kind::Stream, 6, true),
             Open::Program(_, number) => (Kind::File, number, false),
             Open::File { file, .. } => (Kind::File, FILES.wrapping_add(file.0), true),
+            Open::Pipe(slot, _) => (Kind::Pipe, PIPE + slot as u64, true),
             Open::Lost => return Err(Errno::IO),
         };
         Ok(Facts {
@@ -595,7 +694,7 @@ impl Process<'_> {
                 }
                 Open::Null => Ok(0),
                 Open::Root | Open::Programs | Open::Devices => return Err(Errno::ISDIR),
-                Open::Terminal => return Err(Errno::SPIPE),
+                Open::Terminal | Open::Pipe(..) => return Err(Errno::SPIPE),
                 Open::Lost => return Err(Errno::IO),
             };
             match count {
@@ -622,6 +721,7 @@ impl Process<'_> {
         let file_number = match description.open {
             Open::File { file, .. } => file,
             Open::Null | Open::Random => return Ok(bytes),
+            Open::Pipe(..) => return Err(Errno::SPIPE),
             Open::Lost => return Err(Errno::IO),
             _ => return Err(Errno::INVAL),
         };
@@ -659,7 +759,7 @@ impl Process<'_> {
         const HERE: u64 = 1;
         const END: u64 = 2;
         let description = *self.tables.files.get(file)?;
-        if description.open == Open::Terminal {
+        if matches!(description.open, Open::Terminal | Open::Pipe(..)) {
             return Err(Errno::SPIPE);
         }
         let base = match from {
@@ -871,34 +971,34 @@ impl Process<'_> {
     pub fn pass_locks_on(&mut self) {
         while core::mem::take(&mut self.tables.files.unlocked) {
             let mut last = 0;
-            while let Some((index, order, number, wanted)) = self.next_for_lock(last) {
+            while let Some((index, order)) =
+                self.next_waiting(last, |wait| matches!(wait, Wait::Lock { .. }))
+            {
                 last = order;
-                match self.tables.files.lock(number, wanted) {
-                    Ok(false) => {}
-                    result => self.finish(index, result.map(|_| 0)),
+                if let Some(thread) = self.thread(index)
+                    && let Wait::Lock { number, wanted } = thread.wait
+                {
+                    match self.tables.files.lock(number, wanted) {
+                        Ok(false) => {}
+                        result => self.finish(index, result.map(|_| 0)),
+                    }
                 }
             }
         }
     }
 
-    fn next_for_lock(&self, after: u64) -> Option<(usize, u64, u64, Option<Lock>)> {
-        let threads = self.tables.threads.iter().enumerate();
-        threads
-            .filter_map(|(index, thread)| {
-                let thread = thread.as_ref()?;
-                match thread.wait {
-                    Wait::Lock { number, wanted } if thread.order > after => {
-                        Some((index, thread.order, number, wanted))
-                    }
-                    _ => None,
-                }
-            })
-            .min_by_key(|(_, order, ..)| *order)
-    }
-
     /// Whether reads of this file wait until there is something.
     pub fn is_patient(&mut self, file: u64) -> Result<bool> {
         Ok(self.tables.files.get(file)?.flags & IMPATIENT == 0)
+    }
+
+    pub fn set_patient(&mut self, file: u64, patient: bool) -> Result<u64> {
+        let description = self.tables.files.get(file)?;
+        description.flags &= !IMPATIENT;
+        if !patient {
+            description.flags |= IMPATIENT;
+        }
+        Ok(0)
     }
 
     /// Map a file. Kest has no memory that follows a file, so this copies.
@@ -913,7 +1013,7 @@ impl Process<'_> {
         access: u8,
     ) -> Result<()> {
         let open = self.tables.files.kind(file)?;
-        let regions = &mut self.tables.regions;
+        let regions = &mut self.tables.processes.memory().regions;
         regions.protect(start, bytes, READ | WRITE)?;
         // Pages are mapped as a whole.
         let room = bytes.next_multiple_of(PAGE);
@@ -921,14 +1021,14 @@ impl Process<'_> {
         if self.fetch(open, offset, start, there)? != there {
             return Err(Errno::NOMEM);
         }
-        let regions = &mut self.tables.regions;
+        let regions = &mut self.tables.processes.memory().regions;
         let pages = there.next_multiple_of(PAGE);
         regions.describe(start, pages, Source::File)?;
         regions.describe(start + pages, room - pages, Source::Nothing)?;
         regions.protect(start, bytes, access)
     }
 
-    /// Whether [`Process::map_file`] can stand in for what is asked. A copy
+    /// Whether [`Server::map_file`] can stand in for what is asked. A copy
     /// cannot be shared.
     pub fn can_map(&mut self, file: u64, shared: bool) -> Result<()> {
         let description = self.tables.files.get(file)?;
@@ -948,10 +1048,14 @@ impl Process<'_> {
         const DUPLICATE_CLOSED: u64 = 1030;
         let description = self.tables.files.get(file)?;
         match command {
-            DUPLICATE | DUPLICATE_CLOSED => self.duplicate(file, argument),
-            // Nothing closes files by itself, because no program can start
-            // another in its place.
-            GET | SET => Ok(0),
+            DUPLICATE | DUPLICATE_CLOSED => {
+                self.duplicate(file, argument, command == DUPLICATE_CLOSED)
+            }
+            GET => Ok(self.tables.files.own(file)?.marked.into()),
+            SET => {
+                self.tables.files.own(file)?.marked = argument & 1 != 0;
+                Ok(0)
+            }
             GET_STATUS => Ok(description.flags),
             SET_STATUS => {
                 const FREE: u64 = APPEND | IMPATIENT;

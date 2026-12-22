@@ -6,6 +6,7 @@ pub enum Kind {
     Directory,
     /// Something to talk to, like a terminal.
     Stream,
+    Pipe,
 }
 
 /// Facts about a file. Kest keeps no times, owners or permissions.
@@ -28,10 +29,12 @@ impl Facts {
             Kind::File => 0o100_000,
             Kind::Directory => 0o040_000,
             Kind::Stream => 0o020_000,
+            Kind::Pipe => 0o010_000,
         };
         kind | match self.kind {
             Kind::File if self.writable => 0o644,
             Kind::Stream => 0o666,
+            Kind::Pipe => 0o600,
             _ => 0o755,
         }
     }
@@ -75,6 +78,7 @@ pub fn entry(buffer: &mut [u8], number: u64, next: u64, kind: Kind, name: &[u8])
         Kind::File => 8,
         Kind::Directory => 4,
         Kind::Stream => 2,
+        Kind::Pipe => 1,
     };
     entry[NAME..NAME + name.len()].copy_from_slice(name);
     Some(length)

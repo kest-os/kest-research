@@ -1,5 +1,6 @@
 //! Signals: what a program asked for and the frame that a handler gets.
 
+use crate::{Errno, Result};
 use kest::registers as at;
 
 pub const ILL: u8 = 4;
@@ -9,6 +10,7 @@ pub const BUS: u8 = 7;
 pub const FPE: u8 = 8;
 pub const KILL: u8 = 9;
 pub const SEGV: u8 = 11;
+pub const PIPE: u8 = 13;
 pub const CHLD: u8 = 17;
 pub const CONT: u8 = 18;
 pub const STOP: u8 = 19;
@@ -20,6 +22,7 @@ pub const LAST: u8 = 64;
 const DEFAULT: u64 = 0;
 const IGNORE: u64 = 1;
 
+const NO_CHILDREN: u64 = 2;
 const ON_STACK: u64 = 0x0800_0000;
 const RESTART: u64 = 0x1000_0000;
 const DO_NOT_MASK: u64 = 0x4000_0000;
@@ -28,9 +31,18 @@ const ONCE: u64 = 0x8000_0000;
 // Reasons, as `si_code` gives them.
 pub const FROM_THREAD: i32 = -6;
 pub const FROM_PROGRAM: i32 = 0;
+/// A child ended by itself, or because of a signal.
+pub const CHILD_EXITED: i32 = 1;
+pub const CHILD_KILLED: i32 = 2;
 pub const NOT_MAPPED: i32 = 1;
 pub const NOT_ALLOWED: i32 = 2;
 pub const FROM_CPU: i32 = 128;
+
+/// The number of a signal that a program names, or zero.
+pub fn number(number: u64) -> Result<u8> {
+    let number = u8::try_from(number).ok();
+    number.filter(|&number| number <= LAST).ok_or(Errno::INVAL)
+}
 
 /// A set of signals has bit `number - 1` for each.
 pub fn bit(number: u8) -> u64 {
@@ -69,6 +81,11 @@ impl Action {
         self.0[1] & ONCE != 0
     }
 
+    /// Whether a child that ends is forgotten at once.
+    pub fn leaves_no_children(&self) -> bool {
+        self.0[0] == IGNORE || self.0[1] & NO_CHILDREN != 0
+    }
+
     /// What is blocked while the handler runs.
     pub fn mask(&self, number: u8, before: u64) -> u64 {
         let own = if self.0[1] & DO_NOT_MASK == 0 {
@@ -104,6 +121,8 @@ pub struct Cause {
     pub code: i32,
     /// Where memory was missing, or who sent the signal.
     pub detail: u64,
+    /// How a child ended.
+    pub status: u8,
     pub vector: u64,
     pub error: u64,
 }
@@ -200,6 +219,7 @@ pub fn enter(
     frame[INFO] = cause.number.into();
     frame[INFO + 1] = u64::from(cause.code as u32);
     frame[INFO + 2] = cause.detail;
+    frame[INFO + 3] = cause.status.into();
     frame[FLOAT..].copy_from_slice(&registers[at::FLOAT..]);
 
     registers[at::RSP] = pointer;
@@ -233,6 +253,7 @@ mod tests {
         number: SEGV,
         code: 1,
         detail: 0xbad,
+        status: 3,
         vector: 14,
         error: 6,
     };
@@ -271,10 +292,7 @@ mod tests {
         assert_eq!(word(vectors), before[at::FLOAT]);
         assert_eq!(word(context + 296), 5);
         let info = changed[at::RSI];
-        assert_eq!(
-            [word(info), word(info + 8), word(info + 16)],
-            [11, 1, 0xbad]
-        );
+        assert_eq!([0, 8, 16, 24].map(|at| word(info + at)), [11, 1, 0xbad, 3]);
 
         let mask = leave(&mut changed, &frame);
         assert_eq!((changed, mask), (before, 5));

@@ -1,15 +1,28 @@
 //! A list with a fixed capacity, for a program without a heap.
 
-pub struct List<T, const N: usize> {
-    items: [Option<T>; N],
+pub struct List<T: 'static> {
+    /// Those from `length` on are `None`.
+    items: &'static mut [Option<T>],
     length: usize,
 }
 
-impl<T, const N: usize> List<T, N> {
-    pub const EMPTY: Self = Self {
-        items: [const { None }; N],
-        length: 0,
-    };
+impl<T> List<T> {
+    /// Without places the list can hold nothing. All must be `None`.
+    pub const fn new(places: &'static mut [Option<T>]) -> Self {
+        Self {
+            items: places,
+            length: 0,
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.items[..self.length].fill_with(|| None);
+        self.length = 0;
+    }
 
     pub fn len(&self) -> usize {
         self.length
@@ -21,7 +34,7 @@ impl<T, const N: usize> List<T, N> {
 
     /// How many more fit.
     pub fn room(&self) -> usize {
-        N - self.length
+        self.items.len() - self.length
     }
 
     pub fn get(&self, index: usize) -> Option<&T> {
@@ -44,7 +57,7 @@ impl<T, const N: usize> List<T, N> {
 
     /// Insert before `index`, or give the item back if the list is full.
     pub fn insert(&mut self, index: usize, item: T) -> Result<(), T> {
-        if self.length == N || index > self.length {
+        if self.room() == 0 || index > self.length {
             return Err(item);
         }
         self.length += 1;
@@ -64,7 +77,7 @@ impl<T, const N: usize> List<T, N> {
 #[cfg(test)]
 #[test]
 fn a_list_keeps_its_order_and_its_limit() {
-    let mut list = List::<u32, 4>::EMPTY;
+    let mut list = List::<u32>::new(std::vec![None; 4].leak());
     for (index, value) in [(0, 30), (0, 10), (1, 20), (3, 40)] {
         list.insert(index, value).unwrap();
     }
@@ -76,4 +89,8 @@ fn a_list_keeps_its_order_and_its_limit() {
     assert!(list.iter().eq(&[10, 30, 40]));
     assert_eq!((list.len(), list.room()), (3, 1));
     assert_eq!(list.insert(4, 1), Err(1), "a gap");
+    list.clear();
+    assert_eq!((list.len(), list.capacity(), list.get(0)), (0, 4, None));
+    list.insert(0, 60).unwrap();
+    assert!(list.iter().eq(&[60]));
 }

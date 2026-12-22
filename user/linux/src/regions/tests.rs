@@ -71,7 +71,12 @@ impl Machine {
     }
 }
 
-type Small = Regions<Machine, 512>;
+type Small = Regions<Machine>;
+
+fn small() -> Small {
+    let places = (0..512).map(|_| None).collect::<Vec<_>>();
+    Regions::new(Machine::default(), places.leak())
+}
 
 /// Read or write as a program would: fault, be served, try again.
 fn access(regions: &mut Small, address: u64, new: Option<u8>) -> Result<u8> {
@@ -89,7 +94,7 @@ fn access(regions: &mut Small, address: u64, new: Option<u8>) -> Result<u8> {
 
 #[test]
 fn memory_is_zeroed_and_keeps_what_is_written() {
-    let mut regions = Small::new(Machine::default());
+    let mut regions = small();
     let start = regions.reserve(1 << 40, READ | WRITE).unwrap();
     let far = start + (1 << 39);
     assert_eq!(access(&mut regions, far, Some(7)), Ok(0));
@@ -107,7 +112,7 @@ fn memory_is_zeroed_and_keeps_what_is_written() {
 
 #[test]
 fn nothing_is_writable_and_executable() {
-    let mut regions = Small::new(Machine::default());
+    let mut regions = small();
     let both = WRITE | EXECUTE;
     assert_eq!(regions.reserve(PAGE, both), Err(Errno::ACCES));
     let start = regions.reserve(4 * PAGE, READ | WRITE).unwrap();
@@ -130,7 +135,7 @@ fn nothing_is_writable_and_executable() {
 
 #[test]
 fn requests_that_make_no_sense_change_nothing() {
-    let mut regions = Small::new(Machine::default());
+    let mut regions = small();
     let start = regions.reserve(2 * PAGE, READ).unwrap();
     for (address, bytes, expected) in [
         (start + 1, PAGE, Errno::INVAL),
@@ -154,7 +159,7 @@ fn requests_that_make_no_sense_change_nothing() {
 
 #[test]
 fn running_out_of_memory_is_reported_and_heals() {
-    let mut regions = Small::new(Machine::default());
+    let mut regions = small();
     regions.backing.limit = Some(CHUNK as usize);
     let start = regions.reserve(2 * CHUNK * PAGE, READ | WRITE).unwrap();
     access(&mut regions, start, Some(1)).unwrap();
@@ -168,7 +173,7 @@ fn running_out_of_memory_is_reported_and_heals() {
 #[test]
 fn growing_by_single_pages_does_not_use_up_the_table() {
     const PAGES: u64 = 5000;
-    let mut regions = Small::new(Machine::default());
+    let mut regions = small();
     let start = 1 << 30;
     let value = |page: u64| (page % 251) as u8;
     regions.place(start, PAGE, READ | WRITE).unwrap();
@@ -191,7 +196,7 @@ fn growing_by_single_pages_does_not_use_up_the_table() {
 fn a_file_in_memory_is_not_forgotten() {
     const BASE: u64 = 0x10_0000;
     const KEPT: u64 = BASE + PAGE;
-    let mut regions = Small::new(Machine::default());
+    let mut regions = small();
     regions.place(BASE, 3 * PAGE, READ | WRITE).unwrap();
     for page in 0..3 {
         access(&mut regions, BASE + page * PAGE, Some(7)).unwrap();
@@ -214,7 +219,7 @@ fn a_file_in_memory_is_not_forgotten() {
 #[test]
 fn nothing_makes_pages_after_a_file_accessible() {
     const BASE: u64 = 0x10_0000;
-    let mut regions = Small::new(Machine::default());
+    let mut regions = small();
     regions.place(BASE, 3 * PAGE, READ | WRITE).unwrap();
     access(&mut regions, BASE + PAGE, Some(7)).unwrap();
     regions
@@ -234,7 +239,7 @@ fn nothing_makes_pages_after_a_file_accessible() {
 
 #[test]
 fn nothing_lands_right_below_the_first_stack() {
-    let mut regions = Small::new(Machine::default());
+    let mut regions = small();
     let stack = END - 8 * PAGE;
     regions.place(stack, 8 * PAGE, READ | WRITE).unwrap();
     let first = regions.reserve(PAGE, READ).unwrap();
@@ -243,6 +248,19 @@ fn nothing_lands_right_below_the_first_stack() {
     regions.place(HIGHEST - 3 * PAGE, PAGE, READ).unwrap();
     assert_eq!(regions.reserve(PAGE, READ), Ok(HIGHEST - 2 * PAGE));
     assert_eq!(regions.reserve(2 * PAGE, READ), Ok(HIGHEST - 5 * PAGE));
+}
+
+#[test]
+fn a_new_program_finds_nothing_of_the_old_one() {
+    let mut regions = small();
+    let start = regions.reserve(3 * PAGE, READ | WRITE).unwrap();
+    regions.protect(start + PAGE, PAGE, READ).unwrap();
+    access(&mut regions, start, Some(7)).unwrap();
+    regions.clear(Machine::default());
+    assert_eq!(access(&mut regions, start, None), Err(Errno::FAULT));
+    assert!(regions.is_free(start, 3 * PAGE));
+    regions.place(start, PAGE, READ).unwrap();
+    assert_eq!(access(&mut regions, start, None), Ok(0));
 }
 
 /// Compare long runs of random requests with a table of single pages.
@@ -258,7 +276,7 @@ fn random_requests_agree_with_a_simple_model() {
         state % limit
     };
     for _ in 0..40 {
-        let mut regions = Small::new(Machine::default());
+        let mut regions = small();
         // Keep everything inside the pages that the model knows.
         regions.place(FIRST, BASE - FIRST, 0).unwrap();
         let mut model = BTreeMap::<u64, (u8, u8)>::new();

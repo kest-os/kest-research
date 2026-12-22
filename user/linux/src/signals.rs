@@ -4,25 +4,30 @@
 //! One that only computes learns about it with its next call.
 
 use crate::clock;
-use crate::process::{FIRST_THREAD, Process, Wait};
+use crate::process::Origin;
+use crate::server::{Server, THREADS, Wait};
 use kest::{FOREVER, now, registers as at};
 use kest_linux::signal::{self, Action, BLOCKABLE, Cause, Effect, Registers, Stack};
 use kest_linux::{Errno, Result};
 
 const SET_BYTES: u64 = 8;
 
-impl Process<'_> {
-    /// The next signal that a thread has to deal with, and why it has it.
-    pub fn pending(&mut self, index: usize) -> Option<(u8, i32)> {
+impl Server<'_> {
+    /// The next signal that a thread has to deal with, and where it is from.
+    fn pending(&mut self, index: usize) -> Option<(u8, Origin)> {
+        let own = self.own_origin();
         let thread = self.tables.threads.get_mut(index)?.as_mut()?;
-        for (set, reason) in [
-            (&mut thread.pending, signal::FROM_THREAD),
-            (&mut self.pending, signal::FROM_PROGRAM),
+        let process = self.tables.processes.own();
+        for (set, origins) in [
+            (&mut thread.pending, None),
+            (&mut process.pending, Some(&process.origins)),
         ] {
             let open = *set & !thread.mask;
             if open != 0 {
-                *set &= !(1 << open.trailing_zeros());
-                return Some((open.trailing_zeros() as u8 + 1, reason));
+                let number = open.trailing_zeros() as u8 + 1;
+                *set &= !signal::bit(number);
+                let origin = origins.map_or(own, |origins| origins[usize::from(number)]);
+                return Some((number, origin));
             }
         }
         None
@@ -36,8 +41,8 @@ impl Process<'_> {
     /// that does not want it.
     pub fn deliver(&mut self, index: usize, result: Option<u64>, mut again: bool) -> Option<u64> {
         let mut value = result;
-        while let Some((number, code)) = self.pending(index) {
-            let action = self.actions[usize::from(number)];
+        while let Some((number, origin)) = self.pending(index) {
+            let action = self.tables.processes.own().actions[usize::from(number)];
             if action.effect(number) == Effect::Nothing {
                 continue;
             }
@@ -47,8 +52,9 @@ impl Process<'_> {
             again = false;
             let cause = Cause {
                 number,
-                code,
-                detail: FIRST_THREAD,
+                code: origin.code,
+                detail: origin.process,
+                status: origin.status,
                 vector: 0,
                 error: 0,
             };
@@ -79,7 +85,7 @@ impl Process<'_> {
     /// program goes on.
     pub fn handle(&mut self, index: usize, cause: &Cause, result: Option<u64>) -> bool {
         let number = usize::from(cause.number);
-        let action = self.actions[number];
+        let action = self.tables.processes.own().actions[number];
         match action.effect(cause.number) {
             Effect::Nothing => return true,
             Effect::End => {
@@ -100,7 +106,7 @@ impl Process<'_> {
             return false;
         }
         if action.is_once() {
-            self.actions[number] = Action::default();
+            self.tables.processes.own().actions[number] = Action::default();
         }
         true
     }
@@ -131,38 +137,57 @@ impl Process<'_> {
         Ok(registers[at::RAX])
     }
 
-    /// Send a signal to one thread, or to the whole program if `target` is
-    /// `None`. Then the first thread that does not block it takes it.
-    pub fn send(&mut self, sender: usize, target: Option<u64>, number: u64) -> Result<u64> {
-        let number = u8::try_from(number).map_err(|_| Errno::INVAL)?;
-        if number > signal::LAST {
-            return Err(Errno::INVAL);
+    /// Note a signal for the current process. The first thread that does not
+    /// block it takes it. Returns whether it matters.
+    pub fn post(&mut self, number: u8, origin: Origin) -> bool {
+        let process = self.tables.processes.own();
+        if process.actions[usize::from(number)].effect(number) == Effect::Nothing {
+            return false;
         }
-        let threads = self.tables.threads.iter_mut().enumerate();
-        let mut found = threads
-            .filter_map(|(index, thread)| Some((index, thread.as_mut()?)))
-            .filter(|(_, thread)| target.is_none_or(|number| number == thread.number))
-            .peekable();
-        if found.peek().is_none() {
-            return Err(Errno::SRCH);
+        if process.pending & signal::bit(number) == 0 {
+            process.pending |= signal::bit(number);
+            process.origins[usize::from(number)] = origin;
         }
-        if number == 0 {
-            return Ok(0);
+        true
+    }
+
+    /// Send a signal to the current process. Zero only asks whether that is
+    /// possible.
+    pub fn send(&mut self, sender: usize, number: u8, origin: Origin) {
+        if number != 0 && self.post(number, origin) {
+            self.pass_signal_on(sender, None, number);
         }
-        let effect = self.actions[usize::from(number)].effect(number);
-        if effect == Effect::Nothing {
-            return Ok(0);
-        }
-        let bit = signal::bit(number);
-        if target.is_none() {
-            self.pending |= bit;
-        }
-        let (mut open, mut waits) = (None, None);
-        for (index, thread) in found {
-            if target.is_some() {
-                thread.pending |= bit;
+    }
+
+    /// Send a signal to one thread of the current process.
+    pub fn send_to_thread(&mut self, sender: usize, target: u64, number: u8) -> Result<u64> {
+        let found = (0..THREADS).find(|&index| {
+            let thread = self.tables.threads[index].as_ref();
+            self.runs_here(index) && thread.is_some_and(|thread| thread.number == target)
+        });
+        let index = found.ok_or(Errno::SRCH)?;
+        let action = self.tables.processes.own().actions[usize::from(number)];
+        if number != 0 && action.effect(number) != Effect::Nothing {
+            if let Some(thread) = self.thread(index) {
+                thread.pending |= signal::bit(number);
             }
-            if thread.mask & bit == 0 {
+            self.pass_signal_on(sender, Some(index), number);
+        }
+        Ok(0)
+    }
+
+    /// Have the signal take effect at once if that is possible: it ends the
+    /// process, or a thread that waits.
+    fn pass_signal_on(&mut self, sender: usize, target: Option<usize>, number: u8) {
+        let action = self.tables.processes.own().actions[usize::from(number)];
+        let (mut open, mut waits) = (None, None);
+        for index in 0..THREADS {
+            if !self.runs_here(index) || target.is_some_and(|target| target != index) {
+                continue;
+            }
+            if let Some(thread) = self.thread(index)
+                && thread.mask & signal::bit(number) == 0
+            {
                 // The sender takes it when this call ends.
                 if open.is_none() || index == sender {
                     open = Some(index);
@@ -172,20 +197,19 @@ impl Process<'_> {
                 }
             }
         }
-        if open.is_some() && effect == Effect::End {
+        if open.is_some() && action.effect(number) == Effect::End {
             self.end_by(number, 0, 0);
         } else if open != Some(sender)
             && let Some(index) = waits
         {
             self.interrupt(index);
         }
-        Ok(0)
     }
 
     /// A thread that starts to wait may have a signal already. It could not
     /// be told while it ran.
     pub fn interrupt_if_signalled(&mut self, index: usize) {
-        let shared = self.pending;
+        let shared = self.tables.processes.own().pending;
         if self.thread(index).is_some_and(|thread| {
             thread.is_waiting() && (thread.pending | shared) & !thread.mask != 0
         }) {
@@ -198,10 +222,18 @@ impl Process<'_> {
         let mut result = Err(Errno::INTR);
         // Making a call again would start a limited wait from its beginning.
         let again = self.thread(index).is_some_and(|thread| match thread.wait {
-            Wait::Input { .. } | Wait::Lock { .. } => true,
+            Wait::Input { .. } | Wait::Lock { .. } | Wait::Read { .. } => true,
+            Wait::Child { .. } | Wait::Write { done: 0, .. } => true,
             Wait::Futex { .. } => thread.deadline == FOREVER,
             _ => false,
         });
+        if let Some(thread) = self.thread(index)
+            && let Wait::Write {
+                done: done @ 1.., ..
+            } = thread.wait
+        {
+            result = Ok(done);
+        }
         if let Some(thread) = self.thread(index)
             && let Wait::Time { left } = thread.wait
             && left != 0
@@ -220,7 +252,7 @@ impl Process<'_> {
         if number == 0 || number > signal::LAST || fixed || bytes != SET_BYTES {
             return Err(Errno::INVAL);
         }
-        let before = self.actions[usize::from(number)];
+        let before = self.tables.processes.own().actions[usize::from(number)];
         let after = match new {
             0 => before,
             _ => Action(self.load_words(new)?),
@@ -228,12 +260,16 @@ impl Process<'_> {
         if old != 0 {
             self.store_words(old, &before.0)?;
         }
-        self.actions[usize::from(number)] = after;
+        self.tables.processes.own().actions[usize::from(number)] = after;
         if after.effect(number) == Effect::Nothing {
             let others = !signal::bit(number);
-            self.pending &= others;
-            for thread in self.tables.threads.iter_mut().flatten() {
-                thread.pending &= others;
+            self.tables.processes.own().pending &= others;
+            for index in 0..THREADS {
+                if self.runs_here(index)
+                    && let Some(thread) = self.thread(index)
+                {
+                    thread.pending &= others;
+                }
             }
         }
         Ok(0)

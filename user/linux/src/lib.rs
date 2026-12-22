@@ -13,10 +13,12 @@ pub mod list;
 pub mod losses;
 pub mod number;
 pub mod path;
+pub mod pipe;
 pub mod record;
 pub mod regions;
 pub mod signal;
 pub mod stack;
+pub mod strings;
 pub mod terminal;
 
 /// Why a call failed, as Linux numbers it.
@@ -29,7 +31,10 @@ impl Errno {
     pub const SRCH: Self = Self(3);
     pub const INTR: Self = Self(4);
     pub const IO: Self = Self(5);
+    pub const TOOBIG: Self = Self(7);
+    pub const NOEXEC: Self = Self(8);
     pub const BADF: Self = Self(9);
+    pub const CHILD: Self = Self(10);
     pub const AGAIN: Self = Self(11);
     pub const NOMEM: Self = Self(12);
     pub const ACCES: Self = Self(13);
@@ -45,6 +50,7 @@ impl Errno {
     pub const NOSPC: Self = Self(28);
     pub const SPIPE: Self = Self(29);
     pub const ROFS: Self = Self(30);
+    pub const PIPE: Self = Self(32);
     pub const NAMETOOLONG: Self = Self(36);
     pub const NOSYS: Self = Self(38);
     pub const OPNOTSUPP: Self = Self(95);

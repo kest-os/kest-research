@@ -9,6 +9,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFr
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::panic::catch_unwind;
+use std::process::Command;
 use std::time::Duration;
 
 type Check = fn() -> io::Result<()>;
@@ -41,11 +42,16 @@ const CHECKS: &[(&str, Check)] = &[
     ("waiting-for-a-lock-ends", waiting_for_locks),
     ("a-lock-stays-with-its-file", closed_while_waiting),
     ("descriptors-can-share-a-position", shared_position),
+    ("programs-can-share-a-position", child_position),
     ("large-files-work", large_files),
     ("a-thread-can-write-while-another-reads", threads),
 ];
 
 fn main() {
+    if let Some(text) = std::env::args().nth(1) {
+        print!("{text}");
+        return;
+    }
     let mut failed = 0;
     for (name, check) in CHECKS {
         match catch_unwind(check) {
@@ -745,6 +751,20 @@ fn shared_position() -> io::Result<()> {
     assert_eq!(&part, b"ef");
     drop((second, alone));
     fs::remove_file("shared")
+}
+
+fn child_position() -> io::Result<()> {
+    let mut file = File::create("shared-by-programs")?;
+    file.write_all(b"one, ")?;
+    let child = Command::new(std::env::args().next().unwrap())
+        .arg("two, ")
+        .stdout(file.try_clone()?)
+        .status()?;
+    assert!(child.success());
+    file.write_all(b"three")?;
+    drop(file);
+    assert_eq!(fs::read("shared-by-programs")?, b"one, two, three");
+    fs::remove_file("shared-by-programs")
 }
 
 fn large_files() -> io::Result<()> {

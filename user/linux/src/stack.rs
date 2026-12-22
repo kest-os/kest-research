@@ -51,7 +51,7 @@ pub fn build<'a>(
     buffer: &mut [u8],
     top: u64,
     arguments: impl Iterator<Item = &'a [u8]> + Clone,
-    environment: &[&'a [u8]],
+    environment: impl Iterator<Item = &'a [u8]> + Clone,
     random: [u8; 16],
     facts: &[(u64, u64)],
 ) -> Option<usize> {
@@ -65,11 +65,10 @@ pub fn build<'a>(
     let strings = |list: &mut dyn Iterator<Item = &'a [u8]>| -> usize {
         list.map(|text| text.len() + 1).sum()
     };
-    let bytes = strings(&mut arguments.clone())
-        + environment.iter().map(|text| text.len() + 1).sum::<usize>();
+    let bytes = strings(&mut arguments.clone()) + strings(&mut environment.clone());
     let start = filler.free.checked_sub(bytes)?;
     let mut at = start;
-    for text in arguments.clone().chain(environment.iter().copied()) {
+    for text in arguments.clone().chain(environment.clone()) {
         filler.buffer[at..at + text.len()].copy_from_slice(text);
         filler.buffer[at + text.len()] = 0;
         at += text.len() + 1;
@@ -78,7 +77,7 @@ pub fn build<'a>(
     let mut next = filler.address();
 
     // The count, two lists that end with zero, the facts and their end.
-    let words = 1 + count + 1 + environment.len() + 1 + 2 * (facts.len() + 3);
+    let words = 1 + count + 1 + environment.clone().count() + 1 + 2 * (facts.len() + 3);
     let lowest = filler.address().checked_sub(words as u64 * 8)? & !15;
     let used = (top - lowest) as usize;
     let mut at = filler.buffer.len().checked_sub(used)?;
@@ -123,7 +122,15 @@ mod tests {
             let padding = [b'x'; 16];
             arguments[1] = &padding[..shift as usize];
             let list = arguments.iter().copied();
-            let used = build(&mut buffer, TOP, list, &environment, random, &facts).unwrap();
+            let used = build(
+                &mut buffer,
+                TOP,
+                list,
+                environment.iter().copied(),
+                random,
+                &facts,
+            )
+            .unwrap();
             let pointer = TOP - used as u64;
             assert!(pointer.is_multiple_of(16));
             let at = |address: u64| 1024 - (TOP - address) as usize;
@@ -158,7 +165,7 @@ mod tests {
         let mut buffer = [0; 512];
         let mut build = |bytes: usize| {
             let buffer = &mut buffer[..bytes];
-            super::build(buffer, 1 << 20, list(), &[], [0; 16], &[])
+            super::build(buffer, 1 << 20, list(), core::iter::empty(), [0; 16], &[])
         };
         let used = build(512).unwrap();
         assert!(build(used).is_some());

@@ -1,7 +1,7 @@
 //! Memory mapped into this program.
 
-use crate::object::{Memory, Space};
-use crate::{PAGE, Result, rights};
+use crate::object::{Budget, Memory, Space};
+use crate::{Error, PAGE, Result, rights};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -172,6 +172,31 @@ macro_rules! plain {
     )*};
 }
 plain!(u8 u16 u32 u64);
+
+/// A table that is too large or too rarely needed to be part of the program.
+/// It is never given back.
+pub fn table<T>(
+    space: &Space,
+    budget: &Budget,
+    length: usize,
+    fill: impl Fn() -> T,
+) -> Result<&'static mut [T]> {
+    const { assert!(align_of::<T>() <= PAGE as usize) };
+    let bytes = length.checked_mul(size_of::<T>()).ok_or(Error::Invalid)?;
+    let memory = budget.memory((bytes as u64).div_ceil(PAGE))?;
+    let mapping = Mapping::new(space, &memory, true)?;
+    let start = mapping.start.cast::<T>();
+    for index in 0..length {
+        // SAFETY: The mapping has room for `length` values, and nobody else
+        // knows of it.
+        unsafe { start.add(index).write(fill()) };
+    }
+    core::mem::forget(mapping);
+    memory.into_raw();
+    // SAFETY: Every value was just written. The mapping is never removed,
+    // and neither it nor the memory has another name.
+    Ok(unsafe { core::slice::from_raw_parts_mut(start.as_ptr(), length) })
+}
 
 /// Map memory that nobody can change and keep it mapped.
 ///

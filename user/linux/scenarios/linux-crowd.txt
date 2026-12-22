@@ -1,0 +1,17 @@
+# Too many programs are refused, one that uses up all memory ends alone, and
+# those that are left behind end with the first.
+device virtio-random
+service random virtio-random 00:04.0
+type with bundle,random linux crowd-linux
+type with bundle,random linux crowd-linux sleepy
+type exit
+expect too long: Some(ArgumentListTooLong)
+expect started many: true
+expect then: Some(WouldBlock)
+expect and again: Some(WouldBlock)
+expect linux: out of memory
+expect ate everything: Some(9)
+expect left three behind
+expect started many: true
+expect left three behind
+code 0
