@@ -711,7 +711,8 @@ fn ignored_children() {
     // The wait lasts until the child has ended, and then finds none.
     let error = wait_for(child.id() as i32, 0).unwrap_err();
     assert_eq!(error.raw_os_error(), Some(NO_CHILD));
-    assert!(send(child.id(), 0).is_err());
+    // Linux ends the wait shortly before it gives up the number.
+    eventually(|| send(child.id(), 0).is_err());
     on_signal(CHILD, DEFAULT);
 }
 
