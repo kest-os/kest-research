@@ -17,7 +17,7 @@ impl<H: Hardware> Kernel<'_, H> {
     pub fn start(&mut self, init: Init, bundle: Frame, pages: u64) -> Result<(), Error> {
         self.begin(0);
         let budget = self.root_budget;
-        let space = self.create_space(budget, Ref::default(), 0)?;
+        let space = self.create_space(budget, Ref::default(), 0, false)?;
         let file = self.create_fixed_memory(budget, bundle, pages, false)?;
         self.map(space, file, INIT_BUNDLE, 0, pages, rights::READ)?;
         self.map(
@@ -60,7 +60,7 @@ impl<H: Hardware> Kernel<'_, H> {
             (R10, self.insert_handle(space, file, readable, 0)?),
             (R8, pages),
         ];
-        let thread = self.create_thread(space, INIT_CODE, INIT_STACK_TOP, own)?;
+        let thread = self.create_thread(space, INIT_CODE, INIT_STACK_TOP, own, 0)?;
         for (register, value) in handles {
             self.set_register(thread, register, value);
         }

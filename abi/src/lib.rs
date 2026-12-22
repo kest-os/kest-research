@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bundle;
+pub mod registers;
 pub mod startup;
 
 pub const PAGE: u64 = 4096;
@@ -70,7 +71,9 @@ numbered! {
         MemoryCreate = 8,
         /// Make an empty address space. `budget`, `supervisor`. The
         /// supervisor is a channel handle that learns about exits and
-        /// faults, or zero.
+        /// faults, or zero. A third argument that is not zero makes the
+        /// space foreign: its threads cannot call the kernel, and their
+        /// calls go to the supervisor as [`Message::Foreign`].
         SpaceCreate = 9,
         /// Map memory. `space`, `memory`, `address`, `offset` in pages,
         /// `pages`, `rights`.
@@ -81,7 +84,8 @@ numbered! {
         /// Move a handle into another space. `space`, `handle`. Returns its
         /// new value in RDI.
         Grant = 12,
-        /// Start a thread. `space`, `entry`, `stack`, `argument`.
+        /// Start a thread. `space`, `entry`, `stack`, `argument`, `badge`.
+        /// The badge tells the supervisor which thread stopped.
         ThreadCreate = 13,
         /// Make a channel. `budget`.
         ChannelCreate = 14,
@@ -122,6 +126,14 @@ numbered! {
         /// one of them has been destroyed, only the call fails. The ranges
         /// must not overlap.
         MemoryCopy = 28,
+        /// Store the registers of a thread that faulted or made a foreign
+        /// call. `token` of its message, `memory`, `offset`. See
+        /// [`registers`] for the layout.
+        RegistersRead = 29,
+        /// Replace the registers of such a thread. `token`, `memory`,
+        /// `offset`. The instruction and FS base must be user addresses.
+        /// Flags that a program cannot change keep their value.
+        RegistersWrite = 30,
     }
 }
 
@@ -200,11 +212,17 @@ numbered! {
         /// The last thread of a supervised space ended. RDI badge, RDX its
         /// code.
         Exit = 2,
-        /// A supervised thread faulted and waits. RDI badge, RDX vector,
-        /// R10 address, R8 instruction, R9 error code, R12 the reply token.
-        /// A reply whose first word is zero ends the thread. One retries
-        /// the instruction.
+        /// A supervised thread faulted and waits. RDI badge, RSI badge of the
+        /// thread, RDX vector, R10 address, R8 instruction, R9 error code,
+        /// R12 the reply token. A reply whose first word is zero ends the
+        /// thread. One retries the instruction.
         Fault = 3,
+        /// A thread of a foreign space executed `syscall` and waits. RDI
+        /// badge, RSI badge of the thread, RDX its RAX, R10, R8 and R9 its
+        /// RDI, RSI and RDX, R12 the reply token. A reply whose first word
+        /// is zero ends the thread. Otherwise it continues with the second
+        /// word in RAX.
+        Foreign = 4,
     }
 }
 

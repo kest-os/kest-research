@@ -183,6 +183,36 @@ const MISTAKES: &[Mistake] = &[
         to: "",
     },
     Mistake {
+        what: "act on the call of a foreign program",
+        file: "calls.rs",
+        from: "if self.slots.space(self.slots.thread(index).space).foreign {",
+        to: "if false {",
+    },
+    Mistake {
+        what: "show the registers of a thread that made a call",
+        file: "channels.rs",
+        from: "        if self.slots.thread(thread).outgoing.stopped() {\n            Ok(thread)",
+        to: "        if true {\n            Ok(thread)",
+    },
+    Mistake {
+        what: "let a supervisor set flags that belong to the kernel",
+        file: "registers.rs",
+        from: "FLAGS => value & FREE_FLAGS | FIXED_FLAGS,",
+        to: "FLAGS => value,",
+    },
+    Mistake {
+        what: "load vector control bits that the CPU refuses",
+        file: "registers.rs",
+        from: "value & valid & 0xffff | known << 32",
+        to: "value & 0xffff | known << 32",
+    },
+    Mistake {
+        what: "write registers past the end of a memory object",
+        file: "registers.rs",
+        from: "end > self.slots.memory(memory).pages * PAGE_SIZE",
+        to: "offset > self.slots.memory(memory).pages * PAGE_SIZE",
+    },
+    Mistake {
         what: "wake a sleeper before its deadline",
         file: "schedule.rs",
         from: "while self.first_deadline() <= now {",

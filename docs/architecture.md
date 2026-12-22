@@ -47,6 +47,10 @@ Budgets with runnable threads take [turns](../kernel/core/src/kernel/schedule.rs
 
 Any CPU may run any thread. One that leaves threads waiting wakes an idle CPU, which wakes the next while more are left. A thread that was just woken first waits [a few microseconds](../kernel/core/src/kernel.rs) for the CPU that woke it, because a client and its service usually take turns and changing CPUs costs more than a call.
 
+### Programs for other systems
+
+A space can be created as foreign. Its threads cannot call the kernel. When one executes `syscall`, it stops, and its supervisor receives a message with the call's number and first arguments. The answer sets the result and lets the thread go on. Together with [registers](../abi/src/registers.rs) and memory that it maps into the space, a supervisor can stand in for another system's kernel. That needs no privilege. The kernel knows nothing about the other system, and a mistake in the supervisor harms only the programs it runs.
+
 ## Core and the image
 
 [Core](../kernel/core/src/kernel.rs) is a state machine in safe code. The image reports what happened on a CPU, asks what to do next and does it.
@@ -113,7 +117,7 @@ While a thread runs, the CPU's entry stack points at the end of the register are
 
 Floating-point and vector registers move only when a different thread runs or the CPU has nothing to do, because the thread may continue on another CPU. Loading a selector has no lasting effect: the kernel clears the data selectors on such a switch.
 
-A fault in a program goes to its supervisor, which can end the thread or let it retry. A program without a supervisor ends. A fault in the kernel is [fatal](#fatal-reports).
+A fault in a program goes to its supervisor, which can end the thread or let it retry. A program without a supervisor ends. The supervisor can also read and set the registers of the waiting thread. [The kernel](../kernel/core/src/kernel/registers.rs) clears the bits that a program may not set. A fault in the kernel is [fatal](#fatal-reports).
 
 ## Devices
 

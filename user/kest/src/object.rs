@@ -1,7 +1,7 @@
 //! Kernel objects by handle.
 
 use crate::sys::{Results, call};
-use crate::{Result, rights};
+use crate::{PAGE, Result, rights};
 use kest_abi::{Call, Error, Kind, Message as Delivered};
 
 macro_rules! objects {
@@ -106,6 +106,13 @@ impl Budget {
         ))
     }
 
+    /// Make an address space whose threads cannot call the kernel. Their
+    /// calls reach `supervisor` as [`Message::Foreign`].
+    pub fn foreign_space(&self, supervisor: &Channel) -> Result<Space> {
+        let arguments = [self.0, supervisor.raw(), 1, 0, 0, 0];
+        Ok(Space(call(Call::SpaceCreate, arguments)?.rdi))
+    }
+
     /// Make an address space whose exits and faults go to `supervisor`.
     pub fn space(&self, supervisor: Option<&Channel>) -> Result<Space> {
         let supervisor = supervisor.map_or(0, Channel::raw);
@@ -185,6 +192,13 @@ impl Space {
         let results = call(Call::ThreadCreate, [self.0, entry, stack, argument, 0, 0])?;
         Ok(Thread(results.rdi))
     }
+
+    /// Start a thread that faults at once, because nothing is mapped at the
+    /// start of a space. Its supervisor sees `badge` and gives it registers.
+    pub fn start_stopped(&self, badge: u64) -> Result<Thread> {
+        let arguments = [self.0, PAGE, PAGE, 0, badge, 0];
+        Ok(Thread(call(Call::ThreadCreate, arguments)?.rdi))
+    }
 }
 
 impl Thread {
@@ -239,6 +253,29 @@ impl Token {
     pub fn retry(self) -> Result<()> {
         self.reply([1, 0, 0, 0])
     }
+
+    /// Let a thread go on after its foreign call, with the result in RAX.
+    pub fn resume(self, result: u64) -> Result<()> {
+        self.reply([1, result, 0, 0])
+    }
+
+    /// End a stopped thread.
+    pub fn end(self) -> Result<()> {
+        self.reply([0; 4])
+    }
+
+    /// Store the registers of a stopped thread, as [`kest_abi::registers`]
+    /// describes.
+    pub fn read_registers(&self, memory: &Memory, offset: u64) -> Result<()> {
+        let arguments = [self.0, memory.0, offset, 0, 0, 0];
+        call(Call::RegistersRead, arguments).map(|_| ())
+    }
+
+    /// Replace the registers of a stopped thread.
+    pub fn write_registers(&self, memory: &Memory, offset: u64) -> Result<()> {
+        let arguments = [self.0, memory.0, offset, 0, 0, 0];
+        call(Call::RegistersWrite, arguments).map(|_| ())
+    }
 }
 
 /// What a channel delivered.
@@ -258,10 +295,21 @@ pub enum Message {
     /// budget is one.
     Fault {
         badge: u64,
+        thread: u64,
         vector: u64,
         address: u64,
         instruction: u64,
         error: u64,
+        token: Token,
+    },
+    /// A thread of a foreign space executed `syscall`. It waits for
+    /// [`Token::resume`] or [`Token::end`].
+    Foreign {
+        badge: u64,
+        thread: u64,
+        number: u64,
+        /// The first three. The others are in its registers.
+        arguments: [u64; 3],
         token: Token,
     },
 }
@@ -298,8 +346,16 @@ impl Channel {
                 badge: r.rdi,
                 code: r.rdx,
             },
+            Some(Delivered::Foreign) => Message::Foreign {
+                badge: r.rdi,
+                thread: r.rsi,
+                number: r.rdx,
+                arguments: [r.r10, r.r8, r.r9],
+                token: Token(r.r12),
+            },
             Some(Delivered::Fault) => Message::Fault {
                 badge: r.rdi,
+                thread: r.rsi,
                 vector: r.rdx,
                 address: r.r10,
                 instruction: r.r8,

@@ -17,6 +17,7 @@
 mod budgets;
 mod calls;
 mod channels;
+mod registers;
 mod schedule;
 mod slots;
 mod spaces;
@@ -71,6 +72,8 @@ pub struct Space {
     owed: List,
     supervisor: Ref,
     supervisor_badge: u64,
+    /// Its calls go to the supervisor instead of the kernel.
+    foreign: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -92,8 +95,18 @@ struct Outgoing {
     words: [u64; 4],
 }
 
+impl Outgoing {
+    /// Whether the thread stopped where it was, and only a supervisor can
+    /// let it go on.
+    fn stopped(&self) -> bool {
+        matches!(self.kind, Message::Fault | Message::Foreign)
+    }
+}
+
 pub struct Thread {
     space: Index,
+    /// Tells the supervisor which thread stopped.
+    badge: u64,
     context: Frame,
     state: State,
     outgoing: Outgoing,

@@ -178,6 +178,7 @@ impl<H: Hardware> Kernel<'_, H> {
         budget: Index,
         supervisor: Ref,
         supervisor_badge: u64,
+        foreign: bool,
     ) -> Result<Index, Error> {
         self.charge(budget, 1, 0)?;
         let root = self.take_frame();
@@ -194,6 +195,7 @@ impl<H: Hardware> Kernel<'_, H> {
             owed: List::default(),
             supervisor,
             supervisor_badge,
+            foreign,
         };
         self.insert(Node::Space(space), budget).inspect_err(|_| {
             self.give_back(root);

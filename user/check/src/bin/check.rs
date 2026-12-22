@@ -7,7 +7,7 @@
 #![no_std]
 #![no_main]
 
-use core::arch::asm;
+use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicU64, Ordering};
 use kest::bundle;
 use kest::console::NAME;
@@ -15,7 +15,7 @@ use kest::launch::Launch;
 use kest::map::Mapping;
 use kest::object::{Budget, Channel, Memory, Message, Space, sleep};
 use kest::startup::Own;
-use kest::{Error, FOREVER, PAGE, Result, now, println, rights, startup, thread};
+use kest::{Error, FOREVER, PAGE, Result, now, println, registers, rights, startup, thread};
 
 kest::main!(main);
 
@@ -40,6 +40,7 @@ const CHECKS: &[(&str, Check)] = &[
     ("a-lost-call-is-reported", a_lost_call_is_reported),
     ("sleep-lasts-as-long-as-asked", sleep_lasts),
     ("a-thread-has-its-own-pointer", a_thread_has_its_own_pointer),
+    ("foreign-calls-are-served", foreign_calls_are_served),
     ("everything-is-returned", everything_is_returned),
 ];
 
@@ -552,6 +553,106 @@ fn a_thread_has_its_own_pointer(world: &World) -> core::result::Result<(), Failu
         "another thread's value",
         found[0],
     )
+}
+
+// Runs in a foreign space. It calls once with the registers it was given,
+// and then again to show what it had afterwards.
+global_asm!(
+    ".pushsection .rodata",
+    "foreign_code:",
+    "syscall",
+    "mov rdi, rax",
+    "add rdi, rbx",
+    "movq rsi, xmm5",
+    "mov rdx, fs:[8]",
+    "mov eax, 60",
+    "syscall",
+    "ud2",
+    "foreign_code_end:",
+    ".popsection",
+);
+
+unsafe extern "C" {
+    static foreign_code: u8;
+    static foreign_code_end: u8;
+}
+
+fn foreign_calls_are_served(world: &World) -> core::result::Result<(), Failure> {
+    const CODE: u64 = 0x40_0000;
+    const DATA: u64 = 0x50_0000;
+    /// The lower half of XMM5 within the saved vector registers.
+    const XMM5: usize = registers::FLOAT + 30;
+    let events = world.budget.channel()?;
+    let budget = world.budget.create(64, 32)?;
+    let space = budget.foreign_space(&events.client(1)?)?;
+
+    // SAFETY: The assembler placed both labels around constant bytes.
+    let code = unsafe {
+        let start = &raw const foreign_code;
+        let bytes = (&raw const foreign_code_end).offset_from_unsigned(start);
+        core::slice::from_raw_parts(start, bytes)
+    };
+    let memory = budget.memory(1)?;
+    Mapping::new(&world.space, &memory, true)?.copy_in(0, code);
+    space.map(&memory, CODE, 0, 1, rights::READ | rights::EXECUTE)?;
+    let data = budget.memory(1)?;
+    Mapping::new(&world.space, &data, true)?.write(8, 0x77_u64);
+    space.map(&data, DATA, 0, 1, rights::READ)?;
+
+    let saved = budget.memory(1)?;
+    let page = Mapping::new(&world.space, &saved, true)?;
+    let started = space.start_stopped(9)?;
+    let Message::Fault { thread, token, .. } = events.receive(FOREVER)? else {
+        return Err(Failure("no fault", 0));
+    };
+    ensure(thread == 9, "another thread's badge", thread)?;
+    token.read_registers(&saved, 0)?;
+    for (index, value) in [
+        (registers::RAX, 39),
+        (registers::RBX, 1000),
+        (registers::RDI, 1),
+        (registers::RIP, CODE),
+        (registers::FS_BASE, DATA),
+        (XMM5, 0x1234_5678_9abc),
+    ] {
+        page.write(index * 8, value);
+    }
+    token.write_registers(&saved, 0)?;
+    token.retry()?;
+
+    let answer = |expected: u64, result: u64| -> core::result::Result<[u64; 3], Failure> {
+        let Message::Foreign {
+            badge: 1,
+            thread: 9,
+            number,
+            arguments,
+            token,
+        } = events.receive(FOREVER)?
+        else {
+            return Err(Failure("no foreign call", expected));
+        };
+        ensure(number == expected, "another number", number)?;
+        token.read_registers(&saved, 0)?;
+        let found = page.read(XMM5 * 8);
+        ensure(found == 0x1234_5678_9abc_u64, "vector register", found)?;
+        if result == 0 {
+            token.end()?;
+        } else {
+            token.resume(result)?;
+        }
+        Ok(arguments)
+    };
+    let first = answer(39, 5)?[0];
+    ensure(first == 1, "an argument", first)?;
+    let last = answer(60, 0)?;
+    ensure(last[0] == 1005, "the result", last[0])?;
+    ensure(last[1] == 0x1234_5678_9abc, "vector result", last[1])?;
+    ensure(last[2] == 0x77, "the pointer", last[2])?;
+    // Nobody hears of an end that the supervisor itself decided.
+    let after = events.receive(now() + 1_000_000);
+    ensure(matches!(after, Err(Error::TimedOut)), "it went on", 0)?;
+    drop(started);
+    Ok(budget.destroy()?)
 }
 
 fn everything_is_returned(world: &World) -> core::result::Result<(), Failure> {

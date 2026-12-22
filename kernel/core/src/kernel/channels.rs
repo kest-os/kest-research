@@ -91,11 +91,15 @@ impl<H: Hardware> Kernel<'_, H> {
         } = self.slots.thread(caller).outgoing;
         let from = self.slots.thread(caller).space;
         let to = self.slots.thread(receiver).space;
+        let stopped = self.slots.thread(caller).outgoing.stopped();
         if handle != 0 {
             handle = match self.move_handle(handle, from, to) {
                 Ok(value) => value,
                 Err(error) => return self.complete(caller, Err(error)),
             };
+        }
+        if stopped {
+            handle = self.slots.thread(caller).badge;
         }
         on_list!(
             self.slots,
@@ -130,6 +134,30 @@ impl<H: Hardware> Kernel<'_, H> {
         }
     }
 
+    /// The thread that `token` names, if it waits for an answer from `space`.
+    fn owed(&self, space: Index, token: u64) -> Result<Index, Error> {
+        let caller = slots::unpack(token);
+        let waiting = self.slots.get(caller).is_some_and(|slot| {
+            matches!(&slot.node, Node::Thread(thread) if thread.state == State::Awaiting(space))
+                && slots::pack(caller, slot.sequence) == token
+        });
+        if waiting {
+            Ok(caller)
+        } else {
+            Err(Error::BadHandle)
+        }
+    }
+
+    /// The same, if it stopped where it was.
+    pub(super) fn stopped(&self, space: Index, token: u64) -> Result<Index, Error> {
+        let thread = self.owed(space, token)?;
+        if self.slots.thread(thread).outgoing.stopped() {
+            Ok(thread)
+        } else {
+            Err(Error::WrongKind)
+        }
+    }
+
     pub(super) fn reply(
         &mut self,
         space: Index,
@@ -137,15 +165,9 @@ impl<H: Hardware> Kernel<'_, H> {
         mut handle: u64,
         words: [u64; 4],
     ) -> Result<(), Error> {
-        let caller = slots::unpack(token);
-        let waiting = self.slots.get(caller).is_some_and(|slot| {
-            matches!(&slot.node, Node::Thread(thread) if thread.state == State::Awaiting(space))
-                && slots::pack(caller, slot.sequence) == token
-        });
-        if !waiting {
-            return Err(Error::BadHandle);
-        }
-        if self.slots.thread(caller).outgoing.kind == Message::Fault {
+        let caller = self.owed(space, token)?;
+        let outgoing = self.slots.thread(caller).outgoing;
+        if outgoing.stopped() {
             if handle != 0 {
                 return Err(Error::Invalid);
             }
@@ -156,6 +178,9 @@ impl<H: Hardware> Kernel<'_, H> {
                 self.kill(caller);
             } else {
                 on_list!(self.slots, space(space).owed, unlink(Role::Queue, caller));
+                if outgoing.kind == Message::Foreign {
+                    self.set_register(caller, RAX, words[1]);
+                }
                 self.wake(caller);
             }
             return Ok(());
@@ -180,7 +205,7 @@ impl<H: Hardware> Kernel<'_, H> {
 
     /// The space that took this thread's message is ending.
     pub(super) fn lose(&mut self, index: Index) {
-        if self.slots.thread(index).outgoing.kind == Message::Fault {
+        if self.slots.thread(index).outgoing.stopped() {
             self.kill(index);
             return;
         }
