@@ -33,6 +33,7 @@ Your terminal becomes the console. Try these at the prompt.
 | `greedy` | A program takes all the memory it can get. Its budget runs out and nobody else notices. |
 | `lines < sample` | A program counts the lines, words and bytes of the one file it was handed. |
 | `with bundle,random linux hello-linux` | An unmodified [Linux program](docs/architecture.md#linux-programs) asks for your name. |
+| `with bundle,random,files linux notes-linux buy milk` | Another one writes to a file. Leave out the text to read it back, also after the next start. |
 | `exit` | The machine stops and reports that every frame and object was given back. |
 
 Add `--kvm` to run on your own CPU instead of an emulated one. The first boot downloads [Limine](tools/xtask/src/limine.rs) and verifies its checksum on every use. If the runner cannot find UEFI firmware, set `KEST_OVMF_CODE` and `KEST_OVMF_VARS` to the firmware image and its variable template.

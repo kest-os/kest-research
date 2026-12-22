@@ -1,12 +1,14 @@
 //! A Linux program: its threads and what they wait for.
 
+use crate::files::{Descriptors, Lock};
 use crate::input::{ARRIVED, Input};
 use crate::machine::Kernel;
+use kest::files::Files;
 use kest::map::Buffer;
 use kest::object::{self, Channel, Message, Token};
 use kest::{FOREVER, PAGE, now, print, println, registers as at};
 use kest_linux::image::{ENTRY, Image};
-use kest_linux::regions::{self, READ, Regions, WRITE};
+use kest_linux::regions::{self, READ, Regions, Source, WRITE};
 use kest_linux::signal::{self, Action, Cause, Registers, Stack};
 use kest_linux::stack::{self, fact};
 use kest_linux::terminal::Terminal;
@@ -45,6 +47,7 @@ pub struct Tables {
     pub regions: Regions<Kernel, REGIONS>,
     pub threads: [Option<Thread>; THREADS],
     pub terminal: Terminal,
+    pub files: Descriptors,
 }
 
 impl Tables {
@@ -52,6 +55,7 @@ impl Tables {
         regions: Regions::new(Kernel::NONE),
         threads: [const { None }; THREADS],
         terminal: Terminal::NEW,
+        files: Descriptors::NEW,
     };
 }
 
@@ -75,6 +79,12 @@ pub enum Wait {
         buffer: u64,
         length: usize,
     },
+    /// Until others give up their locks on this open file.
+    Lock {
+        /// Of the open file, not of its descriptor.
+        number: u64,
+        wanted: Option<Lock>,
+    },
     /// Descriptors to look at again when something changes.
     Poll {
         list: u64,
@@ -90,12 +100,24 @@ pub struct Thread {
     pub wait: Wait,
     pub deadline: u64,
     /// Who waits longest is woken first.
-    order: u64,
+    pub order: u64,
     /// Cleared when the thread ends, for those who wait for that.
     pub clear: u64,
     pub mask: u64,
     pub pending: u64,
     pub alternate: Stack,
+}
+
+/// What this program itself works with.
+pub struct Services<'a> {
+    pub staging: Buffer<'a>,
+    pub saved: Buffer<'a>,
+    pub events: Channel,
+    pub input: Input,
+    /// Works through the staging memory.
+    pub files: Option<Files<'a>>,
+    /// The bundle.
+    pub programs: &'static [u8],
 }
 
 impl Thread {
@@ -111,6 +133,8 @@ pub struct Process<'a> {
     pub saved: Buffer<'a>,
     events: Channel,
     pub input: Input,
+    pub files: Option<Files<'a>>,
+    pub programs: &'static [u8],
     pub verbose: bool,
     pub actions: [Action; signal::LAST as usize + 1],
     /// Signals for the whole program that no thread has taken yet.
@@ -124,20 +148,23 @@ pub struct Process<'a> {
 }
 
 impl<'a> Process<'a> {
-    pub fn new(
-        tables: &'static mut Tables,
-        staging: Buffer<'a>,
-        saved: Buffer<'a>,
-        events: Channel,
-        input: Input,
-        verbose: bool,
-    ) -> Self {
+    pub fn new(services: Services<'a>, tables: &'static mut Tables, verbose: bool) -> Self {
+        let Services {
+            staging,
+            saved,
+            events,
+            input,
+            files,
+            programs,
+        } = services;
         Self {
             tables,
             staging,
             saved,
             events,
             input,
+            files,
+            programs,
             verbose,
             actions: [Action::default(); signal::LAST as usize + 1],
             pending: 0,
@@ -169,6 +196,10 @@ impl<'a> Process<'a> {
             regions.place(start, bytes, READ | WRITE).ok()?;
             self.store(segment.address, segment.bytes).ok()?;
             let regions = &mut self.tables.regions;
+            if !segment.bytes.is_empty() {
+                let end = segment.address + segment.bytes.len() as u64;
+                regions.describe(start, end - start, Source::File).ok()?;
+            }
             regions.protect(start, bytes, segment.access).ok()?;
             end = end.max((start + bytes).next_multiple_of(PAGE));
         }
@@ -545,7 +576,7 @@ impl<'a> Process<'a> {
         let threads = self.tables.threads.iter().flatten();
         if threads
             .into_iter()
-            .any(|thread| matches!(thread.wait, Wait::Input { .. } | Wait::Poll { .. }))
+            .any(|thread| matches!(thread.wait, Wait::Input { .. }))
         {
             self.input.want();
         }

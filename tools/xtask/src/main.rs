@@ -86,7 +86,11 @@ fn run() -> Result<()> {
 }
 
 /// The services for [`qemu::BY_HAND`].
-const SERVICES: &str = "random virtio-random 00:04.0\n";
+const SERVICES: &str = "\
+random virtio-random 00:04.0
+block virtio-block 00:05.0
+files treefs -
+";
 
 fn prepare(program: Option<&str>) -> Result<(std::path::PathBuf, Vec<u8>)> {
     let root = env::current_dir()?;

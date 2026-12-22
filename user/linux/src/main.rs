@@ -14,6 +14,7 @@
 
 mod calls;
 mod clock;
+mod files;
 mod input;
 mod machine;
 mod process;
@@ -21,11 +22,12 @@ mod signals;
 
 use core::cell::UnsafeCell;
 use input::Input;
+use kest::files::Files;
 use kest::map::Buffer;
-use kest::object::{Memory, Space};
-use kest::{PAGE, Result, bundle, println, startup};
+use kest::object::{Channel, Memory, Space};
+use kest::{Error, PAGE, Result, bundle, println, startup};
 use machine::Kernel;
-use process::{Process, Tables};
+use process::{Process, Services, Tables};
 
 kest::main!(main);
 
@@ -70,7 +72,7 @@ fn main() -> u64 {
     };
     // SAFETY: Nothing else uses the tables, and `main` runs once.
     let tables = unsafe { &mut *TABLES.0.get() };
-    let process = prepare(&space, tables, verbose);
+    let process = prepare(&space, tables, files, verbose);
     let mut process = match process {
         Ok(process) => process,
         Err(error) => {
@@ -89,6 +91,7 @@ fn main() -> u64 {
 fn prepare<'a>(
     space: &'a Space,
     tables: &'static mut Tables,
+    programs: &'static [u8],
     verbose: bool,
 ) -> Result<Process<'a>> {
     let own = startup::budget();
@@ -96,6 +99,10 @@ fn prepare<'a>(
     let saved = Buffer::new(space, own.memory(process::SAVED_PAGES)?)?;
     let events = own.channel()?;
     let input = Input::start(space, &own, &events)?;
+    // Without the service the only files are those of the bundle.
+    let files = startup::grant(kest::files::NAME).map(Channel::from_raw);
+    let files = files.map(|service| Files::new(service, space, &staging.memory));
+    let files = files.transpose().map_err(|_| Error::Gone)?;
     let usage = own.usage()?;
     let budget = own.create(
         (usage.frame_limit - usage.frames).saturating_sub(RESERVED_FRAMES),
@@ -107,5 +114,16 @@ fn prepare<'a>(
         budget,
         space: foreign,
     };
-    Ok(Process::new(tables, staging, saved, events, input, verbose))
+    Ok(Process::new(
+        Services {
+            staging,
+            saved,
+            events,
+            input,
+            files,
+            programs,
+        },
+        tables,
+        verbose,
+    ))
 }

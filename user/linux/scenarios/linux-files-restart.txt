@@ -1,0 +1,20 @@
+# What a Linux program synced outlives the store and the disk driver.
+device virtio-random
+device virtio-disk
+service random virtio-random 00:04.0
+service block virtio-block 00:05.0
+service files treefs -
+type with bundle,random,files linux notes-linux
+type with bundle,random,files linux notes-linux --sync buy milk
+type restart files
+type with bundle,random,files linux notes-linux call Ada
+type restart block
+type restart files
+type with bundle,random,files linux notes-linux
+type exit
+expect There are no notes.
+expect files: restarted
+expect block: restarted
+expect 1. buy milk
+expect 2. call Ada
+code 0

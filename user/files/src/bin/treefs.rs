@@ -109,8 +109,8 @@ impl<D: Disk> Store for Server<'_, D> {
         self.volume.remove(file)
     }
 
-    fn list(&mut self, index: u64) -> Result<(File, u64, Name)> {
-        self.volume.list(index)
+    fn list(&mut self, after: Option<File>) -> Result<(File, u64, Name)> {
+        self.volume.list(after)
     }
 
     fn sync(&mut self) -> Result<()> {

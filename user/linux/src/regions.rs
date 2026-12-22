@@ -71,6 +71,18 @@ struct Region<M> {
     /// The memory and its first page that belongs here.
     memory: Option<(M, u64)>,
     mapped: bool,
+    source: Source,
+}
+
+/// Where the contents of a region came from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Source {
+    /// Zeros and what the program wrote.
+    Program,
+    /// A file, which nobody will read again.
+    File,
+    /// The file ended before. No permission makes this accessible.
+    Nothing,
 }
 
 impl<M> Region<M> {
@@ -156,6 +168,7 @@ impl<B: Backing, const N: usize> Regions<B, N> {
             access: region.access,
             memory,
             mapped: false,
+            source: region.source,
         };
         region.pages = front;
         self.list.insert(index + 1, rest).map_err(|_| Errno::NOMEM)
@@ -176,6 +189,7 @@ impl<B: Backing, const N: usize> Regions<B, N> {
             && before.end() == start
             && before.access == access
             && before.memory.is_none()
+            && before.source == Source::Program
         {
             before.pages += pages;
             return Ok(());
@@ -186,6 +200,7 @@ impl<B: Backing, const N: usize> Regions<B, N> {
             access,
             memory: None,
             mapped: false,
+            source: Source::Program,
         };
         self.list.insert(index, region).map_err(|_| Errno::NOMEM)
     }
@@ -193,17 +208,30 @@ impl<B: Backing, const N: usize> Regions<B, N> {
     /// Reserve zeroed memory wherever there is room. High addresses first.
     pub fn reserve(&mut self, bytes: u64, access: u8) -> Result<u64> {
         let access = check(access)?;
-        let start = self.gap(bytes)?;
+        let start = self.gap(bytes, HIGHEST)?;
         self.place(start, bytes, access)?;
         Ok(start)
     }
 
-    fn gap(&self, bytes: u64) -> Result<u64> {
+    /// Reserve as much memory apart from a range, to [replace](Self::replace)
+    /// it when everything is there.
+    pub fn reserve_for(&mut self, target: u64, bytes: u64, access: u8) -> Result<u64> {
+        let access = check(access)?;
+        let (end, pages) = range(target, bytes)?;
+        let mut start = self.gap(bytes, HIGHEST)?;
+        if start < end && target < start + pages * PAGE {
+            start = self.gap(bytes, target)?;
+        }
+        self.place(start, bytes, access)?;
+        Ok(start)
+    }
+
+    /// The highest free range that ends at or before `end`.
+    fn gap(&self, bytes: u64, mut end: u64) -> Result<u64> {
         if bytes == 0 {
             return Err(Errno::INVAL);
         }
         let bytes = bytes.checked_next_multiple_of(PAGE).ok_or(Errno::NOMEM)?;
-        let mut end = HIGHEST;
         for region in self.list.iter().rev() {
             if region.end() <= end && end - region.end() >= bytes {
                 break;
@@ -235,6 +263,41 @@ impl<B: Backing, const N: usize> Regions<B, N> {
             self.list.remove(index);
         }
         Ok(())
+    }
+
+    /// Move a range to `target`, in place of whatever is there. The two must
+    /// not overlap. If this fails, both are as they were.
+    pub fn replace(&mut self, target: u64, bytes: u64, start: u64) -> Result<()> {
+        if target < FIRST {
+            return Err(Errno::PERM);
+        }
+        for edge in [start, target] {
+            let (end, _) = range(edge, bytes)?;
+            self.split(edge)?;
+            self.split(end)?;
+        }
+        // Nothing can fail from here on.
+        self.remove(target, bytes)?;
+        let (end, _) = range(start, bytes)?;
+        self.shift(start, end, target);
+        Ok(())
+    }
+
+    /// Move the regions from `start` to `end`, which must both be edges, to
+    /// a range that is free.
+    fn shift(&mut self, start: u64, end: u64, target: u64) {
+        loop {
+            let index = self.after(start);
+            if self.list.get(index).is_none_or(|r| r.start >= end) {
+                break;
+            }
+            self.hide(index);
+            if let Some(mut region) = self.list.remove(index) {
+                region.start = region.start - start + target;
+                let index = self.after(region.start);
+                let _ = self.list.insert(index, region);
+            }
+        }
     }
 
     /// Whether every page of the range belongs to a region.
@@ -273,8 +336,32 @@ impl<B: Backing, const N: usize> Regions<B, N> {
         Ok(())
     }
 
+    /// Note where the contents of a range came from.
+    pub fn describe(&mut self, start: u64, bytes: u64, source: Source) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let (end, _) = range(start, bytes)?;
+        self.split(start)?;
+        self.split(end)?;
+        let mut index = self.after(start);
+        while self.list.get(index).is_some_and(|r| r.start < end) {
+            if source == Source::Nothing {
+                self.hide(index);
+            }
+            if let Some(region) = self.list.get_mut(index) {
+                region.source = source;
+                if source == Source::Nothing {
+                    region.memory = None;
+                }
+            }
+            index += 1;
+        }
+        Ok(())
+    }
+
     /// Give memory back without giving up the addresses. It reads as zero
-    /// from then on.
+    /// from then on. Memory with a file in it is refused.
     pub fn forget(&mut self, start: u64, bytes: u64) -> Result<()> {
         if bytes == 0 {
             return Ok(());
@@ -282,6 +369,13 @@ impl<B: Backing, const N: usize> Regions<B, N> {
         let (end, _) = range(start, bytes)?;
         if !self.covered(start, end) {
             return Err(Errno::NOMEM);
+        }
+        let mut index = self.after(start);
+        while let Some(region) = self.list.get(index).filter(|r| r.start < end) {
+            if region.source != Source::Program {
+                return Err(Errno::INVAL);
+            }
+            index += 1;
         }
         self.split(start)?;
         self.split(end)?;
@@ -314,7 +408,12 @@ impl<B: Backing, const N: usize> Regions<B, N> {
             return Ok(start);
         }
         let last = self.list.get(self.after(old_end - 1));
-        let access = last.ok_or(Errno::FAULT)?.access;
+        let last = last.ok_or(Errno::FAULT)?;
+        if last.source != Source::Program {
+            // The rest would have to come from the file.
+            return Err(Errno::INVAL);
+        }
+        let access = last.access;
         let more = (new_pages - old_pages) * PAGE;
         if self.is_free(old_end, more) {
             self.place(old_end, more, access)?;
@@ -323,25 +422,14 @@ impl<B: Backing, const N: usize> Regions<B, N> {
         if !may_move {
             return Err(Errno::NOMEM);
         }
-        let target = self.gap(new_pages * PAGE)?;
+        let target = self.gap(new_pages * PAGE, HIGHEST)?;
         self.split(start)?;
         self.split(old_end)?;
         if self.list.room() == 0 {
             return Err(Errno::NOMEM);
         }
         // Nothing can fail from here on.
-        loop {
-            let index = self.after(start);
-            if self.list.get(index).is_none_or(|r| r.start >= old_end) {
-                break;
-            }
-            self.hide(index);
-            if let Some(mut region) = self.list.remove(index) {
-                region.start = region.start - start + target;
-                let index = self.after(region.start);
-                let _ = self.list.insert(index, region);
-            }
-        }
+        self.shift(start, old_end, target);
         self.place(target + old_pages * PAGE, more, access)?;
         Ok(target)
     }
@@ -355,11 +443,13 @@ impl<B: Backing, const N: usize> Regions<B, N> {
             return index;
         };
         let (mut start, mut pages, access) = (region.start, region.pages, region.access);
+        let source = region.source;
         let mut first = index;
         while let Some(before) = first.checked_sub(1).and_then(|at| self.list.get(at))
             && before.end() == start
             && before.access == access
             && before.memory.is_some()
+            && before.source == source
             && before.pages <= pages
             && before.pages + pages <= CHUNK
         {
@@ -405,6 +495,9 @@ impl<B: Backing, const N: usize> Regions<B, N> {
         let index = self.after(address);
         let region = self.list.get(index).filter(|r| r.start <= address);
         let region = region.ok_or(Errno::FAULT)?;
+        if region.source == Source::Nothing {
+            return Err(Errno::FAULT);
+        }
         if region.access == 0 || region.access & access != access {
             return Err(Errno::ACCES);
         }

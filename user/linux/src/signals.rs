@@ -198,7 +198,7 @@ impl Process<'_> {
         let mut result = Err(Errno::INTR);
         // Making a call again would start a limited wait from its beginning.
         let again = self.thread(index).is_some_and(|thread| match thread.wait {
-            Wait::Input { .. } => true,
+            Wait::Input { .. } | Wait::Lock { .. } => true,
             Wait::Futex { .. } => thread.deadline == FOREVER,
             _ => false,
         });

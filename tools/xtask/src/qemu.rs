@@ -6,7 +6,7 @@
 //! the firmware variables and a boot partition that QEMU synthesises from
 //! plain files. Nothing a previous run left behind can influence the next.
 
-use crate::{Result, limine};
+use crate::{Result, build::OUTPUT, limine};
 use std::env;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -70,7 +70,10 @@ pub type Step = (String, String);
 pub enum Device {
     /// An empty writable disk of 8 MiB behind VirtIO at `00:05.0`.
     VirtioDisk,
-    /// The same behind NVMe at `00:06.0`.
+    /// In its place, one that keeps its contents from one run to the next in
+    /// `target/kest/disk.raw`. No test uses it.
+    KeptDisk,
+    /// An empty disk behind NVMe at `00:06.0`.
     NvmeDisk,
     /// A VirtIO entropy source at `00:04.0`.
     VirtioRandom,
@@ -80,7 +83,7 @@ pub enum Device {
 }
 
 /// What a machine has that someone uses by hand.
-pub const BY_HAND: [Device; 1] = [Device::VirtioRandom];
+pub const BY_HAND: [Device; 2] = [Device::VirtioRandom, Device::KeptDisk];
 
 impl Device {
     pub fn parse(name: &str) -> Option<Self> {
@@ -96,9 +99,15 @@ impl Device {
     fn attach(self, qemu: &mut Command, directory: &Path) -> Result<()> {
         // Every file store must manage with this.
         const DISK_BYTES: u64 = 8 << 20;
+        const VIRTIO: &str = "virtio-blk-pci,addr=05.0,disable-legacy=on";
         let mut disk = |name: &str, device: &str| -> Result<()> {
-            let path = directory.join(format!("{name}.raw"));
-            File::create(&path)?.set_len(DISK_BYTES)?;
+            let mut path = directory.join(format!("{name}.raw"));
+            if self == Self::KeptDisk {
+                path = env::current_dir()?.join(OUTPUT).join("disk.raw");
+            }
+            if self != Self::KeptDisk || !path.try_exists()? {
+                File::create(&path)?.set_len(DISK_BYTES)?;
+            }
             let path = option(&path)?;
             qemu.arg("-drive")
                 .arg(format!("if=none,id={name},format=raw,file={path}"))
@@ -107,7 +116,8 @@ impl Device {
             Ok(())
         };
         match self {
-            Self::VirtioDisk => disk("virtio", "virtio-blk-pci,addr=05.0,disable-legacy=on"),
+            Self::VirtioDisk => disk("virtio", VIRTIO),
+            Self::KeptDisk => disk("virtio", VIRTIO),
             Self::NvmeDisk => disk("nvme", "nvme,addr=06.0,serial=kest"),
             Self::VirtioRandom => {
                 qemu.args(["-device", "virtio-rng-pci,addr=04.0,disable-legacy=on"]);

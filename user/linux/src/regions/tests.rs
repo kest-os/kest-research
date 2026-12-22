@@ -188,6 +188,51 @@ fn growing_by_single_pages_does_not_use_up_the_table() {
 }
 
 #[test]
+fn a_file_in_memory_is_not_forgotten() {
+    const BASE: u64 = 0x10_0000;
+    const KEPT: u64 = BASE + PAGE;
+    let mut regions = Small::new(Machine::default());
+    regions.place(BASE, 3 * PAGE, READ | WRITE).unwrap();
+    for page in 0..3 {
+        access(&mut regions, BASE + page * PAGE, Some(7)).unwrap();
+    }
+    regions.describe(KEPT, PAGE, Source::File).unwrap();
+    for (start, pages) in [(BASE, 3), (BASE, 2), (KEPT, 1), (KEPT, 2)] {
+        assert_eq!(regions.forget(start, pages * PAGE), Err(Errno::INVAL));
+    }
+    let grown = regions.resize(KEPT, PAGE, 2 * PAGE, true);
+    assert_eq!(grown, Err(Errno::INVAL), "the rest is in the file");
+    // Refusing changed nothing, and the neighbours can be forgotten.
+    for (page, left) in [(0, 0), (1, 7), (2, 0)] {
+        let start = BASE + page * PAGE;
+        assert_eq!(access(&mut regions, start, None), Ok(7));
+        assert_eq!(regions.forget(start, PAGE).is_ok(), left == 0);
+        assert_eq!(access(&mut regions, start, None), Ok(left));
+    }
+}
+
+#[test]
+fn nothing_makes_pages_after_a_file_accessible() {
+    const BASE: u64 = 0x10_0000;
+    let mut regions = Small::new(Machine::default());
+    regions.place(BASE, 3 * PAGE, READ | WRITE).unwrap();
+    access(&mut regions, BASE + PAGE, Some(7)).unwrap();
+    regions
+        .describe(BASE + PAGE, PAGE, Source::Nothing)
+        .unwrap();
+    for allowed in [READ, READ | WRITE, 0, READ] {
+        regions.protect(BASE, 3 * PAGE, allowed).unwrap();
+        for (page, there) in [(0, allowed != 0), (1, false), (2, allowed != 0)] {
+            let found = access(&mut regions, BASE + page * PAGE, None);
+            assert_eq!(found.is_ok(), there);
+        }
+    }
+    // Something else can take the place.
+    regions.place(BASE + PAGE, PAGE, READ).unwrap();
+    assert_eq!(access(&mut regions, BASE + PAGE, None), Ok(0));
+}
+
+#[test]
 fn nothing_lands_right_below_the_first_stack() {
     let mut regions = Small::new(Machine::default());
     let stack = END - 8 * PAGE;
@@ -224,10 +269,25 @@ fn random_requests_agree_with_a_simple_model() {
             let (start, bytes) = (BASE + page * PAGE, count * PAGE);
             let allowed = [0, READ, READ | WRITE, READ | WRITE, READ | EXECUTE][random(5) as usize];
             let all = (page..page + count).all(|page| model.contains_key(&page));
-            match random(12) {
+            match random(13) {
                 0 => {
                     regions.place(start, bytes, allowed).unwrap();
                     model.extend((page..page + count).map(|page| (page, (allowed, 0))));
+                }
+                12 => {
+                    if let Ok(found) = regions.reserve_for(start, bytes, allowed) {
+                        let reserved = (found - BASE) / PAGE;
+                        let taken = reserved..reserved + count;
+                        assert!(!model.keys().any(|page| taken.contains(page)));
+                        assert!(taken.end <= page || page + count <= taken.start);
+                        let value = random(256) as u8;
+                        let written = access(&mut regions, found, Some(value)).is_ok();
+                        regions.replace(start, bytes, found).unwrap();
+                        model.extend((page..page + count).map(|page| (page, (allowed, 0))));
+                        if written {
+                            model.insert(page, (allowed, value));
+                        }
+                    }
                 }
                 1 => {
                     if let Ok(found) = regions.reserve(bytes, allowed) {

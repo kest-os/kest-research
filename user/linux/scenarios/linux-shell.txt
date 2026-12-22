@@ -7,6 +7,9 @@ type with bundle,random linux hello-linux
 answer Who is there? | Ada
 type with bundle,random linux hello-linux slow
 answer Type something. | now
+type with bundle,random linux hello-linux eager
+answer Read this. | one
+answer Look for this. | two
 type with bundle,random linux nosuch
 type exit
 expect this program needs `random`
@@ -14,5 +17,7 @@ expect Hello Ada, this is Linux.
 expect terminal: true
 expect ready: 0, waited long enough: true
 expect typed: "now"
+expect read: one\n
+expect found: two\n
 expect linux: there is no nosuch
 code 0
