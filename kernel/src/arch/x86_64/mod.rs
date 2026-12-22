@@ -23,15 +23,13 @@ const PAT: u32 = 0x277;
 const FEATURES: u32 = 1;
 const FEATURES_EDX_PAT: u32 = 1 << 16;
 const HIGHEST_EXTENDED_LEAF: u32 = 0x8000_0000;
-const EXTENDED_FEATURES: u32 = 0x8000_0001;
-const EXTENDED_FEATURES_EDX_GIGABYTE_PAGES: u32 = 1 << 26;
 const ADDRESS_SIZES: u32 = 0x8000_0008;
 
 // SAFETY: This binary owns the unique ELF entry and its executable section.
 // The loader supplies a writable, aligned System V stack at CPL 0 (kernel
 // privilege). PUSHFQ saves RFLAGS before CLI/CLD change them; the stub then
-// restores RSP and tail-enters the non-returning Rust entry with RFLAGS,
-// entry RSP and CR3 (root table) as its three arguments.
+// restores RSP and tail-enters the non-returning Rust entry with RFLAGS and
+// CR3 (root table) as its two arguments.
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text.entry")]
 #[unsafe(naked)]
@@ -41,8 +39,7 @@ unsafe extern "C" fn _start() -> ! {
         "cli",
         "cld",
         "pop rdi",
-        "mov rsi, rsp",
-        "mov rdx, cr3",
+        "mov rsi, cr3",
         "jmp {}",
         sym crate::enter,
     )
@@ -211,13 +208,11 @@ pub(crate) fn sample() -> Cpu {
             in("ecx") EFER, out("eax") efer_low, out("edx") efer_high,
         );
     }
-    let mut pat = 0u32;
+    let mut pat = 0;
     if __cpuid(FEATURES).edx & FEATURES_EDX_PAT != 0 {
         // SAFETY: CPUID reports the page attribute table, so its register
         // exists.
-        unsafe {
-            asm!("rdmsr", in("ecx") PAT, out("eax") pat, out("edx") _, options(nostack));
-        }
+        pat = unsafe { read_msr(PAT) };
     }
     Cpu {
         flags,
@@ -228,7 +223,6 @@ pub(crate) fn sample() -> Cpu {
         efer: u64::from(efer_high) << 32 | u64::from(efer_low),
         // The table's first entry is its lowest byte.
         pat0: pat as u8,
-        gigabyte_pages: __cpuid(EXTENDED_FEATURES).edx & EXTENDED_FEATURES_EDX_GIGABYTE_PAGES != 0,
     }
 }
 

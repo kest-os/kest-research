@@ -52,13 +52,13 @@ const MISTAKES: &[Mistake] = &[
     },
     Mistake {
         what: "accept a handle that belongs to another space",
-        file: "budgets.rs",
+        file: "handles.rs",
         from: "if handle.space == space && self.handle_value(index) == value",
         to: "if self.handle_value(index) == value",
     },
     Mistake {
         what: "accept a handle whose slot was used again",
-        file: "budgets.rs",
+        file: "handles.rs",
         from: "if handle.space == space && self.handle_value(index) == value",
         to: "if handle.space == space",
     },
@@ -197,7 +197,7 @@ const MISTAKES: &[Mistake] = &[
     Mistake {
         what: "let a supervisor set flags that belong to the kernel",
         file: "registers.rs",
-        from: "FLAGS => value & FREE_FLAGS | FIXED_FLAGS,",
+        from: "FLAGS => value & FREE_FLAGS | INITIAL_FLAGS,",
         to: "FLAGS => value,",
     },
     Mistake {
@@ -238,7 +238,7 @@ const MISTAKES: &[Mistake] = &[
     },
     Mistake {
         what: "keep a program alive because it knows itself",
-        file: "budgets.rs",
+        file: "handles.rs",
         from: "Node::Space(_) => holder != object,",
         to: "Node::Space(_) => true,",
     },

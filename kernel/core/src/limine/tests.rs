@@ -104,7 +104,6 @@ fn loader() -> Loader {
                 cr4: 0x20,
                 efer: 0xd00,
                 pat0: 6,
-                gigabyte_pages: false,
             },
             physical_bits: Some(36),
             linked: IMAGE..IMAGE + IMAGE_PAGES * PAGE_SIZE,

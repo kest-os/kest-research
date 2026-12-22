@@ -9,14 +9,18 @@
 //! | --- | --- |
 //! | `slots` | Which object a name refers to |
 //! | `budgets` | Who pays, and what ends together |
+//! | `handles` | What a program can name |
 //! | `spaces` | What a program can reach |
 //! | `channels` | Who hears a message and who may answer |
 //! | `schedule` | Which thread runs |
 //! | `calls` | What each call checks before it acts |
+//! | `registers` | What a supervisor may see and set in a thread |
+//! | `start` | What the first program receives |
 
 mod budgets;
 mod calls;
 mod channels;
+mod handles;
 mod registers;
 mod schedule;
 mod slots;
@@ -353,10 +357,6 @@ impl<'a, H: Hardware> Kernel<'a, H> {
             self.pool.managed() - self.pool.free(),
             self.slots.capacity() as u64 - self.free_slots(),
         )
-    }
-
-    pub fn free_frames(&self) -> u64 {
-        self.pool.free()
     }
 
     fn free_slots(&self) -> u64 {

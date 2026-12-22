@@ -8,8 +8,7 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
-# Builds the test image: the same kernel plus the checks and faults in
-# `src/selftest`.
+# Builds the test image: the same kernel plus the faults in `src/selftest`.
 selftest = []
 
 [dependencies]

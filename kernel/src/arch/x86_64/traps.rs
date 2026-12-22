@@ -1,6 +1,6 @@
 //! Descriptor tables, the entry code in `entry.s` and running a thread.
 
-use super::{cpus, read_msr, write_msr};
+use super::{EFER, cpus, read_msr, write_msr};
 use crate::arch::{apic, halt};
 use crate::fatal;
 use crate::machine::Machine;
@@ -23,7 +23,6 @@ const FLAG_MASK: u32 = 0xc000_0084;
 const FS_BASE: u32 = 0xc000_0100;
 const GS_BASE: u32 = 0xc000_0101;
 const KERNEL_GS_BASE: u32 = 0xc000_0102;
-const EFER: u32 = 0xc000_0080;
 const EFER_SYSCALL: u64 = 1;
 /// Trap, interrupt, direction, I/O privilege, nested task and alignment
 /// check flags are clear on entry.
@@ -64,6 +63,8 @@ const _: () = {
     assert!(TIMER_VECTOR as usize == VECTORS);
     assert!(LINE_VECTOR as usize + LINES <= SPURIOUS_VECTOR as usize);
     assert!(MESSAGE_VECTOR as usize + MESSAGES == IDT_ENTRIES);
+    // The entry code and the linker script count to the same number.
+    assert!(IDT_ENTRIES == 144);
     // The entry code pushes in the order that core reads.
     assert!(context::VECTOR == 15 && context::SS + 1 == context::SAVED);
 };

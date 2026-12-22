@@ -160,11 +160,7 @@ impl<H: Hardware> Kernel<'_, H> {
             self.remove_mapping(self.slots.memory(index).mappings.first);
         }
         // Removing the last mapping can doom the object that is ending.
-        if core::mem::take(&mut self.slots[index].doomed) {
-            let mut doomed = self.doomed;
-            self.slots.unlink(&mut doomed, Role::Queue, index);
-            self.doomed = doomed;
-        }
+        self.spare(index);
         let Memory { pages, backing, .. } = *self.slots.memory(index);
         if let Backing::Pool { root, depth } = backing {
             self.empty(root, depth, pages);

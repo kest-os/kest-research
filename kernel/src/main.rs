@@ -39,9 +39,9 @@ static KERNEL: Lock<Core> = Lock::new(None);
 /// tables with interrupts masked.
 ///
 /// # Safety
-/// Only `_start` may call this, once, with the flags, stack pointer and
-/// root table it captured at entry from a Limine-compatible loader.
-unsafe extern "C" fn enter(flags: u64, _rsp: u64, root: u64) -> ! {
+/// Only `_start` may call this, once, with the flags and root table it
+/// captured at entry from a Limine-compatible loader.
+unsafe extern "C" fn enter(flags: u64, root: u64) -> ! {
     serial::init();
     // SAFETY: First entry on the first CPU at CPL 0 (kernel privilege), with
     // interrupts masked by `_start`. The loaded image stays mapped.

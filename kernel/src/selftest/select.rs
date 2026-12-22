@@ -4,7 +4,7 @@
 //! under `opt/kest/fault`, so selecting one changes neither the image nor
 //! the bundle nor the loader's configuration.
 
-use core::arch::asm;
+use crate::arch::{read_port, write_port};
 use core::array::from_fn;
 
 pub(super) const MAX_NAME: usize = 48;
@@ -17,23 +17,12 @@ const DIRECTORY: u16 = 0x0019;
 const MAX_FILES: u32 = 256;
 
 fn select(item: u16) {
-    // SAFETY: At CPL 0 a word write to the selector port only changes which
-    // item the device returns next. It touches no memory.
-    unsafe {
-        asm!("out dx, ax", in("dx") SELECTOR_PORT, in("ax") item,
-            options(nomem, nostack, preserves_flags));
-    }
+    write_port(SELECTOR_PORT, 2, item.into());
 }
 
+/// The next byte of the selected item, or all ones without such a device.
 fn read() -> u8 {
-    let byte;
-    // SAFETY: A byte read from the data port returns the next byte of the
-    // selected item, or all ones where no such device exists.
-    unsafe {
-        asm!("in al, dx", in("dx") DATA_PORT, out("al") byte,
-            options(nomem, nostack, preserves_flags));
-    }
-    byte
+    read_port(DATA_PORT, 1) as u8
 }
 
 /// Copy the requested fault name into `buffer`, if the host supplied one.
