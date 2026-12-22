@@ -1,0 +1,3 @@
+random virtio-random 00:04.0
+block virtio-block 00:05.0
+files treefs -

@@ -81,7 +81,7 @@ jobs:
           name: guest-logs-${{ github.job }}
           path: |
             target/kest/guests
-            target/kest/stress-*/target/kest/guests
+            ${{ runner.temp }}/base/target/kest/guests
           if-no-files-found: ignore
 
   compatibility:

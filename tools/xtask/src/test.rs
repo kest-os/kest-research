@@ -5,7 +5,7 @@
 //! | `check` | Formatting, lints, documentation and repository rules hold   |
 //! | `host`  | The simulated kernel and all other host tests pass           |
 //! | `guest` | The images behave correctly on the reference machine         |
-//! | `repro` | A second checkout builds byte-identical images               |
+//! | `repro` | A second checkout builds byte-identical files                |
 //!
 //! Nothing is ever skipped. A missing tool or a timeout is a failure.
 
@@ -45,13 +45,7 @@ pub fn run(stage: Option<&str>, filter: Option<&str>, base: Option<&Path>) -> Re
     }
     if let Some(base) = base {
         heading("base", "compare tests with the base checkout");
-        if base.join("abi").is_dir() {
-            require_all(&baseline(base)?, &tests)?;
-        } else {
-            // Its tests describe a kernel that no longer exists. Every
-            // later base has the contract crate, so this applies once.
-            println!("  ok    the base predates the general kernel");
-        }
+        require_all(&baseline(base)?, &tests)?;
     }
     println!("\nPassed in {:.1}s.", started.elapsed().as_secs_f64());
     Ok(())
@@ -131,7 +125,7 @@ fn linux_checks(root: &Path) -> Result<Names> {
 
 /// The crates with tests for this machine. A user crate has some if it has a
 /// library, so that a new component brings its tests along by itself.
-fn packages(root: &Path) -> Result<Vec<String>> {
+pub fn packages(root: &Path) -> Result<Vec<String>> {
     let mut packages: Vec<String> = ["kest-abi", "kest-kernel-core", "xtask"]
         .map(Into::into)
         .into();
@@ -171,23 +165,23 @@ fn host_results(text: &str) -> Option<Names> {
     (count != 0 && count == names.len()).then_some(names)
 }
 
-/// The base checkout supplies its own runner and images. Comparing
-/// names catches a lost test even when an unrelated test takes its place.
+/// The base checkout supplies its own tests, images and, for the guest
+/// stage, runner. Comparing names catches a lost test even when an unrelated test takes its place.
 fn baseline(base: &Path) -> Result<Names> {
     let mut names = host(base)?;
-    names.extend(guest_results(base, "base")?);
+    names.extend(guest_results(base)?);
     Ok(names)
 }
 
-fn guest_results(root: &Path, label: &str) -> Result<Names> {
+fn guest_results(base: &Path) -> Result<Names> {
     let output = cargo()
-        .current_dir(root)
+        .current_dir(base)
         .args(["xtask", "test", "guest"])
         .output()?;
     let text = String::from_utf8(output.stdout)?;
     if !output.status.success() {
         eprint!("{text}{}", String::from_utf8_lossy(&output.stderr));
-        return Err(format!("{label} scenarios failed").into());
+        return Err("base scenarios failed".into());
     }
     let mut names = Names::new();
     for line in text
@@ -199,7 +193,7 @@ fn guest_results(root: &Path, label: &str) -> Result<Names> {
             .next()
             .ok_or("missing scenario name")?;
         if !qemu::is_name(name) || !names.insert(format!("scenario {name}")) {
-            return Err(format!("invalid {label} scenario `{name}`").into());
+            return Err(format!("invalid base scenario `{name}`").into());
         }
     }
     for line in text.lines() {
@@ -208,7 +202,7 @@ fn guest_results(root: &Path, label: &str) -> Result<Names> {
         }
     }
     if !names.contains("scenario boot") || !names.iter().any(|name| name.starts_with("check ")) {
-        return Err(format!("missing {label} scenarios").into());
+        return Err("missing base scenarios".into());
     }
     Ok(names)
 }

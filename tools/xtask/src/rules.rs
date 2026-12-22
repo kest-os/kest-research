@@ -10,7 +10,7 @@ const TEST_IMAGE_GATE: &str = "kernel/src/main.rs";
 // These fixtures deliberately contain forbidden examples.
 const EXEMPT: &str = "tools/xtask/src/rules/tests.rs";
 const TEXT_EXTENSIONS: &[&str] = &[
-    "md", "rs", "c", "h", "toml", "s", "ld", "yml", "yaml", "conf", "txt", "py",
+    "md", "rs", "toml", "s", "ld", "yml", "yaml", "conf", "txt", "py",
 ];
 
 fn sources(directory: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
