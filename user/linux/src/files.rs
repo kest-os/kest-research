@@ -358,6 +358,8 @@ impl Process<'_> {
             Err(Failure::Lost | Failure::Gone | Failure::NotAttached)
         ) {
             self.tables.files.losses.restarted();
+            // Those who wait for a lock have to hear about it.
+            self.tables.files.unlocked = true;
             for open in self.tables.files.files() {
                 *open = Open::Lost;
             }
