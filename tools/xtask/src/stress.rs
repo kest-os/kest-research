@@ -5,6 +5,22 @@
 //! tests of the copy must then fail for a stated reason. For the kernel those
 //! are its host tests, and for a provider the test of its contract. A test
 //! that passes on something broken says nothing about what works.
+//!
+//! The mistakes in the kernel are listed here. Those in a provider live beside
+//! it in `user/*/mistakes`, so that adding one never changes the runner. Each
+//! file is one mistake, named after the file:
+//!
+//! ```text
+//! # Lines that start with a hash are comments.
+//! promise CONTRACT: PROMISE   what must no longer hold, as its test says it
+//! scenario NAME               a part of its name that no other one has
+//! file PATH                   from the root of the repository
+//! - TEXT                      what to replace, which must be there once
+//! + TEXT                      what to put there, or nothing
+//! ```
+//!
+//! Several lines that start alike belong together. Only the first may begin
+//! in the middle of a line, and indentation after it does not matter.
 
 use crate::{Result, cargo, execute, test};
 use std::env;
@@ -20,11 +36,12 @@ use std::thread;
 const WORKERS: usize = 4;
 
 /// One deliberate mistake.
-struct Mistake {
-    what: &'static str,
-    file: &'static str,
-    from: &'static str,
-    to: &'static str,
+#[derive(Clone, Copy)]
+struct Mistake<'a> {
+    what: &'a str,
+    file: &'a str,
+    from: &'a str,
+    to: &'a str,
 }
 
 /// Where the files of [`MISTAKES`] are.
@@ -292,165 +309,75 @@ const MISTAKES: &[Mistake] = &[
 ];
 
 /// A mistake in a provider and the promise that it breaks.
+#[derive(Debug, Default)]
 struct Broken {
-    mistake: Mistake,
-    scenario: &'static str,
-    promise: &'static str,
+    what: String,
+    /// From the root of the repository.
+    file: String,
+    from: String,
+    to: String,
+    scenario: String,
+    promise: String,
 }
 
-/// Their files are named from the root of the repository.
-const BROKEN: &[Broken] = &[
-    Broken {
-        mistake: Mistake {
-            what: "never flush the disk",
-            file: "user/files/src/bin/treefs.rs",
-            from: "        done(self.block.flush())",
-            to: "        Ok(())",
-        },
-        scenario: "files-treefs-virtio",
-        promise: "files: a store that stops keeps the last sync",
-    },
-    Broken {
-        mistake: Mistake {
-            what: "name a new state before it is on the disk",
-            file: "user/files/src/treefs.rs",
-            from: "        self.disk.flush()?;\n        let root = Root {",
-            to: "        let root = Root {",
-        },
-        scenario: "files-treefs-virtio",
-        promise: "files: an interrupted sync leaves one whole state",
-    },
-    Broken {
-        mistake: Mistake {
-            what: "take over a disk that holds something else",
-            file: "user/files/src/treefs.rs",
-            from: "None if !volume.is_blank()? => return",
-            to: "None if !volume.is_blank()? && false => return",
-        },
-        scenario: "files-treefs-virtio",
-        promise: "files: a disk that holds something else is left alone",
-    },
-    Broken {
-        mistake: Mistake {
-            what: "use the number of a file again",
-            file: "user/files/src/treefs.rs",
-            from: "        self.numbered += 1;",
-            to: "        self.numbered = 1;",
-        },
-        scenario: "files-treefs-virtio",
-        promise: "files: a listing names every file once",
-    },
-    Broken {
-        mistake: Mistake {
-            what: "fill a disk so full that a sync does not fit",
-            file: "user/files/src/treefs.rs",
-            from: "self.room(needed, FOR_SYNC + FOR_SHRINKING)",
-            to: "self.room(needed, 0)",
-        },
-        scenario: "files-treefs-virtio",
-        promise: "files: a full store loses nothing",
-    },
-    Broken {
-        mistake: Mistake {
-            what: "show old bytes behind the end of a file",
-            file: "user/files/src/treefs.rs",
-            from: "                bytes.fill(0);\n",
-            to: "",
-        },
-        scenario: "files-treefs-virtio",
-        promise: "files: a file holds what was written last",
-    },
-    Broken {
-        mistake: Mistake {
-            what: "report half of a disk",
-            file: "user/blocks/src/bin/ramdisk.rs",
-            from: "            sectors: self.sectors,",
-            to: "            sectors: self.sectors / 2,",
-        },
-        scenario: "block-ramdisk",
-        promise: "block: the description fits the disk",
-    },
-    Broken {
-        mistake: Mistake {
-            what: "store the wrong part of a client's memory",
-            file: "user/blocks/src/bin/ramdisk.rs",
-            from: "memory.get(transfer.offset, &self.contents, at, bytes)",
-            to: "memory.get(0, &self.contents, at, bytes)",
-        },
-        scenario: "block-ramdisk",
-        promise: "block: a read returns the last write and nothing else",
-    },
-    Broken {
-        mistake: Mistake {
-            what: "fold the second half of a disk onto the first",
-            file: "user/kest/src/block.rs",
-            from: "    Ok(Transfer {\n        sector,",
-            to: "    Ok(Transfer {\n        sector: sector % (disk.sectors / 2),",
-        },
-        scenario: "block-ramdisk",
-        promise: "block: a read returns the last write and nothing else",
-    },
-    Broken {
-        mistake: Mistake {
-            what: "accept a sector behind the last",
-            file: "user/kest/src/block.rs",
-            from: "if last > disk.sectors {",
-            to: "if last > disk.sectors + 1 {",
-        },
-        scenario: "block-ramdisk",
-        promise: "block: a request that breaks a rule changes nothing",
-    },
-    Broken {
-        mistake: Mistake {
-            what: "write to a read-only disk",
-            file: "user/kest/src/block.rs",
-            from: "if request == WRITE && disk.read_only {",
-            to: "if false {",
-        },
-        scenario: "block-virtio-read-only",
-        promise: "block: a read-only disk is never written",
-    },
-    Broken {
-        mistake: Mistake {
-            what: "claim that a disk kept what it did not",
-            file: "user/blocks/src/bin/virtio-block.rs",
-            from: "        self.request(MAKE_STABLE, 0, 0)",
-            to: "        let _ = self.request(MAKE_STABLE, 0, 0);\n        Ok(())",
-        },
-        scenario: "block-virtio-flush",
-        promise: "block: a flush that fails is not hidden",
-    },
-    Broken {
-        mistake: Mistake {
-            what: "give a new client the place of another",
-            file: "user/kest/src/clients.rs",
-            from: ".or_else(free).ok_or(Refusal::Full)?;",
-            to: ".or_else(free).unwrap_or(0);",
-        },
-        scenario: "block-ramdisk",
-        promise: "block: there is room for 32 clients",
-    },
-    Broken {
-        mistake: Mistake {
-            what: "mix up the memory of two clients",
-            file: "user/kest/src/clients.rs",
-            from: "if *owner == badge);",
-            to: "if *owner == badge || true);",
-        },
-        scenario: "block-ramdisk",
-        promise: "block: a read returns the last write and nothing else",
-    },
-    Broken {
-        mistake: Mistake {
-            what: "let threads outlive the program that they ran",
-            file: "user/linux/src/process.rs",
-            from: "        self.end_threads(Some(index));\n",
-            to: "",
-        },
-        scenario: "linux-processes",
-        promise: "a program replaces itself",
-    },
-];
+/// The mistakes that components bring along, one in each file.
+fn beside_providers(root: &Path) -> Result<Vec<Broken>> {
+    let mut all = Vec::new();
+    for component in fs::read_dir(root.join("user"))? {
+        let Ok(files) = fs::read_dir(component?.path().join("mistakes")) else {
+            continue;
+        };
+        for file in files {
+            let path = file?.path();
+            let name = path.file_stem().and_then(|name| name.to_str());
+            let broken = parse(name.unwrap_or_default(), &fs::read_to_string(&path)?);
+            all.push(broken.map_err(|reason| format!("{}: {reason}", path.display()))?);
+        }
+    }
+    all.sort_by(|a, b| a.what.cmp(&b.what));
+    Ok(all)
+}
+
+fn parse(name: &str, text: &str) -> std::result::Result<Broken, String> {
+    let mut broken = Broken {
+        what: name.replace('-', " "),
+        ..Broken::default()
+    };
+    let mut lines = [Vec::new(), Vec::new()];
+    for line in text.lines().filter(|line| !line.starts_with('#')) {
+        let bad = || format!("cannot understand `{line}`");
+        let (key, value) = line.split_once(' ').ok_or_else(bad)?;
+        let once = match key {
+            "promise" => &mut broken.promise,
+            "scenario" => &mut broken.scenario,
+            "file" => &mut broken.file,
+            "-" | "+" => {
+                lines[usize::from(key == "+")].push(value);
+                continue;
+            }
+            _ => return Err(bad()),
+        };
+        if !once.is_empty() {
+            return Err(bad());
+        }
+        *once = value.into();
+    }
+    [broken.from, broken.to] = lines.map(|lines| lines.join("\n"));
+    let Broken {
+        file,
+        from,
+        scenario,
+        promise,
+        ..
+    } = &broken;
+    if [file, from, scenario, promise]
+        .iter()
+        .any(|text| text.is_empty())
+    {
+        return Err("a mistake needs a promise, a scenario, a file and a line to change".into());
+    }
+    Ok(broken)
+}
 
 pub fn run() -> Result<()> {
     let seed = env::var("KEST_SEED").map_or(Ok(1), |text| text.parse::<u64>())?;
@@ -483,10 +410,14 @@ pub fn mistakes(filter: &str) -> Result<()> {
         .join(format!("stress-{}", std::process::id()));
     let next = AtomicUsize::new(0);
     let missed = Mutex::new(Vec::new());
-    let kernel = MISTAKES.iter().map(|mistake| (mistake, None));
-    let providers = BROKEN.iter().map(|broken| (&broken.mistake, Some(broken)));
+    let providers = beside_providers(&root)?;
+    let kernel = MISTAKES.iter().map(|&mistake| (mistake, None));
     let all: Vec<_> = kernel
-        .chain(providers)
+        .chain(
+            providers
+                .iter()
+                .map(|broken| (broken.mistake(), Some(broken))),
+        )
         .filter(|(mistake, _)| mistake.what.contains(filter) || mistake.file.contains(filter))
         .collect();
     if all.is_empty() {
@@ -536,7 +467,7 @@ pub fn mistakes(filter: &str) -> Result<()> {
     }
 }
 
-impl Mistake {
+impl Mistake<'_> {
     /// Make this mistake in a copy of its file, run a test and undo it.
     fn make<T>(&self, directory: &Path, test: impl FnOnce() -> Result<T>) -> Result<T> {
         let path = directory.join(self.file);
@@ -572,20 +503,29 @@ impl Mistake {
 }
 
 impl Broken {
+    fn mistake(&self) -> Mistake<'_> {
+        Mistake {
+            what: &self.what,
+            file: &self.file,
+            from: &self.from,
+            to: &self.to,
+        }
+    }
+
     /// The promise that did not hold, or `None` if the provider passed. It
     /// must be the expected one.
     fn caught(&self, copy: &Path) -> Result<Option<String>> {
         let mut test = cargo();
         test.current_dir(copy)
-            .args(["xtask", "test", "guest", self.scenario]);
+            .args(["xtask", "test", "guest", &self.scenario]);
         let output = test.output()?;
         let text = String::from_utf8_lossy(&output.stdout);
         if output.status.success() {
             Ok(None)
-        } else if text.lines().any(|line| fails(line, self.promise)) {
-            Ok(Some(self.promise.into()))
+        } else if text.lines().any(|line| fails(line, &self.promise)) {
+            Ok(Some(self.promise.clone()))
         } else {
-            Err(self.mistake.failed(&output))
+            Err(self.mistake().failed(&output))
         }
     }
 }
@@ -650,7 +590,7 @@ mod tests {
         }
     }
 
-    fn all_have_their_place<'a>(directory: &str, mistakes: impl Iterator<Item = &'a Mistake>) {
+    fn all_have_their_place<'a>(directory: &str, mistakes: impl Iterator<Item = &'a Mistake<'a>>) {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         for mistake in mistakes {
             let path = root.join(directory).join(mistake.file);
@@ -670,6 +610,36 @@ mod tests {
 
     #[test]
     fn every_mistake_still_has_its_place_in_a_provider() {
-        all_have_their_place("", BROKEN.iter().map(|broken| &broken.mistake));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let providers = beside_providers(&root).unwrap();
+        assert!(!providers.is_empty());
+        let mistakes: Vec<_> = providers.iter().map(Broken::mistake).collect();
+        all_have_their_place("", mistakes.iter());
+    }
+
+    #[test]
+    fn a_file_describes_one_mistake() {
+        let text = "# why\npromise a: b c\nscenario s\nfile f.rs\n- x();\n- y();\n+ z();\n";
+        let broken = parse("forget-x", text).unwrap();
+        assert_eq!(
+            [
+                &broken.what,
+                &broken.promise,
+                &broken.scenario,
+                &broken.file
+            ],
+            ["forget x", "a: b c", "s", "f.rs"]
+        );
+        assert_eq!([&broken.from, &broken.to], ["x();\ny();", "z();"]);
+        assert_eq!(parse("x", &text.replace("+ z();\n", "")).unwrap().to, "");
+        for bad in [
+            text.replace("promise a: b c\n", ""),
+            text.replace("- x();\n- y();\n", ""),
+            text.replace("file f.rs", "file f.rs\nfile g.rs"),
+            text.replace("scenario", "scene"),
+            text.replace("+ z();", "z"),
+        ] {
+            assert!(parse("x", &bad).is_err(), "{bad}");
+        }
     }
 }

@@ -1,0 +1,5 @@
+promise block: a read returns the last write and nothing else
+scenario block-ramdisk
+file user/kest/src/clients.rs
+- if *owner == badge);
++ if *owner == badge || true);

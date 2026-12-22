@@ -1,0 +1,5 @@
+promise block: the description fits the disk
+scenario block-ramdisk
+file user/blocks/src/bin/ramdisk.rs
+- sectors: self.sectors,
++ sectors: self.sectors / 2,

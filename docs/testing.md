@@ -34,7 +34,7 @@ The simulator cannot show what only a CPU does. It handles whole events and its 
 
 ## Prove that the tests notice
 
-`cargo xtask stress` runs the suite, simulates 250,000 events per number of CPUs and then makes each of a list of [deliberate mistakes](../tools/xtask/src/stress.rs) in a private copy. A mistake in the kernel must fail the host tests. One in a provider must fail the test of its contract for the promise that it breaks. Set `KEST_SEED` to replay a run. When you add a rule to the kernel or a promise to a contract, add the mistake that would break it. `cargo xtask stress user/files` makes only those in matching files.
+`cargo xtask stress` runs the suite, simulates 250,000 events per number of CPUs and then makes each of a list of [deliberate mistakes](../tools/xtask/src/stress.rs) in a private copy. A mistake in the kernel must fail the host tests. One in a provider must fail the test of its contract for the promise that it breaks. Set `KEST_SEED` to replay a run. When you add a rule to the kernel or a promise to a contract, add the mistake that would break it. Those in a provider live beside it in `user/*/mistakes`, one in [each file](../user/files/mistakes/never-flush-the-disk.txt). `cargo xtask stress user/files` makes only those in matching files.
 
 ## Boot scenarios
 

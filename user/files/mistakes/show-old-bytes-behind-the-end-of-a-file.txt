@@ -1,0 +1,4 @@
+promise files: a file holds what was written last
+scenario files-treefs-virtio
+file user/files/src/treefs.rs
+- bytes.fill(0);
