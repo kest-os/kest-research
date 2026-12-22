@@ -80,6 +80,8 @@ Neither the kernel nor the runner changes. The [runtime library](../user/kest/sr
 
 A program named `check-*` also runs on the host during `cargo xtask test host`. What it expects of Kest must therefore be true of Linux. Extend [check-linux](../linux/src/bin/check-linux.rs), [check-linux-files](../linux/src/bin/check-linux-files.rs), [check-linux-processes](../linux/src/bin/check-linux-processes.rs) or [check-linux-fork](../linux/src/bin/check-linux-fork.rs) when you add a call, and see it pass on the host first.
 
+[foreign.txt](../linux/foreign.txt) lists programs that others have built. The tests download each once, verify its SHA-256 on every use and run it unchanged. Kest does not contain them, so `cargo xtask run` does not offer them. [check-linux-shell](../linux/src/bin/check-linux-shell.rs) runs scripts with the shell of BusyBox and expects the same text and exit codes on the host and on Kest.
+
 `cargo xtask run` keeps its disk in `target/kest/disk.raw`. Delete that file to start with an empty one. Tests always use fresh disks.
 
 ## Write a driver or service

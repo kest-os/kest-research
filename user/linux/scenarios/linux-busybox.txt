@@ -1,0 +1,17 @@
+# Someone types at the unmodified shell of BusyBox. It edits the line itself,
+# so the terminal hands over every key at once and does not show it again.
+device virtio-random
+service random virtio-random 00:04.0
+type with bundle,random linux busybox sh
+answer / # | what=key; read -n 1 -p "Which $what? " key; echo "It was $key."
+answer Which key? | x
+answer / # | busybox stty -echo -icanon; busybox stty; busybox stty icanon echo
+answer / # | busybox stty | busybox grep -c icanon; echo "status $?"
+answer / # | busybox ls /bin | busybox grep busybox; exit 5
+type exit
+expect Which key? x
+expect It was x.
+expect -icanon -echo
+expect status 1
+expect linux: exit 5
+code 0

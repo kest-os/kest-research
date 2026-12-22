@@ -8,6 +8,7 @@
 //! this cannot rule out.
 
 use crate::bundle::{self, File as Packed};
+use crate::download;
 use crate::scenario::SAMPLE;
 use crate::{LINUX_TARGET, Result, TARGET, cargo, elf, execute, observe::Layout, sha256};
 use std::env;
@@ -148,6 +149,37 @@ pub fn linux_programs(root: &Path, environment: &[(&str, &str)]) -> Result<Vec<P
         .map(|name| {
             let bytes = fs::read(output.join(&name))?;
             Ok(Packed { name, bytes })
+        })
+        .collect()
+}
+
+/// The Linux programs that others have built. Only tests use them, so they
+/// are not part of the bundle that `cargo xtask build` makes.
+pub fn foreign_programs(root: &Path) -> Result<Vec<Packed>> {
+    let path = root.join("linux/foreign.txt");
+    // An older checkout has none.
+    if !path.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let list = fs::read_to_string(path)?;
+    let cache = download::cache()?;
+    foreign(&list)?
+        .into_iter()
+        .map(|[name, digest, url]| {
+            let bytes = fs::read(download::fetch(&cache, url, digest)?)?;
+            let name = name.into();
+            Ok(Packed { name, bytes })
+        })
+        .collect()
+}
+
+/// The name, digest and address on each line of the list.
+fn foreign(list: &str) -> Result<Vec<[&str; 3]>> {
+    list.lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            let fields: Vec<_> = line.split(' ').collect();
+            <[&str; 3]>::try_from(fields).map_err(|_| format!("cannot understand `{line}`").into())
         })
         .collect()
 }

@@ -14,7 +14,8 @@ use crate::scenario::{self, Failure, Scenario, Verified};
 use crate::{Result, cargo, check, limine, locate, observe::Layout, qemu, sha256};
 use std::collections::BTreeSet;
 use std::env;
-use std::fs;
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
@@ -104,7 +105,14 @@ fn linux_checks(root: &Path) -> Result<Names> {
     fs::create_dir_all(&directory)?;
     let mut names = Names::new();
     let result = (|| {
-        for program in build::linux_programs(root, &[])? {
+        let programs = build::linux_programs(root, &[])?;
+        for program in build::foreign_programs(root)? {
+            install(
+                &build::linux_output(root).join(program.name),
+                &program.bytes,
+            )?;
+        }
+        for program in programs {
             if !program.name.starts_with("check-") {
                 continue;
             }
@@ -121,6 +129,15 @@ fn linux_checks(root: &Path) -> Result<Names> {
     })();
     fs::remove_dir_all(directory)?;
     result
+}
+
+/// Put a program beside the others, so that they can start it.
+fn install(file: &Path, bytes: &[u8]) -> Result<()> {
+    if fs::read(file).is_ok_and(|installed| installed == bytes) {
+        return Ok(());
+    }
+    fs::write(file, bytes)?;
+    Ok(fs::set_permissions(file, Permissions::from_mode(0o755))?)
 }
 
 /// The crates with tests for this machine. A user crate has some if it has a
@@ -243,7 +260,8 @@ fn guests(filter: Option<&str>) -> Result<Names> {
     });
     let [kernel, test_image] = images;
     let (kernel, test_image) = (kernel?, test_image?);
-    let programs = build::programs(&root, &[])?;
+    let mut programs = build::programs(&root, &[])?;
+    programs.extend(build::foreign_programs(&root)?);
     let table = fs::read_to_string("kernel/src/selftest/faults.rs")?;
     let faults = fault_names(&table);
     if faults.is_empty() {
