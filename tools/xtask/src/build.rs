@@ -161,7 +161,10 @@ pub fn example(root: &Path, kind: Example, environment: &[(&str, &str)]) -> Resu
 /// Keep all C state in the two existing user pages. The optional
 /// source port also reserves the bottom of its stack for zeroed data.
 pub enum Port<'a> {
-    Grep(&'a Path),
+    Grep {
+        source: &'a Path,
+        inline_pattern: bool,
+    },
     Wc(&'a Path),
 }
 
@@ -199,7 +202,13 @@ pub fn search(
             cc.args(["-Wl,-T,user/kex.ld", "user/search/native.c"]);
             "search.kex"
         }
-        Some(Port::Grep(source)) => {
+        Some(Port::Grep {
+            source,
+            inline_pattern,
+        }) => {
+            if inline_pattern {
+                cc.arg("-DSBASE_INLINE_PATTERN");
+            }
             cc.args(["-Wl,-T,user/search/port.ld", "user/search/port.c", "-I"])
                 .arg(source);
             "search-port.kex"

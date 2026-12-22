@@ -298,7 +298,16 @@ curl -fL https://dl.suckless.org/sbase/sbase-0.1.tar.gz -o target/sbase-0.1.tar.
 cargo xtask search target/sbase-0.1.tar.gz
 ```
 
-The runner builds each program once. Linux uses `LC_ALL=C` and real files. When running as root the runner drops privileges for both commands so the mode-000 file remains unreadable. The [cases](../tools/xtask/src/guest/search.rs) check stdout, stderr and exit status against independent expectations. Linux timings include process launch and collection. Kest timings include firmware, boot and verification, so they cannot establish relative command speed.
+The [release checksum](https://dl.suckless.org/sbase/sha256sums.txt) and the [upstream Git revision](https://git.suckless.org/sbase/commit/52f075d1fbaea818ae220cf90f800cde38d7fe44.html) are pinned in the [runner](../tools/xtask/src/search.rs). To replay the same cases with that revision, create an uncompressed archive from the commit. The prefix, file modes and commit metadata are part of the checksum.
+
+```sh
+git clone --no-checkout https://git.suckless.org/sbase target/sbase
+git -C target/sbase -c tar.umask=0002 archive --format=tar --prefix=sbase-replay/ \
+    52f075d1fbaea818ae220cf90f800cde38d7fe44 > target/sbase-replay.tar
+cargo xtask search target/sbase-replay.tar
+```
+
+The runner builds each program once per invocation. Linux uses `LC_ALL=C` and real files. When running as root the runner drops privileges for both commands so the mode-000 file remains unreadable. The [cases](../tools/xtask/src/guest/search.rs) check stdout, stderr and exit status against independent expectations. Linux timings include process launch and collection. Kest timings include firmware, boot and verification, so they cannot establish relative command speed.
 
 * Seven `grep -Fl` cases also run on the native Kest search program.
 * Eight `wc -lw` cases check counts, repeated operands, open errors and totals. With `t/a.c` followed by a missing name, changing that name from `x.c` to `xx.c` to `xxx.c` takes combined output from 63 to 64 to 65 bytes. The first two must match Linux exactly. For the last the runner checks the full Linux output, the exact 64 bytes accepted on Kest, the refused final newline and exit 3.
