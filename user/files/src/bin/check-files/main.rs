@@ -1,0 +1,872 @@
+//! Tests a file store. The arguments are the name of its program and, to
+//! repeat a test, the seed that it printed.
+//!
+//! This program starts the store itself, on a [disk] of its own in front of
+//! the block service. So it can stop the store after any request to the disk,
+//! take away what was not flushed and start the store again. It compares the
+//! store with a simple model that is kept in memory twice: as it is now and
+//! as it was at the last sync.
+#![no_std]
+#![no_main]
+
+mod disk;
+
+use disk::Fate;
+use kest::block::{self, Block, SECTOR};
+use kest::console;
+use kest::files::{
+    ATTACH, FIND, Failure, File, Files, LIST, NAME_BYTES, Name, READ, REMOVE, RENAME, RESIZE, WRITE,
+};
+use kest::launch::Launch;
+use kest::map::{Mapping, table};
+use kest::object::{Channel, Memory, Message, Space};
+use kest::testing::{Broken, Outcome, Random, Report, crowd, ensure};
+use kest::{bundle, now, println, rights, startup};
+
+kest::main!(main);
+
+const FILES: usize = 10;
+/// The model keeps this many bytes of each file. No file of it grows
+/// further.
+const MOST: usize = 48 * 1024;
+/// The model's files and one of a quarter of the disk must fit into the
+/// third that every store can fill.
+const SMALLEST_DISK: u64 = 12 * (FILES * MOST) as u64;
+/// A disk is blank if this much of its start is zero.
+const BLANK: usize = 1 << 20;
+const MEMORY_PAGES: u64 = 4;
+const PAGE: usize = kest::PAGE as usize;
+/// Random requests between two crashes.
+const STEPS: usize = 60;
+const CRASHES: usize = 12;
+/// Every store has room for this many files.
+const ROOM: usize = 64;
+/// Files that this test creates beside those of the model and two large
+/// ones, to use that room.
+const SMALL: usize = ROOM - FILES - 2;
+/// A store that takes this many files need not refuse one.
+const CROWDED: usize = 2000;
+/// More files than one run of a store numbers here.
+const NUMBERS: usize = 4096;
+
+const READY: &str = "the test can run";
+const FOREIGN: &str = "a disk that holds something else is left alone";
+const EMPTY_STORE: &str = "a blank disk becomes an empty store";
+const RULES: &str = "a request that breaks a rule changes nothing";
+const LISTING: &str = "a listing names every file once";
+const STRANGERS: &str = "clients cannot reach each other's memory";
+const CROWD: &str = "there is room for 32 clients";
+const CONTENTS: &str = "a file holds what was written last";
+const STOPPED: &str = "a store that stops keeps the last sync";
+const INTERRUPTED: &str = "an interrupted sync leaves one whole state";
+const CAPACITY: &str = "64 files and a third of the disk fit";
+const FULL: &str = "a full store loses nothing";
+
+/// One of the two states the model remembers.
+#[derive(Clone, Copy)]
+struct State {
+    names: [Option<Name>; FILES],
+    sizes: [usize; FILES],
+}
+
+const EMPTY: State = State {
+    names: [None; FILES],
+    sizes: [0; FILES],
+};
+
+struct Model<'a> {
+    now: State,
+    synced: State,
+    /// Whether anything has happened since the last sync.
+    changed: bool,
+    /// The contents of every file now, then those at the last sync.
+    contents: Mapping<'a>,
+}
+
+const NOW: usize = 0;
+const SYNCED: usize = FILES * MOST;
+
+impl<'a> Model<'a> {
+    fn new(space: &'a Space) -> Outcome<Self> {
+        let resource = |_| "no memory for the test";
+        let pages = (2 * FILES * MOST) as u64 / kest::PAGE;
+        let contents = startup::budget().memory(pages).map_err(resource)?;
+        Ok(Self {
+            now: EMPTY,
+            synced: EMPTY,
+            changed: false,
+            contents: Mapping::new(space, &contents, true).map_err(resource)?,
+        })
+    }
+
+    fn at(half: usize, file: usize, position: usize) -> usize {
+        half + file * MOST + position
+    }
+
+    fn zero(&self, file: usize, from: usize, to: usize) {
+        for position in from..to {
+            self.contents.write(Self::at(NOW, file, position), 0_u8);
+        }
+    }
+
+    fn copy(&self, to: usize, from: usize) {
+        for at in (0..FILES * MOST).step_by(8) {
+            self.contents
+                .write(to + at, self.contents.read::<u64>(from + at));
+        }
+    }
+
+    fn sync(&mut self) {
+        self.copy(SYNCED, NOW);
+        self.synced = self.now;
+        self.changed = false;
+    }
+
+    fn crash(&mut self) {
+        self.copy(NOW, SYNCED);
+        self.now = self.synced;
+        self.changed = false;
+    }
+}
+
+/// Channels to a running store.
+struct Running {
+    service: Channel,
+    /// The same store, for another client.
+    other: Channel,
+    /// Makes handles for more clients.
+    any: Channel,
+}
+
+struct Tester<'a> {
+    space: &'a Space,
+    program: &'static [u8],
+    disk: Channel,
+    /// This program's own way to the disk.
+    sectors: Block<'a>,
+    events: Channel,
+    memory: Memory,
+    random: Random,
+    /// The numbers of all files since the store was started.
+    numbers: &'static mut [u64],
+    numbered: usize,
+    /// Requests to the disk that the longest sync took.
+    longest: usize,
+    interrupted: usize,
+}
+
+fn main() -> u64 {
+    let arguments = core::str::from_utf8(startup::arguments()).unwrap_or("");
+    let mut arguments = arguments.split_whitespace();
+    let store = arguments.next().unwrap_or("");
+    let seed = arguments.next().and_then(|word| word.parse().ok());
+    let seed = seed.unwrap_or_else(now) | 1;
+    let mut report = Report::new("files", seed);
+    match run(store, seed, &mut report) {
+        Ok(()) => {
+            report.finish();
+            0
+        }
+        Err(Broken) => 1,
+    }
+}
+
+fn run(store: &str, seed: u64, report: &mut Report) -> Result<(), Broken> {
+    let space = startup::space();
+    let mut tester = report.still(READY, Tester::new(&space, store, seed))?;
+    let mut model = report.still(READY, Model::new(&space))?;
+    let (tester, model) = (&mut tester, &mut model);
+
+    report.holds(FOREIGN, tester.foreign())?;
+    let mut store = report.still(EMPTY_STORE, tester.start())?;
+    report.holds(EMPTY_STORE, tester.is_empty(&store))?;
+    report.holds(RULES, tester.refusals(&store))?;
+    report.holds(LISTING, tester.listing(&store))?;
+    report.holds(STRANGERS, tester.strangers(&store))?;
+    let busy = Failure::Busy as u64;
+    let room = crowd(&store.any, &tester.memory, 2, ATTACH, busy);
+    report.holds(CROWD, room.and_then(|()| tester.is_empty(&store)))?;
+
+    for fate in Fate::ALL.into_iter().cycle().take(CRASHES) {
+        report.still(CONTENTS, tester.steps(&store, model, STEPS))?;
+        report.still(STOPPED, tester.sync(&store, model))?;
+        report.still(CONTENTS, tester.steps(&store, model, STEPS / 10))?;
+        store = report.still(STOPPED, tester.stop(model, fate))?;
+
+        // Many changes wait for the first sync. Then change something small
+        // and cut the power after each request of a sync, until one gets
+        // through.
+        report.still(CONTENTS, tester.steps(&store, model, STEPS))?;
+        let first = 1 + tester.random.below(tester.longest);
+        let interrupted = tester.interrupt_a_sync(&store, model, first, fate);
+        store = report.still(INTERRUPTED, interrupted)?.unwrap_or(store);
+        for requests in 1.. {
+            report.still(CONTENTS, tester.change(&store, model))?;
+            let interrupted = tester.interrupt_a_sync(&store, model, requests, fate);
+            match report.still(INTERRUPTED, interrupted)? {
+                Some(next) => store = next,
+                None => break,
+            }
+        }
+    }
+    report.holds(CONTENTS, Ok(()))?;
+    report.holds(STOPPED, Ok(()))?;
+    let interrupted = ensure(tester.interrupted > 0, "no sync used the disk");
+    report.holds(INTERRUPTED, interrupted)?;
+
+    let sizes = report.holds(CAPACITY, tester.fill(&store, model))?;
+    report.holds(FULL, tester.empty(&store, model, sizes))
+}
+
+impl<'a> Tester<'a> {
+    fn new(space: &'a Space, store: &str, seed: u64) -> Outcome<Self> {
+        let budget = startup::budget();
+        let bundle = Memory::from_raw(startup::require(startup::BUNDLE));
+        // SAFETY: This name is only ever given to the bundle.
+        let files = unsafe { kest::map::immutable(space, bundle) }.map_err(|_| "no bundle")?;
+        let program = bundle::files(files)
+            .find(|file| file.name == store)
+            .ok_or("the first argument must name a store")?;
+        let resource = |_| "no memory";
+        let real = Channel::from_raw(startup::require(block::NAME));
+        let disk = disk::start(space, real, seed).map_err(resource)?;
+        let own = disk.client(OWN).map_err(resource)?;
+        let page = budget.memory(1).map_err(resource)?;
+        let sectors = Block::new(own, space, &page).map_err(|_| "no disk")?;
+        let tester = Self {
+            space,
+            program: program.bytes,
+            disk,
+            sectors,
+            events: budget.channel().map_err(resource)?,
+            memory: budget.memory(MEMORY_PAGES).map_err(resource)?,
+            random: Random(seed),
+            numbers: table(space, &budget, NUMBERS, || 0).map_err(resource)?,
+            numbered: 0,
+            longest: 1,
+            interrupted: 0,
+        };
+        let large = tester.disk_bytes()? >= SMALLEST_DISK;
+        ensure(large, "the disk is too small")?;
+        Ok(tester)
+    }
+
+    fn disk_bytes(&self) -> Outcome<u64> {
+        let disk = self.sectors.describe().map_err(|_| "no description")?;
+        Ok(disk.sectors * SECTOR as u64)
+    }
+
+    /// Start the store. Whatever ran before must have stopped.
+    fn start(&mut self) -> Outcome<Running> {
+        let own = startup::budget();
+        let failed = |_| "cannot start the store";
+        let budget = own.create(4096, 256).map_err(failed)?;
+        let service = own.channel().map_err(failed)?;
+        let supervisor = self.events.client(1).map_err(failed)?;
+        let output = startup::channel(console::NAME).duplicate(rights::CALL);
+        let listen = rights::RECEIVE | rights::SIGNAL | rights::DUPLICATE;
+        let grants = [
+            (console::NAME, output.map_err(failed)?.into_raw()),
+            (
+                startup::LISTEN,
+                service.duplicate(listen).map_err(failed)?.into_raw(),
+            ),
+            (
+                block::NAME,
+                self.disk.client(STORE).map_err(failed)?.into_raw(),
+            ),
+        ];
+        let launch = Launch {
+            space: self.space,
+            budget: &budget,
+            supervisor: Some(&supervisor),
+            arguments: b"",
+        };
+        launch.start(self.program, grants).map_err(failed)?;
+        disk::power(budget);
+        self.numbered = 0;
+        // Close the receiving end here, so that callers hear at once if the
+        // store ends.
+        Ok(Running {
+            other: service.client(2).map_err(failed)?,
+            any: service
+                .duplicate(rights::CALL | rights::DUPLICATE)
+                .map_err(failed)?,
+            service: service.client(1).map_err(failed)?,
+        })
+    }
+
+    fn connect(&self, store: &Running) -> Outcome<Files<'a>> {
+        let service = store.service.duplicate(rights::CALL);
+        let service = service.map_err(|_| "no handle")?;
+        Files::new(service, self.space, &self.memory).map_err(|failure| {
+            if let Ok(Message::Fault { vector, .. }) = self.events.receive(0) {
+                println!("files: the store faulted with vector {vector}");
+            }
+            println!("files: {failure:?}");
+            "attaching memory failed"
+        })
+    }
+
+    /// Remember the number of a file that did not exist before.
+    fn is_new(&mut self, file: File) -> Outcome {
+        ensure(file.0 != 0, "a file has the number zero")?;
+        let known = &self.numbers[..self.numbered];
+        ensure(!known.contains(&file.0), "a number was used twice")?;
+        let place = self.numbers.get_mut(self.numbered);
+        *place.ok_or("this test creates too many files")? = file.0;
+        self.numbered += 1;
+        Ok(())
+    }
+
+    /// Leave a single sector that is not zero where a blank disk has none.
+    fn foreign(&mut self) -> Outcome {
+        let sector = self.random.below(BLANK / SECTOR) as u64;
+        let mut bytes = [0; SECTOR];
+        bytes[self.random.below(SECTOR)] = 1 + self.random.below(255) as u8;
+        let written = |_| "the test cannot write to the disk";
+        self.sectors.write(sector, &bytes).map_err(written)?;
+        let before = disk::writes();
+        let store = self.start()?;
+        let service = store.service.duplicate(rights::CALL);
+        let service = service.map_err(|_| "no handle")?;
+        let used = Files::new(service, self.space, &self.memory);
+        ensure(used.is_err(), "it was used as a store")?;
+        ensure(disk::writes() == before, "it was written to")?;
+        self.sectors.write(sector, &[0; SECTOR]).map_err(written)?;
+        self.sectors.flush().map_err(written)
+    }
+
+    fn is_empty(&self, store: &Running) -> Outcome {
+        let files = self.connect(store)?;
+        ensure(
+            files.list(None) == Err(Failure::NotFound),
+            "there is a file",
+        )
+    }
+
+    /// Require exactly the files of the model, and learn their numbers.
+    fn compare(&mut self, files: &Files<'_>, model: &Model<'_>) -> Outcome<[Option<File>; FILES]> {
+        let state = &model.now;
+        let mut numbers = [None; FILES];
+        let expected = state.names.iter().flatten().count();
+        let mut last = None;
+        for index in 0..=expected {
+            match files.list(last) {
+                Ok((number, size, name)) => {
+                    let at = state.names.iter().position(|known| *known == Some(name));
+                    let at = at.ok_or("a file exists that should not")?;
+                    ensure(numbers[at].is_none(), "a file was listed twice")?;
+                    ensure(size == state.sizes[at] as u64, "a file has the wrong size")?;
+                    numbers[at] = Some(number);
+                    last = Some(number);
+                    // Every number changes when the store is started.
+                    if !self.numbers[..self.numbered].contains(&number.0) {
+                        self.is_new(number)?;
+                    }
+                }
+                Err(Failure::NotFound) => {
+                    ensure(index == expected, "a file is missing")?;
+                }
+                Err(_) => return Err("listing failed"),
+            }
+        }
+        for (at, number) in numbers.iter().enumerate() {
+            if let Some(number) = number {
+                self.holds(files, model, at, *number, 0, state.sizes[at])?;
+            }
+        }
+        Ok(numbers)
+    }
+
+    /// Read a range and compare it with the model.
+    fn holds(
+        &self,
+        files: &Files<'_>,
+        model: &Model<'_>,
+        at: usize,
+        number: File,
+        from: usize,
+        to: usize,
+    ) -> Outcome {
+        let mut position = from;
+        while position < to {
+            let length = files.memory.len().min(to - position);
+            let read = files.read(number, position as u64, length);
+            ensure(read == Ok(length), "a read was cut short or failed")?;
+            for index in 0..length {
+                let place = Model::at(NOW, at, position + index);
+                ensure(
+                    files.memory.read::<u8>(index) == model.contents.read::<u8>(place),
+                    "a file has the wrong contents",
+                )?;
+            }
+            position += length;
+        }
+        Ok(())
+    }
+
+    fn name(&mut self) -> Name {
+        // Few names, so that they collide, and some of the longest.
+        let which = self.random.below(FILES + 4);
+        let mut bytes = [b'x'; NAME_BYTES];
+        let length = if which % 5 == 4 {
+            NAME_BYTES
+        } else {
+            1 + which
+        };
+        bytes[0] = b'a' + which as u8;
+        Name::new(&bytes[..length]).expect("a valid name")
+    }
+
+    /// Random requests between two comparisons of everything.
+    fn steps(&mut self, store: &Running, model: &mut Model<'_>, most: usize) -> Outcome {
+        let files = self.connect(store)?;
+        let mut numbers = self.compare(&files, model)?;
+        for _ in 0..most / 5 + self.random.below(most) {
+            self.step(&files, model, &mut numbers)?;
+        }
+        self.compare(&files, model).map(|_| ())
+    }
+
+    /// One random request, on the store and on the model.
+    fn step(
+        &mut self,
+        files: &Files<'_>,
+        model: &mut Model<'_>,
+        numbers: &mut [Option<File>; FILES],
+    ) -> Outcome {
+        let at = self.random.below(FILES);
+        let size = model.now.sizes[at];
+        let Some(number) = numbers[at] else {
+            // Create a file in this free place, or find it elsewhere.
+            let name = self.name();
+            let known = model.now.names.iter().position(|n| *n == Some(name));
+            let create = self.random.below(4) > 0;
+            let found = files.find(name.as_bytes(), create);
+            match (known, found) {
+                (Some(known), Ok((file, size))) => {
+                    ensure(Some(file) == numbers[known], "a file changed its number")?;
+                    ensure(size == model.now.sizes[known] as u64, "a wrong size")?;
+                }
+                (None, Ok((file, 0))) if create => {
+                    self.is_new(file)?;
+                    model.changed = true;
+                    numbers[at] = Some(file);
+                    model.now.names[at] = Some(name);
+                    model.now.sizes[at] = 0;
+                }
+                (None, Err(Failure::NotFound)) if !create => {}
+                _ => return Err("finding a file went wrong"),
+            }
+            return Ok(());
+        };
+        match self.random.below(100) {
+            0..45 => {
+                let position = if self.random.below(4) == 0 {
+                    self.random.below(MOST)
+                } else {
+                    self.random.below(size + 1)
+                };
+                let room = files.memory.len().min(MOST - position);
+                if room == 0 {
+                    return Ok(());
+                }
+                let most = if self.random.below(2) == 0 {
+                    700.min(room)
+                } else {
+                    room
+                };
+                let length = 1 + self.random.below(most);
+                let salt = self.random.number();
+                model.changed = true;
+                model.zero(at, size, position.max(size));
+                for index in 0..length {
+                    let byte = (salt.wrapping_mul(index as u64 | 1) >> 32) as u8;
+                    files.memory.write(index, byte);
+                    let place = Model::at(NOW, at, position + index);
+                    model.contents.write(place, byte);
+                }
+                model.now.sizes[at] = size.max(position + length);
+                files
+                    .write(number, position as u64, length)
+                    .map_err(|_| "a write failed")
+            }
+            45..70 => {
+                let from = self.random.below(size + 1);
+                let to = from + self.random.below(size - from + 1);
+                self.holds(files, model, at, number, from, to)?;
+                for past in [size as u64, size as u64 + 1, 1 << 40] {
+                    let read = files.read(number, past, 100);
+                    ensure(read == Ok(0), "there is something past the end")?;
+                }
+                Ok(())
+            }
+            70..80 => {
+                let new = self.random.below(MOST + 1);
+                model.changed = true;
+                model.zero(at, size.min(new), new);
+                model.now.sizes[at] = new;
+                files
+                    .resize(number, new as u64)
+                    .map_err(|_| "resizing failed")
+            }
+            80..88 => {
+                let name = self.name();
+                let known = model.now.names.iter().position(|n| *n == Some(name));
+                files
+                    .rename(number, name.as_bytes())
+                    .map_err(|_| "renaming failed")?;
+                if let Some(other) = known.filter(|&other| other != at) {
+                    let old = numbers[other].take().ok_or("a number is missing")?;
+                    model.now.names[other] = None;
+                    model.now.sizes[other] = 0;
+                    ensure(
+                        files.read(old, 0, 1) == Err(Failure::NotFound),
+                        "a replaced file is still there",
+                    )?;
+                }
+                model.now.names[at] = Some(name);
+                model.changed = true;
+                Ok(())
+            }
+            88..94 => {
+                files.remove(number).map_err(|_| "removing failed")?;
+                model.changed = true;
+                numbers[at] = None;
+                model.now.names[at] = None;
+                model.now.sizes[at] = 0;
+                ensure(
+                    files.read(number, 0, 1) == Err(Failure::NotFound),
+                    "a removed file is still there",
+                )
+            }
+            _ => {
+                files.sync().map_err(|_| "a sync failed")?;
+                model.sync();
+                Ok(())
+            }
+        }
+    }
+
+    /// Cut the power while the store waits, and start the next one.
+    fn cut(&mut self, fate: Fate) -> Outcome<Running> {
+        disk::stop_after(1, fate);
+        let read = self.sectors.read(0, &mut [0; SECTOR]);
+        read.map_err(|_| "the disk failed")?;
+        self.start()
+    }
+
+    fn sync(&self, store: &Running, model: &mut Model<'_>) -> Outcome {
+        let synced = self.connect(store)?.sync();
+        model.sync();
+        synced.map_err(|_| "a sync failed")
+    }
+
+    /// Whatever happened since the last sync is gone after a power cut, and
+    /// nothing else.
+    fn stop(&mut self, model: &mut Model<'_>, fate: Fate) -> Outcome<Running> {
+        let store = self.cut(fate)?;
+        model.crash();
+        self.compare(&self.connect(&store)?, model)?;
+        Ok(store)
+    }
+
+    /// Make random requests until one of them changes something.
+    fn change(&mut self, store: &Running, model: &mut Model<'_>) -> Outcome {
+        let files = self.connect(store)?;
+        let mut numbers = self.compare(&files, model)?;
+        while !model.changed {
+            self.step(&files, model, &mut numbers)?;
+        }
+        self.compare(&files, model).map(|_| ())
+    }
+
+    /// Sync, and cut the power after so many of the requests that this makes
+    /// to the disk. The next store, which this returns, must find one of the
+    /// two states, whole. If the sync needs fewer it must succeed.
+    fn interrupt_a_sync(
+        &mut self,
+        store: &Running,
+        model: &mut Model<'_>,
+        requests: usize,
+        fate: Fate,
+    ) -> Outcome<Option<Running>> {
+        let files = self.connect(store)?;
+        let before = disk::requests();
+        disk::stop_after(requests as u64, fate);
+        let synced = files.sync();
+        disk::go_on();
+        match synced {
+            Ok(()) => {
+                let requests = (disk::requests() - before) as usize;
+                self.longest = self.longest.max(requests);
+                model.sync();
+                self.compare(&files, model)?;
+                Ok(None)
+            }
+            Err(Failure::Lost) => {
+                self.interrupted += 1;
+                self.longest = self.longest.max(requests + 1);
+                let store = self.start()?;
+                let files = self.connect(&store)?;
+                if self.compare(&files, model).is_ok() {
+                    model.sync();
+                } else {
+                    model.crash();
+                    let old = self.compare(&files, model);
+                    old.map_err(|_| "it left a mixture")?;
+                }
+                Ok(Some(store))
+            }
+            Err(_) => Err("a sync failed"),
+        }
+    }
+
+    fn refusals(&mut self, store: &Running) -> Outcome {
+        let files = self.connect(store)?;
+        let (file, _) = files.find(b"rules", true).map_err(|_| "no file")?;
+        self.is_new(file)?;
+        let room = files.memory.len() as u64;
+        for (words, failure) in [
+            ([FIND, 0, 1, 0], Failure::Invalid),
+            ([FIND, NAME_BYTES as u64 + 1, 1, 0], Failure::Invalid),
+            ([FIND, u64::MAX, 1, 0], Failure::Invalid),
+            ([READ, file.0, 0, room + 1], Failure::Invalid),
+            ([READ, file.0, u64::MAX, 2], Failure::Invalid),
+            ([WRITE, file.0, 0, 0], Failure::Invalid),
+            ([WRITE, file.0, 0, room + 1], Failure::Invalid),
+            ([WRITE, file.0, u64::MAX, 2], Failure::Invalid),
+            ([WRITE, file.0, 1 << 50, 1], Failure::NoSpace),
+            ([RESIZE, file.0, 1 << 50, 0], Failure::NoSpace),
+            ([RESIZE, file.0, u64::MAX, 0], Failure::NoSpace),
+            ([RENAME, file.0, 0, 0], Failure::Invalid),
+            ([READ, !file.0, 0, 1], Failure::NotFound),
+            ([WRITE, !file.0, 0, 1], Failure::NotFound),
+            ([RESIZE, !file.0, 0, 0], Failure::NotFound),
+            ([RENAME, !file.0, 6, 0], Failure::NotFound),
+            ([REMOVE, !file.0, 0, 0], Failure::NotFound),
+            ([LIST, file.0, 0, 0], Failure::NotFound),
+            ([99, 0, 0, 0], Failure::Invalid),
+        ] {
+            files.memory.copy_in(0, b"a name");
+            if files.ask(words) != Err(failure) {
+                println!("files: {words:?} was not refused with {failure:?}");
+                return Err("a request that breaks a rule was not refused");
+            }
+        }
+        let listed = files.list(None).map_err(|_| "listing failed")?;
+        ensure(
+            listed.0 == file && listed.1 == 0 && listed.2.as_bytes() == b"rules",
+            "a refused request changed something",
+        )?;
+        files.remove(file).map_err(|_| "removing failed")
+    }
+
+    /// Another client needs memory of its own. It takes that away again, and
+    /// only its own requests may fail.
+    fn strangers(&mut self, store: &Running) -> Outcome {
+        let files = self.connect(store)?;
+        let other = &store.other;
+        let (file, _) = files.find(b"mine", true).map_err(|_| "no file")?;
+        self.is_new(file)?;
+        files.memory.write(0, 7_u8);
+        files.write(file, 0, 1).map_err(|_| "a write failed")?;
+        let refused = || -> Outcome {
+            for words in [
+                [FIND, 1, 1, 0],
+                [READ, file.0, 0, 1],
+                [WRITE, file.0, 0, 1],
+                [RENAME, file.0, 1, 0],
+                [LIST, 0, 0, 0],
+            ] {
+                let answer = other.call(words).map_err(|_| "a client ended the store")?;
+                ensure(
+                    answer[0] == Failure::NotAttached as u64,
+                    "a client without memory was served",
+                )?;
+            }
+            Ok(())
+        };
+        refused()?;
+        let resource = |_| "no memory for the test";
+        let short = startup::budget().create(2, 4).map_err(resource)?;
+        let memory = short.memory(1).map_err(resource)?;
+        let lent = memory.duplicate(rights::READ | rights::WRITE);
+        let lent = lent.map_err(resource)?.into_raw();
+        let answer = other.call_with(lent, [ATTACH, 0, 0, 0]);
+        ensure(
+            matches!(answer, Ok(([0, ..], _))),
+            "a second client was refused",
+        )?;
+        files.memory.write(0, 9_u8);
+        let listed = other.call([LIST, 0, 0, 0]);
+        ensure(
+            listed == Ok([0, file.0, 1, 4]),
+            "two clients see different files",
+        )?;
+        ensure(
+            files.memory.read::<u8>(0) == 9,
+            "an answer reached another client's memory",
+        )?;
+        short.destroy().map_err(resource)?;
+        refused()?;
+        ensure(
+            files.read(file, 0, 2) == Ok(1) && files.memory.read::<u8>(0) == 7,
+            "a refused request changed something",
+        )?;
+        files.remove(file).map_err(|_| "removing failed")
+    }
+
+    /// Remove files while they are being listed. The others must all appear,
+    /// each of them once.
+    fn listing(&mut self, store: &Running) -> Outcome {
+        let files = self.connect(store)?;
+        const COUNT: usize = 40;
+        let name = |at: usize| [b'0' + (at / 10) as u8, b'0' + (at % 10) as u8];
+        let mut numbers = [File(0); COUNT];
+        for (at, number) in numbers.iter_mut().enumerate() {
+            (*number, _) = files.find(&name(at), true).map_err(|_| "no file")?;
+            self.is_new(*number)?;
+        }
+        let mut left = COUNT;
+        let mut seen = [false; COUNT];
+        let mut last = None;
+        while let Ok((file, _, found)) = files.list(last) {
+            let at = numbers.iter().position(|&number| number == file);
+            let at = at.ok_or("an unknown file was listed")?;
+            ensure(!seen[at], "a file was listed twice")?;
+            ensure(found.as_bytes() == name(at), "a file has the wrong name")?;
+            seen[at] = true;
+            last = Some(file);
+            // The one just listed, and now and then one that is yet to come.
+            let other = (0..COUNT).find(|&other| !seen[other] && other % 5 == 0);
+            for at in [Some(at), other].into_iter().flatten() {
+                files.remove(numbers[at]).map_err(|_| "removing failed")?;
+                seen[at] = true;
+                left -= 1;
+            }
+        }
+        ensure(left == 0, "a file was not listed")?;
+        ensure(files.list(None) == Err(Failure::NotFound), "a file is left")
+    }
+
+    /// Create a file and write to it until nothing more fits. Each page of
+    /// it begins with its position.
+    fn pour(&mut self, files: &Files<'_>, name: &[u8]) -> Outcome<u64> {
+        let (file, _) = files.find(name, true).map_err(|_| "no file")?;
+        self.is_new(file)?;
+        for index in 0..files.memory.len() {
+            files.memory.write(index, name[0]);
+        }
+        let mut length = files.memory.len();
+        let mut written = 0;
+        while length >= SECTOR {
+            if written % PAGE as u64 == 0 {
+                for at in (0..length).step_by(PAGE) {
+                    files.memory.write(at, written + at as u64);
+                }
+            }
+            match files.write(file, written, length) {
+                Ok(()) => written += length as u64,
+                Err(Failure::NoSpace) => length /= 2,
+                Err(_) => return Err("a write failed"),
+            }
+        }
+        Ok(written)
+    }
+
+    /// Many files and a full disk. Returns the sizes of the two large ones.
+    fn fill(&mut self, store: &Running, model: &Model<'_>) -> Outcome<[u64; 2]> {
+        let files = self.connect(store)?;
+        for index in 0..SMALL {
+            let found = files.find(&small(index), true);
+            let (file, _) = found.map_err(|_| "too few files are possible")?;
+            self.is_new(file)?;
+            files.memory.write(0, index as u8);
+            files.write(file, 0, 1).map_err(|_| "a write failed")?;
+        }
+        let bytes = self.disk_bytes()?;
+        // The first may end at the largest size of a file, the second only
+        // when the disk is full.
+        let first = self.pour(&files, LARGE[0])?;
+        ensure(first >= bytes / 4, "a file cannot fill a quarter of it")?;
+        let second = self.pour(&files, LARGE[1])?;
+        let others = SMALL + model.now.sizes.iter().sum::<usize>();
+        let all = first + second + others as u64;
+        ensure(all >= bytes / 3, "the files cannot fill a third of it")?;
+        files.sync().map_err(|_| "a full store cannot sync")?;
+        Ok([first, second])
+    }
+
+    /// The files that [`Self::fill`] made are all there, also after a power
+    /// cut. Without them there is room again.
+    fn empty(&mut self, store: &Running, model: &mut Model<'_>, sizes: [u64; 2]) -> Outcome {
+        model.sync();
+        self.has_all(&self.connect(store)?, sizes)?;
+        let store = self.cut(Fate::Lost)?;
+        let files = self.connect(&store)?;
+        self.has_all(&files, sizes)?;
+        let made = (0..SMALL).map(small);
+        for name in made.chain([*LARGE[0], *LARGE[1]]) {
+            let (file, _) = files.find(&name, false).map_err(|_| "no file")?;
+            files.remove(file).map_err(|_| "removing failed")?;
+        }
+        self.compare(&files, model)?;
+        self.crowd(&files)?;
+        files.sync().map_err(|_| "a crowded store cannot sync")
+    }
+
+    /// Compare what [`Self::fill`] wrote.
+    fn has_all(&self, files: &Files<'_>, sizes: [u64; 2]) -> Outcome {
+        for index in 0..SMALL {
+            let (file, size) = files.find(&small(index), false).map_err(|_| "no file")?;
+            let read = files.read(file, 0, 2);
+            let same = files.memory.read::<u8>(0) == index as u8;
+            ensure(size == 1 && read == Ok(1) && same, "a small file changed")?;
+        }
+        for (name, expected) in LARGE.into_iter().zip(sizes) {
+            let (file, size) = files.find(name, false).map_err(|_| "no file")?;
+            ensure(size == expected, "a refused write changed the size")?;
+            let length = files.memory.len();
+            for position in (0..size).step_by(length) {
+                let read = files.read(file, position, length);
+                let expected = length.min((size - position) as usize);
+                ensure(read == Ok(expected), "a read was cut short or failed")?;
+                for at in (0..expected / PAGE).map(|page| page * PAGE) {
+                    let begin = files.memory.read::<u64>(at);
+                    let end = files.memory.read::<u8>(at + PAGE - 1);
+                    let same = begin == position + at as u64 && end == name[0];
+                    ensure(same, "a large file has the wrong contents")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Create files until the store has no room for more.
+    fn crowd(&mut self, files: &Files<'_>) -> Outcome {
+        for index in 0..CROWDED {
+            let name = [b'c', b'0' + (index % 50) as u8, b'0' + (index / 50) as u8];
+            match files.find(&name, true) {
+                Ok((file, _)) => self.is_new(file)?,
+                Err(Failure::NoSpace) => {
+                    let missing = files.find(&name, false) == Err(Failure::NotFound);
+                    return ensure(missing, "a refused file exists");
+                }
+                Err(_) => return Err("a file too many was not refused for lack of room"),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The badges of the clients of the disk.
+const STORE: u64 = 7;
+const OWN: u64 = 8;
+
+const LARGE: [&[u8; 3]; 2] = [b"big", b"end"];
+
+fn small(index: usize) -> [u8; 3] {
+    [b'z', b'0' + (index / 10) as u8, b'0' + (index % 10) as u8]
+}

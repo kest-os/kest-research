@@ -3,11 +3,58 @@
 use crate::object::{Channel, Memory};
 use crate::rights;
 
-/// The first promise that did not hold, if there is one.
-pub type Outcome = core::result::Result<(), &'static str>;
+/// Something that was tested, or what went wrong.
+pub type Outcome<T = ()> = core::result::Result<T, &'static str>;
 
 pub fn ensure(condition: bool, promise: &'static str) -> Outcome {
     if condition { Ok(()) } else { Err(promise) }
+}
+
+/// Tells the runner which promises of a contract hold, each by its name.
+pub struct Report {
+    contract: &'static str,
+    /// Repeats the test.
+    seed: u64,
+    held: u64,
+}
+
+/// A promise did not hold, and the report has said so.
+pub struct Broken;
+
+impl Report {
+    pub const fn new(contract: &'static str, seed: u64) -> Self {
+        Self {
+            contract,
+            seed,
+            held: 0,
+        }
+    }
+
+    /// Stop unless the promise has held so far.
+    pub fn still<T>(&self, promise: &str, outcome: Outcome<T>) -> core::result::Result<T, Broken> {
+        outcome.map_err(|reason| {
+            let Self { contract, seed, .. } = self;
+            crate::println!("check {contract}: {promise}: {reason} (seed {seed})");
+            Broken
+        })
+    }
+
+    /// The promise has held to the end of its test.
+    pub fn holds<T>(
+        &mut self,
+        promise: &str,
+        outcome: Outcome<T>,
+    ) -> core::result::Result<T, Broken> {
+        let result = self.still(promise, outcome)?;
+        crate::println!("check {}: {promise} ok", self.contract);
+        self.held += 1;
+        Ok(result)
+    }
+
+    /// Every promise held.
+    pub fn finish(self) {
+        crate::println!("checks passed={} failed=0", self.held);
+    }
 }
 
 /// Numbers that a seed repeats. The seed must not be zero.

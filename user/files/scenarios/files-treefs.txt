@@ -2,5 +2,5 @@
 # the middle of a sync.
 main check-files treefs
 service block ramdisk - 16384
-expect files: every promise held
+expect checks passed=
 code 0

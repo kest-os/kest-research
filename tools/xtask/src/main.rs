@@ -45,6 +45,7 @@ Usage: cargo xtask <command>
   test guest [FILTER]     ... only the QEMU scenarios, optionally filtered by name
   test repro              ... only the reproducible-build comparison
   stress                  Simulate for longer and prove that known mistakes are caught
+  stress FILTER           ... only the mistakes whose file or description contains this
   locate LOG IMAGE        Find the source line for a saved fatal report in its matching image
   debug                   Boot the kernel paused and wait for GDB";
 
@@ -71,6 +72,7 @@ fn run() -> Result<()> {
         ["build"] => build::all()?,
         ["check"] => check::all()?,
         ["stress"] => stress::run()?,
+        ["stress", filter] => stress::mistakes(filter)?,
         ["locate", log, image] => {
             println!("{}", locate::run(Path::new(log), Path::new(image))?)
         }
