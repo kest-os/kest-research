@@ -1,6 +1,6 @@
 # Run on a zeroed stack. Clear the work area and return addresses so
 # the runner can check the whole page without knowing the C compiler.
-.global _start, fetch, emit
+.global _start, fetch, append
 _start:
     call search
     mov %eax, %edx
@@ -38,11 +38,8 @@ fetch:
     pop %r12
     ret
 
-emit:
+append:
     mov %edi, %esi
     mov $1, %edi
     int $0x81
-    test %rax, %rax
-    jnz 1f
     ret
-1:  ud2

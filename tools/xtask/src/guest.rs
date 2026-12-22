@@ -618,7 +618,7 @@ impl Scenario {
                             *root,
                             bundle,
                             &expected.calls,
-                            expected.status,
+                            expected.guest_status(),
                         )?);
                     }
                     if let Inspection::Workloads { roots, frame } = &mut inspection {

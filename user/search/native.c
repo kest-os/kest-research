@@ -2,6 +2,13 @@
  * contain a newline, so a match never crosses a line boundary. */
 #include "io.h"
 
+static void
+emit(unsigned byte)
+{
+    if (append(byte))
+        __builtin_trap();
+}
+
 static int
 contains(const char *text, const char *pattern)
 {
@@ -19,14 +26,14 @@ int
 search(void)
 {
     int status = 1;
-    for (int i = 1; i <= 3 && arguments[i][0]; ++i) {
+    for (int i = 0; i < 3 && arguments.paths[i][0]; ++i) {
         char data[65];
-        const char *path = arguments[i];
+        const char *path = arguments.paths[i];
         long result = load(path, data);
         if (result != 64) {
-            error(path, result);
+            error("grep", path, result);
             status = 2;
-        } else if (contains(data, arguments[0])) {
+        } else if (contains(data, arguments.pattern)) {
             write_text(path, 0);
             emit('\n');
             if (status != 2)

@@ -1,9 +1,9 @@
 //! Optional comparison with sbase. Normal builds and tests never fetch,
 //! unpack or execute upstream code.
-use crate::guest::search::{CASES, Case, TREE};
+use crate::guest::search::{ARGUMENT_BYTES, CASES, Case, TREE, Tool, WC_CASES};
 use crate::{
     Result,
-    build::{self, Image},
+    build::{self, Image, Port},
     execute, limine,
     observe::Layout,
     sha256,
@@ -24,7 +24,8 @@ pub fn run(archive: &Path) -> Result<()> {
         return Err("expected the verified sbase-0.1.tar.gz release".into());
     }
     let root = env::current_dir()?;
-    let scratch = env::temp_dir().join(format!("kest-search-{}", std::process::id()));
+    let scratch =
+        std::path::absolute(env::temp_dir())?.join(format!("kest-search-{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&scratch)?;
     let result = compare(&root, &scratch, &bytes);
     fs::remove_dir_all(scratch)?;
@@ -42,20 +43,30 @@ fn compare(root: &Path, scratch: &Path, bytes: &[u8]) -> Result<()> {
     let source = scratch.join("sbase-0.1");
     let make = Command::new("make")
         .current_dir(&source)
-        .args(["-s", "-j2", "grep", "CFLAGS=-Os"])
+        .args(["-s", "-j2", "grep", "wc", "CFLAGS=-Os"])
         .output()?;
     if !make.status.success() {
         return Err(format!(
-            "cannot build sbase grep: {}",
+            "cannot build sbase grep and wc: {}",
             String::from_utf8_lossy(&make.stderr)
         )
         .into());
     }
     let native = fs::read(build::search(root, None, &[])?)?;
-    let port = fs::read(build::search(root, Some(&source), &[])?)?;
+    let port = fs::read(build::search(root, Some(Port::Grep(&source)), &[])?)?;
+    let wc = fs::read(build::search(root, Some(Port::Wc(&source)), &[])?)?;
     let notices = root.join(build::OUTPUT).join("search-port-notices");
-    fs::create_dir_all(&notices)?;
-    for file in ["LICENSE", "queue.h", "arg.h"] {
+    fs::create_dir_all(notices.join("libutf"))?;
+    for file in [
+        "LICENSE",
+        "queue.h",
+        "arg.h",
+        "utf.h",
+        "libutf/runetype.h",
+        "libutf/rune.c",
+        "libutf/isspacerune.c",
+        "libutf/runetype.c",
+    ] {
         fs::copy(source.join(file), notices.join(file))?;
     }
 
@@ -72,34 +83,42 @@ fn compare(root: &Path, scratch: &Path, bytes: &[u8]) -> Result<()> {
             fs::Permissions::from_mode(if path == "private" { 0 } else { 0o644 }),
         )?;
     }
-    let grep = scratch.join("grep");
-    fs::copy(source.join("grep"), &grep)?;
     let root_user = fs::metadata("/proc/self")?.uid() == 0;
     if root_user {
         // The unprivileged child only needs to traverse to known paths.
         for directory in [scratch, &tree, &tree.join("src"), &tree.join("t")] {
             fs::set_permissions(directory, fs::Permissions::from_mode(0o711))?;
         }
-        fs::set_permissions(&grep, fs::Permissions::from_mode(0o755))?;
     }
-    println!(
-        "Linux sbase grep ({} bytes). Elapsed host time includes process launch and collection.",
-        fs::metadata(&grep)?.len()
-    );
-    for case in CASES {
-        linux(case, &tree, &grep, root_user)?;
+    for (name, cases) in [("grep", &CASES[..]), ("wc", &WC_CASES[..])] {
+        let binary = scratch.join(name);
+        fs::copy(source.join(name), &binary)?;
+        if root_user {
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
+        }
+        println!(
+            "Linux sbase {name} ({} bytes). Elapsed host time includes process launch and collection.",
+            fs::metadata(&binary)?.len()
+        );
+        for &case in cases {
+            linux(case, &tree, &binary, root_user)?;
+        }
     }
 
     let loader = limine::loader()?;
     let kernel = build::image(root, Image::TestImage, &[])?;
     let id = build::build_id(&kernel)?;
     let layout = Layout::read(&fs::read(&kernel)?)?;
-    for (kind, program) in [("native", native), ("port", port)] {
+    for (kind, program, cases) in [
+        ("native", native, &CASES[..]),
+        ("port", port, &CASES[..]),
+        ("wc", wc, &WC_CASES[..]),
+    ] {
         println!(
-            "Kest {kind} ({} bytes plus 32 argument bytes). Host time includes QEMU boot and verification.",
+            "Kest {kind} ({} bytes plus {ARGUMENT_BYTES} argument bytes). Host time includes QEMU boot and verification.",
             program.len()
         );
-        for case in CASES {
+        for &case in cases {
             let scenario = case.scenario(kind, &program);
             let start = Instant::now();
             let result = scenario
@@ -116,14 +135,15 @@ fn compare(root: &Path, scratch: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn linux(case: Case, tree: &Path, grep: &Path, root_user: bool) -> Result<()> {
-    let mut command = Command::new(grep);
-    command
-        .current_dir(tree)
-        .arg0("grep")
-        .env("LC_ALL", "C")
-        .args(["-Fl", case.pattern])
-        .args(case.paths);
+fn linux(case: Case, tree: &Path, binary: &Path, root_user: bool) -> Result<()> {
+    let name = case.tool.name();
+    let mut command = Command::new(binary);
+    command.current_dir(tree).arg0(name).env("LC_ALL", "C");
+    match case.tool {
+        Tool::Grep(pattern) => command.args(["-Fl", pattern]),
+        Tool::Wc => command.arg("-lw"),
+    };
+    command.args(case.paths);
     if root_user {
         // Root could read the mode-zero file. Run the reference unprivileged.
         command.gid(65534).uid(65534);
@@ -136,7 +156,7 @@ fn linux(case: Case, tree: &Path, grep: &Path, root_user: bool) -> Result<()> {
         || result.stdout != expected.stream(false).as_bytes()
         || result.stderr != expected.stream(true).as_bytes()
     {
-        return Err(format!("{}: unexpected Linux grep result {result:?}", case.name).into());
+        return Err(format!("{}: unexpected Linux {name} result {result:?}", case.name).into());
     }
     println!(
         "  {:<14} {:>6} µs  Exit {}. stdout {:?}, stderr {:?}. Child reaped.",

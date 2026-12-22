@@ -1,23 +1,12 @@
 /* Link the release's grep.c unchanged. Only the -Fl invocation in
  * this experiment has runtime support. Unknown operations must trap. */
 #include "grep.c"
-#include "io.h"
-#include <stdarg.h>
-
-char *argv0;
-FILE *stdin, *stdout;
-static FILE stream;
-static char data[65], line[65], *cursor;
-static long result;
+#include "runtime.h"
 
 int
 search(void)
 {
-    char *args[] = {"grep", "-Fl", arguments[0], NULL, NULL, NULL, NULL};
-    int n = 3;
-    for (int i = 1; i <= 3 && arguments[i][0]; ++i)
-        args[n++] = arguments[i];
-    return main(n, args);
+    return invoke("grep", "-Fl", arguments.pattern);
 }
 
 size_t
@@ -27,14 +16,6 @@ strlen(const char *s)
     while (s[i])
         ++i;
     return i;
-}
-
-int
-strcmp(const char *a, const char *b)
-{
-    while (*a && *a == *b)
-        ++a, ++b;
-    return (unsigned char)*a - (unsigned char)*b;
 }
 
 char *
@@ -76,20 +57,9 @@ enstrdup(int status, const char *s)
 FILE *
 fmemopen(void *s, size_t n, const char *mode)
 {
-    if (s != arguments[0] || n > 8 || strcmp(mode, "r"))
+    if (s != arguments.pattern || !n || n > 8 || strcmp(mode, "r"))
         __builtin_trap();
-    cursor = s;
-    return &stream;
-}
-
-FILE *
-fopen(const char *path, const char *mode)
-{
-    if (strcmp(mode, "r"))
-        __builtin_trap();
-    result = load(path, data);
-    cursor = data;
-    return result == 64 ? &stream : NULL;
+    return open_input(s, n - 1);
 }
 
 ssize_t
@@ -97,12 +67,13 @@ getline(char **out, size_t *capacity, FILE *in)
 {
     if (in != &stream || !cursor)
         __builtin_trap();
-    if (!*cursor)
+    static char line[65];
+    if (cursor == end)
         return -1;
     size_t n = 0;
     do {
         line[n++] = *cursor++;
-    } while (*cursor && line[n - 1] != '\n');
+    } while (cursor != end && line[n - 1] != '\n');
     line[n] = 0;
     *out = line;
     *capacity = sizeof(line);
@@ -110,8 +81,7 @@ getline(char **out, size_t *capacity, FILE *in)
 }
 
 int ferror(FILE *in) { return 0; }
-void efshut(FILE *in, const char *name) { cursor = NULL; }
-int fshut(FILE *in, const char *name) { cursor = NULL; return 0; }
+void efshut(FILE *in, const char *name) { fshut(in, name); }
 
 int
 puts(const char *s)
@@ -120,16 +90,3 @@ puts(const char *s)
     emit('\n');
     return 0;
 }
-
-void
-weprintf(const char *format, ...)
-{
-    if (strcmp(format, "fopen %s:"))
-        __builtin_trap();
-    va_list args;
-    va_start(args, format);
-    error(va_arg(args, char *), result);
-    va_end(args);
-}
-
-void unsupported(void) { __builtin_trap(); }
