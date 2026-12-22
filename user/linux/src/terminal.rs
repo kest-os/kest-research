@@ -78,10 +78,12 @@ impl Terminal {
         self.lines = lines;
     }
 
-    /// Forget what was typed and not read.
+    /// Forget what was typed and not read. If the input is over for good, the
+    /// next read finds out again.
     pub fn discard(&mut self) {
         self.typed = 0;
         self.length = 0;
+        self.ended = false;
     }
 
     /// Take one typed byte. `show` puts text on the terminal.
@@ -262,8 +264,12 @@ fn a_program_can_take_every_byte_at_once() {
     assert_eq!(terminal.attributes()[12..16], 0x8a31_u32.to_le_bytes());
     terminal.set_attributes(&usual);
     assert_eq!(feed(&mut terminal, b"z\x7f"), b"z\x08 \x08");
-    feed(&mut terminal, b"q");
+    feed(&mut terminal, b"\x04q");
     terminal.discard();
+    assert!(
+        !terminal.is_ready(),
+        "the end of the input is forgotten too"
+    );
     feed(&mut terminal, b"\n");
     assert_eq!(terminal.take(&mut buffer), Some(1));
 }
