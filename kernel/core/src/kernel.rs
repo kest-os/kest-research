@@ -35,6 +35,10 @@ pub use slots::{MAX_SLOTS, Slot};
 pub const CPUS: usize = 32;
 /// Interrupt lines a program can claim.
 pub const LINES: usize = 24;
+/// Interrupts that devices raise by writing to memory.
+pub const MESSAGES: usize = 64;
+/// Lines come first, then messages.
+pub const SOURCES: usize = LINES + MESSAGES;
 /// How long one budget runs before the next one gets its turn.
 pub const SLICE: u64 = 5_000_000;
 
@@ -169,7 +173,7 @@ pub enum Event {
         address: u64,
         error: u64,
     },
-    /// An interrupt line fired.
+    /// An interrupt line fired, or a message after the last line.
     Line(u32),
 }
 
@@ -201,7 +205,7 @@ pub struct Kernel<'a, H> {
     /// Objects that nothing refers to any more.
     doomed: List,
     threads: u64,
-    lines: [Index; LINES],
+    lines: [Index; SOURCES],
     cpus: [Cpu; CPUS],
     /// The CPU whose event is being handled.
     cpu: usize,
@@ -263,7 +267,7 @@ impl<'a, H: Hardware> Kernel<'a, H> {
             timers: List::default(),
             doomed: List::default(),
             threads: 0,
-            lines: [NONE; LINES],
+            lines: [NONE; SOURCES],
             cpus: [Cpu::default(); CPUS],
             cpu: 0,
             quiet: false,

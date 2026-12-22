@@ -9,14 +9,20 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod block;
 pub mod console;
 pub mod elf;
+pub mod files;
 pub mod launch;
 pub mod map;
+pub mod net;
 pub mod object;
+pub mod pci;
+pub mod random;
 pub mod startup;
 pub mod sys;
 pub mod thread;
+pub mod virtio;
 
 pub use kest_abi::{Call, Error, FOREVER, PAGE, bundle, rights};
 

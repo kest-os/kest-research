@@ -47,7 +47,8 @@ Keep documentation accurate and give each fact one home. Link to it or test that
 
 - Cover kernel decisions in the [simulator](docs/testing.md#simulate-the-kernel). Extend the audit when you add state, and the random programs when you add a call. For every new rule add the [mistake](tools/xtask/src/stress.rs) that would break it.
 - Test what only a real CPU shows with a [check](user/check/src/bin/check.rs), and faults in the kernel itself with a [fault](kernel/src/selftest/faults.rs).
-- Test programs at the console with a [scenario](tools/xtask/src/scenario.rs).
+- Test programs at the console with a [scenario](tools/xtask/src/scenario.rs). A component's scenarios live beside it in `user/*/scenarios`.
+- A [contract](docs/architecture.md#contracts) lists its promises, and its test checks them. Change both together, and never weaken a promise so that one provider passes.
 
 PRs run `cargo xtask test --against DIR`. Keep every base test, scenario and check by name. Renaming a test removes its old name. CI also tests the [review policy](.github/review.py) offline with `python3 -B .github/test_review.py`.
 

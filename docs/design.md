@@ -54,7 +54,7 @@ Limits on outstanding work survive a restart. For example, a service may own a b
 
 An immediate request, even a denied one, must leave the current deadline in force. When a caller waits for a service, keep other eligible programs running. Preserve the caller's state, grants, private frames and remaining CPU allowance. An elapsed-time limit can still expire. Bound each service's work and storage both per workload and in total.
 
-Allow only the designated responder to complete a live request, at most once. Resolve replies, cancellation, service loss and stop in a defined order. A supervisor must be able to cancel a wait independently of the service. A permanent stop removes every way to resume. A late reply must never wake a replacement.
+Allow only the designated responder to complete a live request, at most once. Resolve replies, cancellation, service loss and stop in a defined order. A supervisor must be able to cancel a wait independently of the service. A supervisor must itself never wait for something it supervises. A permanent stop removes every way to resume. A late reply must never wake a replacement.
 
 Withdrawing a request before delivery can establish that the service took no action. After delivery, losing the reply can leave the effect unknown. Acknowledging receipt alone proves neither that a write reached storage nor that a device has finished using a buffer.
 

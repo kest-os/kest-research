@@ -7,7 +7,7 @@
 use super::{read_msr, read_port, write_port};
 use core::arch::x86_64::{__cpuid, _rdtsc};
 use core::ptr::{read_volatile, with_exposed_provenance_mut, write_volatile};
-use kest_kernel_core::descriptors::{LINE_VECTOR, SPURIOUS_VECTOR, TIMER_VECTOR};
+use kest_kernel_core::descriptors::{LINE_VECTOR, MESSAGE_VECTOR, SPURIOUS_VECTOR, TIMER_VECTOR};
 use kest_kernel_core::kernel::LINES;
 use kest_kernel_core::layout::{IO_APIC, LOCAL_APIC};
 
@@ -168,6 +168,12 @@ impl Clock {
 
 pub(crate) fn end_of_interrupt() {
     write_local(END_OF_INTERRUPT, 0);
+}
+
+/// What a device writes, and where, to interrupt this CPU.
+pub(crate) fn message(message: u32) -> (u64, u32) {
+    let cpu = u64::from(read_local(ID) >> 24);
+    (LOCAL_APIC_ADDRESS | cpu << 12, MESSAGE_VECTOR + message)
 }
 
 pub(crate) fn enable_line(line: u32, enabled: bool) {

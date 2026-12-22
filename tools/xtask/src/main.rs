@@ -18,7 +18,6 @@ mod stress;
 mod test;
 
 use build::Image;
-use scenario::Bundle;
 use std::env;
 use std::error::Error;
 use std::path::Path;
@@ -93,7 +92,7 @@ fn prepare(program: Option<&str>) -> Result<(std::path::PathBuf, Vec<u8>)> {
         let names: Vec<&str> = programs.iter().map(|file| &file.name[..]).collect();
         return Err(format!("no program `{name}`. There are {}", names.join(", ")).into());
     }
-    let bundle = build::bundle(&programs, Bundle::Shell, program)?.ok_or("no bundle")?;
+    let bundle = build::bundle(&programs, program, "")?;
     Ok((build::image(&root, Image::Kernel, &[])?, bundle))
 }
 
@@ -106,6 +105,7 @@ fn boot(program: Option<&str>, accelerated: bool) -> Result<()> {
         memory_mib: qemu::MEMORY_MIB,
         fault: None,
         accelerated,
+        devices: &[],
     })
 }
 

@@ -6,8 +6,8 @@ use super::audit::audit;
 use super::machine::{self, Mode, TestKernel, enter, resume};
 use crate::context::{ARGUMENTS, R10, R12, R13, RAX, RDI, RDX, RSI, WORDS};
 use crate::kernel::slots::{Index, NONE, Node, Ref};
-use crate::kernel::{Device, Event, LINES, Next, SLICE, State};
-use kest_abi::{Call, Error, FOREVER, Message, PAGE, rights};
+use crate::kernel::{Device, Event, LINES, Next, SLICE, SOURCES, State};
+use kest_abi::{Call, Error, FOREVER, MESSAGE, Message, PAGE, rights};
 use std::collections::HashMap;
 use std::vec::Vec;
 
@@ -376,12 +376,29 @@ impl World {
                 [self.handle(thread, ports, 0), id % 9, 1, id, 0, 0]
             }
             Call::InterruptCreate => {
-                let line = self.random.below(LINES as u64 + 1);
+                let line = if self.random.chance(50) {
+                    MESSAGE
+                } else {
+                    self.random.below(LINES as u64 + 1)
+                };
                 let to = self.handle(thread, channel, rights::SIGNAL);
                 [self.handle(thread, machine, rights::USE), line, to, 1, 0, 0]
             }
             Call::InterruptAcknowledge => {
                 [self.handle(thread, interrupt, rights::USE), 0, 0, 0, 0, 0]
+            }
+            Call::MemoryAddress => {
+                let access = rights::READ | rights::WRITE;
+                let target = self.handle(thread, memory, access);
+                let page = self.random.below(4);
+                [
+                    self.handle(thread, machine, rights::USE),
+                    target,
+                    page,
+                    0,
+                    0,
+                    0,
+                ]
             }
             Call::DeviceMemoryCreate => {
                 let physical = (0xf_fff8 + self.random.below(16)) * PAGE;
@@ -655,7 +672,7 @@ impl World {
                 match self.random.below(20) {
                     0 | 1 => enter(&mut self.kernel, cpu, Event::Tick),
                     2 => {
-                        let line = self.random.below(LINES as u64) as u32;
+                        let line = self.random.below(SOURCES as u64) as u32;
                         if self.kernel.hardware.enabled[line as usize] {
                             enter(&mut self.kernel, cpu, Event::Line(line));
                         } else {

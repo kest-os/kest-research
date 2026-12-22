@@ -4,7 +4,7 @@
 use super::*;
 use crate::context::{ARGUMENTS, FS_BASE, R8, R9, R10, RAX, RDI, RDX, RSI};
 use crate::inventory::PAGE_SIZE;
-use kest_abi::{Call, Error, USER_END, rights};
+use kest_abi::{Call, Error, MESSAGE, USER_END, rights};
 
 /// An address a program can run at or use as a stack.
 fn user_address(address: u64) -> Result<u64, Error> {
@@ -225,14 +225,21 @@ impl<H: Hardware> Kernel<'_, H> {
             Call::InterruptCreate => {
                 self.resolve(space, a, Kind::Machine, rights::USE)?;
                 let (channel, _) = self.resolve(space, c, Kind::Channel, rights::SIGNAL)?;
-                let line = usize::try_from(b).map_err(|_| Error::Invalid)?;
-                let holder = *self.lines.get(line).ok_or(Error::Invalid)?;
                 if d == 0 {
                     return Err(Error::Invalid);
                 }
-                if holder != NONE {
-                    return Err(Error::Occupied);
-                }
+                let line = if b == MESSAGE {
+                    let messages = &self.lines[LINES..];
+                    let free = messages.iter().position(|&holder| holder == NONE);
+                    LINES + free.ok_or(Error::Limit)?
+                } else {
+                    let line = usize::try_from(b).map_err(|_| Error::Invalid)?;
+                    let holder = *self.lines[..LINES].get(line).ok_or(Error::Invalid)?;
+                    if holder != NONE {
+                        return Err(Error::Occupied);
+                    }
+                    line
+                };
                 let interrupt = Device::Interrupt {
                     line: line as u32,
                     channel: self.slots.reference(channel),
@@ -242,6 +249,11 @@ impl<H: Hardware> Kernel<'_, H> {
                 let object = self.insert(Node::Device(interrupt), budget)?;
                 self.lines[line] = object;
                 self.publish(thread, object)?;
+                if let Some(message) = line.checked_sub(LINES) {
+                    let (address, value) = self.hardware.message(message);
+                    self.set_register(thread, RSI, address);
+                    self.set_register(thread, RDX, value.into());
+                }
                 self.hardware.enable_line(line as u32, true);
             }
             Call::InterruptAcknowledge => {
@@ -262,6 +274,17 @@ impl<H: Hardware> Kernel<'_, H> {
                 let budget = self.slots[space].budget;
                 let object = self.create_fixed_memory(budget, Frame::numbered(first), c, true)?;
                 self.publish(thread, object)?;
+            }
+            Call::MemoryAddress => {
+                self.resolve(space, a, Kind::Machine, rights::USE)?;
+                let access = rights::READ | rights::WRITE;
+                let (memory, _) = self.resolve(space, b, Kind::Memory, access)?;
+                let object = self.slots.memory(memory);
+                if c >= object.pages || !matches!(object.backing, Backing::Pool { .. }) {
+                    return Err(Error::Invalid);
+                }
+                let address = self.page(memory, c).address();
+                self.set_register(thread, RDI, address);
             }
             Call::Shutdown => {
                 self.resolve(space, a, Kind::Machine, rights::USE)?;

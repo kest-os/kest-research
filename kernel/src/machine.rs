@@ -6,6 +6,7 @@ use kest_kernel_core::context;
 use kest_kernel_core::frames::Frame;
 use kest_kernel_core::hardware::Hardware;
 use kest_kernel_core::inventory::{self, MapEntry};
+use kest_kernel_core::kernel::LINES;
 use kest_kernel_core::layout::DIRECT_MAP;
 use kest_kernel_core::tables::ENTRIES;
 
@@ -146,7 +147,13 @@ impl Hardware for Machine {
     }
 
     fn enable_line(&mut self, line: u32, enabled: bool) {
-        apic::enable_line(line, enabled);
+        if line < LINES as u32 {
+            apic::enable_line(line, enabled);
+        }
+    }
+
+    fn message(&self, message: usize) -> (u64, u32) {
+        apic::message(message as u32)
     }
 
     fn port_read(&mut self, port: u16, width: u8) -> u32 {

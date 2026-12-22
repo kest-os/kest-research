@@ -108,6 +108,10 @@ impl Hardware for LoaderView {
 
     fn enable_line(&mut self, _line: u32, _enabled: bool) {}
 
+    fn message(&self, _message: usize) -> (u64, u32) {
+        (0, 0)
+    }
+
     fn port_read(&mut self, _port: u16, _width: u8) -> u32 {
         0
     }

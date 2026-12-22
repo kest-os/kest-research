@@ -79,6 +79,12 @@ The [bundle](../abi/src/bundle.rs) is one file that the loader places in memory 
 
 [init](../user/init/src/main.rs) receives handles to its space, the root budget, the machine and the bundle. It gives the [console driver](../user/console/src/main.rs) the serial port, its interrupt and the receiving end of the console channel, and nothing else. If the driver ends, init starts another one on the same channel. The driver keeps nothing that a client could not ask for again. The [shell](../user/shell/src/main.rs) receives a console, the bundle and most of the memory. When it ends, init stops the machine with its exit code.
 
+### Services
+
+The bundle can name [services](../user/init/src/main.rs) for init to start before the main program. Each gets the receiving end of a channel and a client's end of every service before it. If a service ends, init starts another one on the same channel. Calls that wait in the channel reach the new one. A call that the old one had taken fails with `Lost`, so a client knows that its effect is uncertain.
+
+init never waits for a service, not even to print. Otherwise it could not restart the one it waits for.
+
 A program finds its handles by name in a read-only [startup page](../abi/src/startup.rs). What is not listed there was not granted.
 
 ## Address spaces
@@ -105,7 +111,26 @@ A fault in a program goes to its supervisor, which can end the thread or let it 
 
 A program with the machine handle can claim port ranges, interrupt lines and device registers and pass them on. Each interrupt line has one holder. The kernel blocks the line when it fires and opens it again when the driver acknowledges it. Device registers can never overlap RAM or the interrupt controllers.
 
-There is no IOMMU isolation. A driver that can start transfers can reach all memory, so it is [trusted](design.md#what-is-trusted) as much as the kernel.
+### PCI
+
+One [program](../user/pci/src/main.rs) holds the machine and lends each PCI function to one driver. The [driver](../user/kest/src/pci.rs) receives the function's registers, message interrupts and buffers that the device may write to. It holds no authority over any other device.
+
+The buffers belong to the PCI service, because the kernel cannot stop a device. When a driver ends, init first asks the service to stop the function. Only then are the buffers given back and another driver started. A crashed driver therefore never leaves a device writing to memory that someone else now owns. If the PCI service itself ends, that promise is lost, and init stops the machine.
+
+There is no IOMMU isolation. A driver chooses the addresses it gives its device, so a hostile driver can reach all memory. It is [trusted](design.md#what-is-trusted) not to.
+
+## Contracts
+
+A contract says what clients of a service may rely on. It comes with a client, a server loop that checks every request and a test that any provider must pass.
+
+| Contract | Test | Providers |
+| --- | --- | --- |
+| [block](../user/kest/src/block.rs) | [check-block](../user/blocks/src/bin/check-block.rs) | [ramdisk](../user/blocks/src/bin/ramdisk.rs) |
+| [net](../user/kest/src/net.rs) | [check-net](../user/net/src/bin/check-net.rs) | |
+| [files](../user/kest/src/files.rs) | [check-files](../user/files/src/bin/check-files.rs) | |
+| [random](../user/kest/src/random.rs) | [check-random](../user/random/src/bin/check-random.rs) | [virtio-random](../user/random/src/bin/virtio-random.rs) |
+
+A provider that passes is as good as any other. Its clients cannot tell which one they talk to.
 
 ## The reference machine
 

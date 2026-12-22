@@ -6,9 +6,9 @@ use crate::context::{self, ARGUMENTS, R8, R9, R10, R12, R13, RAX, RDI, RDX, RSI}
 use crate::frames::Frame;
 use crate::hardware::Hardware;
 use crate::kernel::slots::{Index, Node, Role};
-use crate::kernel::{Event, Next, SLICE, State};
+use crate::kernel::{Event, LINES, MESSAGES, Next, SLICE, State};
 use kest_abi::bundle::{INIT_CODE, INIT_DATA, INIT_STACK_TOP};
-use kest_abi::{Call, Error, FOREVER, Kind, Message, PAGE, rights};
+use kest_abi::{Call, Error, FOREVER, Kind, MESSAGE, Message, PAGE, rights};
 use std::vec::Vec;
 
 struct Rig {
@@ -715,6 +715,57 @@ fn an_interrupt_waits_for_its_driver() {
     rig.call(rig.init, Call::Close, &[interrupt]).unwrap();
     assert!(!rig.kernel.hardware.enabled[4]);
     rig.make(Call::InterruptCreate, &line);
+}
+
+#[test]
+fn messages_are_handed_out_one_by_one_and_never_blocked() {
+    let mut rig = Rig::new();
+    let channel = rig.make(Call::ChannelCreate, &[rig.budget]);
+    let create = [rig.machine, MESSAGE, channel, 0b100];
+    let first = rig.call(rig.init, Call::InterruptCreate, &create).unwrap();
+    let second = rig.call(rig.init, Call::InterruptCreate, &create).unwrap();
+    assert_eq!([first[RSI], first[RDX]], [0xfee0_0000, 0x50]);
+    assert_eq!([second[RSI], second[RDX]], [0xfee0_0000, 0x51]);
+    enter(&mut rig.kernel, 0, Event::Line(LINES as u32 + 1));
+    let r = rig.call(rig.init, Call::Receive, &[channel, 0]).unwrap();
+    assert_eq!((r[R13], r[RDX]), (Message::Signal as u64, 0b100));
+    // A message that is given back can be had again, but only so many exist.
+    rig.call(rig.init, Call::Close, &[first[RDI]]).unwrap();
+    let mut last = 0;
+    for _ in 1..MESSAGES {
+        last = rig.call(rig.init, Call::InterruptCreate, &create).unwrap()[RDX];
+    }
+    assert_eq!(last, 0x50 + MESSAGES as u64 - 1);
+    let more = rig.call(rig.init, Call::InterruptCreate, &create);
+    assert_eq!(more, Err(Error::Limit));
+}
+
+#[test]
+fn only_the_machine_reveals_where_memory_is() {
+    let mut rig = Rig::new();
+    let memory = rig.make(Call::MemoryCreate, &[rig.budget, 3]);
+    let access = rights::READ | rights::WRITE;
+    let map = [rig.space, memory, 0x5000_0000, 0, 3, access];
+    rig.call(rig.init, Call::Map, &map).unwrap();
+    rig.schedule(rig.init);
+    for page in 0..3 {
+        let virtual_address = 0x5000_0000 + page * PAGE;
+        let expected = rig.kernel.hardware.access(0, virtual_address, true, false);
+        let arguments = [rig.machine, memory, page];
+        let found = rig.call(rig.init, Call::MemoryAddress, &arguments).unwrap()[RDI];
+        assert_eq!(Some(found), expected);
+        rig.schedule(rig.init);
+    }
+    let read_only = rig.make(Call::Duplicate, &[memory, rights::READ, 0]);
+    for (machine, memory, page, error) in [
+        (rig.machine, memory, 3, Error::Invalid),
+        (rig.machine, read_only, 0, Error::Denied),
+        (rig.machine, rig.bundle, 0, Error::Denied),
+        (rig.budget, memory, 0, Error::WrongKind),
+    ] {
+        let result = rig.call(rig.init, Call::MemoryAddress, &[machine, memory, page]);
+        assert_eq!(result, Err(error));
+    }
 }
 
 #[test]

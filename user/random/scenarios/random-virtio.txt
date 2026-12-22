@@ -1,0 +1,6 @@
+# The PCI service, the VirtIO queues and message interrupts, end to end.
+main check-random
+device virtio-random
+service random virtio-random 00:04.0
+expect random: 600 words, none twice
+code 0

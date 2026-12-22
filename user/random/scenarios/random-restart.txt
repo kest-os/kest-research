@@ -1,0 +1,9 @@
+# A driver ends in the middle of its work. Its device is stopped, its buffers
+# are given back and another driver takes over without its clients noticing.
+main check-random
+device virtio-random
+service random virtio-random 00:04.0 90
+expect init: restarted virtio-random
+expect init: restarted virtio-random
+expect random: 600 words, none twice
+code 0

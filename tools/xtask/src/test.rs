@@ -10,7 +10,7 @@
 //! Nothing is ever skipped. A missing tool or a timeout is a failure.
 
 use crate::build::{self, Image};
-use crate::scenario::{self, Bundle, Failure, Scenario, Verified};
+use crate::scenario::{self, Failure, Scenario, Verified};
 use crate::{Result, cargo, check, limine, locate, observe::Layout, qemu, sha256};
 use std::collections::BTreeSet;
 use std::env;
@@ -201,11 +201,6 @@ fn guests(filter: Option<&str>) -> Result<Names> {
     let [kernel, test_image] = images;
     let (kernel, test_image) = (kernel?, test_image?);
     let programs = build::programs(&root, &[])?;
-    let bundles = Bundle::ALL
-        .map(|kind| build::bundle(&programs, kind, None).map(|bundle| (kind, bundle)))
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
-
     let table = fs::read_to_string("kernel/src/selftest/faults.rs")?;
     let faults = fault_names(&table);
     if faults.is_empty() {
@@ -213,6 +208,7 @@ fn guests(filter: Option<&str>) -> Result<Names> {
     }
     let scenarios: Vec<Scenario> = scenario::all()
         .into_iter()
+        .chain(scenario::beside_programs(&root)?)
         .chain(scenario::faults(&faults))
         .filter(|scenario| filter.is_none_or(|filter| scenario.name.contains(filter)))
         .collect();
@@ -224,11 +220,7 @@ fn guests(filter: Option<&str>) -> Result<Names> {
             Image::Kernel => &kernel,
             Image::TestImage => &test_image,
         };
-        let (_, bundle) = bundles
-            .iter()
-            .find(|(kind, _)| *kind == scenario.bundle)
-            .expect("every kind was packed");
-        scenario.run(path, layout, build_id, bundle.as_deref())
+        scenario.run(path, layout, build_id, &programs)
     });
     if tally.failed != 0 {
         let total = scenarios.len();
@@ -366,7 +358,7 @@ fn reproducible() -> Result<()> {
         }
         let programs = |root: &Path, environment: &[(&str, &str)]| -> Result<Vec<u8>> {
             let programs = build::programs(root, environment)?;
-            build::bundle(&programs, Bundle::Shell, None)?.ok_or_else(|| "no bundle".into())
+            build::bundle(&programs, None, "")
         };
         compare(
             "bundle.bin",

@@ -78,6 +78,21 @@ impl<'a> Mapping<'a> {
         }
     }
 
+    /// Copy from another mapping, a word at a time where both allow it.
+    pub fn copy_from(&self, to: usize, source: &Mapping<'_>, from: usize, bytes: usize) {
+        let whole = if to.is_multiple_of(8) && from.is_multiple_of(8) {
+            bytes / 8 * 8
+        } else {
+            0
+        };
+        for at in (0..whole).step_by(8) {
+            self.write(to + at, source.read::<u64>(from + at));
+        }
+        for at in whole..bytes {
+            self.write(to + at, source.read::<u8>(from + at));
+        }
+    }
+
     pub fn copy_out(&self, offset: usize, bytes: &mut [u8]) {
         for (index, byte) in bytes.iter_mut().enumerate() {
             *byte = self.read(offset + index);

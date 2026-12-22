@@ -14,6 +14,13 @@ name = "kest-abi"
 version = "0.0.0"
 
 [[package]]
+name = "kest-blocks"
+version = "0.0.0"
+dependencies = [
+ "kest",
+]
+
+[[package]]
 name = "kest-check"
 version = "0.0.0"
 dependencies = [
@@ -29,6 +36,13 @@ dependencies = [
 
 [[package]]
 name = "kest-demos"
+version = "0.0.0"
+dependencies = [
+ "kest",
+]
+
+[[package]]
+name = "kest-files"
 version = "0.0.0"
 dependencies = [
  "kest",
@@ -54,6 +68,27 @@ name = "kest-kernel-core"
 version = "0.0.0"
 dependencies = [
  "kest-abi",
+]
+
+[[package]]
+name = "kest-net"
+version = "0.0.0"
+dependencies = [
+ "kest",
+]
+
+[[package]]
+name = "kest-pci"
+version = "0.0.0"
+dependencies = [
+ "kest",
+]
+
+[[package]]
+name = "kest-random"
+version = "0.0.0"
+dependencies = [
+ "kest",
 ]
 
 [[package]]

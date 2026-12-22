@@ -25,7 +25,9 @@ pub const WAKE_VECTOR: u32 = 0x21;
 pub const LINE_VECTOR: u32 = 0x30;
 /// The interrupt controller withdrew an interrupt it had announced.
 pub const SPURIOUS_VECTOR: u32 = 0x4f;
-pub const IDT_ENTRIES: usize = SPURIOUS_VECTOR as usize + 1;
+/// The first message. The others follow, up to the end of the table.
+pub const MESSAGE_VECTOR: u32 = 0x50;
+pub const IDT_ENTRIES: usize = 0x90;
 /// Marks a context saved by `syscall`. No interrupt uses it.
 pub const CALL_VECTOR: u32 = 0x100;
 
