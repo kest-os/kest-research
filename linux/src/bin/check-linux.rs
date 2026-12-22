@@ -26,6 +26,8 @@ const CHECKS: &[(&str, Check)] = &[
     ("many-threads-come-and-go", many_threads_come_and_go),
     ("a-thread-starts-without-telling-its-number", untold_number),
     ("sleep-lasts-as-long-as-asked", sleep_lasts),
+    ("any-thread-can-take-a-signal", any_thread_can_take),
+    ("a-signal-ends-a-sleep-early", interrupted_sleep),
     ("each-thread-has-its-own-values", own_values),
     ("a-panic-can-be-caught", a_panic_can_be_caught),
     ("floating-point-survives-switching", floating_point_survives),
@@ -234,6 +236,79 @@ fn sleep_lasts() {
         thread::sleep(wait);
         assert!(start.elapsed() >= wait, "{wait:?}");
     }
+}
+
+/// Counts the signals that [`count_signal`] has handled.
+static HANDLED: AtomicU64 = AtomicU64::new(0);
+const USER: i32 = 10;
+
+extern "C" fn count_signal(_: i32) {
+    HANDLED.fetch_add(1, Ordering::SeqCst);
+}
+
+unsafe extern "C" {
+    fn signal(number: i32, handler: extern "C" fn(i32)) -> usize;
+    fn pthread_sigmask(how: i32, set: *const [u64; 16], old: *mut [u64; 16]) -> i32;
+    fn kill(process: i32, number: i32) -> i32;
+    fn nanosleep(time: *const [i64; 2], left: *mut [i64; 2]) -> i32;
+}
+
+/// Let this thread take the signal, or not. New threads inherit it.
+fn take_signals(open: bool) {
+    let mut set = [0; 16];
+    set[0] = 1 << (USER - 1);
+    // SAFETY: The set is as large as the library expects, and `count_signal`
+    // only does what a handler may do.
+    unsafe {
+        signal(USER, count_signal);
+        assert_eq!(pthread_sigmask(open.into(), &set, std::ptr::null_mut()), 0);
+    }
+}
+
+/// Send the signal to the program and not to one of its threads.
+fn signal_program() {
+    // SAFETY: It does not touch memory.
+    assert_eq!(unsafe { kill(std::process::id() as i32, USER) }, 0);
+}
+
+fn any_thread_can_take() {
+    take_signals(false);
+    let before = HANDLED.load(Ordering::SeqCst);
+    let (send, sent) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        sent.recv().unwrap();
+        assert_eq!(HANDLED.load(Ordering::SeqCst), before, "nobody took it");
+        take_signals(true);
+        assert_eq!(HANDLED.load(Ordering::SeqCst), before + 1);
+    });
+    signal_program();
+    send.send(()).unwrap();
+    worker.join().unwrap();
+    take_signals(true);
+    assert_eq!(HANDLED.load(Ordering::SeqCst), before + 1, "only once");
+}
+
+fn interrupted_sleep() {
+    const SECONDS: i64 = 20;
+    take_signals(false);
+    let worker = thread::spawn(|| {
+        take_signals(true);
+        let start = Instant::now();
+        let mut left = [0; 2];
+        // SAFETY: Both point to a time.
+        let result = unsafe { nanosleep(&[SECONDS, 0], &mut left) };
+        let error = std::io::Error::last_os_error();
+        assert_eq!((result, error.raw_os_error()), (-1, Some(4)));
+        assert!((0..SECONDS).contains(&left[0]), "{left:?}");
+        let left = Duration::new(left[0] as u64, left[1] as u32);
+        assert!(start.elapsed() + left >= Duration::from_secs(SECONDS as u64));
+    });
+    while !worker.is_finished() {
+        thread::sleep(Duration::from_millis(20));
+        signal_program();
+    }
+    take_signals(true);
+    worker.join().unwrap();
 }
 
 fn own_values() {

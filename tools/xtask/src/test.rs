@@ -334,9 +334,11 @@ fn run_all(
     scenarios: &[Scenario],
     boot: impl Fn(&Scenario) -> std::result::Result<Verified, Failure> + Sync,
 ) -> Tally {
+    // Guest CPUs wait for each other in a loop. That takes far longer once
+    // the host stops the one they wait for because it runs too many.
     let workers = thread::available_parallelism()
-        .map_or(2, usize::from)
-        .min(8);
+        .map_or(1, |cpus| cpus.get() / 2)
+        .clamp(1, 8);
     let next = AtomicUsize::new(0);
     let tally = Mutex::new(Tally::default());
     thread::scope(|scope| {
