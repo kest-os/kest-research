@@ -35,6 +35,7 @@ const CHECKS: &[(&str, Check)] = &[
     ("a-descriptor-tells-about-its-file", facts_by_descriptor),
     ("a-mapped-file-keeps-its-contents", mapped),
     ("a-shared-mapping-follows-its-file", shared_mapping),
+    ("a-mapping-can-replace-memory", replacing_mapping),
     ("a-mapping-grows-with-its-file", growing_mapping),
     ("a-lock-keeps-others-out", locks),
     ("waiting-for-a-lock-ends", waiting_for_locks),
@@ -370,6 +371,41 @@ fn unknown_options() -> io::Result<()> {
     drop((file, writer));
     assert_eq!(fs::read("options")?, b"kept");
     fs::remove_file("options")
+}
+
+/// Memory stays as it is if it cannot be replaced. A system that copies the
+/// file has too little memory for all of the times.
+fn replacing_mapping() -> io::Result<()> {
+    const PAGE: usize = 4096;
+    const SIZE: usize = 4 << 20;
+    const TIMES: usize = 128;
+    fs::write("mapped", vec![107; SIZE])?;
+    let file = File::open("mapped")?;
+    // SAFETY: Nobody else uses the memory.
+    unsafe {
+        let start = mmap(0, TIMES * SIZE, 3, 0x22, -1, 0);
+        assert!(start as isize > 0);
+        let first = |part| std::ptr::with_exposed_provenance_mut::<u8>(start + part * SIZE);
+        let last = |part| first(part).add(SIZE - PAGE);
+        for part in 0..TIMES {
+            let there = first(part).addr();
+            first(part).write_volatile(1);
+            last(part).write_volatile(2);
+            let result = mmap(there, SIZE, 1, 0x12, file.as_raw_fd(), 0);
+            let found = [first(part).read_volatile(), last(part).read_volatile()];
+            if result != there {
+                assert_eq!(found, [1, 2], "refused, but gone");
+                break;
+            }
+            assert_eq!(found, [107; 2]);
+            if part > 0 {
+                assert_eq!(last(part - 1).read_volatile(), 107);
+            }
+        }
+        assert_eq!(munmap(start, TIMES * SIZE), 0);
+    }
+    drop(file);
+    fs::remove_file("mapped")
 }
 
 /// A system that cannot do this must refuse.

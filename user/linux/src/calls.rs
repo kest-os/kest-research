@@ -501,19 +501,31 @@ impl Process<'_> {
         if flags & KEEP != 0 && !free {
             return Err(Errno::EXIST);
         }
-        let start = if flags & (FIXED | KEEP) != 0 || free && address >= regions::FIRST {
-            regions.place(address, bytes, access)?;
-            address
+        let fixed = flags & (FIXED | KEEP) != 0 || free && address >= regions::FIRST;
+        if flags & ANONYMOUS != 0 {
+            if fixed {
+                regions.place(address, bytes, access)?;
+                return Ok(address);
+            }
+            return regions.reserve(bytes, access);
+        }
+        // Have all of the file before anything else has to go.
+        let start = if fixed {
+            regions.reserve_for(address, bytes, access)?
         } else {
             regions.reserve(bytes, access)?
         };
-        if flags & ANONYMOUS == 0
-            && let Err(error) = self.map_file(file, start, bytes, offset, access)
-        {
+        let result = self
+            .map_file(file, start, bytes, offset, access)
+            .and_then(|()| match fixed {
+                true => self.tables.regions.replace(address, bytes, start),
+                false => Ok(()),
+            });
+        if let Err(error) = result {
             self.tables.regions.remove(start, bytes)?;
             return Err(error);
         }
-        Ok(start)
+        Ok(if fixed { address } else { start })
     }
 
     /// Facts about a path, or about the open file `base` if the path is

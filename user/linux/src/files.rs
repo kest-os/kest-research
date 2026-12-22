@@ -578,8 +578,8 @@ impl Process<'_> {
             let wanted = (bytes - done).min(STAGING as u64) as usize;
             let count = match open {
                 Open::File { file, .. } => {
-                    let count = self.ask(|files| files.read(file, at, wanted))?;
-                    self.unstage_some(to, count)
+                    let count = self.ask(|files| files.read(file, at, wanted));
+                    count.and_then(|count| self.unstage_some(to, count))
                 }
                 Open::Program(content, _) => {
                     let from = usize::try_from(at).unwrap_or(usize::MAX);
@@ -590,8 +590,8 @@ impl Process<'_> {
                 Open::Random => {
                     let mut part = [0; 256];
                     let part = &mut part[..wanted.min(256)];
-                    self.random(part)?;
-                    self.store_some(to, part)
+                    let filled = self.random(part);
+                    filled.and_then(|()| self.store_some(to, part))
                 }
                 Open::Null => Ok(0),
                 Open::Root | Open::Programs | Open::Devices => return Err(Errno::ISDIR),

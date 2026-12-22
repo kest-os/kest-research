@@ -248,10 +248,25 @@ fn random_requests_agree_with_a_simple_model() {
             let (start, bytes) = (BASE + page * PAGE, count * PAGE);
             let allowed = [0, READ, READ | WRITE, READ | WRITE, READ | EXECUTE][random(5) as usize];
             let all = (page..page + count).all(|page| model.contains_key(&page));
-            match random(12) {
+            match random(13) {
                 0 => {
                     regions.place(start, bytes, allowed).unwrap();
                     model.extend((page..page + count).map(|page| (page, (allowed, 0))));
+                }
+                12 => {
+                    if let Ok(found) = regions.reserve_for(start, bytes, allowed) {
+                        let reserved = (found - BASE) / PAGE;
+                        let taken = reserved..reserved + count;
+                        assert!(!model.keys().any(|page| taken.contains(page)));
+                        assert!(taken.end <= page || page + count <= taken.start);
+                        let value = random(256) as u8;
+                        let written = access(&mut regions, found, Some(value)).is_ok();
+                        regions.replace(start, bytes, found).unwrap();
+                        model.extend((page..page + count).map(|page| (page, (allowed, 0))));
+                        if written {
+                            model.insert(page, (allowed, value));
+                        }
+                    }
                 }
                 1 => {
                     if let Ok(found) = regions.reserve(bytes, allowed) {
