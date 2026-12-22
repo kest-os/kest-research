@@ -6,7 +6,7 @@ Kest is an experimental operating system written from scratch in Rust. It aims t
 
 The kernel knows six kinds of objects and nothing about any particular program. Drivers, the file store, the shell and the program that starts them are ordinary programs, and each can use only what it was handed. When one crashes or runs away, Kest stops it and takes back everything it held. Most drivers and services then start again while other programs keep running.
 
-Kest runs on emulated x86-64 machines and has not been tried on a physical one. It is young and has [known gaps](docs/architecture.md#known-gaps), so do not trust it with anything you cannot lose.
+Kest runs in QEMU on x86-64 and has never booted on a physical machine. It is young and has [known gaps](docs/architecture.md#known-gaps), so do not trust it with anything you cannot lose.
 
 ## Quick start
 
