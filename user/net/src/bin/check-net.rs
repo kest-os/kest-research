@@ -8,7 +8,8 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 use kest::net::{Failure, HEADER, NAME, Net, RECEIVE};
 use kest::object::{Budget, Channel, Memory, Space, sleep};
-use kest::{Error, PAGE, now, println, rights, startup, thread};
+use kest::testing::{Outcome, ensure};
+use kest::{Error, PAGE, now, println, rights, startup, system, thread};
 
 kest::main!(main);
 
@@ -23,12 +24,6 @@ const SENDING: usize = 0;
 const RECEIVING: usize = PAGE as usize;
 /// Longer than any answer from the router takes.
 const PATIENCE: u64 = 5_000_000_000;
-
-type Outcome = Result<(), &'static str>;
-
-fn ensure(condition: bool, promise: &'static str) -> Outcome {
-    if condition { Ok(()) } else { Err(promise) }
-}
 
 fn main() -> u64 {
     match run() {
@@ -115,6 +110,7 @@ fn run() -> Outcome {
     // Attaching again ends a receive that still waits, and all goes on.
     tester.replacement(&memory)?;
     tester.hostile_memory(&memory)?;
+    tester.restart(&memory)?;
     tester.ping(999, 64)
 }
 
@@ -351,6 +347,24 @@ impl Tester<'_> {
             .map_err(|_| "attaching again failed")
     }
 
+    /// The next provider knows nothing about the memory of this client.
+    fn restart(&self, memory: &Memory) -> Outcome {
+        let system = startup::channel(system::NAME);
+        system::restart(&system, NAME).map_err(|_| "the provider could not be restarted")?;
+        ensure(
+            self.net.send(SENDING, HEADER) == Err(Failure::NotAttached),
+            "the next provider uses memory that it was not lent",
+        )?;
+        let same = self.net.describe().map(|card| card.address);
+        ensure(
+            same == Ok(self.here),
+            "the next provider describes another card",
+        )?;
+        self.net
+            .attach(memory)
+            .map_err(|_| "attaching again failed")
+    }
+
     fn replacement(&self, memory: &Memory) -> Outcome {
         static RESULT: AtomicU64 = AtomicU64::new(0);
         extern "C" fn wait(service: u64) -> ! {
@@ -360,11 +374,8 @@ impl Tester<'_> {
             RESULT.store(status, Ordering::Release);
             kest::end_thread()
         }
-        let service = Channel::from_raw(startup::require(NAME));
-        let copy = service.duplicate(rights::CALL).map_err(|_| "no copy");
-        // The original stays open for the rest of the test.
-        service.into_raw();
-        let copy = copy?.into_raw();
+        let copy = startup::channel(NAME).duplicate(rights::CALL);
+        let copy = copy.map_err(|_| "no copy")?.into_raw();
         thread::spawn(self.space, self.budget, wait, copy).map_err(|_: Error| "no thread")?;
         let timer = self.budget.channel().map_err(|_| "no timer")?;
         sleep(&timer, 20_000_000);

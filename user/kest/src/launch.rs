@@ -7,7 +7,8 @@ use crate::{Error, PAGE, Result, rights};
 use kest_abi::startup::{self, names};
 
 pub const STACK_TOP: u64 = 0xc0_0000;
-const STACK_PAGES: u64 = 16;
+/// The page below the stack stays unmapped.
+pub const STACK_PAGES: u64 = 16;
 
 /// How to start a program.
 pub struct Launch<'a> {

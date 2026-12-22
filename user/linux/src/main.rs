@@ -60,7 +60,7 @@ fn main() -> u64 {
     // Every program expects some at its start, so refuse without a source.
     startup::require(kest::random::NAME);
     let space = startup::space();
-    let memory = Memory::from_raw(startup::require("bundle"));
+    let memory = Memory::from_raw(startup::require(startup::BUNDLE));
     // SAFETY: This name is only ever given to the bundle.
     let Ok(files) = (unsafe { kest::map::immutable(&space, memory) }) else {
         return CANNOT_RUN;

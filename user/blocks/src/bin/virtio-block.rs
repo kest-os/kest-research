@@ -10,12 +10,11 @@ use kest::block::{self, Description, Disk, Failure, SECTOR, Transfer};
 use kest::map::Lent;
 use kest::object::{Channel, Space};
 use kest::pci::{self, Buffer, Function};
-use kest::virtio::{Device, FIRST_DEVICE, Piece, Queue, VENDOR};
+use kest::virtio::{BLOCK, Device, Piece, Queue};
 use kest::{Error, FOREVER, Result, startup};
 
 kest::main!(main);
 
-const BLOCK_DEVICE: u16 = FIRST_DEVICE + 2;
 const PAGE: usize = kest::PAGE as usize;
 
 // Features.
@@ -68,7 +67,7 @@ struct VirtioDisk<'a> {
 
 fn main() -> u64 {
     let function = Function::new(Channel::from_raw(startup::require(pci::NAME)));
-    let listen = Channel::from_raw(startup::require("listen"));
+    let listen = Channel::from_raw(startup::require(startup::LISTEN));
     let space = startup::space();
     match VirtioDisk::open(&function, &space) {
         Ok(mut disk) => block::serve(&listen, &mut disk) as u64,
@@ -78,11 +77,12 @@ fn main() -> u64 {
 
 impl<'a> VirtioDisk<'a> {
     fn open(function: &'a Function, space: &'a Space) -> Result<Self> {
-        let identity = function.identity()?;
-        if (identity.vendor, identity.device) != (VENDOR, BLOCK_DEVICE) {
-            return Err(Error::Invalid);
-        }
-        let device = Device::open(function, space, SIZE_MAX | SEG_MAX | READ_ONLY | FLUSH)?;
+        let device = Device::open(
+            function,
+            space,
+            BLOCK,
+            SIZE_MAX | SEG_MAX | READ_ONLY | FLUSH,
+        )?;
         let has = |feature| device.features & feature != 0;
         // Every piece of data is a page or the start of one.
         if has(SIZE_MAX) && device.specific::<u32>(PIECE_BYTES)? < PAGE as u32 {

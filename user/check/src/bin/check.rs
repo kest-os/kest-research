@@ -69,7 +69,7 @@ struct World {
 
 fn main() -> u64 {
     let space = startup::space();
-    let memory = Memory::from_raw(startup::require("bundle"));
+    let memory = Memory::from_raw(startup::require(startup::BUNDLE));
     // SAFETY: This name is only ever given to the bundle.
     let Ok(files) = (unsafe { kest::map::immutable(&space, memory) }) else {
         return 1;
@@ -493,7 +493,7 @@ fn a_lost_call_is_reported(world: &World) -> core::result::Result<(), Failure> {
     let events = world.budget.channel()?;
     let service = world.budget.channel()?;
     let listen = service.duplicate(rights::RECEIVE)?;
-    let listen = ("listen", listen.into_raw());
+    let listen = (startup::LISTEN, listen.into_raw());
     world.launch(&budget, &events, "serve", Some(listen))?;
     // The probe takes the call and ends. Its space goes with it.
     let answer = service.call([1, 2, 3, 4]);

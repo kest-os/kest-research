@@ -6,6 +6,11 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 use kest_abi::PAGE;
 use kest_abi::startup::{self, names};
 
+/// The name under which a service receives the channel it answers.
+pub const LISTEN: &str = "listen";
+/// The name of the bundle, for programs that may read it.
+pub const BUNDLE: &str = "bundle";
+
 type Page = [u8; PAGE as usize];
 static STARTUP: AtomicPtr<Page> = AtomicPtr::new(core::ptr::null_mut());
 

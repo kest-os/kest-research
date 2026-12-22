@@ -2,14 +2,21 @@
 //!
 //! [`object`] wraps each kernel object in a type that closes its handle when
 //! dropped. [`startup`] finds the handles a program was given. [`launch`]
-//! starts another program. [`console`] talks to the console service, and
-//! `print!` writes to it.
+//! starts another program, [`thread`] another thread, and [`map`] makes
+//! memory accessible. [`console`] talks to the console service, and `print!`
+//! writes to it.
+//!
+//! [`block`], [`net`], [`files`] and [`random`] are contracts: what clients
+//! of such a service may rely on, a client and a loop that serves one.
+//! [`pci`] and [`virtio`] help with writing a driver, and [`testing`] with
+//! testing a contract.
 #![no_std]
 
 #[cfg(test)]
 extern crate std;
 
 pub mod block;
+mod clients;
 pub mod console;
 pub mod elf;
 pub mod files;
@@ -22,6 +29,7 @@ pub mod random;
 pub mod startup;
 pub mod sys;
 pub mod system;
+pub mod testing;
 pub mod thread;
 pub mod virtio;
 

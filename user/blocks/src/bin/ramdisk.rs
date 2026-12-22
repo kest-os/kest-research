@@ -50,6 +50,6 @@ fn main() -> u64 {
     let Ok(contents) = startup::budget().memory(pages) else {
         return 1;
     };
-    let listen = Channel::from_raw(startup::require("listen"));
+    let listen = Channel::from_raw(startup::require(startup::LISTEN));
     serve(&listen, &mut RamDisk { contents, sectors }) as u64
 }

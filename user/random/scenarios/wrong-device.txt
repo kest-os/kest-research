@@ -1,0 +1,8 @@
+# A driver refuses a device of another type. After a few tries init gives up,
+# and clients learn that nobody will answer.
+main check-random
+device virtio-disk
+service random virtio-random 00:05.0
+expect init: gave up on virtio-random: it keeps ending
+expect random: refused: Gone
+code 1

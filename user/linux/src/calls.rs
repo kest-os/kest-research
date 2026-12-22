@@ -1,7 +1,7 @@
 //! The calls of a Linux program.
 
 use crate::clock::{self, Clock};
-use crate::files::{MOST, Open, Path};
+use crate::files::{self, MOST, Open, Path};
 use crate::process::{FIRST_THREAD, Process, Wait};
 use kest::console::{CHUNK, Console, NAME};
 use kest::object::Channel;
@@ -13,7 +13,7 @@ use kest_linux::regions::{self, READ, WRITE};
 use kest_linux::{Errno, Result, number};
 
 /// Paths start at the root for calls that name no directory.
-const CURRENT: u64 = -100_i64 as u64;
+const CURRENT: u64 = files::CURRENT as u64;
 const VECTORS: u64 = 1024;
 
 impl Process<'_> {
@@ -602,7 +602,7 @@ impl Process<'_> {
         Ok(0)
     }
 
-    /// Start a thread. A second program is not possible yet.
+    /// Start a thread. A second program is refused.
     fn clone(&mut self, index: usize, [flags, stack, parent]: [u64; 3]) -> Result<u64> {
         /// Share memory, files, handlers and everything else.
         const THREAD: u64 = 0x100 | 0x200 | 0x400 | 0x800 | 0x1_0000;

@@ -1,6 +1,6 @@
 //! The PCI service: how a driver reaches the one function it was given.
 //!
-//! The service alone holds the machine. It lends a driver the registers and
+//! Of all services, only this one holds the machine. It lends a driver the registers and
 //! interrupts of one function, and buffers that the function may write to.
 //! The service keeps those buffers until it has stopped the function, so
 //! nothing is ever written to memory that already belongs to someone else.

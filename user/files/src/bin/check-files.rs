@@ -10,11 +10,13 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 use kest::console;
 use kest::files::{
-    FIND, Failure, File, Files, LIST, NAME_BYTES, Name, READ, REMOVE, RENAME, RESIZE, SYNC, WRITE,
+    ATTACH, FIND, Failure, File, Files, LIST, NAME_BYTES, Name, READ, REMOVE, RENAME, RESIZE, SYNC,
+    WRITE,
 };
 use kest::launch::Launch;
 use kest::map::Mapping;
 use kest::object::{Budget, Channel, Memory, Message, Space, sleep};
+use kest::testing::{Outcome, Random, ensure};
 use kest::{block, bundle, now, println, rights, startup, thread};
 
 kest::main!(main);
@@ -30,27 +32,6 @@ const STEPS: usize = 1500;
 const CRASHES: usize = 24;
 /// Nanoseconds that a sync may run before the store is stopped.
 const LONGEST_WAIT: usize = 4_000_000;
-
-type Outcome = Result<(), &'static str>;
-
-fn ensure(condition: bool, promise: &'static str) -> Outcome {
-    if condition { Ok(()) } else { Err(promise) }
-}
-
-struct Random(u64);
-
-impl Random {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    fn below(&mut self, limit: usize) -> usize {
-        (self.next() >> 11) as usize % limit
-    }
-}
 
 /// One of the two states the model remembers.
 #[derive(Clone, Copy)]
@@ -107,6 +88,8 @@ impl Model<'_> {
 struct Running {
     budget: Budget,
     service: Channel,
+    /// The same store, for another client.
+    other: Channel,
 }
 
 struct Tester<'a> {
@@ -136,7 +119,7 @@ fn main() -> u64 {
 fn run(seed: u64) -> Outcome {
     let space = startup::space();
     let budget = startup::budget();
-    let bundle = Memory::from_raw(startup::require("bundle"));
+    let bundle = Memory::from_raw(startup::require(startup::BUNDLE));
     // SAFETY: This name is only ever given to the bundle.
     let files = unsafe { kest::map::immutable(&space, bundle) }.map_err(|_| "no bundle")?;
     let wanted = core::str::from_utf8(startup::arguments()).unwrap_or("");
@@ -173,6 +156,7 @@ fn run(seed: u64) -> Outcome {
     )?;
     tester.refusals(&files)?;
     tester.listing(&files)?;
+    tester.strangers(&files, &store.other)?;
     drop(files);
 
     for crash in 0..CRASHES {
@@ -230,15 +214,12 @@ impl<'a> Tester<'a> {
         let budget = own.create(4096, 256).map_err(failed)?;
         let service = own.channel().map_err(failed)?;
         let supervisor = self.events.client(1).map_err(failed)?;
-        let output = Channel::from_raw(startup::require(console::NAME));
-        let copy = output.duplicate(rights::CALL).map_err(failed);
-        // The original stays open for this program's own output.
-        output.into_raw();
+        let output = startup::channel(console::NAME).duplicate(rights::CALL);
         let listen = rights::RECEIVE | rights::SIGNAL | rights::DUPLICATE;
         let grants = [
-            (console::NAME, copy?.into_raw()),
+            (console::NAME, output.map_err(failed)?.into_raw()),
             (
-                "listen",
+                startup::LISTEN,
                 service.duplicate(listen).map_err(failed)?.into_raw(),
             ),
             (block::NAME, self.disk.client(7).map_err(failed)?.into_raw()),
@@ -252,10 +233,10 @@ impl<'a> Tester<'a> {
         launch.start(self.program, grants).map_err(failed)?;
         // Close the receiving end here, so that callers hear at once if the
         // store ends.
-        let client = service.client(1).map_err(failed)?;
         Ok(Running {
             budget,
-            service: client,
+            other: service.client(2).map_err(failed)?,
+            service: service.client(1).map_err(failed)?,
         })
     }
 
@@ -393,7 +374,7 @@ impl<'a> Tester<'a> {
                     room
                 };
                 let length = 1 + self.random.below(most);
-                let salt = self.random.next();
+                let salt = self.random.number();
                 model.zero(at, size, position.max(size));
                 for index in 0..length {
                     let byte = (salt.wrapping_mul(index as u64 | 1) >> 32) as u8;
@@ -535,6 +516,58 @@ impl<'a> Tester<'a> {
         let listed = files.list(None).map_err(|_| "listing failed")?;
         ensure(
             listed.0 == file && listed.1 == 0 && listed.2.as_bytes() == b"rules",
+            "a refused request changed something",
+        )?;
+        files.remove(file).map_err(|_| "removing failed")
+    }
+
+    /// Another client needs memory of its own. It takes that away again, and
+    /// only its own requests may fail.
+    fn strangers(&self, files: &Files<'_>, other: &Channel) -> Outcome {
+        let (file, _) = files.find(b"mine", true).map_err(|_| "no file")?;
+        files.memory.write(0, 7_u8);
+        files.write(file, 0, 1).map_err(|_| "a write failed")?;
+        let refused = || -> Outcome {
+            for words in [
+                [FIND, 1, 1, 0],
+                [READ, file.0, 0, 1],
+                [WRITE, file.0, 0, 1],
+                [RENAME, file.0, 1, 0],
+                [LIST, 0, 0, 0],
+            ] {
+                let answer = other.call(words).map_err(|_| "a client ended the store")?;
+                ensure(
+                    answer[0] == Failure::NotAttached as u64,
+                    "a client without memory was served",
+                )?;
+            }
+            Ok(())
+        };
+        refused()?;
+        let resource = |_| "no memory for the test";
+        let short = startup::budget().create(2, 4).map_err(resource)?;
+        let memory = short.memory(1).map_err(resource)?;
+        let lent = memory.duplicate(rights::READ | rights::WRITE);
+        let lent = lent.map_err(resource)?.into_raw();
+        let answer = other.call_with(lent, [ATTACH, 0, 0, 0]);
+        ensure(
+            matches!(answer, Ok(([0, ..], _))),
+            "a second client was refused",
+        )?;
+        files.memory.write(0, 9_u8);
+        let listed = other.call([LIST, 0, 0, 0]);
+        ensure(
+            listed == Ok([0, file.0, 1, 4]),
+            "two clients see different files",
+        )?;
+        ensure(
+            files.memory.read::<u8>(0) == 9,
+            "an answer reached another client's memory",
+        )?;
+        short.destroy().map_err(resource)?;
+        refused()?;
+        ensure(
+            files.read(file, 0, 2) == Ok(1) && files.memory.read::<u8>(0) == 7,
             "a refused request changed something",
         )?;
         files.remove(file).map_err(|_| "removing failed")

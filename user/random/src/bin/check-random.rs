@@ -3,7 +3,7 @@
 #![no_main]
 
 use kest::object::Channel;
-use kest::random::{NAME, fill};
+use kest::random::{FILL, NAME, fill};
 use kest::{Error, println, startup};
 
 kest::main!(main);
@@ -31,6 +31,15 @@ fn main() -> u64 {
             ones += word.count_ones();
         }
         seen[round * 3..][..3].copy_from_slice(&words);
+    }
+    // The driver may end before it answers this as well.
+    let mut strange = Err(Error::Lost);
+    while strange == Err(Error::Lost) {
+        strange = service.call([FILL + 1, 0, 0, 0]);
+    }
+    if strange != Ok([Error::UnknownCall as u64, 0, 0, 0]) {
+        println!("random: an unknown request was not refused");
+        return 1;
     }
     seen.sort_unstable();
     if seen.windows(2).any(|pair| pair[0] == pair[1]) {

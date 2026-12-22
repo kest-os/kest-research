@@ -61,7 +61,7 @@ struct Loan {
 }
 
 fn main() -> u64 {
-    let listen = Channel::from_raw(startup::require("listen"));
+    let listen = Channel::from_raw(startup::require(startup::LISTEN));
     let machine = Machine::from_raw(startup::require("machine"));
     let Ok(ports) = machine.ports(PORTS, 8) else {
         return 1;

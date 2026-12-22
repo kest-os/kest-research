@@ -6,6 +6,7 @@
 #![no_main]
 
 use core::arch::asm;
+use kest::launch::{STACK_PAGES, STACK_TOP};
 use kest::map::Mapping;
 use kest::object::{Channel, Memory, Message};
 use kest::{FOREVER, startup};
@@ -54,7 +55,7 @@ fn main() -> u64 {
         b"read-kernel-image" => read(0xffff_ffff_8000_0000),
         b"read-direct-map" => read(0xffff_8000_0010_0000),
         b"read-interrupt-controller" => read(0xffff_ffff_0000_0000),
-        b"read-below-stack" => read(kest::launch::STACK_TOP - 16 * kest::PAGE - 8),
+        b"read-below-stack" => read(STACK_TOP - STACK_PAGES * kest::PAGE - 8),
         b"write-code" => write(0x40_0000),
         b"write-constant" => write((&raw const CONSTANT).addr() as u64),
         b"write-startup" => write(kest_startup()),
@@ -111,7 +112,7 @@ fn scribble() -> ! {
 
 /// Take one call and end without answering it.
 fn serve() -> u64 {
-    let listen = Channel::from_raw(startup::require("listen"));
+    let listen = Channel::from_raw(startup::require(startup::LISTEN));
     match listen.receive(FOREVER) {
         Ok(Message::Call { .. }) => 0,
         _ => 1,

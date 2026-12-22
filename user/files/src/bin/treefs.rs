@@ -148,7 +148,7 @@ fn main() -> u64 {
     );
     match volume {
         Ok(volume) => {
-            let listen = Channel::from_raw(startup::require("listen"));
+            let listen = Channel::from_raw(startup::require(startup::LISTEN));
             let buffer = &buffer;
             serve(&listen, buffer, &mut Server { volume, buffer }) as u64
         }
