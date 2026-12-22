@@ -12,8 +12,8 @@ Programs act on kernel objects through handles. A handle belongs to one space, n
 | Space | An address space and the handles its threads may use. |
 | Thread | One flow of execution in a space. |
 | Channel | Where calls and signals arrive. |
-| Memory | Pages that can be mapped into several spaces. |
-| Device | A port range, device registers, an interrupt line, or the authority to claim them. |
+| Memory | Pages that can be mapped into several spaces, or the registers of a device. |
+| Device | A port range, an interrupt, or the machine handle that claims these and device registers. |
 
 ### Budgets
 
@@ -31,21 +31,21 @@ Only the space that took a call can answer it, and only once. The reply token st
 | --- | --- |
 | Success | The receiver answered. |
 | `Lost` | The receiver took the call and ended without answering. It may have acted. |
-| `Gone`, `Limit`, `BadHandle` | The receiver never saw the call. |
+| Any other error | The receiver never saw the call. |
 
 Signals are bits that accumulate until someone receives them. Interrupts arrive as signals. The end of a program and its faults arrive as messages to its supervisor. One receive therefore covers everything a program can wait for, with an optional deadline.
 
 ### Memory
 
-[Memory](../kernel/core/src/kernel/spaces.rs) is allocated and cleared when it is created. An access to a mapped page never waits or fails later. No memory object is writable and executable at the same time, in one mapping or across several. A launcher writes code first, removes that mapping and then maps it for execution.
+[Memory](../kernel/core/src/kernel/spaces.rs) is allocated and cleared when it is created. An access to a mapped page never waits, and fails only once the budget that pays for the page has ended. No memory object is writable and executable at the same time, in one mapping or across several. A launcher writes code first, removes that mapping and then maps it for execution.
 
-One call copies between two memory objects without mapping either. Services use it to move their clients' data. If a client destroys memory that it lent, the copy fails and the service carries on.
+One call copies between two memory objects without mapping either. Services use it to move their clients' data. If the budget behind lent memory ends, the copy fails and the service carries on.
 
 ### Time
 
 Budgets with runnable threads take [turns](../kernel/core/src/kernel/schedule.rs) of 5 ms, however many threads each has. A caller hands the rest of its turn to the receiver. A thread woken by an interrupt runs at once within the current turn. There are no priorities or limits on CPU time yet.
 
-Any CPU may run any thread. One that leaves threads waiting wakes an idle CPU, which wakes the next while more are left. A thread that was just woken first waits [a few microseconds](../kernel/core/src/kernel.rs) for the CPU that woke it, because a client and its service usually take turns and changing CPUs costs more than a call.
+Any CPU may run any thread. One that leaves threads waiting wakes an idle CPU, which wakes the next while more are left. A thread that was just woken first waits [up to 20 microseconds](../kernel/core/src/kernel.rs) for the CPU that woke it, because a client and its service usually take turns and changing CPUs costs more than a call.
 
 ### Programs for other systems
 
@@ -58,9 +58,9 @@ A space can be created as foreign. Its threads cannot call the kernel. When one 
 - **Memory** is taken when a program first touches it, 256 KiB at a time. The [table of regions](../user/linux/src/regions.rs) is the truth and the kernel's mappings are a cache of it. No page is ever writable and executable.
 - **Threads** are kernel threads. The server answers one call at a time, which makes sleeping on a value and waking others safe without further locks.
 - **Signals** reach a thread at its next call or fault. A thread that only computes cannot be interrupted.
-- **Files** in `/` are those of the [file service](#contracts), so what a program syncs survives whatever ends afterwards. `/bin` shows the bundle. If the store is replaced, open files fail with an I/O error. If that lost changes, the next `fsync` of every open file [says so](../user/linux/src/losses.rs). A private mapping is a copy of the file at that moment, whatever happens to the file later, even if it shrinks. Shared mappings are refused.
+- **Files** in `/` are those of the [file service](#contracts), so what a program syncs survives whatever ends afterwards. `/bin` shows the bundle and `/dev` a few devices such as `null`. If the store is replaced, open files fail with an I/O error. If that lost changes, the next `fsync` of every open file [says so](../user/linux/src/losses.rs). A private mapping is a copy of the file at that moment, whatever happens to the file later, even if it shrinks. Shared mappings are refused.
 
-It does not provide directories, networks, a second process or the date. Removing or replacing an open file is refused. Such calls fail as they would on a Linux kernel built without them. A call refuses options that it does not know, because ignoring one could lose data. Every program is `root`, so changing a file's permissions succeeds and has no effect.
+Programs cannot create directories, use a network or start a second process. Removing or replacing an open file fails with `EBUSY`. Kest does not know the date, so the clock that should tell it starts in 1970 at each boot. A call that the server does not know fails with `ENOSYS`. A known one refuses options that it does not know, because ignoring one could lose data. Every program is `root`, so changing a file's permissions succeeds and has no effect.
 
 ## Core and the image
 
@@ -72,15 +72,15 @@ Next::Idle   -> wait for an interrupt or the deadline
 Next::Stop   -> nothing will ever run again
 ```
 
-Core reaches the machine only through the [hardware interface](../kernel/core/src/hardware.rs): load and store a word of a frame, clear a frame, read the clock, control interrupt lines and use ports. The image implements it with [real memory](../kernel/src/machine.rs). The host tests implement it with a [simulated machine](../kernel/core/src/kernel/tests/machine.rs). Both run the same decisions.
+Core reaches the machine only through the [hardware interface](../kernel/core/src/hardware.rs): reach the memory of frames and of devices, read the clock, control interrupts, use ports, and wake or quiesce other CPUs. The image implements it with [real memory](../kernel/src/machine.rs). The host tests implement it with a [simulated machine](../kernel/core/src/kernel/tests/machine.rs). Both run the same decisions.
 
-One event is handled at a time. The kernel runs with interrupts masked and never blocks. Every core function takes a CPU number.
+One event is handled at a time. The kernel runs with interrupts masked and never blocks. Every event, and every question about what to do next, names its CPU.
 
 A [lock](../kernel/src/lock.rs) lets one CPU at a time into core, in the order they arrive. Programs run outside it. Creating or destroying a large object is one event, so until it is done every other CPU that needs the kernel waits. The kernel uses up to 32 CPUs.
 
 ### Reusing a frame
 
-A CPU can hold a translation after its table entry is gone. Before core gives back any frame, it asks the hardware to quiesce: every CPU leaves user page tables, forgets their translations and stays in the kernel until the event ends. The image [interrupts](../kernel/src/arch/x86_64/cpus.rs) each CPU that uses a program's root. That CPU loads the kernel's own root and then waits for the lock. The simulator keeps stale translations until then and fails if one is ever still in use.
+A CPU can hold a translation after its table entry is gone. Before core gives back a frame that a CPU might still use, it asks the hardware to quiesce: every CPU leaves user page tables, forgets their translations and stays in the kernel until the event ends. The image [interrupts](../kernel/src/arch/x86_64/cpus.rs) each CPU that uses a program's root. That CPU loads the kernel's own root and then waits for the lock. The simulator keeps stale translations until then and fails if one is ever still in use.
 
 ## Boot
 
@@ -99,11 +99,11 @@ The switch moves execution onto the kernel's own stack and root. [`run`](../kern
 
 The [bundle](../abi/src/bundle.rs) is one file that the loader places in memory next to the kernel. Its first page describes the first program and lists the other files. The kernel maps that program directly from the bundle and copies only its initial data. It understands no other executable format.
 
-[init](../user/init/src/main.rs) receives handles to its space, the root budget, the machine and the bundle. It gives the [console driver](../user/console/src/main.rs) the serial port, its interrupt and the receiving end of the console channel, and nothing else. If the driver ends, init starts another one on the same channel. The driver keeps nothing that a client could not ask for again. The [shell](../user/shell/src/main.rs) receives a console, the bundle and most of the memory. When it ends, init stops the machine with its exit code.
+[init](../user/init/src/main.rs) receives handles to its space, the root budget, the machine and the bundle. It gives the [console driver](../user/console/src/main.rs) the serial port, its interrupt and the receiving end of the console channel, and no other device or service. If the driver ends, init starts another one on the same channel. What was typed but not read is lost with it. Clients can ask for everything else again. The [shell](../user/shell/src/main.rs) receives a console, the bundle, every [service](#services), a way to have init restart one and most of the memory. When it ends, init stops the machine with its exit code.
 
 ### Services
 
-The bundle can name [services](../user/init/src/main.rs) for init to start before the main program. Each gets the receiving end of a channel and a client's end of every service before it. If a service ends, init starts another one on the same channel. Calls that wait in the channel reach the new one. A call that the old one had taken fails with `Lost`, so a client knows that its effect is uncertain.
+The bundle can name [services](../user/init/src/main.rs) for init to start before the main program. Each gets the receiving end of a channel and a client's end of every service before it. If a service ends, init starts another one on the same channel. Calls that wait in the channel reach the new one. A call that the old one had taken fails with `Lost`, so a client knows that its effect is uncertain. init gives up on a service that ends by itself nine times, and its clients then get `Gone`. The console driver has the same limit. Without it init stops the machine.
 
 init never waits for a service, not even to print. Otherwise it could not restart the one it waits for.
 
@@ -128,7 +128,7 @@ While a thread runs, the CPU's entry stack points at the end of the register are
 
 Floating-point and vector registers move only when a different thread runs or the CPU has nothing to do, because the thread may continue on another CPU. Loading a selector has no lasting effect: the kernel clears the data selectors on such a switch.
 
-A fault in a program goes to its supervisor, which can end the thread or let it retry. A program without a supervisor ends. The supervisor can also read and set the registers of the waiting thread. [The kernel](../kernel/core/src/kernel/registers.rs) clears the bits that a program may not set. A fault in the kernel is [fatal](#fatal-reports).
+A fault in a program goes to its supervisor, which can end the thread or let it retry. Without a supervisor the thread ends. The supervisor can also read and set the registers of the waiting thread. [The kernel](../kernel/core/src/kernel/registers.rs) clears the bits that a program may not set. A fault in the kernel is [fatal](#fatal-reports).
 
 ## Devices
 
@@ -136,11 +136,11 @@ A program with the machine handle can claim port ranges, interrupt lines and dev
 
 ### PCI
 
-One [program](../user/pci/src/main.rs) holds the machine and lends each PCI function to one driver. The [driver](../user/kest/src/pci.rs) receives the function's registers, message interrupts and buffers that the device may write to. It holds no authority over any other device.
+Besides init, one [program](../user/pci/src/main.rs) holds the machine. It lends each PCI function to one driver. The [driver](../user/kest/src/pci.rs) receives the function's registers, message interrupts and buffers that the device may write to. It can claim no other device.
 
 The buffers belong to the PCI service, because the kernel cannot stop a device. When a driver ends, init first asks the service to stop the function. Only then are the buffers given back and another driver started. A crashed driver therefore never leaves a device writing to memory that someone else now owns. If the PCI service itself ends, that promise is lost, and init stops the machine.
 
-There is no IOMMU isolation. A driver chooses the addresses it gives its device, so a hostile driver can reach all memory. It is [trusted](design.md#what-is-trusted) not to.
+There is no IOMMU isolation. A driver chooses the addresses it gives its device, so a hostile driver can reach all memory and raise the interrupts of others. It is [trusted](design.md#what-is-trusted) not to.
 
 ## Contracts
 
@@ -163,7 +163,7 @@ The [runner](../tools/xtask/src/qemu.rs) starts QEMU's `q35` board under softwar
 
 The kernel writes to the serial port before the first program starts and after the last one ends. Each of its lines starts with `kest: `.
 
-The final record counts what was not given back after everything has been destroyed. In a correct run it always reads `held frames=0 objects=0`.
+The `stop` record counts what was not given back after everything has been destroyed. In a correct run it always ends with `held frames=0 objects=0`. A last record says that the machine halts.
 
 ### Rejections
 

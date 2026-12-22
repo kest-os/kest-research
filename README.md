@@ -30,6 +30,7 @@ Your terminal becomes the console. Try these at the prompt.
 | `crash` | A program reads memory it was never given. Only that program ends. |
 | `spin`, then Ctrl-C | A program that never yields is stopped anyway. |
 | `spin`, then Ctrl-\ and Ctrl-C | The console driver itself ends. Another one takes over, and Ctrl-C still works. |
+| `restart random` | The driver for random numbers is replaced while the system runs. |
 | `greedy` | A program takes all the memory it can get. Its budget runs out and nobody else notices. |
 | `lines < sample` | A program counts the lines, words and bytes of the one file it was handed. |
 | `with bundle,random linux hello-linux` | An unmodified [Linux program](docs/architecture.md#linux-programs) asks for your name. |
@@ -44,10 +45,10 @@ Run `cargo xtask test` for the whole suite and `cargo xtask` for all commands. T
 
 Kest has no third-party dependencies in Cargo.
 
-- [abi](abi) is the contract between the kernel and programs.
-- [kernel/core](kernel/core) makes every kernel decision in safe code. It runs on the host against a [simulated machine](kernel/core/src/kernel/tests.rs) with several CPUs.
+- [abi](abi) defines the calls between programs and the kernel.
+- [kernel/core](kernel/core) makes every kernel decision in safe code. It runs on the host against a [simulated machine](kernel/core/src/kernel/tests/machine.rs) with several CPUs.
 - [kernel](kernel/src) carries those decisions out on the real machine.
-- [user](user) holds the [runtime library](user/kest/src/lib.rs), the [first program](user/init/src/main.rs), the [console driver](user/console/src/main.rs), the [shell](user/shell/src/main.rs) and the programs it can start.
+- [user](user) holds the [runtime library](user/kest/src/lib.rs), the [first program](user/init/src/main.rs), the [shell](user/shell/src/main.rs), the drivers and [services](docs/architecture.md#contracts), the [server for Linux programs](docs/architecture.md#linux-programs) and small programs to try.
 - [linux](linux) holds programs for Linux that Kest runs unchanged.
 - [tools/xtask](tools/xtask) builds everything, boots it in QEMU and checks the result.
 

@@ -99,4 +99,4 @@ Under the kernel's own page tables, every mapping has a specific purpose.
 
 - No memory may be writable and executable at the same time, whichever programs map it.
 - Leave guards unmapped and the image out of the [direct map](architecture.md#address-spaces). A second mapping would provide another path to the kernel's own code.
-- The direct map lets the kernel reach every managed frame, so an error in the kernel can damage any program. In return no CPU has to wait for another to reach memory. Only the [hardware interface](../kernel/core/src/hardware.rs) may use it, and only for frames that core names.
+- The direct map lets the kernel reach every managed frame, so an error in the kernel can damage any program. In return no CPU has to wait for another to reach memory. Only the image may use it: for frames that core names through the [hardware interface](../kernel/core/src/hardware.rs), for the kernel's own tables and to read the bundle.
