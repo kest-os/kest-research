@@ -19,6 +19,7 @@ mod stress;
 mod test;
 
 use build::Image;
+use qemu::Cpu;
 use std::env;
 use std::error::Error;
 use std::fs;
@@ -65,10 +66,10 @@ fn run() -> Result<()> {
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     match arguments[..] {
         [] | ["help" | "-h" | "--help"] => println!("{HELP}"),
-        ["run"] => boot(None, false)?,
-        ["run", "--kvm"] => boot(None, true)?,
-        ["run", program] => boot(Some(program), false)?,
-        ["run", program, "--kvm"] | ["run", "--kvm", program] => boot(Some(program), true)?,
+        ["run"] => boot(None, Cpu::Emulated)?,
+        ["run", "--kvm"] => boot(None, Cpu::Host)?,
+        ["run", program] => boot(Some(program), Cpu::Emulated)?,
+        ["run", program, "--kvm"] | ["run", "--kvm", program] => boot(Some(program), Cpu::Host)?,
         ["build"] => build::all()?,
         ["check"] => check::all()?,
         ["stress"] => stress::run()?,
@@ -114,7 +115,7 @@ fn prepare(program: Option<&str>) -> Result<(std::path::PathBuf, Vec<u8>)> {
     Ok((build::image(&root, Image::Kernel, &[])?, bundle))
 }
 
-fn boot(program: Option<&str>, accelerated: bool) -> Result<()> {
+fn boot(program: Option<&str>, cpu: Cpu) -> Result<()> {
     let (kernel, bundle) = prepare(program)?;
     qemu::interact(&qemu::Guest {
         name: "run",
@@ -123,7 +124,7 @@ fn boot(program: Option<&str>, accelerated: bool) -> Result<()> {
         memory_mib: qemu::MEMORY_MIB,
         cpus: qemu::CPUS,
         fault: None,
-        accelerated,
+        cpu,
         devices: &qemu::BY_HAND,
     })
 }
