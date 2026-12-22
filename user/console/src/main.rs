@@ -41,6 +41,8 @@ const HELD: usize = 16;
 /// How long a line may keep others waiting, in nanoseconds. A busy machine
 /// can need a while for an ordinary one.
 const PATIENCE: u64 = 200_000_000;
+/// A wait that began less than this long ago is recent, in nanoseconds.
+const RECENT: u64 = 10_000_000;
 const CTRL_C: u8 = 3;
 /// Ends this driver, to show that another takes over.
 const CTRL_BACKSLASH: u8 = 0x1c;
@@ -65,16 +67,16 @@ struct Driver {
     first: usize,
     length: usize,
     ending: bool,
-    readers: [Option<Token>; READERS],
+    readers: [Option<Wait>; READERS],
     line: Option<Line>,
     /// The first to come is the first entry.
     held: [Option<Text>; HELD],
     /// Those who wait for Ctrl-C.
-    waiting: [Option<Token>; WAITING],
+    waiting: [Option<Wait>; WAITING],
 }
 
 fn main() -> u64 {
-    let listen = Channel::from_raw(startup::require("listen"));
+    let listen = Channel::from_raw(startup::require(startup::LISTEN));
     let mut driver = Driver {
         ports: Ports::from_raw(startup::require("ports")),
         interrupt: Interrupt::from_raw(startup::require("irq")),
@@ -93,13 +95,31 @@ fn main() -> u64 {
     }
 }
 
-/// Remember who asked, or refuse if there are too many.
-fn keep(slots: &mut [Option<Token>], token: Token) {
-    match slots.iter_mut().find(|slot| slot.is_none()) {
-        Some(slot) => *slot = Some(token),
-        None => {
+/// Someone who waits, and since when.
+struct Wait {
+    since: u64,
+    token: Token,
+}
+
+/// Remember who asked. If there is no room, let the longest wait go, because
+/// nobody says when a program that waits has ended. One that goes on asks
+/// again at once, so refuse if even the longest wait has just begun.
+fn keep(slots: &mut [Option<Wait>], token: Token) {
+    let since = now();
+    let oldest = slots
+        .iter_mut()
+        .min_by_key(|slot| slot.as_ref().map_or(0, |wait| wait.since));
+    let Some(slot) = oldest else { return };
+    let new = match slot.take_if(|wait| since < wait.since.saturating_add(RECENT)) {
+        Some(recent) => {
+            *slot = Some(recent);
             let _ = token.reply([Error::Limit as u64, 0, 0, 0]);
+            return;
         }
+        None => Wait { since, token },
+    };
+    if let Some(longest) = slot.replace(new) {
+        let _ = longest.token.reply([Error::Lost as u64, 0, 0, 0]);
     }
 }
 
@@ -225,8 +245,8 @@ impl Driver {
             let byte = self.ports.read(DATA)?;
             match byte {
                 CTRL_C => {
-                    for token in self.waiting.iter_mut().filter_map(Option::take) {
-                        let _ = token.reply([0; 4]);
+                    for wait in self.waiting.iter_mut().filter_map(Option::take) {
+                        let _ = wait.token.reply([0; 4]);
                     }
                 }
                 CTRL_BACKSLASH => self.ending = true,
@@ -245,7 +265,7 @@ impl Driver {
     fn answer(&mut self) {
         while self.length > 0
             && let Some(slot) = self.readers.iter_mut().find(|slot| slot.is_some())
-            && let Some(token) = slot.take()
+            && let Some(wait) = slot.take()
         {
             let count = self.length.min(CHUNK);
             let mut bytes = [0; CHUNK];
@@ -254,7 +274,7 @@ impl Driver {
             }
             let [a, b] = pack(&bytes);
             // A reader that has ended leaves the bytes for the next one.
-            if token.reply([count as u64, a, b, 0]).is_ok() {
+            if wait.token.reply([0, count as u64, a, b]).is_ok() {
                 self.first = (self.first + count) % QUEUE;
                 self.length -= count;
             }
