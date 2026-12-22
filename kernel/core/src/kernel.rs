@@ -45,7 +45,7 @@ pub const MESSAGES: usize = 64;
 /// Lines come first, then messages.
 pub const SOURCES: usize = LINES + MESSAGES;
 /// How long one budget runs before the next one gets its turn.
-pub const SLICE: u64 = 5_000_000;
+pub const TURN: u64 = 5_000_000;
 /// How long a thread that was woken here waits for this CPU before an idle
 /// one takes it. Most wakers wait themselves soon, and changing CPUs costs
 /// more than a call and its answer.
@@ -59,6 +59,10 @@ pub struct Budget {
     object_limit: u64,
     objects: u64,
     cpu_time: u64,
+    /// The lap in which this budget last began a turn, and what is left of
+    /// that turn.
+    lap: u64,
+    left: u64,
     /// Every slot charged here.
     owned: List,
     runnable: List,
@@ -117,6 +121,8 @@ pub struct Thread {
     /// When a receive gives up. Only meaningful while on the timer list.
     deadline: u64,
     timed: bool,
+    /// The budget whose turn an interrupt took this thread from.
+    turn: Ref,
 }
 
 /// Callers and signals on one side, receivers on the other. At most one
@@ -171,14 +177,17 @@ pub enum Device {
 #[derive(Clone, Copy, Default)]
 struct Cpu {
     current: Index,
-    /// A thread that should run next if time remains in this slice.
+    /// A thread that should run next if time remains in this turn.
     hint: Ref,
+    /// Whether that thread goes on with this turn instead of its own.
+    lent: bool,
     /// Until when an idle CPU leaves that thread to this one.
     patience: u64,
-    slice_end: u64,
+    /// The budget whose turn it is, and when that turn ends.
+    turn: Ref,
+    turn_end: u64,
     /// When the current thread was last given the CPU.
     since: u64,
-    preempt: bool,
     idle: bool,
 }
 
@@ -224,6 +233,8 @@ pub struct Kernel<'a, H> {
     root_budget: Index,
     /// Budgets with runnable threads, in the order they get the CPU.
     ring: List,
+    /// How often everyone in the ring has had a turn.
+    lap: u64,
     timers: List,
     /// Objects that nothing refers to any more.
     doomed: List,
@@ -234,8 +245,8 @@ pub struct Kernel<'a, H> {
     cpu: usize,
     /// No CPU uses a user page table until this event ends.
     quiet: bool,
-    /// This event made a thread runnable.
-    woke: bool,
+    /// An interrupt or the clock wakes threads now, and not a program.
+    interrupting: bool,
     stopped: Option<u64>,
 }
 
@@ -276,6 +287,8 @@ impl<'a, H: Hardware> Kernel<'a, H> {
             object_limit: slots.capacity() as u64 - 1,
             objects: 0,
             cpu_time: 0,
+            lap: 0,
+            left: 0,
             owned: List::default(),
             runnable: List::default(),
         };
@@ -287,6 +300,7 @@ impl<'a, H: Hardware> Kernel<'a, H> {
             kernel_root,
             root_budget,
             ring: List::default(),
+            lap: 0,
             timers: List::default(),
             doomed: List::default(),
             threads: 0,
@@ -294,7 +308,7 @@ impl<'a, H: Hardware> Kernel<'a, H> {
             cpus: [Cpu::default(); CPUS],
             cpu: 0,
             quiet: false,
-            woke: false,
+            interrupting: false,
             stopped: None,
         }
     }
@@ -311,7 +325,14 @@ impl<'a, H: Hardware> Kernel<'a, H> {
             self.cpus[cpu].since = now;
         }
         match event {
-            Event::Line(line) => self.interrupt(line),
+            Event::Line(line) => {
+                if current != NONE {
+                    self.pause(current, now);
+                }
+                self.interrupting = true;
+                self.interrupt(line);
+                self.interrupting = false;
+            }
             // Another CPU may have ended this thread while it was entering
             // the kernel. Its request ends with it.
             _ if current == NONE => {}
@@ -331,16 +352,12 @@ impl<'a, H: Hardware> Kernel<'a, H> {
                 );
             }
         }
-        if matches!(event, Event::Line(_)) && self.woke {
-            self.cpus[cpu].preempt = true;
-        }
         self.reap();
     }
 
     fn begin(&mut self, cpu: usize) {
         self.cpu = cpu;
         self.quiet = false;
-        self.woke = false;
         self.cpus[cpu].idle = false;
     }
 

@@ -126,6 +126,9 @@ impl<H: Hardware> Kernel<'_, H> {
                     object_limit: c,
                     objects: 0,
                     cpu_time: 0,
+                    // Its first turn comes after everyone has had theirs.
+                    lap: self.lap,
+                    left: 0,
                     owned: List::default(),
                     runnable: List::default(),
                 };

@@ -6,14 +6,19 @@ use super::audit::audit;
 use super::machine::{self, Mode, TestKernel, enter, resume};
 use crate::context::{ARGUMENTS, R10, R12, R13, RAX, RDI, RDX, RSI, WORDS};
 use crate::kernel::slots::{Index, NONE, Node, Ref};
-use crate::kernel::{Device, Event, LINES, Next, SLICE, SOURCES, State};
+use crate::kernel::{Device, Event, LINES, Next, SOURCES, State, TURN};
 use kest_abi::{Call, Error, FOREVER, MESSAGE, Message, PAGE, rights};
 use std::collections::HashMap;
 use std::vec::Vec;
 
-struct Random(u64);
+pub(super) struct Random(u64);
 
 impl Random {
+    /// Seeds that are close to each other give unrelated numbers.
+    pub fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+    }
+
     fn next(&mut self) -> u64 {
         // xorshift64*
         self.0 ^= self.0 >> 12;
@@ -22,11 +27,11 @@ impl Random {
         self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
 
-    fn below(&mut self, limit: u64) -> u64 {
+    pub fn below(&mut self, limit: u64) -> u64 {
         (self.next() >> 16) % limit
     }
 
-    fn chance(&mut self, percent: u64) -> bool {
+    pub fn chance(&mut self, percent: u64) -> bool {
         self.below(100) < percent
     }
 
@@ -75,7 +80,7 @@ impl World {
     fn new(seed: u64, cpus: usize) -> Self {
         Self {
             kernel: machine::boot(cpus, 220, 160),
-            random: Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1),
+            random: Random::new(seed),
             waiting: HashMap::new(),
             sent: HashMap::new(),
             tokens: Vec::new(),
@@ -330,7 +335,7 @@ impl World {
             Call::Receive => {
                 let deadline = match self.random.below(12) {
                     0 => 0,
-                    1..=10 => self.kernel.hardware.time + self.random.below(4 * SLICE),
+                    1..=10 => self.kernel.hardware.time + self.random.below(4 * TURN),
                     _ => FOREVER,
                 };
                 [
@@ -705,7 +710,7 @@ impl World {
     fn step(&mut self) {
         let cpus = self.kernel.hardware.cpus.len();
         let cpu = self.random.below(cpus as u64) as usize;
-        self.kernel.hardware.time += self.random.below(SLICE / 8);
+        self.kernel.hardware.time += self.random.below(TURN / 8);
         self.prepare_others(cpu);
         let current = self.kernel.cpus[cpu].current;
         match (
@@ -761,7 +766,7 @@ impl World {
     }
 }
 
-fn variable(name: &str, default: u64) -> u64 {
+pub(super) fn variable(name: &str, default: u64) -> u64 {
     std::env::var(name).map_or(default, |value| value.parse().unwrap())
 }
 

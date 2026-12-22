@@ -122,6 +122,7 @@ impl<H: Hardware> Kernel<'_, H> {
         }
         self.set_words(receiver, words);
         self.complete(receiver, Ok(()));
+        self.lend();
         // Nobody answers an exit. Delivering it was all that was left.
         if kind == Message::Exit {
             self.kill(caller);
@@ -182,6 +183,7 @@ impl<H: Hardware> Kernel<'_, H> {
                     self.set_register(caller, RAX, words[1]);
                 }
                 self.wake(caller);
+                self.return_turn();
             }
             return Ok(());
         }
@@ -192,6 +194,7 @@ impl<H: Hardware> Kernel<'_, H> {
         self.set_register(caller, RSI, handle);
         self.set_words(caller, words);
         self.complete(caller, Ok(()));
+        self.return_turn();
         Ok(())
     }
 
