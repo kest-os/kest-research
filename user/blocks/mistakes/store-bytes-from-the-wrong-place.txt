@@ -1,0 +1,5 @@
+promise block: a read returns the last write and nothing else
+scenario block-ramdisk
+file user/blocks/src/bin/ramdisk.rs
+- memory.get(transfer.offset, &self.contents, at, bytes)
++ memory.get(0, &self.contents, at, bytes)

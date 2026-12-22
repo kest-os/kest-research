@@ -1,0 +1,4 @@
+promise a program replaces itself
+scenario linux-processes
+file user/linux/src/process.rs
+- self.end_threads(Some(index));

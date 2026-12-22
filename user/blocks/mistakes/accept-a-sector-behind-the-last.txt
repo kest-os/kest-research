@@ -1,0 +1,5 @@
+promise block: a request that breaks a rule changes nothing
+scenario block-ramdisk
+file user/kest/src/block.rs
+- if last > disk.sectors {
++ if last > disk.sectors + 1 {

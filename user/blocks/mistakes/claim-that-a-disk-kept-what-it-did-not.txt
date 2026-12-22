@@ -1,0 +1,6 @@
+promise block: a flush that fails is not hidden
+scenario block-virtio-flush
+file user/blocks/src/bin/virtio-block.rs
+- self.request(MAKE_STABLE, 0, 0)
++ let _ = self.request(MAKE_STABLE, 0, 0);
++ Ok(())

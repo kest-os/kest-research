@@ -1,0 +1,7 @@
+promise block: a read returns the last write and nothing else
+scenario block-ramdisk
+file user/kest/src/block.rs
+- Ok(Transfer {
+- sector,
++ Ok(Transfer {
++ sector: sector % (disk.sectors / 2),

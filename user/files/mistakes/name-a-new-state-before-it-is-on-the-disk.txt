@@ -1,0 +1,6 @@
+promise files: an interrupted sync leaves one whole state
+scenario files-treefs-virtio
+file user/files/src/treefs.rs
+- self.disk.flush()?;
+- let root = Root {
++ let root = Root {

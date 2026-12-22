@@ -1,0 +1,5 @@
+promise block: there is room for 32 clients
+scenario block-ramdisk
+file user/kest/src/clients.rs
+- .or_else(free).ok_or(Refusal::Full)?;
++ .or_else(free).unwrap_or(0);
