@@ -89,8 +89,6 @@ impl Process<'_> {
         while done < bytes {
             match self.transfer_piece(address, done, bytes - done, access) {
                 Ok(count) => done += count,
-                // It makes no difference to a call why it cannot use memory.
-                Err(Errno::ACCES) if done == 0 => return Err(Errno::FAULT),
                 Err(error) if done == 0 => return Err(error),
                 Err(_) => break,
             }

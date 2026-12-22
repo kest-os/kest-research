@@ -71,8 +71,18 @@ struct Region<M> {
     /// The memory and its first page that belongs here.
     memory: Option<(M, u64)>,
     mapped: bool,
-    /// The memory holds what cannot be had again.
-    kept: bool,
+    source: Source,
+}
+
+/// Where the contents of a region came from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Source {
+    /// Zeros and what the program wrote.
+    Program,
+    /// A file, which nobody will read again.
+    File,
+    /// The file ended before. No permission makes this accessible.
+    Nothing,
 }
 
 impl<M> Region<M> {
@@ -158,7 +168,7 @@ impl<B: Backing, const N: usize> Regions<B, N> {
             access: region.access,
             memory,
             mapped: false,
-            kept: region.kept,
+            source: region.source,
         };
         region.pages = front;
         self.list.insert(index + 1, rest).map_err(|_| Errno::NOMEM)
@@ -179,7 +189,7 @@ impl<B: Backing, const N: usize> Regions<B, N> {
             && before.end() == start
             && before.access == access
             && before.memory.is_none()
-            && !before.kept
+            && before.source == Source::Program
         {
             before.pages += pages;
             return Ok(());
@@ -190,7 +200,7 @@ impl<B: Backing, const N: usize> Regions<B, N> {
             access,
             memory: None,
             mapped: false,
-            kept: false,
+            source: Source::Program,
         };
         self.list.insert(index, region).map_err(|_| Errno::NOMEM)
     }
@@ -326,22 +336,32 @@ impl<B: Backing, const N: usize> Regions<B, N> {
         Ok(())
     }
 
-    /// Never forget what these regions hold. Linux would read it from the
-    /// file again.
-    pub fn keep(&mut self, start: u64, bytes: u64) -> Result<()> {
+    /// Note where the contents of a range came from.
+    pub fn describe(&mut self, start: u64, bytes: u64, source: Source) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
         let (end, _) = range(start, bytes)?;
         self.split(start)?;
         self.split(end)?;
         let mut index = self.after(start);
-        while let Some(region) = self.list.get_mut(index).filter(|r| r.start < end) {
-            region.kept = true;
+        while self.list.get(index).is_some_and(|r| r.start < end) {
+            if source == Source::Nothing {
+                self.hide(index);
+            }
+            if let Some(region) = self.list.get_mut(index) {
+                region.source = source;
+                if source == Source::Nothing {
+                    region.memory = None;
+                }
+            }
             index += 1;
         }
         Ok(())
     }
 
     /// Give memory back without giving up the addresses. It reads as zero
-    /// from then on. Memory that has to be [kept](Regions::keep) is refused.
+    /// from then on. Memory with a file in it is refused.
     pub fn forget(&mut self, start: u64, bytes: u64) -> Result<()> {
         if bytes == 0 {
             return Ok(());
@@ -352,7 +372,7 @@ impl<B: Backing, const N: usize> Regions<B, N> {
         }
         let mut index = self.after(start);
         while let Some(region) = self.list.get(index).filter(|r| r.start < end) {
-            if region.kept {
+            if region.source != Source::Program {
                 return Err(Errno::INVAL);
             }
             index += 1;
@@ -389,7 +409,7 @@ impl<B: Backing, const N: usize> Regions<B, N> {
         }
         let last = self.list.get(self.after(old_end - 1));
         let last = last.ok_or(Errno::FAULT)?;
-        if last.kept {
+        if last.source != Source::Program {
             // The rest would have to come from the file.
             return Err(Errno::INVAL);
         }
@@ -423,13 +443,13 @@ impl<B: Backing, const N: usize> Regions<B, N> {
             return index;
         };
         let (mut start, mut pages, access) = (region.start, region.pages, region.access);
-        let kept = region.kept;
+        let source = region.source;
         let mut first = index;
         while let Some(before) = first.checked_sub(1).and_then(|at| self.list.get(at))
             && before.end() == start
             && before.access == access
             && before.memory.is_some()
-            && before.kept == kept
+            && before.source == source
             && before.pages <= pages
             && before.pages + pages <= CHUNK
         {
@@ -475,6 +495,9 @@ impl<B: Backing, const N: usize> Regions<B, N> {
         let index = self.after(address);
         let region = self.list.get(index).filter(|r| r.start <= address);
         let region = region.ok_or(Errno::FAULT)?;
+        if region.source == Source::Nothing {
+            return Err(Errno::FAULT);
+        }
         if region.access == 0 || region.access & access != access {
             return Err(Errno::ACCES);
         }

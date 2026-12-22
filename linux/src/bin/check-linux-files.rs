@@ -463,6 +463,7 @@ unsafe extern "C" {
     fn setrlimit(kind: i32, limits: *const [u64; 2]) -> i32;
     fn writev(file: i32, vectors: *const [usize; 2], count: i32) -> isize;
     fn mmap(at: usize, bytes: usize, access: i32, flags: i32, file: i32, offset: i64) -> usize;
+    fn mprotect(at: usize, bytes: usize, access: i32) -> i32;
     fn munmap(at: usize, bytes: usize) -> i32;
     fn madvise(at: usize, bytes: usize, advice: i32) -> i32;
 }
@@ -588,6 +589,8 @@ fn mapped() -> io::Result<()> {
         for (offset, there) in [(PAGE, 1), (2 * PAGE, 0)] {
             let start = mmap(0, 3 * PAGE, 1, 2, file.as_raw_fd(), offset as i64);
             assert!(start as isize > 0);
+            // Asking for access does not change that.
+            assert_eq!(mprotect(start, 3 * PAGE, 3), 0);
             for page in 0..3 {
                 let one = [[start + page * PAGE, 1]];
                 let written = writev(sink.as_raw_fd(), one.as_ptr(), 1);

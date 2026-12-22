@@ -8,7 +8,7 @@ use kest::{FOREVER, PAGE, bundle};
 use kest_linux::losses::Losses;
 use kest_linux::path::{self, Directory, LONGEST, Place};
 use kest_linux::record::{self, Facts, Kind};
-use kest_linux::regions::{READ, WRITE};
+use kest_linux::regions::{READ, Source, WRITE};
 use kest_linux::{Errno, Result};
 
 use crate::machine::STAGING;
@@ -922,11 +922,10 @@ impl Process<'_> {
             return Err(Errno::NOMEM);
         }
         let regions = &mut self.tables.regions;
-        regions.keep(start, bytes)?;
-        regions.protect(start, bytes, access)?;
-        // Nothing is there after the page with the end of the file.
-        let end = there.next_multiple_of(PAGE);
-        regions.protect(start + end, room - end, 0)
+        let pages = there.next_multiple_of(PAGE);
+        regions.describe(start, pages, Source::File)?;
+        regions.describe(start + pages, room - pages, Source::Nothing)?;
+        regions.protect(start, bytes, access)
     }
 
     /// Whether [`Process::map_file`] can stand in for what is asked. A copy

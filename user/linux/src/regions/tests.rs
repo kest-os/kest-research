@@ -188,7 +188,7 @@ fn growing_by_single_pages_does_not_use_up_the_table() {
 }
 
 #[test]
-fn what_must_be_kept_is_not_forgotten() {
+fn a_file_in_memory_is_not_forgotten() {
     const BASE: u64 = 0x10_0000;
     const KEPT: u64 = BASE + PAGE;
     let mut regions = Small::new(Machine::default());
@@ -196,7 +196,7 @@ fn what_must_be_kept_is_not_forgotten() {
     for page in 0..3 {
         access(&mut regions, BASE + page * PAGE, Some(7)).unwrap();
     }
-    regions.keep(KEPT, PAGE).unwrap();
+    regions.describe(KEPT, PAGE, Source::File).unwrap();
     for (start, pages) in [(BASE, 3), (BASE, 2), (KEPT, 1), (KEPT, 2)] {
         assert_eq!(regions.forget(start, pages * PAGE), Err(Errno::INVAL));
     }
@@ -209,6 +209,27 @@ fn what_must_be_kept_is_not_forgotten() {
         assert_eq!(regions.forget(start, PAGE).is_ok(), left == 0);
         assert_eq!(access(&mut regions, start, None), Ok(left));
     }
+}
+
+#[test]
+fn nothing_makes_pages_after_a_file_accessible() {
+    const BASE: u64 = 0x10_0000;
+    let mut regions = Small::new(Machine::default());
+    regions.place(BASE, 3 * PAGE, READ | WRITE).unwrap();
+    access(&mut regions, BASE + PAGE, Some(7)).unwrap();
+    regions
+        .describe(BASE + PAGE, PAGE, Source::Nothing)
+        .unwrap();
+    for allowed in [READ, READ | WRITE, 0, READ] {
+        regions.protect(BASE, 3 * PAGE, allowed).unwrap();
+        for (page, there) in [(0, allowed != 0), (1, false), (2, allowed != 0)] {
+            let found = access(&mut regions, BASE + page * PAGE, None);
+            assert_eq!(found.is_ok(), there);
+        }
+    }
+    // Something else can take the place.
+    regions.place(BASE + PAGE, PAGE, READ).unwrap();
+    assert_eq!(access(&mut regions, BASE + PAGE, None), Ok(0));
 }
 
 #[test]

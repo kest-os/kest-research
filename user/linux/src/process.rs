@@ -8,7 +8,7 @@ use kest::map::Buffer;
 use kest::object::{self, Channel, Message, Token};
 use kest::{FOREVER, PAGE, now, print, println, registers as at};
 use kest_linux::image::{ENTRY, Image};
-use kest_linux::regions::{self, READ, Regions, WRITE};
+use kest_linux::regions::{self, READ, Regions, Source, WRITE};
 use kest_linux::signal::{self, Action, Cause, Registers, Stack};
 use kest_linux::stack::{self, fact};
 use kest_linux::terminal::Terminal;
@@ -198,7 +198,7 @@ impl<'a> Process<'a> {
             let regions = &mut self.tables.regions;
             if !segment.bytes.is_empty() {
                 let end = segment.address + segment.bytes.len() as u64;
-                regions.keep(start, end - start).ok()?;
+                regions.describe(start, end - start, Source::File).ok()?;
             }
             regions.protect(start, bytes, segment.access).ok()?;
             end = end.max((start + bytes).next_multiple_of(PAGE));
