@@ -37,6 +37,7 @@ numbers! {
     GETPID = 39,
     CLONE = 56,
     FORK = 57,
+    VFORK = 58,
     EXECVE = 59,
     EXIT = 60,
     WAIT4 = 61,

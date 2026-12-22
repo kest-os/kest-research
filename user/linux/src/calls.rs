@@ -18,6 +18,12 @@ use kest_linux::{Errno, Result, number, signal};
 const CURRENT: u64 = files::CURRENT as u64;
 const VECTORS: u64 = 1024;
 
+// Ways to start a process, as `clone` names them.
+/// Share nothing, and get a signal when it ends.
+const COPY: u64 = signal::CHLD as u64;
+/// Also share memory until the other has its own, and wait for that.
+const LEND: u64 = 0x100 | 0x4000 | COPY;
+
 impl Server<'_> {
     pub fn serve(&mut self, index: usize, number: u64, arguments: [u64; 3]) {
         match self.call(index, number, arguments) {
@@ -260,7 +266,8 @@ impl Server<'_> {
             }
             number::BRK => self.set_heap(a),
             number::CLONE => return self.clone(index, arguments),
-            number::FORK => return self.clone(index, [signal::CHLD.into(), 0, 0]),
+            number::FORK => return self.clone(index, [COPY, 0, 0]),
+            number::VFORK => return self.clone(index, [LEND, 0, 0]),
             number::EXECVE => return self.execute(index, arguments).map(|()| None),
             number::WAIT4 => return self.wait_for_child(index, arguments),
             number::EXIT => {
@@ -668,11 +675,6 @@ impl Server<'_> {
     /// Start a thread, or a process that borrows this one's memory or has a
     /// copy of it.
     fn clone(&mut self, index: usize, [flags, stack, parent]: [u64; 3]) -> Result<Option<u64>> {
-        /// Share memory until the other has its own, wait for that, and get
-        /// a signal when it ends.
-        const LEND: u64 = 0x100 | 0x4000 | COPY;
-        /// Share nothing, and get the signal.
-        const COPY: u64 = signal::CHLD as u64;
         /// Share memory, files, handlers and everything else.
         const THREAD: u64 = 0x100 | 0x200 | 0x400 | 0x800 | 0x1_0000;
         const POINTER: u64 = 0x8_0000;

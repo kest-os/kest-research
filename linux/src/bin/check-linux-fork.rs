@@ -35,6 +35,7 @@ const CHECKS: &[(&str, fn())] = &[
     ("signals start afresh", signals),
     ("a copy ends alone", ends),
     ("a copy learns its number", numbers),
+    ("a copy can borrow memory", borrowed),
     ("a copy becomes another program", replaced),
 ];
 
@@ -654,6 +655,36 @@ fn numbers() {
     expect(process as i32, 1);
     assert_eq!(parent.load(Ordering::SeqCst), process as u64);
     assert_eq!(own.load(Ordering::SeqCst), 0, "only the copy gets it");
+}
+
+fn borrowed() {
+    const VFORK: i64 = 58;
+    const EXIT: i64 = 60;
+    let mut shared = 1_u32;
+    let mut process = VFORK;
+    // Both use the same stack, so the copy may not even return from here.
+    // SAFETY: The copy writes to `shared` and ends. This one waits until
+    // then.
+    unsafe {
+        std::arch::asm!(
+            "syscall",
+            "test rax, rax",
+            "jnz 2f",
+            "mov dword ptr [{shared}], 2",
+            "mov edi, 7",
+            "mov eax, {exit}",
+            "syscall",
+            "2:",
+            shared = in(reg) &mut shared,
+            exit = const EXIT,
+            inout("rax") process,
+            out("rdi") _,
+            out("rcx") _,
+            out("r11") _,
+        );
+    }
+    assert_eq!(shared, 2);
+    expect(process as i32, 7);
 }
 
 fn own_path() -> String {
