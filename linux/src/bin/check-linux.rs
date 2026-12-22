@@ -32,6 +32,8 @@ const CHECKS: &[(&str, Check)] = &[
     ("an-ignored-signal-changes-nothing", ignored_signal),
     ("a-wait-goes-on-after-a-signal", wait_goes_on),
     ("memory-can-grow-by-single-pages", growing_memory),
+    ("writable-memory-can-be-read", write_only_memory),
+    ("a-refused-writev-writes-nothing", refused_writev),
     ("sleeping-takes-no-cpu-time", sleeping_is_free),
     ("each-thread-has-its-own-values", own_values),
     ("a-panic-can-be-caught", a_panic_can_be_caught),
@@ -438,6 +440,36 @@ fn growing_memory() {
         }
         assert_eq!(munmap(start, PAGES * PAGE), 0);
     }
+}
+
+fn write_only_memory() {
+    const PAGE: usize = 4096;
+    // SAFETY: Nobody else uses the memory.
+    unsafe {
+        let start = mmap(0, PAGE, 2, 0x22, -1, 0);
+        let at = std::ptr::with_exposed_provenance::<u8>(start);
+        assert_eq!(at.read_volatile(), 0);
+        assert_eq!(munmap(start, PAGE), 0);
+    }
+}
+
+fn refused_writev() {
+    const PAGE: usize = 4096;
+    const WRITEV: i64 = 20;
+    const NO_ACCESS: Option<i32> = Some(14);
+    let text = "this must not appear\n";
+    // SAFETY: Nobody else uses the memory. Only the first vector is there.
+    let result = unsafe {
+        let start = mmap(0, 2 * PAGE, 3, 0x22, -1, 0);
+        assert_eq!(munmap(start + PAGE, PAGE), 0);
+        let vector = std::ptr::with_exposed_provenance_mut::<[usize; 2]>(start + PAGE - 16);
+        vector.write([text.as_ptr().addr(), text.len()]);
+        let result = syscall(WRITEV, 1, vector, 2);
+        let error = std::io::Error::last_os_error();
+        assert_eq!(munmap(start, PAGE), 0);
+        (result, error.raw_os_error())
+    };
+    assert_eq!(result, (-1, NO_ACCESS));
 }
 
 fn sleeping_is_free() {

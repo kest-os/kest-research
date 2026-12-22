@@ -32,6 +32,21 @@ impl Process<'_> {
         Ok([registers[at::R10], registers[at::R8], registers[at::R9]])
     }
 
+    /// Look at all `count` vectors before the first one is used, so that a
+    /// call which has to fail does nothing.
+    fn vectors(&mut self, list: u64, count: u64) -> Result<u64> {
+        if count > VECTORS {
+            return Err(Errno::INVAL);
+        }
+        for vector in 0..count {
+            let [_, bytes] = self.load_words(list + vector * 16)?;
+            if i64::try_from(bytes).is_err() {
+                return Err(Errno::INVAL);
+            }
+        }
+        Ok(count)
+    }
+
     /// Returns nothing if the thread waits or has ended.
     fn call(&mut self, index: usize, number: u64, arguments: [u64; 3]) -> Result<Option<u64>> {
         let [a, b, c] = arguments;
@@ -40,7 +55,7 @@ impl Process<'_> {
             number::WRITE => self.write(a, b, c)?,
             number::READV => {
                 // Reading less than there is room for is allowed.
-                for vector in 0..vectors(c)? {
+                for vector in 0..self.vectors(b, c)? {
                     let [start, bytes] = self.load_words(b + vector * 16)?;
                     if bytes != 0 {
                         return self.read(index, a, start, bytes);
@@ -50,7 +65,7 @@ impl Process<'_> {
             }
             number::WRITEV => {
                 let mut written = 0;
-                for vector in 0..vectors(c)? {
+                for vector in 0..self.vectors(b, c)? {
                     let [start, bytes] = self.load_words(b + vector * 16)?;
                     match self.write(a, start, bytes) {
                         Ok(count) => {
@@ -525,13 +540,6 @@ impl Process<'_> {
         }
         Ok(0)
     }
-}
-
-fn vectors(count: u64) -> Result<u64> {
-    if count > VECTORS {
-        return Err(Errno::INVAL);
-    }
-    Ok(count)
 }
 
 fn protection(bits: u64) -> Result<u8> {
