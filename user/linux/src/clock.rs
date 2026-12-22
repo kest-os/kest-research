@@ -6,7 +6,7 @@ const SECOND: u64 = 1_000_000_000;
 
 const REALTIME: u64 = 0;
 const PROCESS_CPU: u64 = 2;
-/// Kest only knows how long the whole program ran.
+/// Kest only knows how long all threads of all processes ran together.
 const THREAD_CPU: u64 = 3;
 /// The last of the others, which all count from the start of the machine.
 const BOOT: u64 = 7;
