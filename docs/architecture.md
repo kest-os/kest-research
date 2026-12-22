@@ -1,6 +1,6 @@
 # Architecture
 
-The kernel owns memory, page tables, interrupts and the choice of who runs. Everything else happens in programs.
+The kernel owns memory, page tables, interrupts and the choice of who runs. Everything else happens in programs. This describes what works today, measured against the [design](design.md). The [known gaps](#known-gaps) are listed at the end.
 
 ## Objects
 
@@ -39,11 +39,11 @@ Signals are bits that accumulate until someone receives them. Interrupts arrive 
 
 [Memory](../kernel/core/src/kernel/spaces.rs) is allocated and cleared when it is created. An access to a mapped page never waits, and fails only once the budget that pays for the page has ended. No memory object is writable and executable at the same time, in one mapping or across several. A launcher writes code first, removes that mapping and then maps it for execution.
 
-One call copies between two memory objects without mapping either. Services use it to move their clients' data. If the budget behind lent memory ends, the copy fails and the service carries on.
+One call copies between two memory objects without mapping either. Services use it to move their clients' data. If the budget behind lent memory ends, the copy fails and the service carries on. Only ending that budget takes the memory back.
 
 ### Time
 
-Budgets with runnable threads take [turns](../kernel/core/src/kernel/schedule.rs) of 5 ms, however many threads each has. A caller hands the rest of its turn to the receiver. A thread woken by an interrupt runs at once within the current turn. There are no priorities or limits on CPU time yet.
+Budgets with runnable threads take [turns](../kernel/core/src/kernel/schedule.rs), however many threads each has. A caller hands the rest of its turn to the receiver. A thread woken by an interrupt runs at once within the current turn. There are no priorities, and no budget is [promised a share](#known-gaps) of CPU time.
 
 Any CPU may run any thread. One that leaves threads waiting wakes an idle CPU, which wakes the next while more are left. A thread that was just woken first waits [up to 20 microseconds](../kernel/core/src/kernel.rs) for the CPU that woke it, because a client and its service usually take turns and changing CPUs costs more than a call.
 
@@ -78,7 +78,7 @@ Core reaches the machine only through the [hardware interface](../kernel/core/sr
 
 One event is handled at a time. The kernel runs with interrupts masked and never blocks. Every event, and every question about what to do next, names its CPU.
 
-A [lock](../kernel/src/lock.rs) lets one CPU at a time into core, in the order they arrive. Programs run outside it. Creating or destroying a large object is one event, so until it is done every other CPU that needs the kernel waits. The kernel uses up to 32 CPUs.
+A [lock](../kernel/src/lock.rs) lets one CPU at a time into core, in the order they arrive. Programs run outside it. The kernel uses up to 32 CPUs.
 
 ### Reusing a frame
 
@@ -105,7 +105,7 @@ The [bundle](../abi/src/bundle.rs) is one file that the loader places in memory 
 
 ### Services
 
-The bundle can name [services](../user/init/src/main.rs) for init to start before the main program. Each gets the receiving end of a channel and a client's end of every service before it. If a service ends, init starts another one on the same channel. Calls that wait in the channel reach the new one. A call that the old one had taken fails with `Lost`, so a client knows that its effect is uncertain. init gives up on a service that ends by itself nine times, and its clients then get `Gone`. The console driver has the same limit. Without it init stops the machine.
+The bundle can name [services](../user/init/src/main.rs) for init to start before the main program. Each gets the receiving end of a channel and a client's end of every service before it. If a service ends, init starts another one on the same channel. Calls that wait in the channel reach the new one. A call that the old one had taken fails with `Lost`, so a client knows that its effect is uncertain. init gives up on a service that ends by itself nine times, and its clients then get `Gone`. The console driver has the same limit, and init stops the machine once it is reached. It does the same if the [PCI service](#pci) or the main program ends.
 
 init never waits for a service, not even to print. Otherwise it could not restart the one it waits for.
 
@@ -140,13 +140,13 @@ A program with the machine handle can claim port ranges, interrupt lines and dev
 
 Besides init, one [program](../user/pci/src/main.rs) holds the machine. It lends each PCI function to one driver. The [driver](../user/kest/src/pci.rs) receives the function's registers, message interrupts and buffers that the device may write to. It can claim no other device.
 
-The buffers belong to the PCI service, because the kernel cannot stop a device. When a driver ends, init first asks the service to stop the function. Only then are the buffers given back and another driver started. A crashed driver therefore never leaves a device writing to memory that someone else now owns. If the PCI service itself ends, that promise is lost, and init stops the machine.
+The buffers belong to the PCI service, because the kernel cannot stop a device. When a driver ends, init first asks the service to stop the function. Only then are the buffers given back and another driver started. A crashed driver therefore never leaves a device writing to memory that someone else now owns. If the PCI service itself ends, that promise is lost, so the machine stops.
 
-There is no IOMMU isolation. A driver chooses the addresses it gives its device, so a hostile driver can reach all memory and raise the interrupts of others. It is [trusted](design.md#what-is-trusted) not to.
+A driver chooses the addresses it gives its device. Without an IOMMU a hostile driver could reach all memory and raise the interrupts of others. It is [trusted](design.md#what-is-trusted) not to.
 
 ## Contracts
 
-A contract says what clients of a service may rely on. It comes with a client, a server loop that checks every request and a test that any provider must pass.
+A contract says what clients of a service may rely on, whichever provider they talk to. It comes with a client, a server loop that checks every request and a test that any provider must pass.
 
 | Contract | Test | Providers |
 | --- | --- | --- |
@@ -155,7 +155,7 @@ A contract says what clients of a service may rely on. It comes with a client, a
 | [files](../user/kest/src/files.rs) | [check-files](../user/files/src/bin/check-files.rs) | [treefs](../user/files/src/bin/treefs.rs) |
 | [random](../user/kest/src/random.rs) | [check-random](../user/random/src/bin/check-random.rs) | [virtio-random](../user/random/src/bin/virtio-random.rs) |
 
-A provider that passes is as good as any other. Its clients cannot tell which one they talk to.
+The written promises are the contract. A test samples them, so passing it is necessary and [not yet sufficient](#known-gaps).
 
 ## The reference machine
 
@@ -174,3 +174,15 @@ If the loader's handoff or the machine does not match what the kernel supports, 
 ### Fatal reports
 
 A panic or exception in the kernel ends in [one report](../kernel/src/fatal.rs) with the image's build ID, then halts. An atomic exchange lets only the first caller report. It then halts every other CPU with a non-maskable interrupt. A panic reports its location and never its message. A saved instruction address lets the runner [find the source line](testing.md#locate-a-fatal-report).
+
+## Known gaps
+
+These parts of the [design](design.md) do not hold yet.
+
+- **CPU time.** No budget has a guaranteed share or a limit. Creating or destroying a large object is one event, and every other CPU that needs the kernel waits until it is done.
+- **Devices.** Nothing confines what a device writes, so a program that drives one is trusted fully.
+- **Taking back.** A client cannot take back memory that it lent without ending the budget that pays for it.
+- **Waiting.** A call has no deadline. If a service takes a request and never answers, only ending the service or the caller ends the wait.
+- **Clients.** A service learns nothing when a client ends and keeps the place it had. The file service shows every client the same files.
+- **Single points of failure.** The machine stops with init, the PCI service or the main program.
+- **Evidence.** The contract tests miss some broken promises. An example is a file store that never flushes its disk. Nothing compares the speed of a component with that of the one it replaces.

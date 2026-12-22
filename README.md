@@ -2,9 +2,11 @@
 
 [![CI](https://github.com/kest-os/kest/actions/workflows/ci.yml/badge.svg)](https://github.com/kest-os/kest/actions/workflows/ci.yml)
 
-Kest is an experimental x86-64 operating system written from scratch in Rust. It aims to be a general-purpose alternative to Linux. Its [microkernel design](docs/design.md) keeps authority, resource ownership and recovery explicit so applications, services and drivers can evolve independently.
+Kest is an experimental operating system written from scratch in Rust. It aims to be a [general-purpose alternative to Linux](docs/design.md) that is small enough to understand and built from parts that people and coding agents can replace one at a time.
 
-The kernel knows six kinds of objects and nothing about any particular program. The shell, the serial driver and the program that starts them are ordinary programs. When one crashes or runs away, Kest stops it, takes back everything it held and carries on.
+The kernel knows six kinds of objects and nothing about any particular program. Drivers, the file store, the shell and the program that starts them are ordinary programs, and each can use only what it was handed. When one crashes or runs away, Kest stops it and takes back everything it held. Most drivers and services then start again while other programs keep running.
+
+Kest runs on emulated x86-64 machines and has not been tried on a physical one. It is young and has [known gaps](docs/architecture.md#known-gaps), so do not trust it with anything you cannot lose.
 
 ## Quick start
 
@@ -45,14 +47,14 @@ Run `cargo xtask test` for the whole suite and `cargo xtask` for all commands. T
 
 Kest has no third-party dependencies in Cargo.
 
-- [abi](abi) defines the calls between programs and the kernel.
+- [abi](abi) defines the [calls](docs/architecture.md#objects) between programs and the kernel.
 - [kernel/core](kernel/core) makes every kernel decision in safe code. It runs on the host against a [simulated machine](kernel/core/src/kernel/tests/machine.rs) with several CPUs.
 - [kernel](kernel/src) carries those decisions out on the real machine.
 - [user](user) holds the [runtime library](user/kest/src/lib.rs), the [first program](user/init/src/main.rs), the [shell](user/shell/src/main.rs), the drivers and [services](docs/architecture.md#contracts), the [server for Linux programs](docs/architecture.md#linux-programs) and small programs to try.
 - [linux](linux) holds programs for Linux that Kest runs unchanged, and [names others](linux/foreign.txt) that only the tests download.
 - [tools/xtask](tools/xtask) builds everything, boots it in QEMU and checks the result.
 
-Read the [architecture](docs/architecture.md) to follow a boot or the [engineering guide](AGENTS.md) to build, test and debug.
+Read the [design](docs/design.md) for the principles, the [architecture](docs/architecture.md) for how Kest works today and the [engineering guide](AGENTS.md) to change it.
 
 ## Contributing
 

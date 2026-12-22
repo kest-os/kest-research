@@ -2,13 +2,13 @@
 
 These rules apply to people and coding agents. Follow the [quick start](README.md#quick-start) for setup. Run `cargo xtask` to list commands.
 
-Read the [design](docs/design.md) for the principles Kest must uphold and the [architecture](docs/architecture.md) for what the kernel implements today.
+Read the [design](docs/design.md) for the principles Kest must uphold and the [architecture](docs/architecture.md) for what works today and what does not yet. To write a program, driver or service, the [testing guide](docs/testing.md#write-a-driver-or-service) and its [contract](docs/architecture.md#contracts) are enough.
 
 ## Before you start
 
 - Stay within scope. For changes larger than a fix, find or open an issue first. Report [security issues](SECURITY.md) privately.
 - Maintainers and their agents use the [Linear roadmap](https://linear.app/kest-os/initiative/make-kest-a-general-purpose-alternative-to-linux-6b2856fb367a) (Kest OS, `KES`). Group work by outcome in projects. Track status and blockers on the issues. Public contributors use [GitHub Issues](https://github.com/kest-os/kest/issues). Keep the original issue up to date without duplicating it across trackers.
-- In Linear, give each issue one outcome, one area and one type. Start the title with a verb and add at most one sentence of context. Keep implementation details in the PR.
+- In Linear, give each issue one outcome, one area and one type. Start the title with a verb and add at most one sentence of context. Keep implementation details in the PR. Open issues only for work that could start soon. Describe later outcomes in their project.
 - Read the issue, its comments and linked decisions for acceptance criteria, blockers and approved scope.
 - Get the maintainer's design approval before changing authority, isolation or the kernel boundary. Record the decision on the issue. If implementation is tracked separately, link directly to the approval. Ask again only for changes outside its scope.
 - Ask before adding a dependency, changing a pinned input or the reference machine, or editing a licence. Raise any conflict with these rules.
