@@ -64,6 +64,7 @@ numbers! {
     GETEUID = 107,
     GETEGID = 108,
     GETPPID = 110,
+    RT_SIGSUSPEND = 130,
     SIGALTSTACK = 131,
     PRCTL = 157,
     ARCH_PRCTL = 158,

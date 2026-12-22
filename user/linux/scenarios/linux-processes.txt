@@ -2,5 +2,5 @@
 main linux check-linux-processes
 device virtio-random
 service random virtio-random 00:04.0
-expect linux processes: passed=35 failed=0
+expect linux processes: passed=36 failed=0
 code 0

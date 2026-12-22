@@ -121,6 +121,7 @@ impl Server<'_> {
         let thread = self.thread(index).ok_or(Errno::SRCH)?;
         let (mask, alternate) = (thread.mask, thread.alternate);
         thread.mask = action.mask(cause.number, mask);
+        let mask = thread.usual_mask.take().unwrap_or(mask);
         let frame = signal::enter(registers, action, cause, mask, alternate).ok_or(Errno::FAULT)?;
         self.store_words(registers[at::RSP], &frame)?;
         self.set_registers(index, registers)
@@ -299,6 +300,20 @@ impl Server<'_> {
         }
         self.thread(index).ok_or(Errno::SRCH)?.mask = after & BLOCKABLE;
         Ok(0)
+    }
+
+    /// Wait for a signal with another mask. The end of the handler brings the
+    /// usual one back.
+    pub fn suspend(&mut self, index: usize, set: u64, bytes: u64) -> Result<()> {
+        if bytes != SET_BYTES {
+            return Err(Errno::INVAL);
+        }
+        let [set] = self.load_words(set)?;
+        let thread = self.thread(index).ok_or(Errno::SRCH)?;
+        thread.usual_mask = Some(thread.mask);
+        thread.mask = set & BLOCKABLE;
+        self.wait(index, Wait::Signal, FOREVER);
+        Ok(())
     }
 
     pub fn set_stack(&mut self, index: usize, [new, old, _]: [u64; 3]) -> Result<u64> {

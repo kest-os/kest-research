@@ -320,6 +320,7 @@ impl Server<'_> {
                 let bytes = self.more(index)?[0];
                 self.set_mask(index, arguments, bytes)?
             }
+            number::RT_SIGSUSPEND => return self.suspend(index, a, b).map(|()| None),
             number::RT_SIGRETURN => self.leave(index)?,
             number::SIGALTSTACK => self.set_stack(index, arguments)?,
             number::KILL => self.kill(index, a, b)?,
