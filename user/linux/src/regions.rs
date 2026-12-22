@@ -278,8 +278,8 @@ impl<B: Backing, const N: usize> Regions<B, N> {
         Ok(())
     }
 
-    /// Go on keeping the contents of these regions when a program says that
-    /// it can do without the memory.
+    /// Never forget what these regions hold. Linux would read it from the
+    /// file again.
     pub fn keep(&mut self, start: u64, bytes: u64) -> Result<()> {
         let (end, _) = range(start, bytes)?;
         self.split(start)?;
@@ -293,7 +293,7 @@ impl<B: Backing, const N: usize> Regions<B, N> {
     }
 
     /// Give memory back without giving up the addresses. It reads as zero
-    /// from then on, unless [`Regions::keep`] was asked for.
+    /// from then on. Memory that has to be [kept](Regions::keep) is refused.
     pub fn forget(&mut self, start: u64, bytes: u64) -> Result<()> {
         if bytes == 0 {
             return Ok(());
@@ -302,15 +302,22 @@ impl<B: Backing, const N: usize> Regions<B, N> {
         if !self.covered(start, end) {
             return Err(Errno::NOMEM);
         }
+        let first = self.after(start);
+        // The region before may reach into the range.
+        let mut index = first.saturating_sub(1);
+        while let Some(region) = self.list.get(index).filter(|r| r.start < end) {
+            if region.kept && region.start + region.pages * PAGE > start {
+                return Err(Errno::INVAL);
+            }
+            index += 1;
+        }
         self.split(start)?;
         self.split(end)?;
         let mut index = self.after(start);
         while self.list.get(index).is_some_and(|r| r.start < end) {
-            if self.list.get(index).is_some_and(|region| !region.kept) {
-                self.hide(index);
-                if let Some(region) = self.list.get_mut(index) {
-                    region.memory = None;
-                }
+            self.hide(index);
+            if let Some(region) = self.list.get_mut(index) {
+                region.memory = None;
             }
             index += 1;
         }

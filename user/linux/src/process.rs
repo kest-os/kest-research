@@ -81,7 +81,8 @@ pub enum Wait {
     },
     /// Until others give up their locks on this open file.
     Lock {
-        file: u64,
+        /// Of the open file, not of its descriptor.
+        number: u64,
         wanted: Option<Lock>,
     },
     /// Descriptors to look at again when something changes.
@@ -195,6 +196,10 @@ impl<'a> Process<'a> {
             regions.place(start, bytes, READ | WRITE).ok()?;
             self.store(segment.address, segment.bytes).ok()?;
             let regions = &mut self.tables.regions;
+            if !segment.bytes.is_empty() {
+                let end = segment.address + segment.bytes.len() as u64;
+                regions.keep(start, end - start).ok()?;
+            }
             regions.protect(start, bytes, segment.access).ok()?;
             end = end.max((start + bytes).next_multiple_of(PAGE));
         }

@@ -61,6 +61,8 @@ pub enum Open {
 /// What several descriptors may share.
 #[derive(Clone, Copy)]
 struct Description {
+    /// Never used again, unlike the number of a descriptor.
+    number: u64,
     open: Open,
     position: u64,
     flags: u64,
@@ -84,6 +86,8 @@ pub struct Descriptors {
     losses: Losses,
     /// Someone gave up a lock, so those who wait can try again.
     unlocked: bool,
+    /// How many files were opened so far.
+    opened: u64,
 }
 
 impl Descriptors {
@@ -95,6 +99,7 @@ impl Descriptors {
         descriptors[2] = Some(0);
         let mut descriptions = [None; OPEN];
         descriptions[0] = Some(Description {
+            number: 0,
             open: Open::Terminal,
             position: 0,
             flags: READ_WRITE,
@@ -107,6 +112,7 @@ impl Descriptors {
             descriptions,
             losses: Losses::NONE,
             unlocked: false,
+            opened: 0,
         }
     };
 
@@ -135,7 +141,9 @@ impl Descriptors {
 
     fn add(&mut self, open: Open, flags: u64) -> Result<u64> {
         let (index, slot) = self.room()?;
+        self.opened += 1;
         self.descriptions[slot] = Some(Description {
+            number: self.opened,
             open,
             position: 0,
             flags,
@@ -151,8 +159,8 @@ impl Descriptors {
         let description = self.get(file)?;
         description.users -= 1;
         let last = description.users == 0;
-        let locked = description.lock.is_some();
-        self.unlocked |= last && locked;
+        // This also ends the wait of those who want a lock on this one.
+        self.unlocked |= last;
         if let Some(slot) = self.descriptors[file as usize].take()
             && last
         {
@@ -189,10 +197,15 @@ impl Descriptors {
 
     /// Change the lock of an open file, or try to. Whoever asks for another
     /// lock first gives up the one it has, even if it then has to wait.
-    fn lock(&mut self, file: u64, wanted: Option<Lock>) -> Result<bool> {
-        let description = self.get(file)?;
+    fn lock(&mut self, number: u64, wanted: Option<Lock>) -> Result<bool> {
+        let mut all = self.descriptions.iter_mut().flatten();
+        let description = all.find(|description| description.number == number);
+        let description = description.ok_or(Errno::BADF)?;
         if description.lock == wanted {
             return Ok(true);
+        }
+        if description.open == Open::Lost && wanted.is_some() {
+            return Err(Errno::IO);
         }
         let gives_up = description.lock.take().is_some();
         let open = description.open;
@@ -204,11 +217,12 @@ impl Descriptors {
                 (one, other) => one == other,
             },
         };
-        if self.descriptions.iter().flatten().any(conflict) {
-            return Ok(false);
+        let free = !self.descriptions.iter().flatten().any(conflict);
+        let mut all = self.descriptions.iter_mut().flatten();
+        if free && let Some(description) = all.find(|other| other.number == number) {
+            description.lock = wanted;
         }
-        self.get(file)?.lock = wanted;
-        Ok(true)
+        Ok(free)
     }
 
     /// All open files of the file service.
@@ -806,13 +820,14 @@ impl Process<'_> {
             NONE => None,
             _ => return Err(Errno::INVAL),
         };
-        if self.tables.files.lock(file, wanted)? {
+        let number = self.tables.files.get(file)?.number;
+        if self.tables.files.lock(number, wanted)? {
             return Ok(Some(0));
         }
         if request & DO_NOT_WAIT != 0 {
             return Err(Errno::AGAIN);
         }
-        self.wait(index, Wait::Lock { file, wanted }, FOREVER);
+        self.wait(index, Wait::Lock { number, wanted }, FOREVER);
         Ok(None)
     }
 
@@ -821,9 +836,9 @@ impl Process<'_> {
     pub fn pass_locks_on(&mut self) {
         while core::mem::take(&mut self.tables.files.unlocked) {
             let mut last = 0;
-            while let Some((index, order, file, wanted)) = self.next_for_lock(last) {
+            while let Some((index, order, number, wanted)) = self.next_for_lock(last) {
                 last = order;
-                match self.tables.files.lock(file, wanted) {
+                match self.tables.files.lock(number, wanted) {
                     Ok(false) => {}
                     result => self.finish(index, result.map(|_| 0)),
                 }
@@ -837,8 +852,8 @@ impl Process<'_> {
             .filter_map(|(index, thread)| {
                 let thread = thread.as_ref()?;
                 match thread.wait {
-                    Wait::Lock { file, wanted } if thread.order > after => {
-                        Some((index, thread.order, file, wanted))
+                    Wait::Lock { number, wanted } if thread.order > after => {
+                        Some((index, thread.order, number, wanted))
                     }
                     _ => None,
                 }

@@ -6,9 +6,10 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::panic::catch_unwind;
+use std::time::Duration;
 
 type Check = fn() -> io::Result<()>;
 
@@ -32,6 +33,7 @@ const CHECKS: &[(&str, Check)] = &[
     ("a-shared-mapping-follows-its-file", shared_mapping),
     ("a-lock-keeps-others-out", locks),
     ("waiting-for-a-lock-ends", waiting_for_locks),
+    ("a-lock-stays-with-its-file", closed_while_waiting),
     ("descriptors-can-share-a-position", shared_position),
     ("large-files-work", large_files),
     ("a-thread-can-write-while-another-reads", threads),
@@ -331,6 +333,7 @@ fn odd_opens() -> io::Result<()> {
 
 unsafe extern "C" {
     fn fcntl(file: i32, command: i32, ...) -> i32;
+    fn flock(file: i32, request: i32) -> i32;
     fn getrlimit(kind: i32, limits: *mut [u64; 2]) -> i32;
     fn setrlimit(kind: i32, limits: *const [u64; 2]) -> i32;
     fn syscall(number: i64, ...) -> i64;
@@ -382,6 +385,10 @@ fn facts_by_descriptor() -> io::Result<()> {
     fs::remove_file("sized")
 }
 
+#[repr(align(4096))]
+struct Page([u8; 4096]);
+static OWN: Page = Page([107; 4096]);
+
 fn mapped() -> io::Result<()> {
     const PAGE: usize = 4096;
     const NOT_NEEDED: i32 = 4;
@@ -393,9 +400,23 @@ fn mapped() -> io::Result<()> {
         assert!(start as isize > 0);
         let last = std::ptr::with_exposed_provenance::<u8>(start + 2 * PAGE - 1);
         assert_eq!(last.read_volatile(), 107);
-        assert_eq!(madvise(start, 2 * PAGE, NOT_NEEDED), 0);
+        madvise(start, 2 * PAGE, NOT_NEEDED);
         assert_eq!(last.read_volatile(), 107);
         assert_eq!(munmap(start, 2 * PAGE), 0);
+
+        // Forgetting a change brings the file back, or is refused.
+        let start = mmap(0, 2 * PAGE, 3, 2, file.as_raw_fd(), 0);
+        assert!(start as isize > 0);
+        let first = std::ptr::with_exposed_provenance_mut::<u8>(start);
+        first.write_volatile(1);
+        let forgotten = madvise(start, 2 * PAGE, NOT_NEEDED) == 0;
+        assert_eq!(first.read_volatile(), if forgotten { 107 } else { 1 });
+        assert_eq!(munmap(start, 2 * PAGE), 0);
+
+        // The program is a file as well.
+        let own = &raw const OWN.0;
+        madvise(own.expose_provenance(), PAGE, NOT_NEEDED);
+        assert_eq!(own.cast::<u8>().read_volatile(), 107);
     }
     drop(file);
     fs::remove_file("mapped")
@@ -442,6 +463,36 @@ fn locks() -> io::Result<()> {
     second.unlock()?;
     File::open("locked")?.try_lock().expect("it was given back");
     drop((second, free));
+    fs::remove_file("free")?;
+    fs::remove_file("locked")
+}
+
+/// Another file may get the descriptor's number while a thread waits.
+fn closed_while_waiting() -> io::Result<()> {
+    const EXCLUSIVE: i32 = 2;
+    fs::write("locked", "")?;
+    fs::write("free", "")?;
+    let holder = File::open("locked")?;
+    holder.lock()?;
+    let waiting = File::open("locked")?.into_raw_fd();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        sender.send(()).unwrap();
+        // SAFETY: It changes no memory.
+        unsafe { flock(waiting, EXCLUSIVE) }
+    });
+    receiver.recv().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    // SAFETY: Only the thread above still uses the number.
+    drop(unsafe { File::from_raw_fd(waiting) });
+    let other = File::open("free")?;
+    assert_eq!(other.as_raw_fd(), waiting);
+    holder.unlock()?;
+    // A system may let the thread have the lock for a moment, or fail.
+    thread.join().unwrap();
+    File::open("free")?.try_lock().expect("nobody asked for it");
+    holder.try_lock().expect("nobody has it any more");
+    drop((holder, other));
     fs::remove_file("free")?;
     fs::remove_file("locked")
 }
