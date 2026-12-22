@@ -6,45 +6,39 @@
 #![no_main]
 
 use kest::block::{Description, Disk, Result, SECTOR, Transfer, serve};
-use kest::map::Mapping;
-use kest::object::Channel;
+use kest::map::Lent;
+use kest::object::{Channel, Memory};
 use kest::{PAGE, startup};
 
 kest::main!(main);
 
-struct RamDisk<'a> {
-    contents: Mapping<'a>,
+struct RamDisk {
+    contents: Memory,
+    sectors: u64,
 }
 
-impl Disk for RamDisk<'_> {
+impl Disk for RamDisk {
     fn describe(&self) -> Description {
         Description {
-            sectors: (self.contents.len() / SECTOR) as u64,
+            sectors: self.sectors,
             read_only: false,
+            volatile: true,
         }
     }
 
-    fn read(&mut self, transfer: Transfer, memory: &Mapping<'_>) -> Result<()> {
+    fn read(&mut self, transfer: Transfer, memory: &Lent) -> Result<()> {
         let at = transfer.sector as usize * SECTOR;
-        memory.copy_from(
-            transfer.offset,
-            &self.contents,
-            at,
-            transfer.sectors * SECTOR,
-        );
-        Ok(())
+        let bytes = transfer.sectors * SECTOR;
+        Ok(memory.put(transfer.offset, &self.contents, at, bytes)?)
     }
 
-    fn write(&mut self, transfer: Transfer, memory: &Mapping<'_>) -> Result<()> {
+    fn write(&mut self, transfer: Transfer, memory: &Lent) -> Result<()> {
         let at = transfer.sector as usize * SECTOR;
-        self.contents
-            .copy_from(at, memory, transfer.offset, transfer.sectors * SECTOR);
-        Ok(())
+        let bytes = transfer.sectors * SECTOR;
+        Ok(memory.get(transfer.offset, &self.contents, at, bytes)?)
     }
 
     fn flush(&mut self) -> Result<()> {
-        // Nothing here outlives the program. The contract has no word for
-        // that, so the promise about flushing is the one this disk breaks.
         Ok(())
     }
 }
@@ -52,14 +46,10 @@ impl Disk for RamDisk<'_> {
 fn main() -> u64 {
     let text = core::str::from_utf8(startup::arguments()).unwrap_or("");
     let sectors: u64 = text.trim().parse().unwrap_or(2048);
-    let space = startup::space();
     let pages = (sectors * SECTOR as u64).div_ceil(PAGE);
-    let Ok(memory) = startup::budget().memory(pages) else {
-        return 1;
-    };
-    let Ok(contents) = Mapping::new(&space, &memory, true) else {
+    let Ok(contents) = startup::budget().memory(pages) else {
         return 1;
     };
     let listen = Channel::from_raw(startup::require("listen"));
-    serve(&listen, &space, &mut RamDisk { contents }) as u64
+    serve(&listen, &mut RamDisk { contents, sectors }) as u64
 }

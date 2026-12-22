@@ -1,6 +1,7 @@
 //! What this program was given.
 
-use crate::object::{Budget, Space};
+use crate::object::{Budget, Channel, Space};
+use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicPtr, Ordering};
 use kest_abi::PAGE;
 use kest_abi::startup::{self, names};
@@ -48,12 +49,22 @@ pub fn arguments() -> &'static [u8] {
     page().map_or(&[], startup::arguments)
 }
 
-/// This program's own address space.
-pub fn space() -> Space {
-    Space::from_raw(require(names::SPACE))
+/// An object that this program uses for as long as it runs. Dropping the
+/// wrapper leaves the handle open.
+pub type Own<T> = ManuallyDrop<T>;
+
+/// This program's own address space. The handle stays open when the result
+/// is dropped, so every part of a program can ask for it.
+pub fn space() -> Own<Space> {
+    ManuallyDrop::new(Space::from_raw(require(names::SPACE)))
 }
 
-/// The budget that pays for this program.
-pub fn budget() -> Budget {
-    Budget::from_raw(require(names::BUDGET))
+/// The budget that pays for this program. The handle stays open, too.
+pub fn budget() -> Own<Budget> {
+    ManuallyDrop::new(Budget::from_raw(require(names::BUDGET)))
+}
+
+/// A granted channel that stays open when the result is dropped.
+pub fn channel(name: &str) -> Own<Channel> {
+    ManuallyDrop::new(Channel::from_raw(require(name)))
 }

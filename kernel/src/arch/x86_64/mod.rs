@@ -165,6 +165,20 @@ pub(crate) fn write_port(port: u16, width: u8, value: u32) {
     }
 }
 
+/// Copy bytes that a program may be changing at the same time.
+///
+/// # Safety
+/// `to` must be writable and `from` readable for `bytes`, and the two must
+/// not overlap.
+pub(crate) unsafe fn copy(to: *mut u8, from: *const u8, bytes: usize) {
+    // SAFETY: Guaranteed by the caller. The direction flag is clear in the
+    // kernel. Unlike a Rust copy, this has no opinion about racing writes.
+    unsafe {
+        asm!("rep movsb", inout("rcx") bytes => _, inout("rdi") to => _,
+            inout("rsi") from => _, options(nostack, preserves_flags));
+    }
+}
+
 /// Save the floating-point and vector registers.
 ///
 /// # Safety

@@ -21,6 +21,7 @@ pub mod pci;
 pub mod random;
 pub mod startup;
 pub mod sys;
+pub mod system;
 pub mod thread;
 pub mod virtio;
 

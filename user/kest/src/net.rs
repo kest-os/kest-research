@@ -13,6 +13,9 @@
 //!
 //! - There is one client. Attaching again replaces its memory and refuses a
 //!   receive that still waits, with [`Failure::Replaced`].
+//! - A send or receive without memory is refused with
+//!   [`Failure::NotAttached`]. Memory is attached to one provider only.
+//!   Nothing that the client does to it can harm the provider.
 //! - A frame begins with the two addresses and the type, 14 bytes in all,
 //!   and has no checksum. Its length is at least 14 and at most the largest
 //!   frame. A request that breaks a rule or does not fit the memory is
@@ -30,7 +33,7 @@
 //! A provider implements [`Card`] and hands it to [`serve`]. The program
 //! `check-net` tests a provider against the router that QEMU simulates.
 
-use crate::map::Mapping;
+use crate::map::{Lent, Mapping};
 use crate::object::{Channel, Memory, Message, Space, Token};
 use crate::{Error, PAGE, rights};
 
@@ -46,7 +49,7 @@ pub const NAME: &str = "net";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u64)]
 pub enum Failure {
-    /// The request makes no sense, or no memory is attached.
+    /// The request makes no sense.
     Invalid = 1,
     /// Another receive is waiting, or the card has no room for this frame.
     Busy = 2,
@@ -57,16 +60,19 @@ pub enum Failure {
     Lost = 5,
     /// The provider is gone, or never saw the request.
     Gone = 6,
+    /// No memory is attached to this provider.
+    NotAttached = 7,
 }
 
 impl Failure {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Invalid,
         Self::Busy,
         Self::Replaced,
         Self::Device,
         Self::Lost,
         Self::Gone,
+        Self::NotAttached,
     ];
 }
 
@@ -156,13 +162,14 @@ pub trait Card {
 
     /// Take a frame from `memory`. Must not wait for long. If the card has
     /// no room, refuse with [`Failure::Busy`].
-    fn send(&mut self, memory: &Mapping<'_>, offset: usize, length: usize) -> Result<()>;
+    fn send(&mut self, memory: &Lent, offset: usize, length: usize) -> Result<()>;
 
     /// The length of the oldest frame that has arrived, if there is one.
     fn waiting(&mut self) -> Option<usize>;
 
-    /// Copy the oldest frame to `memory` at `offset`, or drop it if `None`.
-    fn take(&mut self, into: Option<(&Mapping<'_>, usize)>);
+    /// Copy the oldest frame to `memory` at `offset`, or just drop it if
+    /// `None`. It is gone from the card either way.
+    fn take(&mut self, into: Option<(&Lent, usize)>) -> Result<()>;
 
     /// The device signalled. Do what keeps it going, such as handing back
     /// buffers. Frames may have arrived.
@@ -171,8 +178,8 @@ pub trait Card {
 
 /// Answer the client until the channel is gone. The device's interrupts
 /// must signal `listen`, so that one loop hears both.
-pub fn serve(listen: &Channel, space: &Space, card: &mut impl Card) -> Error {
-    let mut memory: Option<Mapping<'_>> = None;
+pub fn serve(listen: &Channel, card: &mut impl Card) -> Error {
+    let mut memory: Option<Lent> = None;
     let mut receiver: Option<(Token, usize, usize)> = None;
     let answer = |token: Token, result: Result<[u64; 3]>| {
         // A client that has ended no longer cares.
@@ -190,8 +197,11 @@ pub fn serve(listen: &Channel, space: &Space, card: &mut impl Card) -> Error {
                 token,
                 ..
             }) => {
-                let place = valid(words, memory.as_ref().map_or(0, Mapping::len));
+                let place = valid(words, memory.as_ref().map_or(0, Lent::len));
                 match words[0] {
+                    SEND | RECEIVE if memory.is_none() => {
+                        answer(token, Err(Failure::NotAttached));
+                    }
                     DESCRIBE => {
                         let Description { address, largest } = card.describe();
                         let mut packed = [0; 8];
@@ -202,7 +212,7 @@ pub fn serve(listen: &Channel, space: &Space, card: &mut impl Card) -> Error {
                     ATTACH => {
                         let attached = handle
                             .map(|handle| Memory::from_raw(handle.into_raw()))
-                            .and_then(|memory| Mapping::new(space, &memory, true).ok());
+                            .and_then(|memory| Lent::new(memory).ok());
                         if attached.is_none() {
                             answer(token, Err(Failure::Invalid));
                             continue;
@@ -210,7 +220,7 @@ pub fn serve(listen: &Channel, space: &Space, card: &mut impl Card) -> Error {
                         if let Some((old, ..)) = receiver.take() {
                             answer(old, Err(Failure::Replaced));
                         }
-                        let pages = attached.as_ref().map_or(0, Mapping::len) as u64 / PAGE;
+                        let pages = attached.as_ref().map_or(0, Lent::len) as u64 / PAGE;
                         memory = attached;
                         answer(token, Ok([pages, 0, 0]));
                     }
@@ -241,10 +251,10 @@ pub fn serve(listen: &Channel, space: &Space, card: &mut impl Card) -> Error {
             && let Some((token, offset, room)) = receiver.take()
         {
             if length <= room {
-                card.take(memory.as_ref().map(|memory| (memory, offset)));
-                answer(token, Ok([length as u64, 0, 0]));
+                let result = card.take(memory.as_ref().map(|memory| (memory, offset)));
+                answer(token, result.map(|()| [length as u64, 0, 0]));
             } else {
-                card.take(None);
+                let _ = card.take(None);
                 answer(token, Err(Failure::Invalid));
             }
         }

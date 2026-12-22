@@ -134,6 +134,18 @@ impl Memory {
     pub fn pages(&self) -> Result<u64> {
         Ok(inspect(self.0, Kind::Memory)?.rsi)
     }
+
+    /// Copy bytes from another object. Neither has to be mapped, and if one
+    /// is destroyed meanwhile, this only returns an error.
+    pub fn copy_from(&self, to: usize, source: &Memory, from: usize, bytes: usize) -> Result<()> {
+        const STEP: usize = kest_abi::COPY_BYTES as usize;
+        for done in (0..bytes).step_by(STEP) {
+            let (to, from) = ((to + done) as u64, (from + done) as u64);
+            let count = STEP.min(bytes - done) as u64;
+            call(Call::MemoryCopy, [self.0, to, source.0, from, count, 0])?;
+        }
+        Ok(())
+    }
 }
 
 impl Space {

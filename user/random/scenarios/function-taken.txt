@@ -1,0 +1,8 @@
+# Two drivers cannot be given the same function. The second line is ignored.
+main check-random
+device virtio-random
+service random virtio-random 00:04.0
+service other virtio-random 00:04.0
+expect init: ignored `other virtio-random 00:04.0`: the function is taken
+expect random: 600 words, none twice
+code 0

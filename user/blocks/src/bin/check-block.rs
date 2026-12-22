@@ -4,7 +4,7 @@
 
 use kest::block::{NAME, verify};
 use kest::object::Channel;
-use kest::{now, println, rights, startup};
+use kest::{now, println, rights, startup, system};
 
 kest::main!(main);
 
@@ -15,7 +15,14 @@ fn main() -> u64 {
         return 1;
     };
     let seed = now();
-    let result = verify([first, second], &startup::space(), &startup::budget(), seed);
+    let system = Channel::from_raw(startup::require(system::NAME));
+    let result = verify(
+        [first, second],
+        &startup::space(),
+        &startup::budget(),
+        seed,
+        || system::restart(&system, NAME).is_ok(),
+    );
     match result {
         Ok(()) => {
             println!("block: every promise held");

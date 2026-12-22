@@ -16,6 +16,9 @@ pub trait Hardware {
     /// Zero a whole frame.
     fn clear(&mut self, frame: Frame);
 
+    /// Copy bytes between two frames. Neither range leaves its frame.
+    fn copy(&mut self, to: (Frame, usize), from: (Frame, usize), bytes: usize);
+
     /// Nanoseconds since boot. Never runs backwards.
     fn now(&self) -> u64;
 

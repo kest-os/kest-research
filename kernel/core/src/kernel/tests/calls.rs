@@ -652,6 +652,77 @@ fn a_mapping_must_fit_the_object_and_the_user_half() {
 }
 
 #[test]
+fn a_copy_moves_exactly_the_bytes_asked_for() {
+    let mut rig = Rig::new();
+    let to = rig.make(Call::MemoryCreate, &[rig.budget, 3]);
+    // The bundle holds a different value in every word.
+    let copy = [to, 4090, rig.bundle, 4093, 4100];
+    rig.call(rig.init, Call::MemoryCopy, &copy).unwrap();
+    let byte = |rig: &Rig, handle: u64, at: u64| {
+        let handle = rig
+            .kernel
+            .slots
+            .handle(crate::kernel::slots::unpack(handle));
+        let frame = rig.kernel.page(handle.object.index, at / PAGE);
+        let word = rig.kernel.hardware.load(frame, (at % PAGE / 8) as usize);
+        word.to_le_bytes()[(at % 8) as usize]
+    };
+    for at in 0..3 * PAGE {
+        let expected = if (4090..4090 + 4100).contains(&at) {
+            byte(&rig, rig.bundle, at + 3)
+        } else {
+            0
+        };
+        assert_eq!(byte(&rig, to, at), expected, "byte {at}");
+    }
+}
+
+#[test]
+fn a_copy_obeys_rights_bounds_and_the_end_of_an_object() {
+    let mut rig = Rig::new();
+    let to = rig.make(Call::MemoryCreate, &[rig.budget, 1]);
+    let from = rig.make(Call::MemoryCreate, &[rig.budget, 2]);
+    let device = rig.make(Call::DeviceMemoryCreate, &[rig.machine, 0x1_0000_0000, 1]);
+    let read_only = rig.make(Call::Duplicate, &[to, rights::READ, 0]);
+    let write_only = rig.make(Call::Duplicate, &[from, rights::WRITE, 0]);
+    for (arguments, error) in [
+        ([read_only, 0, from, 0, 1], Error::Denied),
+        ([to, 0, write_only, 0, 1], Error::Denied),
+        ([rig.bundle, 0, from, 0, 1], Error::Denied),
+        ([to, 0, device, 0, 1], Error::Invalid),
+        ([device, 0, from, 0, 1], Error::Invalid),
+        ([to, 1, from, 0, PAGE], Error::Invalid),
+        ([to, 0, from, PAGE + 1, PAGE], Error::Invalid),
+        ([to, u64::MAX, from, 0, 2], Error::Invalid),
+        ([to, 0, from, 0, u64::MAX], Error::Invalid),
+        ([from, 0, from, 99, 100], Error::Invalid),
+        ([to, 0, rig.budget, 0, 1], Error::WrongKind),
+    ] {
+        let result = rig.call(rig.init, Call::MemoryCopy, &arguments);
+        assert_eq!(result, Err(error), "{arguments:?}");
+    }
+    let touching = [from, 0, from, 100, 100];
+    rig.call(rig.init, Call::MemoryCopy, &touching).unwrap();
+
+    // Not even a copy changes code that runs.
+    let child = rig.child(0);
+    let code = rights::READ | rights::EXECUTE;
+    let map = [child.space, to, 0x40_0000, 0, 1, code];
+    rig.call(rig.init, Call::Map, &map).unwrap();
+    let copy = [to, 0, from, 0, 8];
+    let result = rig.call(rig.init, Call::MemoryCopy, &copy);
+    assert_eq!(result, Err(Error::Occupied));
+
+    // A program that lent memory can take it away. The borrower only sees
+    // an error.
+    let lent = rig.make(Call::MemoryCreate, &[child.budget, 1]);
+    rig.call(rig.init, Call::Destroy, &[child.budget]).unwrap();
+    let copy = [from, 0, lent, 0, 8];
+    let result = rig.call(rig.init, Call::MemoryCopy, &copy);
+    assert_eq!(result, Err(Error::Gone));
+}
+
+#[test]
 fn an_unmapped_page_is_gone_at_once() {
     let mut rig = Rig::new();
     let memory = rig.make(Call::MemoryCreate, &[rig.budget, 1]);

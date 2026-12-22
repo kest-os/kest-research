@@ -94,6 +94,8 @@ impl Hardware for LoaderView {
         }
     }
 
+    fn copy(&mut self, _to: (Frame, usize), _from: (Frame, usize), _bytes: usize) {}
+
     fn now(&self) -> u64 {
         0
     }

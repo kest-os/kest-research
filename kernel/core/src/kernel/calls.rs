@@ -286,6 +286,11 @@ impl<H: Hardware> Kernel<'_, H> {
                 let address = self.page(memory, c).address();
                 self.set_register(thread, RDI, address);
             }
+            Call::MemoryCopy => {
+                let (to, _) = self.resolve(space, a, Kind::Memory, rights::WRITE)?;
+                let (from, _) = self.resolve(space, c, Kind::Memory, rights::READ)?;
+                self.copy(to, b, from, d, e)?;
+            }
             Call::Shutdown => {
                 self.resolve(space, a, Kind::Machine, rights::USE)?;
                 self.stopped = Some(b);

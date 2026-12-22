@@ -67,6 +67,7 @@ pub struct Identity {
 /// Memory that the function can reach, page by page.
 pub struct Buffer<'a> {
     pub mapping: Mapping<'a>,
+    pub memory: Memory,
     number: u64,
 }
 
@@ -126,7 +127,9 @@ impl Function {
         Ok(Memory::from_raw(memory.into_raw()))
     }
 
-    /// Signal `bits` on `channel` whenever the function raises `vector`.
+    /// Signal `bits` on `channel` whenever the function raises `vector`. Ask
+    /// for every interrupt before [`Function::start`], because the service
+    /// briefly turns the function off to find its table.
     pub fn interrupt(&self, vector: u16, channel: &Channel, bits: u64) -> Result<Interrupt> {
         let signal = channel.duplicate(rights::SIGNAL)?.into_raw();
         let words = [INTERRUPT, vector.into(), bits, 0];
@@ -143,6 +146,7 @@ impl Function {
         let memory = Memory::from_raw(memory.ok_or(Error::Invalid)?.into_raw());
         Ok(Buffer {
             mapping: Mapping::new(space, &memory, true)?,
+            memory,
             number,
         })
     }

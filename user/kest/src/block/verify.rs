@@ -61,16 +61,33 @@ impl Client<'_> {
         })
     }
 
+    /// The old provider may still have taken the first attempt.
+    fn attach_again(&self) -> Outcome {
+        loop {
+            match self.block.attach(&self.memory) {
+                Ok(()) => return Ok(()),
+                Err(Failure::Lost) => {}
+                Err(_) => return Err("attaching after a restart failed"),
+            }
+        }
+    }
+
     fn raw(&self, request: u64, sector: u64, count: u64, offset: u64) -> Result<()> {
         self.block.ask([request, sector, count, offset]).map(|_| ())
     }
 }
 
-pub fn run(clients: [Channel; 2], space: &Space, budget: &Budget, seed: u64) -> Outcome {
+pub fn run(
+    clients: [Channel; 2],
+    space: &Space,
+    budget: &Budget,
+    seed: u64,
+    mut restart: impl FnMut() -> bool,
+) -> Outcome {
     // A request before any memory is attached has nowhere to go.
     let early = clients[0].call([READ, 0, 1, 0]);
     ensure(
-        matches!(early, Ok([status, ..]) if status == Failure::Invalid as u64),
+        matches!(early, Ok([status, ..]) if status == Failure::NotAttached as u64),
         "a client without memory was served",
     )?;
     let mut attached = [const { None }; 2];
@@ -91,6 +108,8 @@ pub fn run(clients: [Channel; 2], space: &Space, budget: &Budget, seed: u64) -> 
     ensure(disk.sectors >= 8, "the disk is too small to test")?;
     ensure(!disk.read_only, "the disk cannot be written")?;
     let sectors = usize::try_from(disk.sectors).map_or(SECTORS, |s| s.min(SECTORS));
+
+    hostile_memory(&clients[1], budget)?;
 
     // Start from known contents, in the largest pieces that fit.
     let mut versions = [1_u32; SECTORS];
@@ -175,7 +194,56 @@ pub fn run(clients: [Channel; 2], space: &Space, budget: &Budget, seed: u64) -> 
         .block
         .attach(&clients[1].memory)
         .map_err(|_| "attaching again failed")?;
-    everything(&clients[1], &versions[..sectors])
+    everything(&clients[1], &versions[..sectors])?;
+
+    // What was flushed must still be there for the next provider.
+    if disk.volatile {
+        return Ok(());
+    }
+    for round in 0..3 {
+        for sector in (round..sectors).step_by(7) {
+            versions[sector] += 1;
+            clients[0].fill(0, sector, versions[sector]);
+            clients[0]
+                .raw(WRITE, sector as u64, 1, 0)
+                .map_err(|_| "a write failed")?;
+        }
+        clients[0].block.flush().map_err(|_| "a flush failed")?;
+        ensure(restart(), "the provider could not be restarted")?;
+        for client in &clients {
+            client.attach_again()?;
+        }
+        ensure(
+            clients[0].block.describe() == Ok(disk),
+            "the next provider describes another disk",
+        )?;
+        everything(&clients[round % 2], &versions[..sectors])
+            .map_err(|_| "flushed sectors did not survive a restart")?;
+    }
+    Ok(())
+}
+
+/// Lend memory and take it away. Only the requests may fail.
+fn hostile_memory(client: &Client<'_>, budget: &Budget) -> Outcome {
+    let short = budget.create(2, 4).map_err(|_| "no memory for the test")?;
+    let memory = short.memory(1).map_err(|_| "no memory for the test")?;
+    client
+        .block
+        .attach(&memory)
+        .map_err(|_| "attaching memory failed")?;
+    short.destroy().map_err(|_| "no memory for the test")?;
+    for request in [READ, WRITE] {
+        let result = client.raw(request, 0, 1, 0);
+        ensure(result.is_err(), "memory that is gone was used")?;
+        ensure(
+            result != Err(Failure::Lost),
+            "taking memory away ended the provider",
+        )?;
+    }
+    client
+        .block
+        .attach(&client.memory)
+        .map_err(|_| "attaching again failed")
 }
 
 /// Requests that break a rule, and proof that they changed nothing.

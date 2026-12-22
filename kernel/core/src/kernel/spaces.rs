@@ -3,7 +3,7 @@
 use super::*;
 use crate::inventory::PAGE_SIZE;
 use crate::tables::{self, ENTRIES};
-use kest_abi::{Error, USER_END, rights};
+use kest_abi::{COPY_BYTES, Error, USER_END, rights};
 
 /// Three levels of index frames.
 pub(super) const MAX_PAGES: u64 = (ENTRIES as u64).pow(3);
@@ -106,6 +106,53 @@ impl<H: Hardware> Kernel<'_, H> {
                 Frame::at(self.hardware.load(frame, slot as usize))
             }),
         }
+    }
+
+    /// Copy between two objects, page by page.
+    pub(super) fn copy(
+        &mut self,
+        to: Index,
+        to_offset: u64,
+        from: Index,
+        from_offset: u64,
+        bytes: u64,
+    ) -> Result<(), Error> {
+        let inside = |memory: &Memory, offset: u64| {
+            let end = offset.checked_add(bytes);
+            end.is_some_and(|end| end <= memory.pages * PAGE_SIZE)
+        };
+        let (target, source) = (self.slots.memory(to), self.slots.memory(from));
+        let device = matches!(source.backing, Backing::Fixed { device: true, .. });
+        let fixed = matches!(target.backing, Backing::Fixed { .. });
+        let overlap = to == from
+            && to_offset < from_offset.saturating_add(bytes)
+            && from_offset < to_offset.saturating_add(bytes);
+        if bytes > COPY_BYTES
+            || !inside(target, to_offset)
+            || !inside(source, from_offset)
+            || device
+            || fixed
+            || overlap
+        {
+            return Err(Error::Invalid);
+        }
+        // Code must not change under a program that runs it.
+        if target.executable > 0 {
+            return Err(Error::Occupied);
+        }
+        let mut done = 0;
+        while done < bytes {
+            let place = |offset: u64| (offset / PAGE_SIZE, (offset % PAGE_SIZE) as usize);
+            let (to_page, to_byte) = place(to_offset + done);
+            let (from_page, from_byte) = place(from_offset + done);
+            let room = PAGE_SIZE as usize - to_byte.max(from_byte);
+            let count = room.min((bytes - done) as usize);
+            let target = (self.page(to, to_page), to_byte);
+            let source = (self.page(from, from_page), from_byte);
+            self.hardware.copy(target, source, count);
+            done += count as u64;
+        }
+        Ok(())
     }
 
     pub(super) fn destroy_memory(&mut self, index: Index) {

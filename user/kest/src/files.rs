@@ -20,6 +20,10 @@
 //!
 //! # What a provider promises
 //!
+//! - Each client, told apart by its badge, attaches its own memory to one
+//!   provider. Without it a request is refused with
+//!   [`Failure::NotAttached`]. Nothing that a client does to its memory can
+//!   harm the provider or another client.
 //! - A file is named by a number while the provider runs. The number stays
 //!   the same when the file is renamed and never names another file. After
 //!   the file is removed it is refused with [`Failure::NotFound`]. Numbers
@@ -45,7 +49,7 @@
 //! A provider implements [`Store`] and hands it to [`serve`]. The program
 //! `check-files` tests a provider against these promises.
 
-use crate::map::Mapping;
+use crate::map::{Buffer, Lent, Mapping};
 use crate::object::{Channel, Memory, Message, Space};
 use crate::{Error, PAGE, rights};
 
@@ -66,7 +70,7 @@ pub const NAME: &str = "files";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u64)]
 pub enum Failure {
-    /// The request makes no sense, or no memory is attached.
+    /// The request makes no sense.
     Invalid = 1,
     NotFound = 2,
     NoSpace = 3,
@@ -78,10 +82,12 @@ pub enum Failure {
     Lost = 6,
     /// The provider is gone, or never saw the request.
     Gone = 7,
+    /// This client has not attached memory to this provider.
+    NotAttached = 8,
 }
 
 impl Failure {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Invalid,
         Self::NotFound,
         Self::NoSpace,
@@ -89,6 +95,7 @@ impl Failure {
         Self::Busy,
         Self::Lost,
         Self::Gone,
+        Self::NotAttached,
     ];
 }
 
@@ -236,23 +243,11 @@ pub trait Store {
     fn find(&mut self, name: Name, create: bool) -> Result<(File, u64)>;
 
     /// Copy up to `length` bytes to the start of `memory`. Returns how many.
-    fn read(
-        &mut self,
-        file: File,
-        position: u64,
-        length: usize,
-        memory: &Mapping<'_>,
-    ) -> Result<usize>;
+    fn read(&mut self, file: File, position: u64, length: usize, memory: &Lent) -> Result<usize>;
 
     /// Copy `length` bytes, at least one, from the start of `memory`. The
     /// client may change its memory at any time.
-    fn write(
-        &mut self,
-        file: File,
-        position: u64,
-        length: usize,
-        memory: &Mapping<'_>,
-    ) -> Result<()>;
+    fn write(&mut self, file: File, position: u64, length: usize, memory: &Lent) -> Result<()>;
 
     fn resize(&mut self, file: File, size: u64) -> Result<()>;
     fn rename(&mut self, file: File, name: Name) -> Result<()>;
@@ -265,8 +260,10 @@ pub trait Store {
 const CLIENTS: usize = 32;
 
 /// Answer clients one at a time until the channel is gone.
-pub fn serve(listen: &Channel, space: &Space, store: &mut impl Store) -> Error {
-    let mut clients: [Option<(u64, Mapping<'_>)>; CLIENTS] = [const { None }; CLIENTS];
+///
+/// `scratch` is a buffer of at least one page that names pass through.
+pub fn serve(listen: &Channel, scratch: &Buffer<'_>, store: &mut impl Store) -> Error {
+    let mut clients: [Option<(u64, Lent)>; CLIENTS] = [const { None }; CLIENTS];
     loop {
         let (badge, words, handle, token) = match listen.receive(crate::FOREVER) {
             Ok(Message::Call {
@@ -285,7 +282,7 @@ pub fn serve(listen: &Channel, space: &Space, store: &mut impl Store) -> Error {
             let slot = known.or_else(|| clients.iter().position(Option::is_none));
             let memory = handle
                 .map(|handle| Memory::from_raw(handle.into_raw()))
-                .and_then(|memory| Mapping::new(space, &memory, true).ok());
+                .and_then(|memory| Lent::new(memory).ok());
             match (slot, memory) {
                 (Some(slot), Some(memory)) => {
                     let pages = memory.len() as u64 / PAGE;
@@ -298,8 +295,8 @@ pub fn serve(listen: &Channel, space: &Space, store: &mut impl Store) -> Error {
         } else {
             known
                 .and_then(|at| clients[at].as_ref())
-                .ok_or(Failure::Invalid)
-                .and_then(|(_, memory)| perform(words, memory, store))
+                .ok_or(Failure::NotAttached)
+                .and_then(|(_, memory)| perform(words, memory, scratch, store))
         };
         // A client that has ended no longer cares.
         let _ = token.reply(match answer {
@@ -309,14 +306,20 @@ pub fn serve(listen: &Channel, space: &Space, store: &mut impl Store) -> Error {
     }
 }
 
-fn perform(words: [u64; 4], memory: &Mapping<'_>, store: &mut impl Store) -> Result<[u64; 3]> {
+fn perform(
+    words: [u64; 4],
+    memory: &Lent,
+    scratch: &Buffer<'_>,
+    store: &mut impl Store,
+) -> Result<[u64; 3]> {
     let [request, a, b, c] = words;
     let name = |length: u64| {
         let mut bytes = [0; NAME_BYTES];
         let length = usize::try_from(length).ok();
         let bytes = length.and_then(|length| bytes.get_mut(..length));
         let bytes = bytes.ok_or(Failure::Invalid)?;
-        memory.copy_out(0, bytes);
+        memory.get(0, &scratch.memory, 0, bytes.len())?;
+        scratch.mapping.copy_out(0, bytes);
         Name::new(bytes).ok_or(Failure::Invalid)
     };
     let file = File(a);
@@ -343,7 +346,8 @@ fn perform(words: [u64; 4], memory: &Mapping<'_>, store: &mut impl Store) -> Res
         REMOVE => store.remove(file).map(|()| [0; 3]),
         LIST => {
             let (file, size, name) = store.list(a)?;
-            memory.copy_in(0, name.as_bytes());
+            scratch.mapping.copy_in(0, name.as_bytes());
+            memory.put(0, &scratch.memory, 0, name.as_bytes().len())?;
             Ok([file.0, size, name.as_bytes().len() as u64])
         }
         SYNC => store.sync().map(|()| [0; 3]),

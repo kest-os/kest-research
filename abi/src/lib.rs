@@ -17,6 +17,8 @@ pub const PAGE: u64 = 4096;
 pub const USER_END: u64 = 0x0000_7fff_ffff_f000;
 /// A deadline that never arrives.
 pub const FOREVER: u64 = u64::MAX;
+/// The most that one [`Call::MemoryCopy`] moves.
+pub const COPY_BYTES: u64 = 1 << 20;
 /// Asks for an interrupt that a device raises by writing to memory.
 pub const MESSAGE: u64 = u64::MAX;
 
@@ -115,6 +117,11 @@ numbered! {
         /// `page`. Address in RDI. The caller must stop the device before
         /// the memory goes away, because the kernel cannot.
         MemoryAddress = 27,
+        /// Copy between two memory objects without mapping either. `to`,
+        /// `offset`, `from`, `offset`, `bytes`, at most [`COPY_BYTES`]. If
+        /// one of them has been destroyed, only the call fails. The ranges
+        /// must not overlap.
+        MemoryCopy = 28,
     }
 }
 

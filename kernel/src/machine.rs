@@ -116,6 +116,16 @@ impl Hardware for Machine {
         unsafe { self.pointer(frame, 0).write_bytes(0, ENTRIES) }
     }
 
+    fn copy(&mut self, to: (Frame, usize), from: (Frame, usize), bytes: usize) {
+        let limit = ENTRIES * 8;
+        assert!(to.1 + bytes <= limit && from.1 + bytes <= limit);
+        let target = self.pointer(to.0, 0).cast::<u8>().wrapping_add(to.1);
+        let source = self.pointer(from.0, 0).cast::<u8>().wrapping_add(from.1);
+        // SAFETY: As for `load` and `store`. Core has checked that the
+        // ranges do not overlap.
+        unsafe { arch::copy(target, source, bytes) }
+    }
+
     fn now(&self) -> u64 {
         self.clock.now()
     }

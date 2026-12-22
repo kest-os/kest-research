@@ -2,7 +2,7 @@
 //!
 //! | Request | Words | Answer |
 //! | --- | --- | --- |
-//! | [`DESCRIBE`] | | sectors, and one if they cannot be written |
+//! | [`DESCRIBE`] | | sectors, one if they cannot be written, and one if they end with the provider |
 //! | [`ATTACH`] | and memory for transfers | its pages |
 //! | [`READ`] | first sector, count, offset in the memory | |
 //! | [`WRITE`] | first sector, count, offset in the memory | |
@@ -13,7 +13,11 @@
 //! # What a provider promises
 //!
 //! - Each client, told apart by its badge, has its own memory. Attaching
-//!   again replaces it.
+//!   again replaces it. A request without memory is refused with
+//!   [`Failure::NotAttached`]. Memory is attached to one provider only, so a
+//!   client whose provider was replaced attaches again.
+//! - Nothing that a client does to its memory can harm the provider or
+//!   another client.
 //! - A read or write covers whole sectors, at least one and at most what the
 //!   memory holds. The offset is a multiple of 512. A request that breaks a
 //!   rule is refused with [`Failure::Invalid`], and one that reaches past
@@ -22,14 +26,14 @@
 //! - A read returns what the last successful write to each sector left, by
 //!   any client. Sectors that were not named keep their value.
 //! - After a successful flush, every earlier successful write survives the
-//!   end of the provider.
+//!   end of the provider, unless it describes its sectors as volatile.
 //! - After [`Failure::Device`], or if the provider ends during a write, the
 //!   sectors it named hold their old or their new value, each by itself.
 //!
 //! A provider implements [`Disk`] and hands it to [`serve`], which makes
 //! every check above. [`verify`] tests a provider against these promises.
 
-use crate::map::Mapping;
+use crate::map::{Lent, Mapping};
 use crate::object::{Channel, Memory, Message, Space};
 use crate::{Error, PAGE, rights};
 
@@ -46,7 +50,7 @@ pub const NAME: &str = "block";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u64)]
 pub enum Failure {
-    /// The request makes no sense, or no memory is attached.
+    /// The request makes no sense.
     Invalid = 1,
     /// It reaches past the last sector.
     OutOfRange = 2,
@@ -59,10 +63,12 @@ pub enum Failure {
     Lost = 6,
     /// The provider is gone, or never saw the request.
     Gone = 7,
+    /// This client has not attached memory to this provider.
+    NotAttached = 8,
 }
 
 impl Failure {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Invalid,
         Self::OutOfRange,
         Self::ReadOnly,
@@ -70,6 +76,7 @@ impl Failure {
         Self::Busy,
         Self::Lost,
         Self::Gone,
+        Self::NotAttached,
     ];
 }
 
@@ -89,6 +96,8 @@ pub type Result<T> = core::result::Result<T, Failure>;
 pub struct Description {
     pub sectors: u64,
     pub read_only: bool,
+    /// The sectors last only as long as the provider.
+    pub volatile: bool,
 }
 
 /// A client with its transfer memory.
@@ -123,10 +132,11 @@ impl<'a> Block<'a> {
     }
 
     pub fn describe(&self) -> Result<Description> {
-        let [sectors, read_only, _] = self.ask([DESCRIBE, 0, 0, 0])?;
+        let [sectors, read_only, volatile] = self.ask([DESCRIBE, 0, 0, 0])?;
         Ok(Description {
             sectors,
             read_only: read_only != 0,
+            volatile: volatile != 0,
         })
     }
 
@@ -211,11 +221,11 @@ pub trait Disk {
 
     /// Copy sectors into `memory` at `transfer.offset`. On an error the
     /// memory may hold anything within the transfer.
-    fn read(&mut self, transfer: Transfer, memory: &Mapping<'_>) -> Result<()>;
+    fn read(&mut self, transfer: Transfer, memory: &Lent) -> Result<()>;
 
     /// Copy sectors from `memory` at `transfer.offset`. The client may
     /// change its memory at any time.
-    fn write(&mut self, transfer: Transfer, memory: &Mapping<'_>) -> Result<()>;
+    fn write(&mut self, transfer: Transfer, memory: &Lent) -> Result<()>;
 
     /// Make every finished write survive the end of this program.
     fn flush(&mut self) -> Result<()>;
@@ -225,8 +235,8 @@ pub trait Disk {
 const CLIENTS: usize = 32;
 
 /// Answer clients one at a time until the channel is gone.
-pub fn serve(listen: &Channel, space: &Space, disk: &mut impl Disk) -> Error {
-    let mut clients: [Option<(u64, Mapping<'_>)>; CLIENTS] = [const { None }; CLIENTS];
+pub fn serve(listen: &Channel, disk: &mut impl Disk) -> Error {
+    let mut clients: [Option<(u64, Lent)>; CLIENTS] = [const { None }; CLIENTS];
     loop {
         let (badge, words, handle, token) = match listen.receive(crate::FOREVER) {
             Ok(Message::Call {
@@ -245,13 +255,17 @@ pub fn serve(listen: &Channel, space: &Space, disk: &mut impl Disk) -> Error {
         let answer = match words[0] {
             DESCRIBE => {
                 let description = disk.describe();
-                Ok([description.sectors, description.read_only.into(), 0])
+                Ok([
+                    description.sectors,
+                    description.read_only.into(),
+                    description.volatile.into(),
+                ])
             }
             ATTACH => {
                 let slot = known.or_else(|| clients.iter().position(Option::is_none));
                 let memory = handle
                     .map(|handle| Memory::from_raw(handle.into_raw()))
-                    .and_then(|memory| Mapping::new(space, &memory, true).ok());
+                    .and_then(|memory| Lent::new(memory).ok());
                 match (slot, memory) {
                     (Some(slot), Some(memory)) => {
                         let pages = memory.len() as u64 / PAGE;
@@ -262,7 +276,7 @@ pub fn serve(listen: &Channel, space: &Space, disk: &mut impl Disk) -> Error {
                     (_, None) => Err(Failure::Invalid),
                 }
             }
-            READ | WRITE => memory.ok_or(Failure::Invalid).and_then(|memory| {
+            READ | WRITE => memory.ok_or(Failure::NotAttached).and_then(|memory| {
                 let transfer = transfer(words, disk.describe(), memory.len())?;
                 if words[0] == READ {
                     disk.read(transfer, memory)?;
@@ -286,13 +300,15 @@ pub fn serve(listen: &Channel, space: &Space, disk: &mut impl Disk) -> Error {
 /// reports the first promise that did not hold.
 ///
 /// `clients` are two handles to the same provider with different badges.
+/// `restart` ends the provider and has another one take over.
 pub fn verify(
     clients: [Channel; 2],
     space: &Space,
     budget: &crate::object::Budget,
     seed: u64,
+    restart: impl FnMut() -> bool,
 ) -> core::result::Result<(), &'static str> {
-    verify::run(clients, space, budget, seed)
+    verify::run(clients, space, budget, seed, restart)
 }
 
 mod verify;
@@ -306,6 +322,7 @@ mod tests {
     const DISK: Description = Description {
         sectors: 100,
         read_only: false,
+        volatile: false,
     };
 
     #[test]

@@ -117,6 +117,16 @@ impl Hardware for Machine {
         self.memory.insert(frame, Box::new([0; ENTRIES]));
     }
 
+    fn copy(&mut self, to: (Frame, usize), from: (Frame, usize), bytes: usize) {
+        for index in 0..bytes {
+            let (source, target) = (from.1 + index, to.1 + index);
+            let byte = self.load(from.0, source / 8).to_le_bytes()[source % 8];
+            let mut word = self.load(to.0, target / 8).to_le_bytes();
+            word[target % 8] = byte;
+            self.store(to.0, target / 8, u64::from_le_bytes(word));
+        }
+    }
+
     fn now(&self) -> u64 {
         self.time
     }

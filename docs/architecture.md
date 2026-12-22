@@ -39,6 +39,8 @@ Signals are bits that accumulate until someone receives them. Interrupts arrive 
 
 [Memory](../kernel/core/src/kernel/spaces.rs) is allocated and cleared when it is created. An access to a mapped page never waits or fails later. No memory object is writable and executable at the same time, in one mapping or across several. A launcher writes code first, removes that mapping and then maps it for execution.
 
+One call copies between two memory objects without mapping either. Services use it to move their clients' data. If a client destroys memory that it lent, the copy fails and the service carries on.
+
 ### Time
 
 Budgets with runnable threads take [turns](../kernel/core/src/kernel/schedule.rs) of 5 ms, however many threads each has. A caller hands the rest of its turn to the receiver. A thread woken by an interrupt runs at once within the current turn. There are no priorities or limits on CPU time yet.

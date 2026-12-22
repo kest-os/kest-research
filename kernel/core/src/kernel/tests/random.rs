@@ -400,6 +400,13 @@ impl World {
                     0,
                 ]
             }
+            Call::MemoryCopy => {
+                let to = self.handle(thread, memory, rights::WRITE);
+                let from = self.handle(thread, memory, rights::READ);
+                let mut offset = || self.random.below(3 * PAGE);
+                let (a, b, bytes) = (offset(), offset(), offset());
+                [to, a, from, b, bytes, 0]
+            }
             Call::DeviceMemoryCreate => {
                 let physical = (0xf_fff8 + self.random.below(16)) * PAGE;
                 [

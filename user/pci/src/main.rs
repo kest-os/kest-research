@@ -10,6 +10,7 @@
 use kest::map::Mapping;
 use kest::object::{Budget, Channel, Machine, Memory, Message, Ports, Space};
 use kest::pci::{ADDRESS, BUFFER, CONFIGURATION, IDENTITY, INTERRUPT, REGISTERS, RESET, START};
+use kest::startup::Own;
 use kest::{Error, FOREVER, PAGE, Result, rights, startup};
 
 kest::main!(main);
@@ -45,8 +46,8 @@ const BUFFER_PAGES: u64 = 1024;
 const VECTORS: usize = 16;
 
 struct Service {
-    space: Space,
-    budget: Budget,
+    space: Own<Space>,
+    budget: Own<Budget>,
     machine: Machine,
     ports: Ports,
     loans: [Option<Loan>; LOANS],

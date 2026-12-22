@@ -12,7 +12,8 @@ use kest::console::{CHUNK, Console, NAME};
 use kest::launch::Launch;
 use kest::map::Mapping;
 use kest::object::{Budget, Channel, Memory, Message, Space};
-use kest::{Error, FOREVER, PAGE, Result, print, println, rights, startup, thread};
+use kest::startup::Own;
+use kest::{Error, FOREVER, PAGE, Result, print, println, rights, startup, system, thread};
 
 kest::main!(main);
 
@@ -28,14 +29,16 @@ Ctrl-C stops a running program.
 
   ls      list the programs and files in the bundle
   free    show what this shell may still use
+  restart SERVICE
+          end a service and have another one take over
   help    show this text
   exit    stop the machine
 
 Ctrl-\\ ends the console driver itself. Another one takes over.";
 
 struct Shell {
-    space: Space,
-    budget: Budget,
+    space: Own<Space>,
+    budget: Own<Budget>,
     console: Console,
     events: Channel,
     files: &'static [u8],
@@ -87,6 +90,14 @@ fn main() -> u64 {
             "" => {}
             "help" => println!("{HELP}"),
             "exit" => return arguments.trim().parse().unwrap_or(0),
+            "restart" => {
+                let system = Channel::from_raw(startup::require(system::NAME));
+                if let Err(error) = system::restart(&system, arguments.trim()) {
+                    println!("restart: {error:?}");
+                }
+                // The handle stays open for the next time.
+                system.into_raw();
+            }
             "ls" => {
                 for file in bundle::files(shell.files) {
                     println!("{:>8}  {}", file.bytes.len(), file.name);

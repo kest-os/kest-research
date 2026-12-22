@@ -72,7 +72,7 @@ fn run() -> Outcome {
 
     let early = service.call([RECEIVE, 0, 1, 0]);
     ensure(
-        matches!(early, Ok([status, ..]) if status == Failure::Invalid as u64),
+        matches!(early, Ok([status, ..]) if status == Failure::NotAttached as u64),
         "a client without memory was served",
     )?;
     let memory = budget.memory(2).map_err(|_| "no memory")?;

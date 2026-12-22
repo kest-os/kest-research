@@ -1,0 +1,9 @@
+# The shell can replace a running service, and refuses a name it cannot find.
+device virtio-random
+service random virtio-random 00:04.0
+type restart nothing
+type restart random
+type exit
+expect restart: Invalid
+expect init: restarted virtio-random
+code 0
