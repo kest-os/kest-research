@@ -1,8 +1,9 @@
 //! Threads, deadlines and who runs next.
 //!
-//! Budgets take turns, so a budget with many threads gets no more time than
-//! one with a single thread. Each has one turn before any has another, and
-//! what is left of an interrupted turn is not lost. A thread that hands work
+//! Budgets with a share of the CPU take turns of that length. Threads of the
+//! others run on the turns of the budget that theirs was taken from, so nobody
+//! gains time by making more threads or budgets. Each has one turn before any
+//! has another, and what is left of a turn is not lost. A thread that hands work
 //! to another through a channel also hands over the rest of the turn. One
 //! that an interrupt wakes runs at once, but on the turn of its own budget.
 
@@ -35,6 +36,7 @@ impl<H: Hardware> Kernel<'_, H> {
             deadline: FOREVER,
             timed: false,
             turn: Ref::default(),
+            slice: SLICE,
         };
         let index = self.insert(Node::Thread(thread), budget).inspect_err(|_| {
             self.give_back(context);
@@ -134,7 +136,7 @@ impl<H: Hardware> Kernel<'_, H> {
     /// its budget.
     fn enqueue(&mut self, index: Index, first: bool) {
         self.slots.thread_mut(index).state = State::Ready;
-        let budget = self.slots[index].budget;
+        let budget = self.runs_on(index);
         let waiting = self.slots.budget(budget).runnable.first != NONE;
         if first {
             on_list!(
@@ -178,8 +180,9 @@ impl<H: Hardware> Kernel<'_, H> {
     }
 
     fn dequeue(&mut self, index: Index) {
-        self.slots.thread_mut(index).turn = Ref::default();
-        let budget = self.slots[index].budget;
+        let thread = self.slots.thread_mut(index);
+        (thread.turn, thread.slice) = (Ref::default(), SLICE);
+        let budget = self.runs_on(index);
         on_list!(
             self.slots,
             budget(budget).runnable,
@@ -196,7 +199,7 @@ impl<H: Hardware> Kernel<'_, H> {
     pub(super) fn wake(&mut self, index: Index) {
         self.cancel_timer(index);
         if self.interrupting {
-            let budget = self.slots[index].budget;
+            let budget = self.runs_on(index);
             self.enqueue(index, self.time_left(budget) > 0);
             return;
         }
@@ -210,24 +213,78 @@ impl<H: Hardware> Kernel<'_, H> {
     /// Take a thread off this CPU although it could go on. If something is
     /// left of the turn, only threads that an interrupt wakes go first.
     pub(super) fn pause(&mut self, index: Index, now: u64) {
-        let Cpu { turn, turn_end, .. } = self.cpus[self.cpu];
+        let Cpu {
+            turn, slice_end, ..
+        } = self.cpus[self.cpu];
         self.cpus[self.cpu].current = NONE;
         self.leave_turn(now);
-        self.enqueue(index, now < turn_end);
-        if now < turn_end {
-            self.slots.thread_mut(index).turn = turn;
+        if now < slice_end {
+            self.enqueue(index, true);
+            let thread = self.slots.thread_mut(index);
+            (thread.turn, thread.slice) = (turn, slice_end - now);
+            return;
         }
+        let budget = self.runs_on(index);
+        let lender = self.slots.resolve(turn).unwrap_or(budget);
+        let (lent, on_turn) = (lender != budget, self.is_on_turn(lender));
+        self.enqueue(index, lent && on_turn);
+        if on_turn {
+            // Only its slice is over. The others go on with the turn first.
+            if lent {
+                self.slots.thread_mut(index).turn = turn;
+                let mut threads = self.slots.budget(budget).runnable;
+                self.go_behind(&mut threads, index, lender);
+                self.slots.budget_mut(budget).runnable = threads;
+            }
+            let mut ring = self.ring;
+            self.go_behind(&mut ring, budget, lender);
+            self.ring = ring;
+        }
+    }
+
+    /// Move a thread or a budget to the front of its list, but behind all
+    /// there that would go on with the turn of `lender`.
+    fn go_behind(&mut self, list: &mut List, index: Index, lender: Index) {
+        self.slots.unlink(list, Role::Queue, index);
+        let mut next = list.first;
+        while next != NONE && self.goes_on_with(next, lender) {
+            next = self.slots.next(next, Role::Queue);
+        }
+        self.slots.insert_before(list, Role::Queue, next, index);
+    }
+
+    fn goes_on_with(&self, index: Index, lender: Index) -> bool {
+        let thread = match &self.slots[index].node {
+            Node::Budget(budget) => budget.runnable.first,
+            _ => index,
+        };
+        index == lender || self.slots.resolve(self.slots.thread(thread).turn) == Some(lender)
     }
 
     /// What a budget may still use before the others have had their turns.
     fn time_left(&self, budget: Index) -> u64 {
+        let budget = self.slots.budget(budget);
+        if budget.lap < self.lap {
+            (budget.share - budget.given) * SHARE_TIME
+        } else {
+            budget.left
+        }
+    }
+
+    /// Whether a budget has begun its turn and not used it up.
+    fn is_on_turn(&self, budget: Index) -> bool {
         let &Budget { lap, left, .. } = self.slots.budget(budget);
-        if lap < self.lap { TURN } else { left }
+        lap == self.lap && left > 0
+    }
+
+    /// The budget on whose turns a thread runs.
+    fn runs_on(&self, thread: Index) -> Index {
+        self.slots.budget(self.slots[thread].budget).runs_on
     }
 
     /// Go on with what `budget` has left of its turn, or begin its next one.
-    /// Its other threads go last meanwhile.
-    fn begin_turn(&mut self, budget: Index, now: u64) {
+    /// Its other threads go last until the `slice` of this one is over.
+    fn begin_turn(&mut self, budget: Index, slice: u64, now: u64) {
         self.go_last(budget);
         if self.time_left(budget) == 0 {
             self.lap += 1;
@@ -236,6 +293,7 @@ impl<H: Hardware> Kernel<'_, H> {
         let cpu = &mut self.cpus[self.cpu];
         cpu.turn = self.slots.reference(budget);
         cpu.turn_end = now + left;
+        cpu.slice_end = now + left.min(slice);
         cpu.hint = Ref::default();
         let budget = self.slots.budget_mut(budget);
         (budget.lap, budget.left) = (lap, left);
@@ -244,6 +302,7 @@ impl<H: Hardware> Kernel<'_, H> {
     /// Keep what is left of the turn that this CPU is on for later.
     fn leave_turn(&mut self, now: u64) {
         let cpu = &mut self.cpus[self.cpu];
+        cpu.slice_end = 0;
         let left = core::mem::take(&mut cpu.turn_end).saturating_sub(now);
         if let Some(index) = self.slots.resolve(core::mem::take(&mut cpu.turn)) {
             let budget = self.slots.budget_mut(index);
@@ -266,7 +325,7 @@ impl<H: Hardware> Kernel<'_, H> {
     /// turn if that was lent. A server keeps its own for other clients.
     pub(super) fn return_turn(&mut self) {
         let Cpu { turn, current, .. } = self.cpus[self.cpu];
-        let own = self.slots[current].budget;
+        let own = self.runs_on(current);
         self.cpus[self.cpu].lent = self.slots.resolve(turn) != Some(own);
     }
 
@@ -356,7 +415,7 @@ impl<H: Hardware> Kernel<'_, H> {
         let now = self.hardware.now();
         let state = self.cpus[cpu];
         let mut chosen = state.current;
-        if chosen != NONE && now >= state.turn_end {
+        if chosen != NONE && now >= state.slice_end {
             self.pause(chosen, now);
             chosen = NONE;
         }
@@ -366,18 +425,18 @@ impl<H: Hardware> Kernel<'_, H> {
             // runs.
             let hint = core::mem::take(&mut self.cpus[cpu].hint);
             let ready = self.slots.resolve(hint).filter(|&index| {
-                now < state.turn_end && self.slots.thread(index).state == State::Ready
+                now < state.slice_end && self.slots.thread(index).state == State::Ready
             });
             if ready.is_none() || !state.lent {
                 self.leave_turn(now);
             }
             if let Some(index) = ready
-                && let budget = self.slots[index].budget
+                && let budget = self.runs_on(index)
                 && (state.lent || self.time_left(budget) > 0)
             {
                 self.dequeue(index);
                 if !state.lent {
-                    self.begin_turn(budget, now);
+                    self.begin_turn(budget, SLICE, now);
                 }
                 chosen = index;
             }
@@ -401,7 +460,7 @@ impl<H: Hardware> Kernel<'_, H> {
                 deadline: self.first_deadline(),
             };
         }
-        let mut deadline = self.cpus[cpu].turn_end.min(self.first_deadline());
+        let mut deadline = self.cpus[cpu].slice_end.min(self.first_deadline());
         if now < self.cpus[cpu].patience && self.only_hint_waits(cpu) {
             deadline = deadline.min(self.cpus[cpu].patience);
         } else if self.ring.first != NONE {
@@ -423,12 +482,17 @@ impl<H: Hardware> Kernel<'_, H> {
         loop {
             let budget = self.ring.first;
             let index = self.slots.budget(budget).runnable.first;
-            let paused = self.slots.resolve(self.slots.thread(index).turn);
+            let Thread { turn, slice, .. } = *self.slots.thread(index);
+            let paused = self.slots.resolve(turn);
             self.dequeue(index);
-            self.go_last(budget);
+            // A thread that was lent a turn may have brought its budget to
+            // the front. If that has yet to have its own turn, it stays.
+            if self.time_left(budget) == 0 {
+                self.go_last(budget);
+            }
             let turn = paused.unwrap_or(budget);
             if turn == budget || self.time_left(turn) > 0 {
-                self.begin_turn(turn, now);
+                self.begin_turn(turn, slice, now);
                 return index;
             }
             // Others have used up the turn that it was lent. It has lost its

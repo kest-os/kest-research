@@ -5,7 +5,7 @@ use crate::frames::Frame;
 use crate::hardware::Hardware;
 use crate::inventory::PAGE_SIZE;
 use crate::kernel::slots::{Index, List, NONE, Node, Ref, Role};
-use crate::kernel::{Backing, CPUS, Device, State, TURN, spaces};
+use crate::kernel::{Backing, CPUS, Device, SHARE_TIME, State, spaces};
 use crate::tables::{self, ENTRIES, PRESENT, USER_ENTRIES};
 use kest_abi::rights;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -141,13 +141,14 @@ pub fn audit(kernel: &TestKernel) {
                     .filter(|&i| slots[i].budget == index)
                     .collect();
                 assert_eq!(owned.iter().copied().collect::<BTreeSet<_>>(), charged);
-                let (mut frames, mut objects) = (0, 0);
+                let (mut frames, mut objects, mut given) = (0, 0, 0);
                 for child in owned {
                     objects += 1;
                     match &slots[child].node {
                         Node::Budget(child) => {
                             frames += child.frame_limit;
                             objects += child.object_limit;
+                            given += child.share;
                         }
                         Node::Space(space) => frames += space.tables,
                         Node::Thread(_) => frames += 1,
@@ -159,13 +160,22 @@ pub fn audit(kernel: &TestKernel) {
                 }
                 assert_eq!((budget.frames, budget.objects), (frames, objects));
                 assert!(frames <= budget.frame_limit && objects <= budget.object_limit);
+                assert_eq!(budget.given, given);
+                assert!(given == 0 || given < budget.share);
+                let runs_on = if budget.share > 0 {
+                    index
+                } else {
+                    slots.budget(slot.budget).runs_on
+                };
+                assert_eq!(budget.runs_on, runs_on);
                 let useful = expected > 0 || objects > 0 || index == kernel.root_budget;
                 assert!(useful, "an empty budget has no name");
-                assert!(budget.lap <= kernel.lap && budget.left <= TURN);
+                assert!(budget.lap <= kernel.lap);
+                assert!(budget.left <= budget.share * SHARE_TIME);
                 let ring = members(kernel, kernel.ring, Role::Queue);
                 assert_eq!(ring.contains(&index), budget.runnable != List::default());
                 for thread in members(kernel, budget.runnable, Role::Queue) {
-                    assert_eq!(slots[thread].budget, index);
+                    assert_eq!(slots.budget(slots[thread].budget).runs_on, index);
                     assert_eq!(threads.insert(thread, State::Ready), None);
                 }
             }

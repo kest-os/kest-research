@@ -6,10 +6,14 @@ use crate::context::{self, ARGUMENTS, R8, R9, R10, R12, R13, RAX, RDI, RDX, RSI}
 use crate::frames::Frame;
 use crate::hardware::Hardware;
 use crate::kernel::slots::{Index, Node, Role};
-use crate::kernel::{Event, LINES, MESSAGES, Next, PATIENCE, State, TURN};
+use crate::kernel::{Event, LINES, MESSAGES, Next, PATIENCE, SHARE_TIME, State};
 use kest_abi::bundle::{INIT_CODE, INIT_DATA, INIT_STACK_TOP};
 use kest_abi::{Call, Error, FOREVER, Kind, MESSAGE, Message, PAGE, rights};
 use std::vec::Vec;
+
+/// What each child has, and how long its turns are.
+pub(super) const CHILD_SHARE: u64 = 100;
+pub(super) const TURN: u64 = CHILD_SHARE * SHARE_TIME;
 
 pub(super) struct Rig {
     pub kernel: TestKernel,
@@ -31,7 +35,7 @@ impl Drop for Rig {
 }
 
 /// What a thread sees after its last call.
-type Registers = [u64; crate::tables::ENTRIES];
+pub(super) type Registers = [u64; crate::tables::ENTRIES];
 
 impl Rig {
     pub fn new() -> Self {
@@ -99,7 +103,12 @@ impl Rig {
         }
     }
 
-    fn call(&mut self, thread: Index, call: Call, arguments: &[u64]) -> Result<Registers, Error> {
+    pub fn call(
+        &mut self,
+        thread: Index,
+        call: Call,
+        arguments: &[u64],
+    ) -> Result<Registers, Error> {
         self.start(thread, call, arguments);
         self.result(thread)
     }
@@ -116,7 +125,11 @@ impl Rig {
 
     /// A program with one thread in a budget of its own.
     pub fn child(&mut self, supervisor: u64) -> Child {
-        let budget = self.make(Call::BudgetCreate, &[self.budget, 40, 40]);
+        self.child_with(supervisor, CHILD_SHARE)
+    }
+
+    pub fn child_with(&mut self, supervisor: u64, share: u64) -> Child {
+        let budget = self.make(Call::BudgetCreate, &[self.budget, 40, 40, share]);
         let space = self.make(Call::SpaceCreate, &[budget, supervisor]);
         let thread = self.make(Call::ThreadCreate, &[space, 0x1000, 0x2000, 7]);
         let index = crate::kernel::slots::unpack(thread);

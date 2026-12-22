@@ -166,8 +166,10 @@ impl<H: Hardware> Kernel<'_, H> {
             let budget = self.slots.budget(at);
             assert!(budget.frames == 0 && budget.objects == 0 && budget.runnable.first == NONE);
             let (frames, objects) = (budget.frame_limit, budget.object_limit);
+            let share = budget.share;
             if parent != NONE {
                 self.refund(parent, frames, objects);
+                self.slots.budget_mut(parent).given -= share;
             }
             self.remove(at);
             if at == top {

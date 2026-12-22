@@ -32,7 +32,7 @@ mod tests;
 use crate::context;
 use crate::frames::{Frame, Pool};
 use crate::hardware::Hardware;
-use kest_abi::{Kind, Message};
+use kest_abi::{Kind, Message, SHARES};
 use slots::{Index, List, NONE, Node, Ref, Role, Slots};
 pub use slots::{MAX_SLOTS, Slot};
 
@@ -44,8 +44,11 @@ pub const LINES: usize = 24;
 pub const MESSAGES: usize = 64;
 /// Lines come first, then messages.
 pub const SOURCES: usize = LINES + MESSAGES;
-/// How long one budget runs before the next one gets its turn.
-pub const TURN: u64 = 5_000_000;
+/// How long one share of the CPU lasts. If all of them are used, everyone
+/// has had a turn after 20 ms.
+pub const SHARE_TIME: u64 = 20_000;
+/// How long one thread runs before another of the same turn goes on.
+pub const SLICE: u64 = 5_000_000;
 /// How long a thread that was woken here waits for this CPU before an idle
 /// one takes it. Most wakers wait themselves soon, and changing CPUs costs
 /// more than a call and its answer.
@@ -59,12 +62,19 @@ pub struct Budget {
     object_limit: u64,
     objects: u64,
     cpu_time: u64,
+    /// Shares of the CPU, and how many of them children have.
+    share: u64,
+    given: u64,
+    /// The budget on whose turns its threads run: this one if it has a share.
+    /// It lives at least as long, because this one is taken from it.
+    runs_on: Index,
     /// The lap in which this budget last began a turn, and what is left of
     /// that turn.
     lap: u64,
     left: u64,
     /// Every slot charged here.
     owned: List,
+    /// Threads that run on its turns.
     runnable: List,
 }
 
@@ -121,8 +131,10 @@ pub struct Thread {
     /// When a receive gives up. Only meaningful while on the timer list.
     deadline: u64,
     timed: bool,
-    /// The budget whose turn an interrupt took this thread from.
+    /// The budget whose turn an interrupt took this thread from, and what it
+    /// had left of its slice.
     turn: Ref,
+    slice: u64,
 }
 
 /// Callers and signals on one side, receivers on the other. At most one
@@ -183,9 +195,11 @@ struct Cpu {
     lent: bool,
     /// Until when an idle CPU leaves that thread to this one.
     patience: u64,
-    /// The budget whose turn it is, and when that turn ends.
+    /// The budget whose turn it is, and when that turn ends. The thread
+    /// makes room for others of that turn at the end of its slice.
     turn: Ref,
     turn_end: u64,
+    slice_end: u64,
     /// When the current thread was last given the CPU.
     since: u64,
     idle: bool,
@@ -287,12 +301,16 @@ impl<'a, H: Hardware> Kernel<'a, H> {
             object_limit: slots.capacity() as u64 - 1,
             objects: 0,
             cpu_time: 0,
+            share: SHARES,
+            given: 0,
+            runs_on: NONE,
             lap: 0,
             left: 0,
             owned: List::default(),
             runnable: List::default(),
         };
         let root_budget = slots.insert(Node::Budget(budget), NONE);
+        slots.budget_mut(root_budget).runs_on = root_budget;
         Self {
             hardware,
             slots,
