@@ -409,18 +409,14 @@ impl Process<'_> {
         if flags & POINTER != 0 {
             registers[at::FS_BASE] = pointer;
         }
-        // Find out about bad addresses while nothing has happened.
-        for (flag, address) in [(TELL_PARENT, parent), (TELL_CHILD, child)] {
-            if flags & flag != 0 {
-                self.tables.regions.piece(address, 4, WRITE)?;
-            }
-        }
         let clear = if flags & CLEAR != 0 { child } else { 0 };
         let mask = self.thread(index).ok_or(Errno::SRCH)?.mask;
         let number = self.create(&registers, clear, mask)?;
         for (flag, address) in [(TELL_PARENT, parent), (TELL_CHILD, child)] {
             if flags & flag != 0 {
-                self.store(address, &(number as u32).to_le_bytes())?;
+                // The thread runs by now. Like Linux, do not take that back
+                // because nobody can be told its number.
+                let _ = self.store(address, &(number as u32).to_le_bytes());
             }
         }
         Ok(number)
