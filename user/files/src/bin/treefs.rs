@@ -14,7 +14,8 @@ use kest_files::treefs::{BLOCK, Disk, Page, Tables, Volume};
 kest::main!(main);
 
 const SECTORS: u64 = (BLOCK / SECTOR) as u64;
-/// One bit for each block of 32 GiB. What lies behind is not used.
+/// One bit for each block of 32 GiB. What lies behind is not used, and a disk
+/// of more than twice that size is refused.
 const WORDS: usize = (32 << 30) / BLOCK / 64;
 
 /// Too large for the stack.
