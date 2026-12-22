@@ -78,7 +78,9 @@ Neither the kernel nor the runner changes. The [runtime library](../user/kest/sr
 
 `linux` holds ordinary Rust programs that the runner builds for Linux and puts into the bundle. Run `cargo xtask run` and type `with bundle,random linux hello-linux`. `with` names what the shell passes on. After `linux -v` the server reports every call that it does not know.
 
-A program named `check-*` also runs on the host during `cargo xtask test host`. What it expects of Kest must therefore be true of Linux. Extend [check-linux](../linux/src/bin/check-linux.rs), [check-linux-files](../linux/src/bin/check-linux-files.rs), [check-linux-processes](../linux/src/bin/check-linux-processes.rs) or [check-linux-fork](../linux/src/bin/check-linux-fork.rs) when you add a call, and see it pass on the host first.
+A program named `check-*` also runs on the host during `cargo xtask test host`. What it expects of Kest must therefore be true of Linux. Give each case a unique name within its program. The full suite requires the same cases on Linux and Kest, and `--against` keeps each by program and name.
+
+Extend [check-linux](../linux/src/bin/check-linux.rs), [check-linux-files](../linux/src/bin/check-linux-files.rs), [check-linux-processes](../linux/src/bin/check-linux-processes.rs) or [check-linux-fork](../linux/src/bin/check-linux-fork.rs) when you add a call, and see it pass on the host first.
 
 [foreign.txt](../linux/foreign.txt) lists programs that others have built. The tests download each once, verify its SHA-256 on every use and run it unchanged. Kest does not contain them, so `cargo xtask run` does not offer them. [check-linux-shell](../linux/src/bin/check-linux-shell.rs) runs scripts with the shell of BusyBox and expects the same text and exit codes on the host and on Kest.
 

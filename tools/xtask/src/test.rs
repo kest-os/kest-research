@@ -39,7 +39,11 @@ pub fn run(stage: Option<&str>, filter: Option<&str>, base: Option<&Path>) -> Re
         tests.extend(host(&root)?);
     }
     if selected("guest") {
-        tests.extend(guests(filter)?);
+        let guest = guests(filter)?;
+        if selected("host") {
+            same_linux_checks(&tests, &guest)?;
+        }
+        tests.extend(guest);
     }
     if selected("repro") {
         reproducible()?;
@@ -69,6 +73,16 @@ fn checks() -> Result<()> {
 }
 
 type Names = BTreeSet<String>;
+
+fn same_linux_checks(host: &Names, guest: &Names) -> Result<()> {
+    for name in host.symmetric_difference(guest) {
+        if let Some(case) = name.strip_prefix("check linux ") {
+            let missing = if host.contains(name) { "Kest" } else { "Linux" };
+            return Err(format!("{case} did not run on {missing}").into());
+        }
+    }
+    Ok(())
+}
 
 fn host(root: &Path) -> Result<Names> {
     heading("host", "unit tests on this machine");
@@ -122,7 +136,13 @@ fn linux_checks(root: &Path) -> Result<Names> {
                 print!("{}", String::from_utf8_lossy(&output.stdout));
                 return Err(format!("{} failed on this machine", program.name).into());
             }
-            println!("  ok    {} on this machine", program.name);
+            let cases = scenario::linux_cases(&program.name, std::str::from_utf8(&output.stdout)?)?;
+            println!(
+                "  ok    {} on this machine ({} checks)",
+                program.name,
+                cases.len()
+            );
+            names.extend(cases.into_iter().map(|case| format!("check {case}")));
             names.insert(format!("linux {}", program.name));
         }
         Ok(names)
@@ -468,7 +488,18 @@ pub fn copy_sources(from: &Path, to: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{fault_names, first_difference, host_results, require_all};
+    use super::{fault_names, first_difference, host_results, require_all, same_linux_checks};
+
+    #[test]
+    fn linux_and_kest_must_run_the_same_cases() {
+        let host = ["linux check-a".into(), "check linux check-a reads".into()].into();
+        let guest = ["scenario boot".into(), "check linux check-a reads".into()].into();
+        assert!(same_linux_checks(&host, &guest).is_ok());
+        let changed = ["check linux check-b reads".into()].into();
+        assert!(same_linux_checks(&host, &changed).is_err());
+        assert!(same_linux_checks(&host, &Default::default()).is_err());
+        assert!(same_linux_checks(&Default::default(), &guest).is_err());
+    }
 
     #[test]
     fn replacing_a_test_does_not_preserve_coverage() {
