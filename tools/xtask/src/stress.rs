@@ -135,6 +135,18 @@ const MISTAKES: &[Mistake] = &[
         to: "",
     },
     Mistake {
+        what: "let a CPU sleep while threads wait",
+        file: "schedule.rs",
+        from: "        } else if self.ring.first != NONE {\n            self.share();\n        }\n",
+        to: "        }\n",
+    },
+    Mistake {
+        what: "forget the thread that waits for this CPU",
+        file: "schedule.rs",
+        from: "deadline = deadline.min(self.cpus[cpu].patience);",
+        to: "",
+    },
+    Mistake {
         what: "map past the end of an object",
         file: "spaces.rs",
         from: "|| offset.checked_add(pages).is_none_or(|end| end > available)",

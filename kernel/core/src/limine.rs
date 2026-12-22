@@ -1,13 +1,16 @@
 //! The Limine boot protocol, base revision 6: requests and handoff checks.
 //!
-//! The kernel asks the loader for five things: four-level paging, the
-//! memory map, the direct map of RAM, the image's load address and one
-//! module. The image holds the request block and reads raw words from
+//! The kernel asks the loader for six things: four-level paging, the
+//! memory map, the direct map of RAM, the image's load address, one module
+//! and the other CPUs. The image holds the request block and reads raw words from
 //! loader memory. This module makes every decision about those words, and
 //! approves each pointer before the image follows it.
 
 use crate::fits_span;
-use crate::inventory::{ByteSpan, LiveSpans, MAX_MAP_ENTRIES, MapEntry, PAGE_SIZE};
+use crate::inventory::{
+    ByteSpan, LOADER_RECLAIMABLE, LiveSpans, MAX_MAP_ENTRIES, MapEntry, PAGE_SIZE,
+};
+use crate::kernel::CPUS;
 use crate::layout::{HIGH_HALF, IMAGE};
 use crate::machine::Cpu;
 use crate::reject::Reject;
@@ -20,6 +23,16 @@ const FOUR_LEVEL_PAGING: u64 = 0;
 const MODULE_RESPONSE_REVISION: u64 = 2;
 /// The largest bundle the kernel accepts.
 pub const MAX_BUNDLE_BYTES: u64 = 256 << 20;
+/// More CPUs than any machine lists. The kernel uses the first [`CPUS`].
+const MAX_LISTED_CPUS: u64 = 4096;
+/// The interrupt controllers address each CPU with eight bits, and the
+/// highest value means all of them.
+const CPU_IDS: u64 = 255;
+/// Bytes from the start of the loader's record about a CPU to the word that
+/// makes it leave the loader, and the size of the record. The word after
+/// that one is the kernel's to use.
+const CPU_ENTRY: u64 = 16;
+const CPU_RECORD: u64 = 32;
 /// The first two words of every request identifier.
 const REQUEST_MAGIC: [u64; 2] = [0xc7b1_dd30_df4c_8b88, 0x0a82_e883_a194_f07b];
 
@@ -61,6 +74,8 @@ pub struct Requests {
     pub modules: Request,
     internal_module_count: u64,
     internal_modules: u64,
+    pub cpus: Request,
+    cpu_flags: u64,
     end: [u64; 2],
 }
 
@@ -84,6 +99,8 @@ impl Requests {
             modules: Request::new([0x3e7e_2797_02be_32af, 0xca1c_4f3b_d128_0cee], 1),
             internal_module_count: 0,
             internal_modules: 0,
+            cpus: Request::new([0x95a6_7b81_9a1b_857e, 0xa0b6_1b72_3b6a_73e0], 0),
+            cpu_flags: 0,
             end: [0xadc0_e053_1bb1_0d03, 0x9572_709f_3176_4c62],
         }
     }
@@ -104,6 +121,7 @@ pub struct Responses {
     pub modules: u64,
     pub executable_address: u64,
     pub memory_map: u64,
+    pub cpus: u64,
 }
 
 /// What the image found out about the machine before reading the handoff.
@@ -124,6 +142,30 @@ pub struct Module {
     pub length: u64,
 }
 
+/// A CPU that waits in the loader.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Waiting {
+    /// What the interrupt controllers call it.
+    pub id: u32,
+    /// Writing the address of an entry point here starts it. The next word
+    /// can hold an argument.
+    pub entry: u64,
+}
+
+/// The CPUs the kernel will use.
+pub struct Cpus {
+    /// The identifier of the CPU that runs the kernel already.
+    pub boot: u32,
+    others: [Waiting; CPUS - 1],
+    count: usize,
+}
+
+impl Cpus {
+    pub fn others(&self) -> &[Waiting] {
+        &self.others[..self.count]
+    }
+}
+
 /// Everything the kernel keeps from the loader, as plain values.
 pub struct Handoff {
     /// The base of the loader's direct map of physical memory.
@@ -134,6 +176,7 @@ pub struct Handoff {
     /// How many memory map entries were copied.
     pub entry_count: usize,
     pub physical_bits: u8,
+    pub cpus: Cpus,
 }
 
 /// Judge the loader's handoff and copy its memory map into `entries`.
@@ -248,7 +291,63 @@ pub fn handoff(
         };
     }
 
+    // The kernel writes to these records, so they must be the loader's own.
+    let entries = &entries[..entry_count];
+    let loaders = |record: u64| {
+        let first = record - base;
+        entries.iter().any(|entry| {
+            entry.kind == LOADER_RECLAIMABLE
+                && entry.span.base <= first
+                && first + CPU_RECORD <= entry.span.base.saturating_add(entry.span.length)
+        })
+    };
+    let mut cpus = |address: u64| {
+        if !fits_span(address, 32, 8, base..IMAGE) {
+            return None;
+        }
+        let [version, flags, count] = words(address, 3, base).ok()?;
+        let [records, ..] = words(address + 24, 1, base).ok()?;
+        // The low half says whether the controllers use wider identifiers.
+        let (wide, boot) = (flags as u32, (flags >> 32) as u32);
+        if version != 0
+            || wide != 0
+            || !(1..=MAX_LISTED_CPUS).contains(&count)
+            || !fits_span(records, 8 * count, 8, base..IMAGE)
+        {
+            return None;
+        }
+        let mut cpus = Cpus {
+            boot,
+            others: [Waiting::default(); CPUS - 1],
+            count: 0,
+        };
+        let mut seen = [false; CPU_IDS as usize];
+        for index in 0..count {
+            let [record, ..] = words(records + 8 * index, 1, base).ok()?;
+            if !fits_span(record, CPU_RECORD, 8, base..IMAGE) || !loaders(record) {
+                return None;
+            }
+            let [ids, _, entry] = words(record, 3, base).ok()?;
+            let id = (ids >> 32) as u32;
+            let known = seen.get_mut(id as usize)?;
+            if core::mem::replace(known, true) || entry != 0 {
+                return None;
+            }
+            // The rest keeps waiting in memory that is never used again.
+            if id != boot && cpus.count < cpus.others.len() {
+                cpus.others[cpus.count] = Waiting {
+                    id,
+                    entry: record + CPU_ENTRY,
+                };
+                cpus.count += 1;
+            }
+        }
+        seen.get(boot as usize)?.then_some(cpus)
+    };
+    let cpus = cpus(responses.cpus).ok_or(Reject::Cpus)?;
+
     Ok(Handoff {
+        cpus,
         direct_map: base,
         module,
         live,

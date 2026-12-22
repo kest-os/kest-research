@@ -1,8 +1,11 @@
-# Two drivers cannot be given the same function. The second line is ignored.
+# Two drivers cannot be given the same function. The second line is ignored,
+# and so is one with a word missing.
 main check-random
 device virtio-random
 service random virtio-random 00:04.0
 service other virtio-random 00:04.0
+service short virtio-random
 expect init: ignored `other virtio-random 00:04.0`: the function is taken
+expect init: ignored `short virtio-random`
 expect random: 600 words, none twice
 code 0

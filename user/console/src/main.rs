@@ -1,12 +1,16 @@
 //! The driver for a 16550 serial port and the console service on top.
 //!
 //! One loop serves interrupts and clients, so nothing here needs a lock.
+//!
+//! Text arrives in small pieces from programs that run at the same time. To
+//! keep lines whole, whoever has begun one finishes it before others write,
+//! unless that takes too long.
 #![no_std]
 #![no_main]
 
 use kest::console::{CHUNK, INTERRUPT, READ, WRITE, pack, unpack};
 use kest::object::{Channel, Interrupt, Message, Ports, Token};
-use kest::{Error, FOREVER, Result, startup};
+use kest::{Error, FOREVER, Result, now, startup};
 
 kest::main!(main);
 
@@ -32,10 +36,27 @@ const READY: u8 = 0x0b;
 const QUEUE: usize = 1024;
 const READERS: usize = 8;
 const WAITING: usize = 8;
+/// Writers that wait for the end of another's line. Any more do not wait.
+const HELD: usize = 16;
+/// How long a line may keep others waiting, in nanoseconds. A busy machine
+/// can need a while for an ordinary one.
+const PATIENCE: u64 = 200_000_000;
 const CTRL_C: u8 = 3;
 /// Ends this driver, to show that another takes over.
 const CTRL_BACKSLASH: u8 = 0x1c;
 const ASKED_TO_END: u64 = 1;
+
+/// A line that has begun and not ended.
+struct Line {
+    badge: u64,
+    until: u64,
+}
+
+struct Text {
+    badge: u64,
+    words: [u64; 4],
+    token: Token,
+}
 
 struct Driver {
     ports: Ports,
@@ -45,6 +66,9 @@ struct Driver {
     length: usize,
     ending: bool,
     readers: [Option<Token>; READERS],
+    line: Option<Line>,
+    /// The first to come is the first entry.
+    held: [Option<Text>; HELD],
     /// Those who wait for Ctrl-C.
     waiting: [Option<Token>; WAITING],
 }
@@ -60,6 +84,8 @@ fn main() -> u64 {
         ending: false,
         readers: [const { None }; READERS],
         waiting: [const { None }; WAITING],
+        line: None,
+        held: [const { None }; HELD],
     };
     match driver.serve(&listen) {
         Ok(()) => ASKED_TO_END,
@@ -87,7 +113,18 @@ impl Driver {
         // Input may have arrived before the interrupt was enabled.
         self.collect()?;
         while !self.ending {
-            match listen.receive(FOREVER)? {
+            let deadline = match &self.line {
+                Some(line) if self.held[0].is_some() => line.until,
+                _ => FOREVER,
+            };
+            let message = match listen.receive(deadline) {
+                Err(Error::TimedOut) => {
+                    self.write_held()?;
+                    continue;
+                }
+                message => message?,
+            };
+            match message {
                 Message::Signal(_) => {
                     self.collect()?;
                     self.interrupt.acknowledge()?;
@@ -95,18 +132,29 @@ impl Driver {
                     // between the two steps above.
                     self.collect()?;
                 }
-                Message::Call { words, token, .. } => match words[0] {
+                Message::Call {
+                    badge,
+                    words,
+                    token,
+                    ..
+                } => match words[0] {
                     WRITE => {
-                        let length = (words[1] as usize).min(CHUNK);
-                        for &byte in &unpack([words[2], words[3]])[..length] {
-                            if byte == b'\n' {
-                                self.send(b'\r')?;
-                            }
-                            self.send(byte)?;
+                        let text = Text {
+                            badge,
+                            words,
+                            token,
+                        };
+                        let free = self.held.iter().position(Option::is_none);
+                        match free.filter(|_| !self.may_write(badge)) {
+                            Some(last) => self.held[last] = Some(text),
+                            None => self.write(text)?,
                         }
-                        let _ = token.reply([0; 4]);
+                        self.write_held()?;
                     }
                     READ => {
+                        // A prompt ends without a new line.
+                        self.line.take_if(|line| line.badge == badge);
+                        self.write_held()?;
                         keep(&mut self.readers, token);
                         self.answer();
                     }
@@ -117,6 +165,49 @@ impl Driver {
                 },
                 _ => {}
             }
+        }
+        Ok(())
+    }
+
+    fn may_write(&self, badge: u64) -> bool {
+        let line = self.line.as_ref();
+        line.is_none_or(|line| line.badge == badge || now() >= line.until)
+    }
+
+    fn write(&mut self, text: Text) -> Result<()> {
+        let length = (text.words[1] as usize).min(CHUNK);
+        let bytes = unpack([text.words[2], text.words[3]]);
+        for &byte in &bytes[..length] {
+            if byte == b'\n' {
+                self.send(b'\r')?;
+            }
+            self.send(byte)?;
+        }
+        if bytes[..length].last() == Some(&b'\n') {
+            self.line = None;
+        } else if self
+            .line
+            .as_ref()
+            .is_none_or(|line| line.badge != text.badge)
+        {
+            self.line = Some(Line {
+                badge: text.badge,
+                until: now() + PATIENCE,
+            });
+        }
+        let _ = text.token.reply([0; 4]);
+        Ok(())
+    }
+
+    /// Write what no longer has to wait.
+    fn write_held(&mut self) -> Result<()> {
+        while let Some(text) = self.held[0].take() {
+            if !self.may_write(text.badge) {
+                self.held[0] = Some(text);
+                break;
+            }
+            self.held.rotate_left(1);
+            self.write(text)?;
         }
         Ok(())
     }

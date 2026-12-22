@@ -41,6 +41,10 @@ pub const MESSAGES: usize = 64;
 pub const SOURCES: usize = LINES + MESSAGES;
 /// How long one budget runs before the next one gets its turn.
 pub const SLICE: u64 = 5_000_000;
+/// How long a thread that was woken here waits for this CPU before an idle
+/// one takes it. Most wakers wait themselves soon, and changing CPUs costs
+/// more than a call and its answer.
+pub const PATIENCE: u64 = 20_000;
 
 /// Frames and objects taken from a parent. Children take from this budget
 /// in turn, so a charge that fits never fails for lack of memory.
@@ -152,6 +156,8 @@ struct Cpu {
     current: Index,
     /// A thread that should run next if time remains in this slice.
     hint: Ref,
+    /// Until when an idle CPU leaves that thread to this one.
+    patience: u64,
     slice_end: u64,
     /// When the current thread was last given the CPU.
     since: u64,

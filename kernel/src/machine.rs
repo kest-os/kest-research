@@ -1,49 +1,56 @@
 //! Core's view of the real machine.
 
-use crate::arch::{self, apic};
+use crate::arch::{self, apic, cpus};
+use core::cell::Cell;
 use core::ptr::{read_volatile, with_exposed_provenance_mut, write_volatile};
 use kest_kernel_core::context;
 use kest_kernel_core::frames::Frame;
 use kest_kernel_core::hardware::Hardware;
 use kest_kernel_core::inventory::{self, MapEntry};
-use kest_kernel_core::kernel::LINES;
+use kest_kernel_core::kernel::{CPUS, LINES};
 use kest_kernel_core::layout::DIRECT_MAP;
 use kest_kernel_core::tables::ENTRIES;
 
-/// The boot CPU after the switch.
-pub(crate) struct Machine {
-    kernel_root: Frame,
-    active_root: Frame,
+/// The state of one CPU that outlasts a visit to the kernel.
+#[derive(Clone, Copy, Default)]
+struct Local {
     /// The thread whose vector registers the CPU holds.
     vectors: Option<Frame>,
     /// What the FS base register holds, if that is known.
-    pub thread_pointer: Option<u64>,
-    /// The loader's memory map, which says what is not a device.
-    map: &'static [MapEntry],
-    clock: apic::Clock,
+    thread_pointer: Option<u64>,
     /// The deadline the timer is set for.
     armed: Option<u64>,
 }
 
+/// All CPUs after the switch, as seen by the one that is in the kernel.
+pub(crate) struct Machine {
+    /// The CPU that holds the kernel's lock.
+    pub cpu: usize,
+    cpus: [Local; CPUS],
+    /// The loader's memory map, which says what is not a device.
+    map: &'static [MapEntry],
+    clock: apic::Clock,
+    /// The latest time that any CPU has seen.
+    latest: Cell<u64>,
+}
+
 impl Machine {
     /// # Safety
-    /// `kernel_root` must be active and map every frame of the pool, the
+    /// The kernel's root must be active and map every frame of the pool, the
     /// carved tables and the bundle at [`DIRECT_MAP`]. There may be only one
     /// `Machine`.
-    pub(crate) unsafe fn new(
-        kernel_root: Frame,
-        map: &'static [MapEntry],
-        clock: apic::Clock,
-    ) -> Self {
+    pub(crate) unsafe fn new(map: &'static [MapEntry], clock: apic::Clock) -> Self {
         Self {
-            kernel_root,
-            active_root: kernel_root,
-            vectors: None,
-            thread_pointer: None,
+            cpu: 0,
+            cpus: [Local::default(); CPUS],
             map,
             clock,
-            armed: None,
+            latest: Cell::new(0),
         }
+    }
+
+    fn local(&mut self) -> &mut Local {
+        &mut self.cpus[self.cpu]
     }
 
     /// The address of one word of a frame.
@@ -55,44 +62,54 @@ impl Machine {
     /// Activate a root, unless it already is. A changed mapping has gone
     /// through [`Hardware::quiesce`], which always changes the root.
     pub(crate) fn load_root(&mut self, root: Frame) {
-        if self.active_root != root {
-            // SAFETY: Core copies the kernel's half into every root and
-            // keeps the tables of a runnable thread allocated.
-            unsafe { arch::load_root(root.address()) };
-            self.active_root = root;
-        }
+        // SAFETY: Core copies the kernel's half into every root. It keeps the
+        // tables of a runnable thread allocated and quiesces every CPU
+        // before it frees any.
+        unsafe { cpus::use_root(self.cpu, root.address()) };
     }
 
     /// Switch the vector registers to `context`. Returns whether another
     /// thread ran here before.
     pub(crate) fn adopt(&mut self, context: Frame) -> bool {
-        if self.vectors == Some(context) {
+        if self.local().vectors == Some(context) {
             return false;
         }
-        // SAFETY: Both areas lie inside context frames that core holds.
-        // `forget` clears the old one before its frame can be reused.
-        unsafe {
-            if let Some(old) = self.vectors {
-                arch::save_vectors(self.pointer(old, context::FLOAT));
-            }
-            arch::restore_vectors(self.pointer(context, context::FLOAT));
-        }
-        self.vectors = Some(context);
+        self.save_vectors();
+        // SAFETY: The area lies inside a context frame that core holds.
+        // Whichever CPU ran the thread last has saved it there.
+        unsafe { arch::restore_vectors(self.pointer(context, context::FLOAT)) };
+        self.local().vectors = Some(context);
+        self.local().thread_pointer = None;
         true
     }
 
-    /// Interrupt this CPU at `deadline`. Setting the timer is slow, and the
-    /// deadline rarely changes between two entries into the kernel.
-    pub(crate) fn arm(&mut self, deadline: u64) {
-        if self.armed != Some(deadline) {
-            self.clock.arm(deadline);
-            self.armed = Some(deadline);
+    /// Save the vector registers, if a thread still needs them. It may run
+    /// on another CPU next.
+    pub(crate) fn save_vectors(&mut self) {
+        if let Some(old) = self.local().vectors.take() {
+            // SAFETY: The area lies inside a context frame that core holds.
+            // `forget` clears it before the frame can be reused.
+            unsafe { arch::save_vectors(self.pointer(old, context::FLOAT)) };
         }
     }
 
-    /// The timer fired, so it is no longer set.
+    /// Whether the FS base register must change to `pointer`.
+    pub(crate) fn change_thread_pointer(&mut self, pointer: u64) -> bool {
+        self.local().thread_pointer.replace(pointer) != Some(pointer)
+    }
+
+    /// Interrupt this CPU at `deadline` or before. Setting the timer is slow,
+    /// so one that fires earlier stays. The kernel then sets it again.
+    pub(crate) fn arm(&mut self, deadline: u64) {
+        if self.local().armed.is_none_or(|armed| deadline < armed) {
+            self.clock.arm(deadline);
+            self.local().armed = Some(deadline);
+        }
+    }
+
+    /// The timer may have fired, so it may no longer be set.
     pub(crate) fn disarm(&mut self) {
-        self.armed = None;
+        self.local().armed = None;
     }
 }
 
@@ -127,25 +144,23 @@ impl Hardware for Machine {
     }
 
     fn now(&self) -> u64 {
-        self.clock.now()
+        // The counters of two CPUs may differ slightly.
+        self.latest.set(self.latest.get().max(self.clock.now()));
+        self.latest.get()
     }
 
     fn quiesce(&mut self) {
-        // This is the only CPU. Global pages and address-space tags are off,
-        // so loading any root drops every cached user translation.
-        // SAFETY: The kernel's own root is never freed.
-        unsafe { arch::load_root(self.kernel_root.address()) };
-        self.active_root = self.kernel_root;
+        cpus::quiesce(self.cpu);
     }
 
     fn forget(&mut self, context: Frame) {
-        if self.vectors == Some(context) {
-            self.vectors = None;
+        for cpu in &mut self.cpus {
+            cpu.vectors.take_if(|held| *held == context);
         }
     }
 
-    fn wake(&mut self, _cpu: usize) {
-        unreachable!("no other CPU is running");
+    fn wake(&mut self, cpu: usize) {
+        cpus::wake(cpu);
     }
 
     fn is_device(&self, first: u64, count: u64) -> bool {
@@ -163,7 +178,7 @@ impl Hardware for Machine {
     }
 
     fn message(&self, message: usize) -> (u64, u32) {
-        apic::message(message as u32)
+        apic::message(cpus::boot_id(), message as u32)
     }
 
     fn port_read(&mut self, port: u16, width: u8) -> u32 {

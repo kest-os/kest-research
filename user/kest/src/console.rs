@@ -6,6 +6,9 @@
 //! | [`READ`] | operation | length, 16 bytes. Waits for at least one byte. |
 //! | [`INTERRUPT`] | operation | zero. Waits until someone presses Ctrl-C. |
 //!
+//! A line that a client has begun is not mixed with what others write, unless
+//! it takes long to end. Reading ends it as well.
+//!
 //! Ctrl-C does not appear as input. The service remembers nothing about its
 //! clients between calls. If its driver is replaced, those who wait learn
 //! that their call was lost and simply ask again.

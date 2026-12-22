@@ -7,7 +7,9 @@
 use super::{read_msr, read_port, write_port};
 use core::arch::x86_64::{__cpuid, _rdtsc};
 use core::ptr::{read_volatile, with_exposed_provenance_mut, write_volatile};
-use kest_kernel_core::descriptors::{LINE_VECTOR, MESSAGE_VECTOR, SPURIOUS_VECTOR, TIMER_VECTOR};
+use kest_kernel_core::descriptors::{
+    LINE_VECTOR, MESSAGE_VECTOR, SPURIOUS_VECTOR, TIMER_VECTOR, WAKE_VECTOR,
+};
 use kest_kernel_core::kernel::LINES;
 use kest_kernel_core::layout::{IO_APIC, LOCAL_APIC};
 
@@ -19,6 +21,8 @@ const ID: u64 = 0x20;
 const TASK_PRIORITY: u64 = 0x80;
 const END_OF_INTERRUPT: u64 = 0xb0;
 const SPURIOUS: u64 = 0xf0;
+const COMMAND: u64 = 0x300;
+const COMMAND_TARGET: u64 = 0x310;
 const TIMER: u64 = 0x320;
 const LINT0: u64 = 0x350;
 const LINT1: u64 = 0x360;
@@ -27,6 +31,11 @@ const CURRENT_COUNT: u64 = 0x390;
 const DIVIDE: u64 = 0x3e0;
 const ENABLED: u32 = 1 << 8;
 const MASKED: u32 = 1 << 16;
+// Commands for another CPU.
+const FIXED: u32 = 0;
+const NON_MASKABLE: u32 = 0b100 << 8;
+const ASSERTED: u32 = 1 << 14;
+const PENDING: u32 = 1 << 12;
 /// Count at a sixteenth of the bus clock.
 const BY_SIXTEEN: u32 = 0b0011;
 
@@ -53,19 +62,21 @@ fn read_local(register: u64) -> u32 {
 
 fn write_local(register: u64, value: u32) {
     // SAFETY: As for reads. The writes only affect interrupt delivery to
-    // this CPU, which has a gate for every vector the kernel uses.
+    // CPUs that have a gate for every vector the kernel uses.
     unsafe { write_volatile(local(register), value) }
 }
 
 fn io(register: u32) -> *mut u32 {
     let base = |offset| with_exposed_provenance_mut::<u32>((IO_APIC + offset) as usize);
     // SAFETY: The kernel maps the register page uncached. Selecting a
-    // register has no other effect, and only one CPU is in the kernel.
+    // register has no other effect, and only one CPU at a time is in the
+    // kernel.
     unsafe { write_volatile(base(SELECT), register) };
     base(DATA)
 }
 
-/// Whether the controllers are where the kernel maps them.
+/// Whether the controllers are where the kernel maps them. The CPU that asks
+/// must be the one that booted the machine.
 pub(crate) fn present() -> bool {
     const APIC_BASE: u32 = 0x1b;
     const APIC: u32 = 1 << 9;
@@ -83,23 +94,30 @@ pub(crate) struct Clock {
     ticks_per_second: u64,
 }
 
-/// Take over interrupt delivery and measure the clocks. Every line starts
-/// masked. Returns `None` if a controller does not behave as expected.
-pub(crate) fn start() -> Option<Clock> {
-    // Mask both older controllers.
-    write_port(0x21, 1, 0xff);
-    write_port(0xa1, 1, 0xff);
+/// Prepare the part that each CPU has for itself.
+pub(crate) fn start_local() {
     write_local(SPURIOUS, ENABLED | SPURIOUS_VECTOR);
     write_local(LINT0, MASKED);
     write_local(LINT1, MASKED);
     write_local(TASK_PRIORITY, 0);
     write_local(DIVIDE, BY_SIXTEEN);
+    write_local(TIMER, TIMER_VECTOR);
+}
+
+/// Take over interrupt delivery and measure the clocks. Every line starts
+/// masked and leads to this CPU. Returns `None` if a controller does not
+/// behave as expected.
+pub(crate) fn start() -> Option<Clock> {
+    // Mask both older controllers.
+    write_port(0x21, 1, 0xff);
+    write_port(0xa1, 1, 0xff);
+    start_local();
     // SAFETY: Selecting the version register is always valid.
     let version = unsafe { read_volatile(io(VERSION)) };
     if ((version >> 16) & 0xff) + 1 < LINES as u32 {
         return None;
     }
-    let cpu = read_local(ID) >> 24;
+    let cpu = id();
     for line in 0..LINES as u32 {
         // SAFETY: The controller has an entry for each of these lines.
         unsafe { write_volatile(io(REDIRECTION + 2 * line + 1), cpu << 24) };
@@ -148,7 +166,8 @@ fn cycles() -> u64 {
 impl Clock {
     /// Nanoseconds since the clocks were started.
     pub(crate) fn now(&self) -> u64 {
-        let elapsed = u128::from(cycles() - self.start);
+        // The counters of two CPUs may differ slightly.
+        let elapsed = u128::from(cycles().saturating_sub(self.start));
         ((elapsed * u128::from(self.scale)) >> 32) as u64
     }
 
@@ -170,10 +189,35 @@ pub(crate) fn end_of_interrupt() {
     write_local(END_OF_INTERRUPT, 0);
 }
 
-/// What a device writes, and where, to interrupt this CPU.
-pub(crate) fn message(message: u32) -> (u64, u32) {
-    let cpu = u64::from(read_local(ID) >> 24);
-    (LOCAL_APIC_ADDRESS | cpu << 12, MESSAGE_VECTOR + message)
+/// What the interrupt controllers call this CPU.
+pub(crate) fn id() -> u32 {
+    read_local(ID) >> 24
+}
+
+fn command(cpu: u32, command: u32) {
+    // The previous command must have left first.
+    while read_local(COMMAND) & PENDING != 0 {
+        core::hint::spin_loop();
+    }
+    write_local(COMMAND_TARGET, cpu << 24);
+    write_local(COMMAND, ASSERTED | command);
+}
+
+/// Make another CPU enter the kernel.
+pub(crate) fn interrupt_cpu(cpu: u32) {
+    command(cpu, FIXED | WAKE_VECTOR);
+}
+
+/// Interrupt another CPU even while it is in the kernel. Its handler halts
+/// it for good.
+pub(crate) fn stop_cpu(cpu: u32) {
+    command(cpu, NON_MASKABLE);
+}
+
+/// What a device writes, and where, to interrupt a CPU.
+pub(crate) fn message(cpu: u32, message: u32) -> (u64, u32) {
+    let address = LOCAL_APIC_ADDRESS | u64::from(cpu) << 12;
+    (address, MESSAGE_VECTOR + message)
 }
 
 pub(crate) fn enable_line(line: u32, enabled: bool) {

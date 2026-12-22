@@ -17,7 +17,7 @@
 use crate::build::{self, Image};
 use crate::bundle::File;
 use crate::observe;
-use crate::qemu::{self, Device, End, Guest, MEMORY_MIB, Outcome, Step};
+use crate::qemu::{self, CPUS, Device, End, Guest, MEMORY_MIB, Outcome, Step};
 use std::fs;
 use std::path::Path;
 
@@ -26,6 +26,7 @@ pub struct Scenario {
     pub image: Image,
     bundle: Bundle,
     memory_mib: u32,
+    cpus: u32,
     fault: Option<String>,
     devices: Vec<Device>,
     script: Vec<Step>,
@@ -65,6 +66,7 @@ fn scenario(name: &str, bundle: Bundle, expect: Expect) -> Scenario {
         image: Image::Kernel,
         bundle,
         memory_mib: MEMORY_MIB,
+        cpus: CPUS,
         fault: None,
         devices: Vec::new(),
         script: Vec::new(),
@@ -135,11 +137,27 @@ pub fn all() -> Vec<Scenario> {
         0,
     );
     large.memory_mib = 5120;
+    // The checks hold as well when threads can only take turns, and a machine
+    // may have more CPUs than the kernel uses.
+    let mut one = scenario("one-cpu", running(Some("check")), Expect::Checks(13));
+    one.cpus = 1;
+    let mut many = shell(
+        "more-cpus-than-used",
+        &["hello", "exit"],
+        &["cpus=32\n", "Hello from user space.\n"],
+        0,
+    );
+    many.cpus = 34;
     vec![
         shell(
             "boot",
             &["help", "exit"],
-            &["kest: memory frames=", "Kest. Type", "Ctrl-C stops"],
+            &[
+                "kest: memory frames=",
+                " cpus=4\n",
+                "Kest. Type",
+                "Ctrl-C stops",
+            ],
             0,
         ),
         shell(
@@ -158,7 +176,9 @@ pub fn all() -> Vec<Scenario> {
         recovery,
         restart,
         large,
-        scenario("checks", running(Some("check")), Expect::Checks(12)),
+        one,
+        many,
+        scenario("checks", running(Some("check")), Expect::Checks(13)),
         scenario(
             "bundle-missing",
             Bundle::Missing,
@@ -297,15 +317,19 @@ impl Scenario {
             kernel,
             bundle: bundle.as_deref(),
             memory_mib: self.memory_mib,
+            cpus: self.cpus,
             fault: self.fault.as_deref(),
             accelerated: false,
             devices: &self.devices,
         };
-        // A rejected boot may still use the loader's tables.
+        // A rejected boot may still use the loader's tables, and the kernel
+        // may not have reached the other CPUs.
         let inspect = !matches!(self.expect, Expect::Reject(_));
-        let outcome = qemu::boot(&guest, &self.script, |monitor, dump, _| {
+        let used = if inspect { observe::MOST_CPUS } else { 1 };
+        let outcome = qemu::boot(&guest, &self.script, used, |monitor, cpus| {
             if inspect {
-                observe::kernel_mappings(layout, &self.name, monitor, dump)?;
+                let started = !matches!(self.expect, Expect::Fault);
+                observe::kernel_mappings(layout, &self.name, monitor, cpus, started)?;
             }
             Ok(())
         })

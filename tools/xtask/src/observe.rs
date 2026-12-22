@@ -18,6 +18,10 @@ const DEVICES: [(u64, u64); 2] = [
     (0xffff_ffff_0000_0000, 0xfee0_0000),
     (0xffff_ffff_0000_1000, 0xfec0_0000),
 ];
+/// Where the stacks of every CPU but the first are.
+const CPU_STACKS: u64 = 0xffff_ffff_0020_0000;
+/// The CPUs that the kernel uses.
+pub const MOST_CPUS: usize = 32;
 /// The linker script ends the image with this many pages.
 const TAIL: u64 = 32 * SIZE;
 /// Page indices of the stacks in the tail. Every other page is a guard.
@@ -167,8 +171,19 @@ fn walk(
     Ok(())
 }
 
-/// Compare every mapping of the kernel's root with what it may contain.
-fn check(layout: &Layout, leaves: &[Leaf]) -> Result<()> {
+/// Whether an address in the stacks of the other CPUs belongs to one.
+fn is_stack(address: u64) -> bool {
+    let page = (address - CPU_STACKS) % TAIL / SIZE;
+    STACKS.iter().any(|stack| stack.contains(&page))
+}
+
+/// Compare every mapping of the kernel's root with what it may contain on a
+/// machine with this many CPUs.
+fn check(layout: &Layout, leaves: &[Leaf], cpus: usize) -> Result<()> {
+    let stacks = CPU_STACKS..CPU_STACKS + (cpus.min(MOST_CPUS) as u64 - 1) * TAIL;
+    // Their frames form one run, so no two pages share one.
+    let mut stack_pages = 0;
+    let mut next = None;
     let wrong = |leaf: &Leaf| format!("unexpected mapping {leaf:#x?}").into();
     let image = leaves
         .iter()
@@ -191,6 +206,14 @@ fn check(layout: &Layout, leaves: &[Leaf]) -> Result<()> {
             leaf.physical == leaf.address - DIRECT_MAP
                 && matches!(leaf.flags, DATA | CONSTANT)
                 && (leaf.physical + leaf.bytes <= span.start || span.end <= leaf.physical)
+        } else if stacks.contains(&leaf.address) {
+            stack_pages += 1;
+            let follows = next.is_none_or(|frame| frame == leaf.physical);
+            next = Some(leaf.physical + SIZE);
+            is_stack(leaf.address)
+                && (leaf.flags, leaf.bytes) == (DATA, SIZE)
+                && !span.contains(&leaf.physical)
+                && follows
         } else {
             devices += 1;
             DEVICES.contains(&(leaf.address, leaf.physical)) && leaf.flags == DEVICE
@@ -206,22 +229,36 @@ fn check(layout: &Layout, leaves: &[Leaf]) -> Result<()> {
     if pages != mapped || devices != DEVICES.len() || direct == 0 {
         return Err(format!("{pages} of {mapped} image pages, {devices} devices").into());
     }
+    let expected = stacks.step_by(PAGE).filter(|&a| is_stack(a)).count();
+    if stack_pages != expected {
+        return Err(format!("{stack_pages} of {expected} stack pages").into());
+    }
     Ok(())
 }
 
 /// Walk the active tables of a machine that has stopped. All programs are
-/// gone, so nothing but the kernel's own mappings may be left.
+/// gone, so nothing but the kernel's own mappings may be left. A CPU that the
+/// kernel has not started yet, or does not use, still has the loader's root.
 pub fn kernel_mappings(
     layout: &Layout,
     name: &str,
     monitor: &mut Monitor,
-    dump: &str,
+    cpus: &[&str],
+    started: bool,
 ) -> Result<()> {
-    if register(dump, "CPL")? != 0 {
-        return Err("the CPU stopped in user mode".into());
+    let mut roots = Vec::new();
+    for cpu in cpus {
+        if register(cpu, "CPL")? != 0 {
+            return Err("a CPU stopped in user mode".into());
+        }
+        roots.push(register(cpu, "CR3")?);
+    }
+    let used = if started { MOST_CPUS } else { 1 };
+    let root = roots[0];
+    if roots.iter().take(used).any(|&other| other != root) {
+        return Err("a CPU stopped on tables of its own".into());
     }
     let mut leaves = Vec::new();
-    let root = register(dump, "CR3")?;
     walk(
         &mut |address| monitor.page(name, address),
         root,
@@ -229,13 +266,15 @@ pub fn kernel_mappings(
         0,
         &mut leaves,
     )?;
-    check(layout, &leaves)
+    check(layout, &leaves, cpus.len())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    const CPUS: usize = 3;
 
     fn layout() -> Layout {
         Layout {
@@ -265,6 +304,18 @@ mod tests {
             bytes: SIZE,
             flags: DEVICE,
         }));
+        let stacks = (CPU_STACKS..CPU_STACKS + 2 * TAIL).step_by(PAGE);
+        leaves.extend(stacks.filter(|&a| is_stack(a)).map(|address| Leaf {
+            address,
+            physical: 0,
+            bytes: SIZE,
+            flags: DATA,
+        }));
+        let mut frame = 0x100_0000;
+        for leaf in leaves.iter_mut().filter(|leaf| leaf.physical == 0) {
+            leaf.physical = frame;
+            frame += SIZE;
+        }
         leaves.push(Leaf {
             address: DIRECT_MAP + 0x20_0000,
             physical: 0x20_0000,
@@ -278,11 +329,15 @@ mod tests {
     fn the_planned_mappings_pass_and_any_change_is_noticed() {
         let layout = layout();
         let good = good();
-        assert!(check(&layout, &good).is_ok());
+        assert!(check(&layout, &good, CPUS).is_ok());
         for index in 0..good.len() {
             let mut missing = good.clone();
             missing.remove(index);
-            assert!(check(&layout, &missing).is_err(), "{:x?}", good[index]);
+            assert!(
+                check(&layout, &missing, CPUS).is_err(),
+                "{:x?}",
+                good[index]
+            );
             for change in [
                 |leaf: &mut Leaf| leaf.flags ^= 4,
                 |leaf: &mut Leaf| leaf.flags ^= 2,
@@ -295,7 +350,7 @@ mod tests {
                 let allowed =
                     changed[index].address < DIRECT_MAP_END && changed[index].flags == CONSTANT;
                 assert_eq!(
-                    check(&layout, &changed).is_ok(),
+                    check(&layout, &changed, CPUS).is_ok(),
                     allowed,
                     "{:x?}",
                     changed[index]
@@ -315,13 +370,16 @@ mod tests {
                 bytes: SIZE,
                 flags,
             });
-            check(&layout, &leaves)
+            check(&layout, &leaves, CPUS)
         };
         assert!(extra(DIRECT_MAP + 0x60_0000, 0x60_0000, DATA).is_ok());
         assert!(extra(DIRECT_MAP + 0x40_1000, 0x40_1000, DATA).is_err());
         let guard = layout.end - TAIL;
         assert!(extra(guard, 0x40_0000 + guard - IMAGE, DATA).is_err());
         assert!(extra(0x40_0000, 0x60_0000, DATA | 4).is_err());
+        // A guard between stacks, and the stack of a CPU that is not there.
+        assert!(extra(CPU_STACKS + 17 * SIZE, 0x60_0000, DATA).is_err());
+        assert!(extra(CPU_STACKS + 2 * TAIL + SIZE, 0x60_0000, DATA).is_err());
     }
 
     #[test]

@@ -8,7 +8,7 @@
 //! next to the forbidden one, so that a mapping which is missing altogether
 //! cannot pass for one that is protected.
 
-use crate::arch::{image, serial};
+use crate::arch::{cpus, image, serial};
 use crate::boot::Prepared;
 use crate::fatal::{self, Exception};
 use core::arch::naked_asm;
@@ -17,7 +17,7 @@ use core::panic::Location;
 use core::ptr::read_volatile;
 use kest_kernel_core::descriptors::GDT_ENTRIES;
 use kest_kernel_core::inventory::PAGE_SIZE;
-use kest_kernel_core::layout::DIRECT_MAP;
+use kest_kernel_core::layout::{DIRECT_MAP, tail};
 
 /// What a fault does. Addresses are functions because the linker, not the
 /// compiler, knows them.
@@ -67,22 +67,37 @@ pub(super) const FAULTS: &[(&str, Fault)] = &[
     ("execute-data", Fault::ExecuteData),
     (
         "guard-below-boot-stack",
-        Fault::GuardBelow(image::boot_stack),
+        Fault::GuardBelow(|| cpus::stack(0, tail::BOOT_STACK)),
     ),
     (
         "guard-above-boot-stack",
-        Fault::GuardAbove(image::boot_stack),
+        Fault::GuardAbove(|| cpus::stack(0, tail::BOOT_STACK)),
     ),
     (
         "guard-below-double-fault-stack",
-        Fault::GuardBelow(image::double_fault_stack),
+        Fault::GuardBelow(|| cpus::stack(0, tail::DOUBLE_FAULT_STACK)),
     ),
     (
         "guard-above-double-fault-stack",
-        Fault::GuardAbove(image::double_fault_stack),
+        Fault::GuardAbove(|| cpus::stack(0, tail::DOUBLE_FAULT_STACK)),
     ),
-    ("guard-below-nmi-stack", Fault::GuardBelow(image::nmi_stack)),
-    ("guard-above-nmi-stack", Fault::GuardAbove(image::nmi_stack)),
+    (
+        "guard-below-nmi-stack",
+        Fault::GuardBelow(|| cpus::stack(0, tail::NMI_STACK)),
+    ),
+    (
+        "guard-above-nmi-stack",
+        Fault::GuardAbove(|| cpus::stack(0, tail::NMI_STACK)),
+    ),
+    // The last stack of one CPU lies below the first of the next.
+    (
+        "guard-below-other-stack",
+        Fault::GuardBelow(|| cpus::stack(2, tail::BOOT_STACK)),
+    ),
+    (
+        "guard-above-other-stack",
+        Fault::GuardAbove(|| cpus::stack(1, tail::NMI_STACK)),
+    ),
     ("execute-direct-map", Fault::ExecuteDirectMap),
 ];
 
@@ -144,7 +159,7 @@ impl Fault {
                 );
                 // SAFETY: The push lands in the guard page below the boot
                 // stack and faults. That stack is never used again.
-                unsafe { overflow_stack(image::boot_stack().start) }
+                unsafe { overflow_stack(cpus::stack(0, tail::BOOT_STACK).start) }
             }
             Self::Read(address) => forbidden_read(name, address(prepared)),
             Self::Write(address) => {

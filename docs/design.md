@@ -70,7 +70,7 @@ Prefer isolated drivers where the hardware permits it. Before reassigning a devi
 
 ## What is trusted
 
-Kest runs alone on one CPU. It trusts the build environment, QEMU, firmware, loader and boot files. The kernel checks the handoff for mistakes and incompatible inputs. It relies on the loader to provide readable, initialised memory for the responses it follows.
+Kest runs alone on its machine. It trusts the build environment, QEMU, firmware, loader and boot files. The kernel checks the handoff for mistakes and incompatible inputs. It relies on the loader to provide readable, initialised memory for the responses it follows.
 
 Programs are not trusted: nothing they do may break the kernel or a program they hold no handle to. A program that holds the machine handle, or a device that can transfer memory by itself, is trusted fully, because nothing yet confines what a device writes.
 

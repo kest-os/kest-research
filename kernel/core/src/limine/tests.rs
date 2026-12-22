@@ -4,8 +4,9 @@
 
 extern crate std;
 
-use super::{Handoff, MAX_BUNDLE_BYTES, Machine, Requests, Responses, handoff};
+use super::{Handoff, MAX_BUNDLE_BYTES, Machine, Requests, Responses, Waiting, handoff};
 use crate::inventory::{LOADER_RECLAIMABLE, MAX_MAP_ENTRIES, MapEntry, PAGE_SIZE, USABLE};
+use crate::kernel::CPUS;
 use crate::layout::IMAGE;
 use crate::machine::Cpu;
 use crate::reject::Reject;
@@ -29,6 +30,12 @@ const MAP_RESPONSE: u64 = DIRECT_MAP + 0x1080;
 const MAP_POINTERS: u64 = DIRECT_MAP + 0x10a0;
 const FILE: u64 = DIRECT_MAP + 0x1900;
 const MAP_ENTRIES: u64 = DIRECT_MAP + 0x2000;
+
+/// Inside the memory that the map leaves to the loader.
+const CPUS_RESPONSE: u64 = DIRECT_MAP + (32 << 20);
+const CPU_POINTERS: u64 = CPUS_RESPONSE + 0x1000;
+const CPU_RECORDS: u64 = CPUS_RESPONSE + 0x2000;
+const BOOT_CPU: u64 = 1;
 
 const MAP: [[u64; 3]; 3] = [
     [PAGE_SIZE, 9 * PAGE_SIZE, USABLE],
@@ -85,6 +92,7 @@ fn loader() -> Loader {
             modules: MODULES_RESPONSE,
             executable_address: EXECUTABLE_RESPONSE,
             memory_map: MAP_RESPONSE,
+            cpus: CPUS_RESPONSE,
         },
         machine: Machine {
             entry_flags: 2,
@@ -114,7 +122,93 @@ fn loader() -> Loader {
         loader.write(MAP_POINTERS + 8 * index as u64, &[address]);
         loader.write(address, entry);
     }
+    list(&mut loader, &[0, BOOT_CPU, 6]);
     loader
+}
+
+/// Describe a machine with these CPUs.
+fn list(loader: &mut Loader, ids: &[u64]) {
+    let count = ids.len() as u64;
+    loader.write(CPUS_RESPONSE, &[0, BOOT_CPU << 32, count, CPU_POINTERS]);
+    for (index, id) in (0_u64..).zip(ids) {
+        let record = CPU_RECORDS + 32 * index;
+        loader.write(CPU_POINTERS + 8 * index, &[record]);
+        loader.write(record, &[id << 32 | 77, 0, 0, 0]);
+    }
+}
+
+#[test]
+fn every_cpu_but_the_first_to_run_waits_to_be_started() {
+    let handoff = loader().handoff().0.unwrap();
+    assert_eq!(handoff.cpus.boot, 1);
+    let waiting = |id: u32, index: u64| Waiting {
+        id,
+        entry: CPU_RECORDS + 32 * index + 16,
+    };
+    assert_eq!(handoff.cpus.others(), [waiting(0, 0), waiting(6, 2)]);
+
+    let mut alone = loader();
+    list(&mut alone, &[BOOT_CPU]);
+    assert!(alone.handoff().0.unwrap().cpus.others().is_empty());
+
+    // The kernel leaves alone what it has no room for.
+    let ids: std::vec::Vec<u64> = (0..100).collect();
+    let mut large = loader();
+    list(&mut large, &ids);
+    let handoff = large.handoff().0.unwrap();
+    let others = handoff.cpus.others();
+    assert_eq!(others.len(), CPUS - 1);
+    assert!(others.iter().all(|cpu| u64::from(cpu.id) != BOOT_CPU));
+}
+
+#[test]
+fn a_list_of_cpus_that_makes_no_sense_is_refused() {
+    let boot = BOOT_CPU << 32;
+    let refused = |why: &str, change: &dyn Fn(&mut Loader)| {
+        let mut loader = loader();
+        change(&mut loader);
+        assert_eq!(loader.rejection(), Reject::Cpus, "{why}");
+    };
+    refused("no answer", &|loader| loader.responses.cpus = 0);
+    refused("an answer in the image", &|loader| {
+        loader.responses.cpus = IMAGE - 24;
+    });
+    for (response, why) in [
+        ([1, boot, 3, CPU_POINTERS], "an unknown revision"),
+        ([0, boot | 1, 3, CPU_POINTERS], "wide identifiers"),
+        ([0, boot, 0, CPU_POINTERS], "no CPU at all"),
+        ([0, boot, u64::MAX, CPU_POINTERS], "too many to read"),
+        ([0, boot, 3, CPU_POINTERS + 4], "an unaligned list"),
+        ([0, boot, 3, 0x1000], "a list in the lower half"),
+        (
+            [0, 9 << 32, 3, CPU_POINTERS],
+            "a boot CPU that is not listed",
+        ),
+    ] {
+        refused(why, &|loader| loader.write(CPUS_RESPONSE, &response));
+    }
+    refused("one CPU twice", &|loader| list(loader, &[0, 1, 6, 0]));
+    refused("the boot CPU twice", &|loader| list(loader, &[1, 1]));
+    refused("an identifier for all CPUs", &|loader| {
+        list(loader, &[1, 255]);
+    });
+    refused("a CPU that was already started", &|loader| {
+        loader.write(CPU_RECORDS + 16, &[IMAGE]);
+    });
+    for (record, why) in [
+        (0x1000, "in the lower half"),
+        (CPU_RECORDS + 4, "unaligned"),
+        (MAP_ENTRIES, "in memory that is not the loader's"),
+        (
+            CPUS_RESPONSE + 32 * PAGE_SIZE - 16,
+            "that leaves its memory",
+        ),
+    ] {
+        refused(why, &|loader| {
+            loader.write(record & !7, &[0, 0, 0, 0]);
+            loader.write(CPU_POINTERS, &[record]);
+        });
+    }
 }
 
 #[test]
@@ -307,26 +401,31 @@ fn the_memory_map_must_be_present_readable_and_within_capacity() {
 fn the_largest_map_is_accepted() {
     let mut loader = loader();
     loader.write(MAP_RESPONSE, &[0, MAX_MAP_ENTRIES as u64, MAP_POINTERS]);
-    // Every pointer leads to the same entry, which is all this test needs.
+    // Every pointer but the last leads to the same entry, which is all this
+    // test needs. The last one is the memory that holds the list of CPUs.
     for index in 0..MAX_MAP_ENTRIES as u64 {
         loader.write(MAP_POINTERS + 8 * index, &[MAP_ENTRIES]);
     }
+    let last = MAP_POINTERS + 8 * (MAX_MAP_ENTRIES as u64 - 1);
+    loader.write(last, &[MAP_ENTRIES + 48]);
     let (result, entries) = loader.handoff();
     assert_eq!(result.unwrap().entry_count, MAX_MAP_ENTRIES);
-    assert!(entries.iter().all(|entry| entry.span.base == PAGE_SIZE));
+    let same = &entries[..MAX_MAP_ENTRIES - 1];
+    assert!(same.iter().all(|entry| entry.span.base == PAGE_SIZE));
 }
 
 #[test]
 fn the_request_block_has_the_layout_the_protocol_defines() {
     // Offsets from the protocol's C header, where each request is six words
     // and the response pointer is the last of them.
-    assert_eq!(size_of::<Requests>(), 352);
+    assert_eq!(size_of::<Requests>(), 408);
     assert_eq!(offset_of!(Requests, base_revision), 32);
     assert_eq!(offset_of!(Requests, paging) + 40, 96);
     assert_eq!(offset_of!(Requests, memory_map) + 40, 168);
     assert_eq!(offset_of!(Requests, direct_map) + 40, 216);
     assert_eq!(offset_of!(Requests, executable_address) + 40, 264);
     assert_eq!(offset_of!(Requests, modules) + 40, 312);
+    assert_eq!(offset_of!(Requests, cpus) + 40, 376);
     assert_eq!(offset_of!(super::Request, response), 40);
     assert_eq!(Requests::new().base_revision[2], 6);
 }
