@@ -78,6 +78,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kest-nvme"
+version = "0.0.0"
+dependencies = [
+ "kest",
+]
+
+[[package]]
 name = "kest-pci"
 version = "0.0.0"
 dependencies = [
