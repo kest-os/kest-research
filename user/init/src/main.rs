@@ -492,7 +492,8 @@ impl System {
         };
         let mut grants = [("", 0); 3 + SERVICES];
         grants[0] = (NAME, self.console.client(MAIN)?.into_raw());
-        grants[1] = ("bundle", bundle.duplicate(rights::READ)?.into_raw());
+        let bundle = bundle.duplicate(rights::READ | rights::DUPLICATE)?;
+        grants[1] = ("bundle", bundle.into_raw());
         let system = self.supervisor.badged(rights::CALL, REQUEST)?;
         grants[2] = (system::NAME, system.into_raw());
         let mut count = 3;

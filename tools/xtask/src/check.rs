@@ -1,19 +1,20 @@
 //! Static checks: everything that can be decided without running the
 //! kernel.
 
-use crate::{Result, TARGET, cargo, execute, rules};
+use crate::{LINUX_TARGET, Result, TARGET, cargo, execute, rules};
 use std::fs;
 
 /// A named check. It prints nothing unless it fails.
 pub type Step = (&'static str, fn() -> Result<()>);
 
-pub const STEPS: [Step; 8] = [
+pub const STEPS: [Step; 9] = [
     ("no third-party crates", dependencies),
     ("formatting", formatting),
     ("lints for host crates", host_lints),
     ("lints for the kernel", || kernel_lints(false)),
     ("lints for the test image", || kernel_lints(true)),
     ("lints for user programs", user_lints),
+    ("lints for Linux programs", linux_lints),
     ("documentation builds without warnings", documentation),
     ("repository rules", rules::check),
 ];
@@ -60,11 +61,20 @@ fn user_lints() -> Result<()> {
     clippy.args([
         "--exclude",
         "xtask",
+        "--exclude",
+        "linux-programs",
         "--target",
         TARGET,
         "--profile",
         "user",
     ]);
+    execute(clippy.args(["--target-dir", "target/user", "--", "-Dwarnings"]))
+}
+
+fn linux_lints() -> Result<()> {
+    let mut clippy = cargo();
+    clippy.args(["clippy", "--quiet", "--package", "linux-programs"]);
+    clippy.args(["--target", LINUX_TARGET, "--profile", "linux"]);
     execute(clippy.args(["--target-dir", "target/user", "--", "-Dwarnings"]))
 }
 

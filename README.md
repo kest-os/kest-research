@@ -32,6 +32,7 @@ Your terminal becomes the console. Try these at the prompt.
 | `spin`, then Ctrl-\ and Ctrl-C | The console driver itself ends. Another one takes over, and Ctrl-C still works. |
 | `greedy` | A program takes all the memory it can get. Its budget runs out and nobody else notices. |
 | `lines < sample` | A program counts the lines, words and bytes of the one file it was handed. |
+| `with bundle,random linux hello-linux` | An unmodified [Linux program](docs/architecture.md#linux-programs) asks for your name. |
 | `exit` | The machine stops and reports that every frame and object was given back. |
 
 Add `--kvm` to run on your own CPU instead of an emulated one. The first boot downloads [Limine](tools/xtask/src/limine.rs) and verifies its checksum on every use. If the runner cannot find UEFI firmware, set `KEST_OVMF_CODE` and `KEST_OVMF_VARS` to the firmware image and its variable template.
@@ -46,6 +47,7 @@ Kest has no third-party dependencies in Cargo.
 - [kernel/core](kernel/core) makes every kernel decision in safe code. It runs on the host against a [simulated machine](kernel/core/src/kernel/tests.rs) with several CPUs.
 - [kernel](kernel/src) carries those decisions out on the real machine.
 - [user](user) holds the [runtime library](user/kest/src/lib.rs), the [first program](user/init/src/main.rs), the [console driver](user/console/src/main.rs), the [shell](user/shell/src/main.rs) and the programs it can start.
+- [linux](linux) holds programs for Linux that Kest runs unchanged.
 - [tools/xtask](tools/xtask) builds everything, boots it in QEMU and checks the result.
 
 Read the [architecture](docs/architecture.md) to follow a boot or the [engineering guide](AGENTS.md) to build, test and debug.

@@ -11,6 +11,7 @@
 //! device virtio-disk                attach a device, see qemu.rs
 //! expect TEXT                       must appear, after the one before
 //! type TEXT                         typed at the next prompt
+//! answer QUESTION | TEXT            typed when a program asks this
 //! code NUMBER                       how the main program must end
 //! ```
 
@@ -139,7 +140,7 @@ pub fn all() -> Vec<Scenario> {
     large.memory_mib = 5120;
     // The checks hold as well when threads can only take turns, and a machine
     // may have more CPUs than the kernel uses.
-    let mut one = scenario("one-cpu", running(Some("check")), Expect::Checks(13));
+    let mut one = scenario("one-cpu", running(Some("check")), Expect::Checks(14));
     one.cpus = 1;
     let mut many = shell(
         "more-cpus-than-used",
@@ -178,7 +179,7 @@ pub fn all() -> Vec<Scenario> {
         large,
         one,
         many,
-        scenario("checks", running(Some("check")), Expect::Checks(13)),
+        scenario("checks", running(Some("check")), Expect::Checks(14)),
         scenario(
             "bundle-missing",
             Bundle::Missing,
@@ -237,6 +238,10 @@ fn parse(name: &str, text: &str) -> Result<Scenario, String> {
             "device" => devices.push(Device::parse(value).ok_or_else(bad)?),
             "expect" => texts.push(value.to_owned()),
             "type" => script.push((PROMPT.into(), format!("{value}\r"))),
+            "answer" => {
+                let (question, text) = value.split_once(" | ").ok_or_else(bad)?;
+                script.push((question.into(), format!("{text}\r")));
+            }
             "code" if code.is_none() => code = Some(value.parse().map_err(|_| bad())?),
             _ => return Err(bad()),
         }
@@ -497,7 +502,7 @@ mod tests {
     #[test]
     fn a_scenario_beside_a_program_is_read_line_by_line() {
         let text = "# why\nmain check\nservice block ram - 9 x\ndevice nvme-disk\n\n\
-                    type hello\nexpect a b\nexpect c\ncode 3\n";
+                    type hello\nanswer Who? | me\nexpect a b\nexpect c\ncode 3\n";
         let scenario = parse("some-name", text).ok().unwrap();
         let bundle = Bundle::Programs {
             main: Some("check".into()),
@@ -505,7 +510,11 @@ mod tests {
         };
         assert_eq!(scenario.bundle, bundle);
         assert_eq!(scenario.devices, [Device::NvmeDisk]);
-        assert_eq!(scenario.script, [(PROMPT.into(), "hello\r".into())]);
+        let script = [
+            (PROMPT.into(), "hello\r".into()),
+            ("Who?".into(), "me\r".into()),
+        ];
+        assert_eq!(scenario.script, script);
         let expect = Expect::Stops {
             code: 3,
             texts: vec!["a b".into(), "c".into()],
@@ -516,6 +525,7 @@ mod tests {
             ("x", text.replace("code 3\n", "")),
             ("x", text.replace("expect", "suspect")),
             ("x", text.replace("nvme-disk", "floppy")),
+            ("x", text.replace(" | me", "")),
             ("x", text.replace("code 3", "code three")),
             ("x", format!("{text}main other\n")),
             ("x", "code 0\n".into()),

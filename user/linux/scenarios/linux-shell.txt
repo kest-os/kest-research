@@ -1,0 +1,18 @@
+# A Linux program started from the shell reads what someone types. Without
+# the random service it is refused, and nothing is missing afterwards.
+device virtio-random
+service random virtio-random 00:04.0
+type with bundle linux hello-linux
+type with bundle,random linux hello-linux
+answer Who is there? | Ada
+type with bundle,random linux hello-linux slow
+answer Type something. | now
+type with bundle,random linux nosuch
+type exit
+expect this program needs `random`
+expect Hello Ada, this is Linux.
+expect terminal: true
+expect ready: 0, waited long enough: true
+expect typed: "now"
+expect linux: there is no nosuch
+code 0

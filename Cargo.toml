@@ -1,5 +1,5 @@
 [workspace]
-members = ["abi", "kernel", "kernel/core", "tools/xtask", "user/*"]
+members = ["abi", "kernel", "kernel/core", "tools/xtask", "user/*", "linux"]
 # Plain `cargo build` and `cargo test` cover the crates that run on the host.
 # The kernel image and user programs only build for the bare-metal target,
 # through `cargo xtask`.
@@ -31,6 +31,11 @@ debug = true
 inherits = "release"
 panic = "abort"
 debug = true
+
+# Programs for Linux.
+[profile.linux]
+inherits = "release"
+strip = true
 
 # The simulated machine is audited after every event. Optimise it a little.
 [profile.test]

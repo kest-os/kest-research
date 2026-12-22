@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -98,7 +99,34 @@ fn host(root: &Path) -> Result<Names> {
         println!("  ok    {package} ({} tests)", passed.len());
         names.extend(passed.iter().map(|name| format!("{package} {name}")));
     }
+    names.extend(linux_checks(root)?);
     Ok(names)
+}
+
+/// Run the checks among the Linux programs here first. What they expect of
+/// Kest must be true of Linux.
+fn linux_checks(root: &Path) -> Result<Names> {
+    let directory = env::temp_dir().join(format!("kest-linux-{}", std::process::id()));
+    fs::create_dir_all(&directory)?;
+    let mut names = Names::new();
+    let result = (|| {
+        for program in build::linux_programs(root, &[])? {
+            if !program.name.starts_with("check-") {
+                continue;
+            }
+            let file = build::linux_output(root).join(&program.name);
+            let output = Command::new(file).current_dir(&directory).output()?;
+            if !output.status.success() {
+                print!("{}", String::from_utf8_lossy(&output.stdout));
+                return Err(format!("{} failed on this machine", program.name).into());
+            }
+            println!("  ok    {} on this machine", program.name);
+            names.insert(format!("linux {}", program.name));
+        }
+        Ok(names)
+    })();
+    fs::remove_dir_all(directory)?;
+    result
 }
 
 /// The crates with tests for this machine. A user crate has some if it has a
@@ -306,9 +334,11 @@ fn run_all(
     scenarios: &[Scenario],
     boot: impl Fn(&Scenario) -> std::result::Result<Verified, Failure> + Sync,
 ) -> Tally {
+    // Guest CPUs wait for each other in a loop. That takes far longer once
+    // the host stops the one they wait for because it runs too many.
     let workers = thread::available_parallelism()
-        .map_or(2, usize::from)
-        .min(8);
+        .map_or(1, |cpus| cpus.get() / 2)
+        .clamp(1, 8);
     let next = AtomicUsize::new(0);
     let tally = Mutex::new(Tally::default());
     thread::scope(|scope| {

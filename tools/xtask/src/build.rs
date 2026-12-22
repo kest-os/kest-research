@@ -9,7 +9,7 @@
 
 use crate::bundle::{self, File as Packed};
 use crate::scenario::SAMPLE;
-use crate::{Result, TARGET, cargo, elf, execute, observe::Layout, sha256};
+use crate::{LINUX_TARGET, Result, TARGET, cargo, elf, execute, observe::Layout, sha256};
 use std::env;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -61,6 +61,8 @@ fn optimized() -> Command {
         "CARGO_ENCODED_RUSTFLAGS",
         "CARGO_TARGET_DIR",
         "CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS",
+        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER",
+        "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS",
         "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
         "RUSTC_WORKSPACE_WRAPPER",
         "RUSTC_WRAPPER",
@@ -80,7 +82,7 @@ pub fn image(root: &Path, image: Image, environment: &[(&str, &str)]) -> Result<
     let mut build = optimized();
     build
         .current_dir(root)
-        .args(["--config", &flags(root, &[])?, "build", "--quiet"])
+        .args(["--config", &flags(root, TARGET, &[])?, "build", "--quiet"])
         .arg("--target-dir")
         .arg(root.join("target"))
         .args(["--package", "kest-kernel", "--bin", "kest-kernel"])
@@ -114,11 +116,73 @@ fn program_crates(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(crates)
 }
 
+/// Where Cargo leaves the Linux programs.
+pub fn linux_output(root: &Path) -> PathBuf {
+    root.join("target/user").join(LINUX_TARGET).join("linux")
+}
+
+/// Build the Linux programs in `linux`. Returns each name with its file,
+/// as it would be installed on Linux.
+pub fn linux_programs(root: &Path, environment: &[(&str, &str)]) -> Result<Vec<Packed>> {
+    // The base of a comparison may have none.
+    if !root.join("linux").try_exists()? {
+        return Ok(Vec::new());
+    }
+    let (_, _lock) = lock_output(root)?;
+    let target = root.join("target/user");
+    // The toolchain brings its own linker and C library for this target. The
+    // host's would make the result depend on the host.
+    let link = [
+        "-Clinker=rust-lld",
+        "-Clinker-flavor=ld.lld",
+        "-Clink-self-contained=yes",
+    ];
+    let mut build = optimized();
+    build
+        .current_dir(root)
+        .args(["--config", &flags(root, LINUX_TARGET, &link)?])
+        .args(["build", "--quiet", "--package", "linux-programs"])
+        .arg("--target-dir")
+        .arg(&target)
+        .args(["--target", LINUX_TARGET, "--profile", "linux"]);
+    execute(build.envs(environment.iter().copied()))?;
+    let output = linux_output(root);
+    binaries(&root.join("linux/src"))?
+        .into_iter()
+        .map(|name| {
+            let bytes = fs::read(output.join(&name))?;
+            Ok(Packed { name, bytes })
+        })
+        .collect()
+}
+
+/// The names of the programs in `src/bin`. Cargo leaves files of removed
+/// programs behind, so ask the sources and not the output directory.
+fn binaries(source: &Path) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    if let Ok(entries) = fs::read_dir(source.join("bin")) {
+        for entry in entries {
+            let path = entry?.path();
+            let name = path.file_stem().and_then(|name| name.to_str());
+            names.push(name.ok_or("program names must be UTF-8")?.into());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Build every program that goes into the bundle.
+pub fn programs(root: &Path, environment: &[(&str, &str)]) -> Result<Vec<Packed>> {
+    let mut programs = user_programs(root, environment)?;
+    programs.extend(linux_programs(root, environment)?);
+    Ok(programs)
+}
+
 /// Build every user program. Returns each name with its stripped file.
 ///
 /// The programs have a target directory of their own, because they link
 /// differently from the kernel and Cargo would otherwise rebuild both.
-pub fn programs(root: &Path, environment: &[(&str, &str)]) -> Result<Vec<Packed>> {
+fn user_programs(root: &Path, environment: &[(&str, &str)]) -> Result<Vec<Packed>> {
     let (_, _lock) = lock_output(root)?;
     let target = root.join("target/user");
     let link = [
@@ -133,7 +197,7 @@ pub fn programs(root: &Path, environment: &[(&str, &str)]) -> Result<Vec<Packed>
     let mut build = optimized();
     build
         .current_dir(root)
-        .args(["--config", &flags(root, &link)?, "build", "--quiet"]);
+        .args(["--config", &flags(root, TARGET, &link)?, "build", "--quiet"]);
     for path in &crates {
         build.args(["--package", &package(path)?]);
     }
@@ -143,9 +207,6 @@ pub fn programs(root: &Path, environment: &[(&str, &str)]) -> Result<Vec<Packed>
         .args(["--target", TARGET, "--profile", "user"]);
     execute(build.envs(environment.iter().copied()))?;
 
-    // Every executable in the output directory comes from one of these
-    // crates. Cargo leaves those of removed programs behind, so ask the
-    // sources for the names.
     let output = target.join(TARGET).join("user");
     let mut names: Vec<String> = Vec::new();
     for path in crates {
@@ -153,13 +214,7 @@ pub fn programs(root: &Path, environment: &[(&str, &str)]) -> Result<Vec<Packed>
         if source.join("main.rs").is_file() {
             names.push(package(&path)?);
         }
-        if let Ok(entries) = fs::read_dir(source.join("bin")) {
-            for entry in entries {
-                let path = entry?.path();
-                let name = path.file_stem().and_then(|name| name.to_str());
-                names.push(name.ok_or("program names must be UTF-8")?.into());
-            }
-        }
+        names.extend(binaries(&source)?);
     }
     names.sort();
     names
@@ -250,12 +305,12 @@ fn remap_flag(from: &Path, to: &str) -> Result<String> {
     Ok(format!(r#""--remap-path-prefix={path}={to}""#))
 }
 
-/// Compiler flags for the bare-metal target, as a Cargo configuration.
+/// Compiler flags for one target, as a Cargo configuration.
 ///
 /// They replace the checkout path and the toolchain's source path with fixed
 /// names. Debug information and panic locations would otherwise differ from
 /// one machine to the next.
-fn flags(root: &Path, extra: &[&str]) -> Result<String> {
+fn flags(root: &Path, target: &str, extra: &[&str]) -> Result<String> {
     let rustc = |arguments: &[&str]| -> Result<String> {
         let output = Command::new("rustc")
             .current_dir(root)
@@ -282,7 +337,7 @@ fn flags(root: &Path, extra: &[&str]) -> Result<String> {
     let source = remap_flag(root, "/kest")?;
     let extra: String = extra.iter().map(|flag| format!(",\"{flag}\"")).collect();
     Ok(format!(
-        "target.{TARGET}.rustflags=[{toolchain},{source}{extra}]"
+        "target.{target}.rustflags=[{toolchain},{source}{extra}]"
     ))
 }
 

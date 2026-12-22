@@ -26,6 +26,8 @@ use std::process::{Command, ExitCode};
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 const TARGET: &str = "x86_64-unknown-none";
+/// Its programs need no shared libraries, so each is a single file.
+const LINUX_TARGET: &str = "x86_64-unknown-linux-musl";
 const HELP: &str = "\
 Usage: cargo xtask <command>
 
@@ -83,6 +85,9 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+/// The services for [`qemu::BY_HAND`].
+const SERVICES: &str = "random virtio-random 00:04.0\n";
+
 fn prepare(program: Option<&str>) -> Result<(std::path::PathBuf, Vec<u8>)> {
     let root = env::current_dir()?;
     let programs = build::programs(&root, &[])?;
@@ -92,7 +97,7 @@ fn prepare(program: Option<&str>) -> Result<(std::path::PathBuf, Vec<u8>)> {
         let names: Vec<&str> = programs.iter().map(|file| &file.name[..]).collect();
         return Err(format!("no program `{name}`. There are {}", names.join(", ")).into());
     }
-    let bundle = build::bundle(&programs, program, "")?;
+    let bundle = build::bundle(&programs, program, SERVICES)?;
     Ok((build::image(&root, Image::Kernel, &[])?, bundle))
 }
 
@@ -106,7 +111,7 @@ fn boot(program: Option<&str>, accelerated: bool) -> Result<()> {
         cpus: qemu::CPUS,
         fault: None,
         accelerated,
-        devices: &[],
+        devices: &qemu::BY_HAND,
     })
 }
 

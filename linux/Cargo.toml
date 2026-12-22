@@ -1,0 +1,11 @@
+[package]
+name = "linux-programs"
+version = "0.0.0"
+description = "Ordinary Linux programs that also run on Kest."
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

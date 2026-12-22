@@ -1,0 +1,563 @@
+//! The calls of a Linux program.
+
+use crate::clock::{self, Clock};
+use crate::process::{FIRST_THREAD, Process, Wait};
+use kest::console::{CHUNK, Console, NAME};
+use kest::object::Channel;
+use kest::startup::{self, Own};
+use kest::{FOREVER, PAGE, now, println, random, registers as at};
+use kest_linux::regions::{READ, WRITE};
+use kest_linux::{Errno, Result, number};
+
+const INPUT: u64 = 0;
+/// Output and errors both go to the console.
+const OUTPUT: core::ops::RangeInclusive<u64> = 1..=2;
+
+/// The bytes that one call reads or writes at most, like on Linux.
+const MOST: u64 = 0x7fff_f000;
+const VECTORS: u64 = 1024;
+
+impl Process<'_> {
+    pub fn serve(&mut self, index: usize, number: u64, arguments: [u64; 3]) {
+        match self.call(index, number, arguments) {
+            Ok(None) => self.interrupt_if_signalled(index),
+            Ok(Some(value)) => self.finish(index, Ok(value)),
+            Err(error) => self.finish(index, Err(error)),
+        }
+    }
+
+    /// The fourth to the sixth argument.
+    fn more(&mut self, index: usize) -> Result<[u64; 3]> {
+        let registers = self.registers(index)?;
+        Ok([registers[at::R10], registers[at::R8], registers[at::R9]])
+    }
+
+    /// Look at all `count` vectors before the first one is used, so that a
+    /// call which has to fail does nothing.
+    fn vectors(&mut self, list: u64, count: u64) -> Result<u64> {
+        if count > VECTORS {
+            return Err(Errno::INVAL);
+        }
+        for vector in 0..count {
+            let [_, bytes] = self.load_words(list + vector * 16)?;
+            if i64::try_from(bytes).is_err() {
+                return Err(Errno::INVAL);
+            }
+        }
+        Ok(count)
+    }
+
+    /// Returns nothing if the thread waits or has ended.
+    fn call(&mut self, index: usize, number: u64, arguments: [u64; 3]) -> Result<Option<u64>> {
+        let [a, b, c] = arguments;
+        let done = match number {
+            number::READ => return self.read(index, a, b, c),
+            number::WRITE => self.write(a, b, c)?,
+            number::READV => {
+                // Reading less than there is room for is allowed.
+                for vector in 0..self.vectors(b, c)? {
+                    let [start, bytes] = self.load_words(b + vector * 16)?;
+                    if bytes != 0 {
+                        return self.read(index, a, start, bytes);
+                    }
+                }
+                0
+            }
+            number::WRITEV => {
+                let mut written = 0;
+                for vector in 0..self.vectors(b, c)? {
+                    let [start, bytes] = self.load_words(b + vector * 16)?;
+                    match self.write(a, start, bytes) {
+                        Ok(count) => {
+                            written += count;
+                            if count < bytes {
+                                // What follows must not take its place.
+                                break;
+                            }
+                        }
+                        Err(error) if written == 0 => return Err(error),
+                        Err(_) => break,
+                    }
+                }
+                written
+            }
+            number::POLL => return self.poll(index, a, b, c),
+            number::IOCTL => self.control(a, b, c)?,
+            number::FCNTL => descriptor_flags(a, b)?,
+            number::MMAP => self.map(index, arguments)?,
+            number::MPROTECT => {
+                let access = protection(c)?;
+                self.tables.regions.protect(a, b, access).map(|()| 0)?
+            }
+            number::MUNMAP => self.tables.regions.remove(a, b).map(|()| 0)?,
+            number::MREMAP => {
+                const MAY_MOVE: u64 = 1;
+                let flags = self.more(index)?[0];
+                if flags & !MAY_MOVE != 0 {
+                    return Err(Errno::INVAL);
+                }
+                self.tables.regions.resize(a, b, c, flags != 0)?
+            }
+            number::MADVISE => {
+                const FORGET: u64 = 4;
+                if c == FORGET {
+                    self.tables.regions.forget(a, b)?;
+                }
+                0
+            }
+            number::BRK => self.set_heap(a),
+            number::CLONE => self.clone(index, arguments)?,
+            number::EXIT => {
+                self.exit(index, a & 0xff);
+                return Ok(None);
+            }
+            number::EXIT_GROUP => {
+                self.ended = Some(a & 0xff);
+                return Ok(None);
+            }
+            number::FUTEX => return self.futex(index, arguments),
+            number::SCHED_YIELD => 0,
+            number::SCHED_GETAFFINITY => {
+                // Kest does not tell programs how many CPUs there are.
+                if b < 8 {
+                    return Err(Errno::INVAL);
+                }
+                self.store_words(c, &[1])?;
+                8
+            }
+            number::NANOSLEEP => return self.sleep(index, a, false, b),
+            number::CLOCK_NANOSLEEP => {
+                const ABSOLUTE: u64 = 1;
+                clock::named(a)?;
+                let left = self.more(index)?[0];
+                return self.sleep(index, c, b & ABSOLUTE != 0, left);
+            }
+            number::CLOCK_GETTIME => {
+                let time = match clock::named(a)? {
+                    Clock::SinceBoot => now(),
+                    Clock::Cpu => {
+                        let budget = &self.tables.regions.backing.budget;
+                        budget.usage().map_err(|_| Errno::INVAL)?.cpu_time
+                    }
+                };
+                self.store_words(b, &clock::split(time)).map(|()| 0)?
+            }
+            number::CLOCK_GETRES => {
+                clock::named(a)?;
+                if b != 0 {
+                    self.store_words(b, &[0, 1])?;
+                }
+                0
+            }
+            number::RT_SIGACTION => {
+                let bytes = self.more(index)?[0];
+                self.set_action(arguments, bytes)?
+            }
+            number::RT_SIGPROCMASK => {
+                let bytes = self.more(index)?[0];
+                self.set_mask(index, arguments, bytes)?
+            }
+            number::RT_SIGRETURN => self.leave(index)?,
+            number::SIGALTSTACK => self.set_stack(index, arguments)?,
+            number::KILL if a == FIRST_THREAD || a == 0 => self.send(index, None, b)?,
+            number::KILL => return Err(Errno::SRCH),
+            number::TKILL => self.send(index, Some(a), b)?,
+            number::TGKILL if a == FIRST_THREAD => self.send(index, Some(b), c)?,
+            number::TGKILL => return Err(Errno::SRCH),
+            number::GETPID => FIRST_THREAD,
+            number::GETPPID => FIRST_THREAD - 1,
+            number::GETTID => self.thread(index).ok_or(Errno::SRCH)?.number,
+            number::SET_TID_ADDRESS => {
+                let thread = self.thread(index).ok_or(Errno::SRCH)?;
+                thread.clear = a;
+                thread.number
+            }
+            number::GETUID | number::GETGID | number::GETEUID | number::GETEGID => 0,
+            number::SET_ROBUST_LIST => 0,
+            number::ARCH_PRCTL => self.set_pointer(index, a, b)?,
+            number::PRCTL => {
+                const SET_NAME: u64 = 15;
+                match a {
+                    SET_NAME => 0,
+                    _ => return Err(Errno::INVAL),
+                }
+            }
+            number::PRLIMIT64 => self.limits(b, c, index)?,
+            number::UNAME => {
+                const FIELD: usize = 65;
+                let mut names = [0; 6 * FIELD];
+                // Programs refuse to run on a release that is too old.
+                let values = [&b"Linux"[..], b"kest", b"6.1.0-kest", b"Kest", b"x86_64"];
+                for (field, value) in names.chunks_mut(FIELD).zip(values) {
+                    field[..value.len()].copy_from_slice(value);
+                }
+                self.store(a, &names).map(|()| 0)?
+            }
+            number::GETCWD => {
+                const PATH: &[u8] = b"/\0";
+                if b < PATH.len() as u64 {
+                    return Err(Errno::INVAL);
+                }
+                self.store(a, PATH)?;
+                PATH.len() as u64
+            }
+            number::GETRANDOM => {
+                let mut done = 0;
+                while done < b.min(MOST) {
+                    let mut bytes = [0; 256];
+                    let count = (b - done).min(256);
+                    self.random(&mut bytes[..count as usize])?;
+                    self.store(a + done, &bytes[..count as usize])?;
+                    done += count;
+                }
+                done
+            }
+            _ => {
+                if self.verbose {
+                    println!("linux: no call {number}, arguments {a:#x} {b:#x} {c:#x}");
+                }
+                return Err(Errno::NOSYS);
+            }
+        };
+        Ok(Some(done))
+    }
+
+    /// Bytes that nobody can predict. This program has no others to offer.
+    pub fn random(&mut self, bytes: &mut [u8]) -> Result<()> {
+        let service = startup::grant(random::NAME).ok_or(Errno::NOSYS)?;
+        let service = Own::new(Channel::from_raw(service));
+        for chunk in bytes.chunks_mut(24) {
+            let words = random::fill(&service).map_err(|_| Errno::IO)?;
+            let fresh = words.iter().flat_map(|word| word.to_le_bytes());
+            for (byte, fresh) in chunk.iter_mut().zip(fresh) {
+                *byte = fresh;
+            }
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, file: u64, address: u64, bytes: u64) -> Result<u64> {
+        if !OUTPUT.contains(&file) {
+            return Err(Errno::BADF);
+        }
+        let console = Own::new(Console::new(Channel::from_raw(startup::require(NAME))));
+        let bytes = bytes.min(MOST);
+        let mut done = 0;
+        while done < bytes {
+            let mut chunk = [0; 32 * CHUNK];
+            let count = (bytes - done).min(chunk.len() as u64);
+            let chunk = &mut chunk[..count as usize];
+            match self.load(address.saturating_add(done), chunk) {
+                Err(error) if done == 0 => return Err(error),
+                Err(_) => break,
+                Ok(()) => {}
+            }
+            console.write(chunk).map_err(|_| Errno::IO)?;
+            done += count;
+        }
+        Ok(done)
+    }
+
+    fn read(&mut self, index: usize, file: u64, buffer: u64, bytes: u64) -> Result<Option<u64>> {
+        if file != INPUT {
+            return Err(Errno::BADF);
+        }
+        let length = bytes.min(MOST) as usize;
+        let count = self.read_input(buffer, length)?;
+        if count.is_none() {
+            self.input.want();
+            self.wait(index, Wait::Input { buffer, length }, FOREVER);
+        }
+        Ok(count)
+    }
+
+    /// Hand over typed text, if there is any.
+    pub fn read_input(&mut self, buffer: u64, length: usize) -> Result<Option<u64>> {
+        let mut bytes = [0; 256];
+        let length = length.min(bytes.len());
+        let Some(count) = self.tables.terminal.take(&mut bytes[..length]) else {
+            return Ok(None);
+        };
+        self.store(buffer, &bytes[..count])?;
+        Ok(Some(count as u64))
+    }
+
+    /// Note which descriptors are ready. Returns how many.
+    pub fn look(&mut self, list: u64, count: usize) -> Result<u64> {
+        const READABLE: u16 = 1;
+        const WRITABLE: u16 = 4;
+        const UNKNOWN: u16 = 0x20;
+        let mut ready = 0;
+        for entry in 0..count as u64 {
+            let at = list + entry * 8;
+            let [word] = self.load_words(at)?;
+            let (file, wanted) = (word as u32 as i32, (word >> 32) as u16);
+            let found = match file {
+                ..0 => 0,
+                0 if self.tables.terminal.is_ready() => wanted & READABLE,
+                0 => 0,
+                1 | 2 => wanted & WRITABLE,
+                _ => UNKNOWN,
+            };
+            let word = word & 0xffff_ffff_ffff | u64::from(found) << 48;
+            self.store_words(at, &[word])?;
+            ready += u64::from(found != 0);
+        }
+        Ok(ready)
+    }
+
+    fn poll(&mut self, index: usize, list: u64, count: u64, time: u64) -> Result<Option<u64>> {
+        if count > VECTORS {
+            return Err(Errno::INVAL);
+        }
+        let count = count as usize;
+        let ready = self.look(list, count)?;
+        // Milliseconds. A negative number means no limit.
+        let deadline = match time as u32 as i32 {
+            0 => return Ok(Some(ready)),
+            time @ 1.. => now() + time as u64 * 1_000_000,
+            _ => FOREVER,
+        };
+        if ready != 0 {
+            return Ok(Some(ready));
+        }
+        self.input.want();
+        self.wait(index, Wait::Poll { list, count }, deadline);
+        Ok(None)
+    }
+
+    fn control(&mut self, file: u64, request: u64, argument: u64) -> Result<u64> {
+        const GET_ATTRIBUTES: u64 = 0x5401;
+        const GET_SIZE: u64 = 0x5413;
+        if file != INPUT && !OUTPUT.contains(&file) {
+            return Err(Errno::BADF);
+        }
+        match request {
+            GET_ATTRIBUTES => {
+                // A terminal that hands over whole lines and shows what is
+                // typed, turns carriage returns into new lines and back.
+                let mut attributes = [0; 36];
+                for (field, value) in [0x100_u32, 5, 0xbf, 0x8a3b].iter().enumerate() {
+                    attributes[field * 4..][..4].copy_from_slice(&value.to_le_bytes());
+                }
+                self.store(argument, &attributes)?;
+            }
+            GET_SIZE => {
+                let [rows, columns] = [24_u64, 80];
+                self.store_words(argument, &[rows | columns << 16])?;
+            }
+            _ => return Err(Errno::NOTTY),
+        }
+        Ok(0)
+    }
+
+    fn map(&mut self, index: usize, [address, bytes, access]: [u64; 3]) -> Result<u64> {
+        const FIXED: u64 = 0x10;
+        const ANONYMOUS: u64 = 0x20;
+        const KEEP: u64 = 0x10_0000;
+        let access = protection(access)?;
+        let flags = self.more(index)?[0];
+        if flags & ANONYMOUS == 0 {
+            return Err(Errno::BADF);
+        }
+        let regions = &mut self.tables.regions;
+        let free = regions.is_free(address, bytes);
+        if flags & KEEP != 0 && !free {
+            return Err(Errno::EXIST);
+        }
+        if flags & (FIXED | KEEP) != 0 || free && address >= kest_linux::regions::FIRST {
+            regions.place(address, bytes, access)?;
+            return Ok(address);
+        }
+        regions.reserve(bytes, access)
+    }
+
+    /// Returns the end of the heap, which stays where it was if the program
+    /// asks for something impossible.
+    fn set_heap(&mut self, end: u64) -> u64 {
+        let mapped = |end: u64| end.next_multiple_of(PAGE);
+        if end < self.heap || end > kest_linux::regions::END {
+            return self.heap_end;
+        }
+        let (old, new) = (mapped(self.heap_end), mapped(end));
+        let regions = &mut self.tables.regions;
+        let done = match new.cmp(&old) {
+            core::cmp::Ordering::Greater if regions.is_free(old, new - old) => {
+                regions.place(old, new - old, READ | WRITE)
+            }
+            core::cmp::Ordering::Greater => Err(Errno::NOMEM),
+            core::cmp::Ordering::Less => regions.remove(new, old - new),
+            core::cmp::Ordering::Equal => Ok(()),
+        };
+        if done.is_ok() {
+            self.heap_end = end;
+        }
+        self.heap_end
+    }
+
+    fn set_pointer(&mut self, index: usize, code: u64, address: u64) -> Result<u64> {
+        const SET: u64 = 0x1002;
+        const GET: u64 = 0x1003;
+        let mut registers = self.registers(index)?;
+        match code {
+            SET => {
+                registers[at::FS_BASE] = address;
+                self.set_registers(index, &registers)
+                    .map_err(|_| Errno::PERM)?;
+            }
+            GET => self.store_words(address, &[registers[at::FS_BASE]])?,
+            _ => return Err(Errno::INVAL),
+        }
+        Ok(0)
+    }
+
+    /// Start a thread. A second program is not possible yet.
+    fn clone(&mut self, index: usize, [flags, stack, parent]: [u64; 3]) -> Result<u64> {
+        /// Share memory, files, handlers and everything else.
+        const THREAD: u64 = 0x100 | 0x200 | 0x400 | 0x800 | 0x1_0000;
+        const POINTER: u64 = 0x8_0000;
+        const TELL_PARENT: u64 = 0x10_0000;
+        const CLEAR: u64 = 0x20_0000;
+        const TELL_CHILD: u64 = 0x100_0000;
+        if flags & THREAD != THREAD {
+            return Err(Errno::NOSYS);
+        }
+        let mut registers = self.registers(index)?;
+        let (child, pointer) = (registers[at::R10], registers[at::R8]);
+        registers[at::RAX] = 0;
+        if stack != 0 {
+            registers[at::RSP] = stack;
+        }
+        if flags & POINTER != 0 {
+            registers[at::FS_BASE] = pointer;
+        }
+        let clear = if flags & CLEAR != 0 { child } else { 0 };
+        let mask = self.thread(index).ok_or(Errno::SRCH)?.mask;
+        let number = self.create(&registers, clear, mask)?;
+        for (flag, address) in [(TELL_PARENT, parent), (TELL_CHILD, child)] {
+            if flags & flag != 0 {
+                // The thread runs by now. Like Linux, do not take that back
+                // because nobody can be told its number.
+                let _ = self.store(address, &(number as u32).to_le_bytes());
+            }
+        }
+        Ok(number)
+    }
+
+    fn sleep(&mut self, index: usize, time: u64, absolute: bool, left: u64) -> Result<Option<u64>> {
+        let time = clock::join(self.load_words(time)?)?;
+        let deadline = if absolute {
+            time
+        } else {
+            now().saturating_add(time)
+        };
+        if deadline <= now() {
+            return Ok(Some(0));
+        }
+        // Someone who waits for a point in time knows how long is left.
+        let left = if absolute { 0 } else { left };
+        self.wait(index, Wait::Time { left }, deadline);
+        Ok(None)
+    }
+
+    /// Sleep until the value at an address changes, or wake those who do.
+    ///
+    /// Threads change such a value first and then ask this program to wake
+    /// others. It serves one call at a time, so none is missed between
+    /// looking at the value and going to sleep.
+    fn futex(&mut self, index: usize, arguments: [u64; 3]) -> Result<Option<u64>> {
+        const WAIT: u64 = 0;
+        const WAKE: u64 = 1;
+        const REQUEUE: u64 = 3;
+        const COMPARE_REQUEUE: u64 = 4;
+        const WAIT_BITS: u64 = 9;
+        const WAKE_BITS: u64 = 10;
+        /// Private to the program, and which clock to use.
+        const OPTIONS: u64 = 128 | 256;
+        let [address, operation, value] = arguments;
+        let operation = operation & !OPTIONS;
+        if !address.is_multiple_of(4) {
+            return Err(Errno::INVAL);
+        }
+        let mut current = [0; 4];
+        let mut differs = |process: &mut Self, value: u64| -> Result<bool> {
+            process.load(address, &mut current)?;
+            Ok(u32::from_le_bytes(current) != value as u32)
+        };
+        match operation {
+            WAIT | WAIT_BITS => {
+                let registers = self.registers(index)?;
+                let (time, bits) = (registers[at::R10], registers[at::R9] as u32);
+                let bits = if operation == WAIT { u32::MAX } else { bits };
+                if bits == 0 {
+                    return Err(Errno::INVAL);
+                }
+                let deadline = match time {
+                    0 => FOREVER,
+                    _ => {
+                        let time = clock::join(self.load_words(time)?)?;
+                        match operation {
+                            WAIT => now().saturating_add(time),
+                            _ => time,
+                        }
+                    }
+                };
+                if differs(self, value)? {
+                    return Err(Errno::AGAIN);
+                }
+                self.wait(index, Wait::Futex { address, bits }, deadline);
+                Ok(None)
+            }
+            WAKE => Ok(Some(self.wake(address, value, u32::MAX))),
+            WAKE_BITS => {
+                let bits = self.more(index)?[2] as u32;
+                Ok(Some(self.wake(address, value, bits)))
+            }
+            REQUEUE | COMPARE_REQUEUE => {
+                let [count, target, expected] = self.more(index)?;
+                if operation == COMPARE_REQUEUE && differs(self, expected)? {
+                    return Err(Errno::AGAIN);
+                }
+                let woken = self.wake(address, value, u32::MAX);
+                Ok(Some(woken + self.requeue(address, target, count)))
+            }
+            _ => Err(Errno::NOSYS),
+        }
+    }
+
+    fn limits(&mut self, resource: u64, new: u64, index: usize) -> Result<u64> {
+        const STACK: u64 = 3;
+        let old = self.more(index)?[0];
+        if new != 0 {
+            return Err(Errno::PERM);
+        }
+        let limit = match resource {
+            STACK => 8 << 20,
+            _ => u64::MAX,
+        };
+        if old != 0 {
+            self.store_words(old, &[limit, u64::MAX])?;
+        }
+        Ok(0)
+    }
+}
+
+fn protection(bits: u64) -> Result<u8> {
+    u8::try_from(bits).map_err(|_| Errno::INVAL)
+}
+
+fn descriptor_flags(file: u64, command: u64) -> Result<u64> {
+    const GET: u64 = 1;
+    const SET: u64 = 2;
+    const GET_STATUS: u64 = 3;
+    const SET_STATUS: u64 = 4;
+    const READ_WRITE: u64 = 2;
+    if file != INPUT && !OUTPUT.contains(&file) {
+        return Err(Errno::BADF);
+    }
+    match command {
+        GET | SET | SET_STATUS => Ok(0),
+        GET_STATUS => Ok(READ_WRITE),
+        _ => Err(Errno::INVAL),
+    }
+}
