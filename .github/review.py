@@ -81,10 +81,6 @@ def publish(head, state):
 
 
 def revision(event):
-    if "pull_request" in event:
-        pr = event["pull_request"]
-        return pr["number"], pr["head"]["sha"]
-
     # Comment events can arrive out of order. Only live evidence can allow a merge.
     number = event["issue"]["number"]
     try:

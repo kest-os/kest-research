@@ -47,11 +47,11 @@ class Verdict(unittest.TestCase):
 
 
 class Refresh(unittest.TestCase):
-    @patch("review.api", side_effect=["", OSError])
+    @patch("review.api", side_effect=[HEAD, "", OSError])
     def test_failed_read_revokes_previous_success(self, api):
         with self.assertRaises(OSError):
-            review.refresh({"pull_request": {"number": 7, "head": {"sha": HEAD}}})
-        write, read = api.call_args_list
+            review.refresh({"issue": {"number": 7}, "comment": summary()})
+        _, write, read = api.call_args_list
         self.assertEqual(write.args, ("repos/{owner}/{repo}/statuses/" + HEAD,))
         self.assertEqual(write.kwargs["context"], "Codex review")
         self.assertEqual(write.kwargs["state"], "pending")
