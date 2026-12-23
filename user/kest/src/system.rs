@@ -8,6 +8,12 @@ use crate::object::Channel;
 use crate::{Error, Result};
 
 pub const RESTART: u64 = 1;
+/// The first badge that the main program may give to a program of its own.
+///
+/// Services tell their clients apart by badges. init gives lower ones to the
+/// services that call each other. The main program receives its handles to the
+/// services without a badge, so it can choose one for each program it starts.
+pub const FIRST_BADGE: u64 = 1 << 32;
 /// The name under which the main program receives this service.
 pub const NAME: &str = "system";
 

@@ -49,6 +49,7 @@ const REQUEST: u64 = 5;
 /// The first service. The others follow.
 const SERVICE: u64 = 16;
 const SERVICES: usize = 8;
+const _: () = assert!(SERVICE + (SERVICES as u64) <= system::FIRST_BADGE);
 
 const CONSOLE_FRAMES: u64 = 128;
 const CONSOLE_OBJECTS: u64 = 64;

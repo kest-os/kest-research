@@ -1,0 +1,8 @@
+# The shell starts two programs, one after the other. The service that both
+# call must see two clients.
+service clients check-clients -
+type with clients check-clients visit
+type with clients check-clients
+type exit
+expect checks passed=2 failed=0
+code 0
