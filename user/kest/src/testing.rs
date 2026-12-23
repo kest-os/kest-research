@@ -1,7 +1,7 @@
 //! What the tests of the contracts share.
 
-use crate::object::{Channel, Memory};
-use crate::rights;
+use crate::object::{Budget, Channel, Memory, Message, Space};
+use crate::{Result, now, rights, thread};
 
 /// Something that was tested, or what went wrong.
 pub type Outcome<T = ()> = core::result::Result<T, &'static str>;
@@ -76,6 +76,51 @@ impl Random {
         (self.number() >> 11) as usize % limit
     }
 }
+
+/// Ends budgets while the test does something else, such as waiting for the
+/// answer of a provider that uses memory from one of them.
+pub struct Thief(Channel);
+
+impl Thief {
+    pub fn new(space: &Space, budget: &Budget) -> Result<Self> {
+        let channel = budget.channel()?;
+        let listen = channel.duplicate(rights::RECEIVE)?;
+        thread::spawn(space, budget, steal, listen.into_raw())?;
+        Ok(Self(channel))
+    }
+
+    /// End `budget` after this many nanoseconds.
+    pub fn take(&self, budget: Budget, after: u64) -> Result<()> {
+        self.0.call_with(budget.into_raw(), [after, 0, 0, 0])?;
+        Ok(())
+    }
+}
+
+extern "C" fn steal(listen: u64) -> ! {
+    let listen = Channel::from_raw(listen);
+    while let Ok(message) = listen.receive(crate::FOREVER) {
+        if let Message::Call {
+            words: [after, ..],
+            handle: Some(budget),
+            token,
+            ..
+        } = message
+        {
+            let end = now() + after;
+            let _ = token.reply([0; 4]);
+            while now() < end {
+                core::hint::spin_loop();
+            }
+            let _ = Budget::from_raw(budget.into_raw()).destroy();
+        }
+    }
+    crate::end_thread()
+}
+
+/// The promise that [`Thief`] is for.
+pub const TAKEN: &str = "a write that loses its memory says whether it changed anything";
+/// How often to take memory away, each time after another part of a write.
+pub const THEFTS: usize = 40;
 
 /// Clients that every provider must have room for.
 const CLIENTS: u64 = 32;

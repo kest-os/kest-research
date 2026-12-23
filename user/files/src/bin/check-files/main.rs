@@ -21,7 +21,7 @@ use kest::files::{
 use kest::launch::Launch;
 use kest::map::{Mapping, table};
 use kest::object::{Channel, Memory, Message, Space};
-use kest::testing::{Broken, Outcome, Random, Report, crowd, ensure};
+use kest::testing::{Broken, Outcome, Random, Report, TAKEN, THEFTS, Thief, crowd, ensure};
 use kest::{bundle, now, println, rights, startup};
 
 kest::main!(main);
@@ -231,6 +231,7 @@ fn run(store: &str, seed: u64, report: &mut Report) -> Result<(), Broken> {
     report.holds(LISTING, tester.listing(&store))?;
     report.holds(TREE, tester.tree(&store))?;
     report.holds(STRANGERS, tester.strangers(&store))?;
+    report.holds(TAKEN, tester.thefts(&store))?;
     let busy = Failure::Busy as u64;
     let room = crowd(&store.any, &tester.memory, 2, ATTACH, busy);
     report.holds(CROWD, room.and_then(|()| tester.is_empty(&store)))?;
@@ -903,6 +904,7 @@ impl<'a> Tester<'a> {
                 [FIND, 0, 1, 0],
                 [READ, file.0, 0, 1],
                 [WRITE, file.0, 0, 1],
+                [WRITE, file.0, 2 * PAGE as u64, 1],
                 [RENAME, file.0, 0, 1],
                 [LIST, 0, 0, 0],
             ] {
@@ -941,6 +943,56 @@ impl<'a> Tester<'a> {
             files.read(file, 0, 2) == Ok(1) && files.memory.read::<u8>(0) == 7,
             "a refused request changed something",
         )?;
+        files.remove(file).map_err(|_| "removing failed")
+    }
+
+    /// Take the memory of a client away at any moment of a large write.
+    fn thefts(&mut self, store: &Running) -> Outcome {
+        const PAGES: u64 = 64;
+        const LENGTH: u64 = PAGES * PAGE as u64;
+        let files = self.connect(store)?;
+        let resource = |_| "no memory for the test";
+        let budget = startup::budget();
+        let thief = Thief::new(self.space, &budget).map_err(resource)?;
+        let (file, _) = files
+            .find(File::ROOT, b"mine", Some(Kind::File))
+            .map_err(|_| "no file")?;
+        self.is_new(file)?;
+        let mut time = 0;
+        for round in 0..THEFTS {
+            // The file is one page of sevens, and new memory is zero.
+            for word in 0..PAGE / 8 {
+                files.memory.write(word * 8, u64::from_ne_bytes([7; 8]));
+            }
+            let set = files.resize(file, 0);
+            let set = set.and_then(|()| files.write(file, 0, PAGE));
+            set.map_err(|_| "a write failed")?;
+
+            let short = budget.create(PAGES + 1, 4).map_err(resource)?;
+            let memory = short.memory(PAGES).map_err(resource)?.into_raw();
+            let attached = store.other.call_with(memory, [ATTACH, 0, 0, 0]);
+            attached.map_err(|_| "a client ended the store")?;
+            if round > 0 {
+                let moment = self.random.below(time as usize) as u64;
+                thief.take(short, moment).map_err(resource)?;
+            }
+            let start = now();
+            let answer = store.other.call([WRITE, file.0, 0, LENGTH]);
+            let [status, ..] = answer.map_err(|_| "a client ended the store")?;
+            time = time.max(now() - start);
+
+            let size = files.describe(file).map_err(|_| "no description")?.size;
+            files.read(file, 0, 8).map_err(|_| "a read failed")?;
+            let old = files.memory.read::<u8>(0) == 7 && size == PAGE as u64;
+            let new = files.memory.read::<u8>(0) == 0 && size == LENGTH;
+            if status == 0 {
+                ensure(new, "a write was cut short")?;
+            } else if status == Failure::NotAttached as u64 {
+                ensure(old, "a refused write changed something")?;
+            } else {
+                ensure(status == Failure::Device as u64, "a write failed")?;
+            }
+        }
         files.remove(file).map_err(|_| "removing failed")
     }
 

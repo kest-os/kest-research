@@ -9,7 +9,7 @@ use kest::block::{
 };
 use kest::map::table;
 use kest::object::{Budget, Channel, Memory, Space};
-use kest::testing::{Broken, Outcome, Random, Report, crowd, ensure};
+use kest::testing::{Broken, Outcome, Random, Report, TAKEN, THEFTS, Thief, crowd, ensure};
 use kest::{PAGE, now, println, rights, startup, system};
 
 kest::main!(main);
@@ -22,7 +22,7 @@ const ROUNDS: usize = 600;
 const READY: &str = "the test can run";
 const UNATTACHED: &str = "a client without memory is refused";
 const DESCRIBED: &str = "the description fits the disk";
-const TAKEN: &str = "a client that takes its memory away harms only itself";
+const HOSTILE: &str = "a client that takes its memory away harms only itself";
 const CONTENTS: &str = "a read returns the last write and nothing else";
 const RULES: &str = "a request that breaks a rule changes nothing";
 const REPLACED: &str = "attaching again replaces the memory of one client";
@@ -172,7 +172,7 @@ fn run(
     let second = report.still(READY, Client::new(service, 2, &space, &budget))?;
     let clients = [first, second];
     let disk = report.holds(DESCRIBED, described(&clients, expected))?;
-    report.holds(TAKEN, hostile_memory(&clients[1], &budget))?;
+    report.holds(HOSTILE, hostile_memory(&clients[1], &budget))?;
 
     let versions = table(&space, &budget, disk.sectors as usize, || 0);
     let versions = report.still(READY, versions.map_err(|_| "no memory for the test"))?;
@@ -182,6 +182,7 @@ fn run(
         random: Random(seed),
     };
     report.holds(CONTENTS, model.requests(&clients))?;
+    report.holds(TAKEN, model.thefts(&clients, &space, &budget))?;
     report.holds(RULES, refusals(&clients[0], &model))?;
     report.holds(REPLACED, attach_again(&clients, &model, &budget))?;
     report.holds(CROWD, full(service, &clients, &model))?;
@@ -297,6 +298,37 @@ impl Model {
             }
         }
         self.everything(&clients[0])
+    }
+
+    /// Take the memory of a client away at any moment of a large write.
+    fn thefts(&mut self, clients: &[Client<'_>; 2], space: &Space, budget: &Budget) -> Outcome {
+        let resource = |_| "no memory for the test";
+        let thief = Thief::new(space, budget).map_err(resource)?;
+        let mut time = 0;
+        for round in 0..THEFTS {
+            let at = self.random.below(self.versions.len() - MOST);
+            let short = budget.create(PAGES + 1, 4).map_err(resource)?;
+            let memory = short.memory(PAGES).map_err(resource)?;
+            let attached = clients[1].block.attach(&memory);
+            attached.map_err(|_| "attaching again failed")?;
+            if round > 0 {
+                let moment = self.random.below(time as usize) as u64;
+                thief.take(short, moment).map_err(resource)?;
+            }
+            let start = now();
+            let written = clients[1].raw(WRITE, at as u64, MOST as u64, 0);
+            time = time.max(now() - start);
+            match written {
+                // New memory is zero, like a sector that was never written.
+                Ok(()) => self.versions[at..at + MOST].fill(0),
+                Err(Failure::NotAttached) => {}
+                Err(Failure::Device) => self.write(&clients[0], at, MOST, 0)?,
+                Err(_) => return Err("a write failed"),
+            }
+            self.read(&clients[0], at, MOST, 0)?;
+        }
+        let attached = clients[1].block.attach(&clients[1].memory);
+        attached.map_err(|_| "attaching again failed")
     }
 
     /// What was flushed, by whichever client, must still be there for the

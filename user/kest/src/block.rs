@@ -32,7 +32,8 @@
 //! - After a successful flush, every earlier successful write survives the
 //!   end of the provider, unless it describes its sectors as volatile.
 //! - After [`Failure::Device`], or if the provider ends during a write, the
-//!   sectors it named hold their old or their new value, each by itself.
+//!   sectors it named hold their old or their new value, each by itself. A
+//!   client that takes its memory away during a write gets the same answer.
 //!
 //! A provider implements [`Disk`] and hands it to [`serve`], which makes
 //! every check above. The program `check-block` tests a provider against these
@@ -61,7 +62,7 @@ pub enum Failure {
     /// It reaches past the last sector.
     OutOfRange = 2,
     ReadOnly = 3,
-    /// The device failed. The outcome is unknown.
+    /// The device failed, or a write lost its memory. The outcome is unknown.
     Device = 4,
     /// The provider has no room for another client.
     Busy = 5,
@@ -297,7 +298,7 @@ pub fn serve(listen: &Channel, disk: &mut impl Disk) -> Error {
                 if words[0] == READ {
                     disk.read(transfer, memory)?;
                 } else {
-                    disk.write(transfer, memory)?;
+                    memory.change(Failure::Device, |memory| disk.write(transfer, memory))?;
                 }
                 Ok([0; 3])
             }),
