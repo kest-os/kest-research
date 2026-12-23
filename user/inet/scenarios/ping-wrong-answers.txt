@@ -1,0 +1,10 @@
+# The service ends while it takes the second ping. The answer to the third has
+# another text, and that to the fourth another time.
+main ping 10.0.2.2
+service inet check-ping -
+expect 10.0.2.2: answer 1 after
+expect 10.0.2.2: no answer 2
+expect 10.0.2.2: no answer 3
+expect 10.0.2.2: late answer 4
+expect 10.0.2.2: no answer 4
+code 0

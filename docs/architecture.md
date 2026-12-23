@@ -195,6 +195,7 @@ A contract consists of the written promises, a client, a server loop that checks
 | --- | --- | --- |
 | [block](../user/kest/src/block.rs) | [check-block](../user/blocks/src/bin/check-block.rs) | [ramdisk](../user/blocks/src/bin/ramdisk.rs), [virtio-block](../user/blocks/src/bin/virtio-block.rs), [nvme](../user/nvme/src/main.rs) |
 | [net](../user/kest/src/net.rs) | [check-net](../user/net/src/bin/check-net.rs) | [virtio-net](../user/net/src/bin/virtio-net.rs) |
+| [inet](../user/kest/src/inet.rs) | [check-inet](../user/inet/src/bin/check-inet.rs) | [inet](../user/inet/src/bin/inet.rs) |
 | [files](../user/kest/src/files.rs) | [check-files](../user/files/src/bin/check-files/main.rs) | [treefs](../user/files/src/bin/treefs.rs) |
 | [random](../user/kest/src/random.rs) | [check-random](../user/random/src/bin/check-random.rs) | [virtio-random](../user/random/src/bin/virtio-random.rs) |
 
@@ -204,9 +205,9 @@ The written promises count, not the test. A test only tries some cases, so a pro
 
 ## Network
 
-The code for TCP/IP is in [`user/inet`](../user/inet/src/lib.rs). It covers Ethernet, ARP and IPv4 so far, which is enough for [`ping`](../user/inet/src/bin/ping.rs). There is no service yet that several programs could share, so `ping` uses the network card alone.
+The service [`inet`](../user/inet/src/bin/inet.rs) connects programs to the network. It is the only client of the network driver, and several programs can use it at the same time. So far it covers Ethernet, ARP, IPv4 and ping. A program opens an endpoint, sends datagrams from it and takes the ones that have arrived. The service answers all of this at once and never waits for a client. If a program has nothing else to do, it asks the service to tell it when something changes.
 
-The part that decides what to send makes no system calls. Frames, requests and the time come in as arguments, and frames go out through a function. So the tests on the host can connect two copies of it with a simulated cable that loses, repeats, delays and damages frames.
+The part that [decides what to send](../user/inet/src/host.rs) makes no system calls. Frames, requests and the time come in as arguments, and frames go out through a function. So the tests on the host can connect two copies of it with a simulated cable that loses, repeats, delays and damages frames.
 
 Whatever arrives from a network can be wrong, by accident or on purpose. A packet that is cut short, damaged or not supported is dropped, as if it had got lost on the way.
 
@@ -236,6 +237,7 @@ Kest does not live up to its [design](design.md) in these points.
 - **Fair shares.** A budget can get less than its share if others use several CPUs at once.
 - **Devices.** Nothing limits what a device can write to, so a driver has to be trusted completely.
 - **Waiting.** A call has no deadline. If a service takes a call and never answers, the caller waits until one of the two is ended.
+- **Network.** Every program that may use `inet` can reach every address. A program that gets the network card itself, with `with net`, can also send anything. `inet` takes the card back at once, but frames get lost.
 - **Disk space.** Nothing limits how many files a program creates or how large they are, so one program can take all the room.
 - **Single points of failure.** The machine stops if init, the PCI service or the shell ends.
 - **Evidence.** The test of each contract is known to [reject some wrong providers](testing.md#prove-that-the-tests-notice), but others may still pass. No test can show that random bytes are unpredictable, and QEMU never loses a network frame. Only the file store has [limits on its cost](testing.md#compare-costs). Nothing measures the drivers.

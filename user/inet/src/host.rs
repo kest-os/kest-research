@@ -4,15 +4,20 @@
 //! it. It asks everyone, and the owner answers. Whatever is further away goes
 //! to a router on the same network, which passes it on.
 //!
-//! Packets can get lost, and nobody says so. A packet that this host cannot
-//! deliver is therefore dropped without a word. Whoever sent it notices that no
+//! Packets can get lost, and nobody says so. A packet for a neighbour that never
+//! answers is therefore dropped without a word. Whoever sent it notices that no
 //! answer comes, and can try again.
 
 use crate::wire::{Arp, Echo, Ethernet, Frame, Hardware, Ipv4, LONGEST};
 use core::net::Ipv4Addr;
+use kest::inet::{Failure, Result};
 
 /// How many neighbours the host remembers.
-const NEIGHBOURS: usize = 8;
+const NEIGHBOURS: usize = 32;
+/// How many places a single client can hold that nobody else may take yet.
+/// Otherwise a client that sends to many addresses would leave no room for
+/// others.
+const EACH: usize = 4;
 /// How often it asks a neighbour for its card before it gives up.
 const QUESTIONS: u32 = 3;
 /// How long it waits for each answer, in nanoseconds. It never asks the same
@@ -84,14 +89,24 @@ impl Settings {
     }
 }
 
+/// All neighbours, which are too large for a stack.
+pub struct Neighbours([Option<Neighbour>; NEIGHBOURS]);
+
+impl Neighbours {
+    pub const EMPTY: Self = Self([const { None }; NEIGHBOURS]);
+}
+
 /// Another host on the same network.
 struct Neighbour {
     address: Ipv4Addr,
+    /// The client whose packet made this host ask for the card, or nobody if the
+    /// host itself wanted to send one.
+    owner: Option<u64>,
     /// Not known until it answers.
     card: Option<Hardware>,
-    /// The last packet for it, which waits until the card is known.
+    /// A packet for it that waits until the card is known.
     waiting: Option<Frame>,
-    /// How often it was asked since that packet came.
+    /// How often it was asked.
     asked: u32,
     /// When it was last asked.
     asked_at: u64,
@@ -109,28 +124,27 @@ impl Neighbour {
         self.due() <= now && (self.card.is_some() || self.asked == QUESTIONS)
     }
 
-    /// Whether another may take its place. If this host forgot someone whom it
-    /// has just asked, it could ask again too soon.
+    /// Whether another may take its place, if its card is known. If this host
+    /// forgot someone whom it has just asked, it could ask again too soon.
     fn can_go(&self, now: u64) -> bool {
-        self.is_over(now) || self.card.is_some() && self.asked_at + PATIENCE <= now
+        self.card.is_some() && self.can_go_at() <= now
+    }
+
+    fn can_go_at(&self) -> u64 {
+        self.asked_at + PATIENCE
     }
 }
 
 /// What a host knows and does. It never waits and never looks at a clock:
 /// `now` is the time in nanoseconds, and frames go out through `send`.
-pub struct Host {
+pub struct Host<'a> {
     card: Hardware,
     settings: Settings,
-    neighbours: [Option<Neighbour>; NEIGHBOURS],
-}
-
-/// Why a packet was not sent.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Refusal {
-    /// See [`Settings::next_hop`].
-    Unreachable,
-    /// The data does not fit a frame.
-    TooLong,
+    neighbours: &'a mut [Option<Neighbour>; NEIGHBOURS],
+    /// Since when someone waits for a place for a neighbour.
+    crowded: Option<u64>,
+    /// A packet that was refused with [`Failure::Again`] may be taken now.
+    room: bool,
 }
 
 /// An answer to a ping.
@@ -140,32 +154,42 @@ pub struct Answer<'a> {
     pub echo: Echo<'a>,
 }
 
-impl Host {
+impl<'a> Host<'a> {
     /// Returns `None` if the settings are not usable.
-    pub fn new(card: Hardware, settings: Settings) -> Option<Self> {
+    pub fn new(card: Hardware, settings: Settings, neighbours: &'a mut Neighbours) -> Option<Self> {
         settings.are_usable().then_some(Self {
             card,
             settings,
-            neighbours: [const { None }; NEIGHBOURS],
+            neighbours: &mut neighbours.0,
+            crowded: None,
+            room: false,
         })
     }
 
-    /// Send a ping.
+    /// Whether a packet that was refused with [`Failure::Again`] before the last
+    /// call of this may be taken now.
+    pub fn has_room(&mut self) -> bool {
+        core::mem::take(&mut self.room)
+    }
+
+    /// Send a ping for a client. It is refused with [`Failure::Again`] if there
+    /// is no room to wait until the card of a neighbour is known. Only one
+    /// packet waits for each of them.
     pub fn send_echo(
         &mut self,
+        owner: u64,
         to: Ipv4Addr,
         echo: &Echo,
         now: u64,
         send: &mut impl FnMut(&Frame),
-    ) -> Result<(), Refusal> {
+    ) -> Result<()> {
         if echo.data.len() > Echo::LONGEST {
-            return Err(Refusal::TooLong);
+            return Err(Failure::TooLong);
         }
-        let next = self.settings.next_hop(to).ok_or(Refusal::Unreachable)?;
+        let next = self.settings.next_hop(to).ok_or(Failure::Unreachable)?;
         // The right card is filled in once it is known.
         let frame = self.echo(Hardware::EVERYONE, to, echo);
-        self.deliver(next, frame, now, send);
-        Ok(())
+        self.deliver(Some(owner), next, frame, now, send)
     }
 
     /// The frame with a ping or an answer, which must fit.
@@ -189,19 +213,20 @@ impl Host {
     /// one. This host answers the pings of others. It sends at most one frame.
     ///
     /// Longer frames than [`LONGEST`] do not belong on this network.
-    pub fn receive<'a>(
+    pub fn receive<'b>(
         &mut self,
-        frame: &'a [u8],
+        frame: &'b [u8],
         now: u64,
         send: &mut impl FnMut(&Frame),
-    ) -> Option<Answer<'a>> {
+    ) -> Option<Answer<'b>> {
+        self.expire(now);
         if frame.len() > LONGEST {
             return None;
         }
         let (header, payload) = Ethernet::read(frame)?;
         let own = header.to == self.card;
         if header.kind == Ethernet::ARP && (own || header.to == Hardware::EVERYONE) {
-            self.receive_arp(&Arp::read(payload)?, now, send);
+            self.receive_arp(&Arp::read(payload)?, send);
             return None;
         }
         // Nobody sends a packet for a single host to all cards.
@@ -229,39 +254,63 @@ impl Host {
         // An answer takes the same way as any other packet. But a stranger must
         // not make this host ask for the cards of addresses that nobody has. A
         // sender on the same network is therefore not asked, because the frame
-        // came from its card. For all others only the router is asked, unless
-        // a packet waits for it already.
+        // came from its card. For all others only the router is asked. If a
+        // packet waits for it already, the ping gets no answer.
         let next = self.settings.next_hop(packet.from)?;
         let mut neighbours = self.neighbours.iter().flatten();
-        let neighbour = neighbours.find(|it| it.address == next && !it.is_over(now));
+        let neighbour = neighbours.find(|it| it.address == next);
         let near = self.settings.is_near(packet.from);
         let near = near.then_some(header.from);
         let card = neighbour.and_then(|it| it.card).or(near);
         let frame = self.echo(card.unwrap_or(Hardware::EVERYONE), packet.from, &answer);
         if card.is_some() {
             send(&frame);
-        } else if neighbour.is_none() {
-            self.deliver(next, frame, now, send);
+        } else {
+            let _ = self.deliver(None, next, frame, now, send);
         }
         None
     }
 
     /// Do what is due. Returns when to call this again, if ever.
     pub fn tick(&mut self, now: u64, send: &mut impl FnMut(&Frame)) -> Option<u64> {
-        for slot in &mut self.neighbours {
-            if slot.as_ref().is_some_and(|it| it.is_over(now)) {
-                *slot = None;
-            } else if let Some(neighbour) = slot.as_mut().filter(|it| it.due() <= now) {
+        self.expire(now);
+        for neighbour in self.neighbours.iter_mut().flatten() {
+            if neighbour.due() <= now {
                 neighbour.asked += 1;
                 neighbour.asked_at = now;
-                let address = neighbour.address;
-                question(self.card, &self.settings, address).send(send);
+                question(self.card, &self.settings, neighbour.address).send(send);
             }
         }
-        self.neighbours.iter().flatten().map(Neighbour::due).min()
+        let neighbours = self.neighbours.iter().flatten();
+        let due = neighbours.map(|neighbour| {
+            // Someone may wait until this neighbour can go.
+            if self.crowded.is_some() && neighbour.can_go_at() > now {
+                neighbour.can_go_at()
+            } else {
+                neighbour.due()
+            }
+        });
+        due.min()
     }
 
-    fn receive_arp(&mut self, arp: &Arp, now: u64, send: &mut impl FnMut(&Frame)) {
+    /// Forget whoever is over. This comes before everything else that looks at
+    /// the neighbours, so none of it has to think of them.
+    fn expire(&mut self, now: u64) {
+        for slot in self.neighbours.iter_mut() {
+            if slot.take_if(|neighbour| neighbour.is_over(now)).is_some() {
+                self.room = true;
+            }
+        }
+        if let Some(since) = self.crowded {
+            let mut neighbours = self.neighbours.iter().flatten();
+            if neighbours.any(|it| it.can_go(now) && !it.can_go(since)) {
+                self.crowded = None;
+                self.room = true;
+            }
+        }
+    }
+
+    fn receive_arp(&mut self, arp: &Arp, send: &mut impl FnMut(&Frame)) {
         let (card, address) = arp.from;
         let own = (self.card, self.settings.address);
         // A host that wants to know whether an address is free has none yet.
@@ -283,8 +332,9 @@ impl Host {
         // anyone on the network could take over an address at any time.
         let mut neighbours = self.neighbours.iter_mut().flatten();
         let asked = neighbours.find(|neighbour| neighbour.address == address);
-        if let Some(neighbour) = asked.filter(|it| it.card.is_none() && !it.is_over(now)) {
+        if let Some(neighbour) = asked.filter(|it| it.card.is_none()) {
             neighbour.card = Some(card);
+            self.room = true;
             if let Some(mut frame) = neighbour.waiting.take() {
                 frame.send_to(card);
                 send(&frame);
@@ -293,50 +343,57 @@ impl Host {
     }
 
     /// Send a packet to a host on the same network, or let it wait until its
-    /// card is known. If there is no room to remember this host, the packet is
-    /// dropped.
-    fn deliver(&mut self, to: Ipv4Addr, mut frame: Frame, now: u64, send: &mut impl FnMut(&Frame)) {
-        let known = |slot: &Option<Neighbour>| slot.as_ref().is_some_and(|it| it.address == to);
-        let place = self.neighbours.iter().position(known);
-        let Some(place) = place.or_else(|| self.free_place(now)) else {
-            return;
-        };
-        let slot = &mut self.neighbours[place];
-        match slot
-            .as_mut()
-            .filter(|it| it.address == to && !it.is_over(now))
-        {
-            Some(neighbour) => match neighbour.card {
-                Some(card) => {
-                    frame.send_to(card);
-                    send(&frame);
-                }
-                None => {
-                    neighbour.waiting = Some(frame);
-                    neighbour.asked = 0;
-                }
-            },
-            None => {
-                *slot = Some(Neighbour {
-                    address: to,
-                    card: None,
-                    waiting: Some(frame),
-                    asked: 1,
-                    asked_at: now,
-                });
-                question(self.card, &self.settings, to).send(send);
-            }
+    /// card is known.
+    fn deliver(
+        &mut self,
+        owner: Option<u64>,
+        to: Ipv4Addr,
+        mut frame: Frame,
+        now: u64,
+        send: &mut impl FnMut(&Frame),
+    ) -> Result<()> {
+        self.expire(now);
+        let mut neighbours = self.neighbours.iter().flatten();
+        if let Some(neighbour) = neighbours.find(|it| it.address == to) {
+            frame.send_to(neighbour.card.ok_or(Failure::Again)?);
+            send(&frame);
+            return Ok(());
         }
+        let Some(place) = self.free_place(owner, to, now) else {
+            self.crowded.get_or_insert(now);
+            return Err(Failure::Again);
+        };
+        self.neighbours[place] = Some(Neighbour {
+            address: to,
+            owner,
+            card: None,
+            waiting: Some(frame),
+            asked: 1,
+            asked_at: now,
+        });
+        question(self.card, &self.settings, to).send(send);
+        Ok(())
     }
 
-    /// A place for a new neighbour: a free one or, if there is none, that of
-    /// the one that would be forgotten first.
-    fn free_place(&self, now: u64) -> Option<usize> {
-        let places = self.neighbours.iter().enumerate();
-        let free = places.filter_map(|(place, slot)| match slot {
-            None => Some((0, place)),
-            Some(neighbour) => neighbour.can_go(now).then(|| (neighbour.due(), place)),
-        });
+    /// A place for a new neighbour: a free one or, if there is none, that of the
+    /// one that would be forgotten first. If there is a router, the first place
+    /// is only for it, because everybody needs it.
+    fn free_place(&self, owner: Option<u64>, to: Ipv4Addr, now: u64) -> Option<usize> {
+        if self.settings.router == Some(to) {
+            return Some(0);
+        }
+        let first = usize::from(self.settings.router.is_some());
+        let others = &self.neighbours[first..];
+        let own = others.iter().flatten().filter(|it| it.owner == owner);
+        if own.filter(|it| !it.can_go(now)).count() >= EACH {
+            return None;
+        }
+        let free = (first..)
+            .zip(others)
+            .filter_map(|(place, slot)| match slot {
+                None => Some((0, place)),
+                Some(neighbour) => neighbour.can_go(now).then_some((neighbour.asked_at, place)),
+            });
         free.min().map(|(_, place)| place)
     }
 }

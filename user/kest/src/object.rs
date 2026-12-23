@@ -253,10 +253,13 @@ impl Token {
         call(Call::Reply, [self.0, 0, a, b, c, d]).map(|_| ())
     }
 
-    /// Answer with a handle, which leaves this program.
+    /// Answer with a handle. This program no longer has it after that, whether
+    /// or not the caller is still there.
     pub fn reply_with(self, handle: u64, words: [u64; 4]) -> Result<()> {
         let [a, b, c, d] = words;
-        call(Call::Reply, [self.0, handle, a, b, c, d]).map(|_| ())
+        let r = call(Call::Reply, [self.0, handle, a, b, c, d]);
+        r.inspect_err(|_| drop(Carried::from_raw(handle)))?;
+        Ok(())
     }
 
     /// Let a faulted thread try its instruction again.
@@ -330,14 +333,21 @@ impl Channel {
         Ok(self.exchange(0, words)?.0)
     }
 
-    /// Send a handle along. It leaves this program if the call is taken.
+    /// Send a handle along. This program no longer has it after that, whether
+    /// or not the call was taken.
     pub fn call_with(&self, handle: u64, words: [u64; 4]) -> Result<([u64; 4], Option<Carried>)> {
         self.exchange(handle, words)
     }
 
     fn exchange(&self, handle: u64, words: [u64; 4]) -> Result<([u64; 4], Option<Carried>)> {
         let [a, b, c, d] = words;
-        let r = call(Call::Call, [self.0, handle, a, b, c, d])?;
+        let r = call(Call::Call, [self.0, handle, a, b, c, d]);
+        let r = r.inspect_err(|error| {
+            // Only a call that was taken has moved the handle.
+            if *error != Error::Lost {
+                drop(Carried::from_raw(handle));
+            }
+        })?;
         Ok(([r.rdx, r.r10, r.r8, r.r9], Carried::from_raw(r.rsi)))
     }
 
@@ -477,7 +487,7 @@ impl Interrupt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sys::ASKED;
+    use crate::sys::{ASKED, REFUSAL};
 
     #[test]
     fn a_call_enters_the_kernel_once() {
@@ -485,6 +495,31 @@ mod tests {
         assert_eq!(channel.call([1, 2, 3, 4]), Ok([0; 4]));
         let asked = ASKED.take();
         assert_eq!(asked, [(Call::Call, [7, 0, 1, 2, 3, 4])]);
+    }
+
+    /// Otherwise a program that tries again and again, or serves many that end
+    /// too early, would run out of handles.
+    #[test]
+    fn a_handle_leaves_even_if_nobody_takes_the_call() {
+        let channel = Channel::from_raw(7);
+        let sent = (Call::Call, [7, 5, 1, 2, 3, 4]);
+        for refusal in [None, Some(Error::Lost), Some(Error::Gone)] {
+            REFUSAL.set(refusal);
+            let answer = channel.call_with(5, [1, 2, 3, 4]);
+            assert_eq!(answer.err(), refusal);
+            // If the call was taken, 5 may already name something else.
+            let still_here = refusal == Some(Error::Gone);
+            let close = still_here.then_some((Call::Close, [5, 0, 0, 0, 0, 0]));
+            let expected: std::vec::Vec<_> = [Some(sent), close].into_iter().flatten().collect();
+            assert_eq!(ASKED.take(), expected);
+        }
+        let answered = (Call::Reply, [8, 5, 1, 2, 3, 4]);
+        let closed = (Call::Close, [5, 0, 0, 0, 0, 0]);
+        assert_eq!(Token(8).reply_with(5, [1, 2, 3, 4]), Ok(()));
+        assert_eq!(ASKED.take(), [answered]);
+        REFUSAL.set(Some(Error::BadHandle));
+        assert!(Token(8).reply_with(5, [1, 2, 3, 4]).is_err());
+        assert_eq!(ASKED.take(), [answered, closed]);
     }
 
     #[test]

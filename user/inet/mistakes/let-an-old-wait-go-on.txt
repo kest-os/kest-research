@@ -1,0 +1,5 @@
+promise inet: a wait ends in time and never too late
+scenario inet-virtio
+file user/kest/src/inet.rs
+- clients::answer(waiting.token, Err(Failure::Replaced as u64));
++ core::mem::forget(waiting.token);

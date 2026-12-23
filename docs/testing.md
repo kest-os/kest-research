@@ -98,7 +98,7 @@ Extend [check-linux](../linux/src/bin/check-linux.rs), [check-linux-files](../li
 
 ## Write a driver or service
 
-1. Pick a [contract](architecture.md#contracts) and implement its trait: `Disk` for block, `Card` for net, `Store` for files or `Source` for random. The contract's `serve` function answers clients and has checked every request before your code sees it.
+1. Pick a [contract](architecture.md#contracts) and implement its trait: `Disk` for block, `Card` for net, `Network` for inet, `Store` for files or `Source` for random. The contract's `serve` function answers clients and has checked every request before your code sees it.
 2. Add the program to a crate in `user`. A driver starts from its [PCI function](../user/kest/src/pci.rs). [`virtio.rs`](../user/kest/src/virtio.rs) helps with any VirtIO device, and [virtio-random](../user/random/src/bin/virtio-random.rs) is the smallest complete driver.
 3. Put a scenario beside it that runs the contract's test. The [runner](../tools/xtask/src/scenario.rs) finds every file in `user/*/scenarios` and describes the format. It can attach [these devices](../tools/xtask/src/qemu.rs).
 

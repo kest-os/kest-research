@@ -1,0 +1,4 @@
+test endpoints::tests::nobody_can_take_all_places
+file user/inet/src/endpoints.rs
+- if own.count() == EACH {
++ if own.count() == ENDPOINTS {

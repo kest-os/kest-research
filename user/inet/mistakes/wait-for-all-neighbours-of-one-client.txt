@@ -1,0 +1,4 @@
+test host::tests::a_client_waits_for_few_neighbours_at_a_time
+file user/inet/src/host.rs
+- if own.filter(|it| !it.can_go(now)).count() >= EACH {
++ if own.filter(|it| !it.can_go(now)).count() >= NEIGHBOURS {

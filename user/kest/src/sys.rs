@@ -53,7 +53,7 @@ pub fn call(call: Call, arguments: [u64; 6]) -> Result<Results, Error> {
 #[cfg(test)]
 pub fn call(call: Call, arguments: [u64; 6]) -> Result<Results, Error> {
     ASKED.with_borrow_mut(|asked| asked.push((call, arguments)));
-    Ok(Results::default())
+    REFUSAL.take().map_or(Ok(Results::default()), Err)
 }
 
 #[cfg(test)]
@@ -61,6 +61,8 @@ std::thread_local! {
     pub static ASKED: core::cell::RefCell<std::vec::Vec<(Call, [u64; 6])>> = const {
         core::cell::RefCell::new(std::vec::Vec::new())
     };
+    /// How the next call fails, if it does.
+    pub static REFUSAL: core::cell::Cell<Option<Error>> = const { core::cell::Cell::new(None) };
 }
 
 pub fn clock() -> u64 {

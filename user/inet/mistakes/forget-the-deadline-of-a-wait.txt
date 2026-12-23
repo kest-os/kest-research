@@ -1,0 +1,4 @@
+promise inet: a wait ends in time and never too late
+scenario inet-virtio
+file user/kest/src/inet.rs
+- next = next.min(waiting.deadline);

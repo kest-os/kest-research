@@ -1,3 +1,0 @@
-test host::tests::a_packet_after_the_last_question_asks_anew
-file user/inet/src/host.rs
-- neighbour.asked = 0;

@@ -1,0 +1,5 @@
+promise inet: a wait ends in time and never too late
+scenario inet-virtio
+file user/kest/src/inet.rs
+- let over = |it: &mut Waiting| it.revision != revision || it.deadline <= now;
++ let over = |it: &mut Waiting| it.revision > revision || it.deadline <= now;

@@ -1,4 +1,4 @@
 test host::tests::a_card_is_only_learned_from_the_first_answer_and_not_for_ever
 file user/inet/src/host.rs
-- asked.filter(|it| it.card.is_none() && !it.is_over(now))
-+ asked.filter(|it| !it.is_over(now))
+- asked.filter(|it| it.card.is_none())
++ asked.filter(|_| true)

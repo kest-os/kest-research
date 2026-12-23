@@ -1,0 +1,5 @@
+test host::tests::a_refused_packet_is_taken_once_there_is_room
+file user/inet/src/host.rs
+- frame.send_to(neighbour.card.ok_or(Failure::Again)?);
++ let Some(card) = neighbour.card else { return Ok(()) };
++ frame.send_to(card);
