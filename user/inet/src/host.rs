@@ -151,6 +151,9 @@ pub struct Host<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Arrived<'a> {
     pub from: Ipv4Addr,
+    /// The card that sent the frame. It belongs to a router if the packet comes
+    /// from further away.
+    card: Hardware,
     pub message: Message<'a>,
 }
 
@@ -170,6 +173,11 @@ impl<'a> Host<'a> {
     /// call of this may be taken now.
     pub fn has_room(&mut self) -> bool {
         core::mem::take(&mut self.room)
+    }
+
+    /// Whether a way leads to this address.
+    pub fn is_reachable(&self, to: Ipv4Addr) -> bool {
+        self.settings.next_hop(to).is_some()
     }
 
     /// Send a message for a client. It is refused with [`Failure::Again`] if
@@ -204,8 +212,7 @@ impl<'a> Host<'a> {
     }
 
     /// Take a frame that has arrived. Returns what it brings for a program. This
-    /// host itself answers the pings of others and refuses their connections. It
-    /// sends at most one frame.
+    /// host answers the pings of others itself. It sends at most one frame.
     ///
     /// Longer frames than [`LONGEST`] do not belong on this network.
     pub fn receive<'b>(
@@ -232,33 +239,51 @@ impl<'a> Host<'a> {
         if packet.to != self.settings.address || !self.settings.is_other(packet.from) {
             return None;
         }
-        let from = packet.from;
-        let answer = match Message::read(&packet, message)? {
-            Message::Echo(echo) if !echo.answer => Message::Echo(Echo {
-                answer: true,
-                ..echo
-            }),
-            Message::Tcp(segment) => Message::Tcp(segment.refusal()?),
-            message => return Some(Arrived { from, message }),
+        let arrived = Arrived {
+            from: packet.from,
+            card: header.from,
+            message: Message::read(&packet, message)?,
         };
-        // An answer takes the same way as any other packet. But a stranger must
-        // not make this host ask for the cards of addresses that nobody has. A
-        // sender on the same network is therefore not asked, because the frame
-        // came from its card. For all others only the router is asked. If a
-        // packet waits for it already, this one gets no answer.
-        let next = self.settings.next_hop(from)?;
+        let Message::Echo(echo @ Echo { answer: false, .. }) = arrived.message else {
+            return Some(arrived);
+        };
+        let answer = Message::Echo(Echo {
+            answer: true,
+            ..echo
+        });
+        self.answer(&arrived, &answer, now, send);
+        None
+    }
+
+    /// Answer something that nobody here has asked for.
+    ///
+    /// The answer takes the same way as any other packet. But a stranger must not
+    /// make this host ask for the cards of addresses that nobody has. A sender on
+    /// the same network is therefore not asked, because the frame came from its
+    /// card. For all others only the router is asked. If a packet waits for it
+    /// already, this one gets no answer.
+    pub fn answer(
+        &mut self,
+        arrived: &Arrived,
+        answer: &Message,
+        now: u64,
+        send: &mut impl FnMut(&Frame),
+    ) {
+        let to = arrived.from;
+        let Some(next) = self.settings.next_hop(to) else {
+            return;
+        };
         let mut neighbours = self.neighbours.iter().flatten();
         let neighbour = neighbours.find(|it| it.address == next);
-        let near = self.settings.is_near(from);
-        let near = near.then_some(header.from);
+        let near = self.settings.is_near(to);
+        let near = near.then_some(arrived.card);
         let card = neighbour.and_then(|it| it.card).or(near);
-        let frame = self.frame(card.unwrap_or(Hardware::EVERYONE), from, &answer);
+        let frame = self.frame(card.unwrap_or(Hardware::EVERYONE), to, answer);
         if card.is_some() {
             send(&frame);
         } else {
             let _ = self.deliver(None, next, frame, now, send);
         }
-        None
     }
 
     /// Do what is due. Returns when to call this again, if ever.

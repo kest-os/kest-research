@@ -1,0 +1,5 @@
+promise inet: a connection stands, or its failure is told
+scenario inet-virtio
+file user/inet/src/bin/inet.rs
+-         if to.port() == 0 || !self.host.is_reachable(*to.ip()) {
++         if to.port() == 0 {

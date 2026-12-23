@@ -1,0 +1,4 @@
+test tcp::tests::the_other_side_decides_how_long_a_segment_is
+file user/inet/src/tcp.rs
+- self.output.segment = longest.clamp(SHORTEST, SEGMENT);
++ self.output.segment = SEGMENT.max(longest.min(1));

@@ -1,4 +1,4 @@
 test endpoints::tests::a_picked_port_is_always_free
 file user/inet/src/endpoints.rs
-- ports.into_iter().find(|port| !self.is_in_use(*port));
-+ ports.into_iter().next();
+- ports.find(|port| !is_in_use(*port)).ok_or(Failure::Busy)
++ ports.find(|port| is_in_use(*port) || true).ok_or(Failure::Busy)

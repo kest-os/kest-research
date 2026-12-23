@@ -1,0 +1,4 @@
+test streams::tests::what_was_refused_is_sent_once_there_is_room
+file user/inet/src/streams.rs
+- Err(_) => stream.hold(),
++ Err(_) => stream.sent(count, now),

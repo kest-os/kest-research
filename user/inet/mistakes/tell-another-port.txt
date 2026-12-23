@@ -1,5 +1,5 @@
 promise inet: a port that was picked is free and hard to predict
 scenario inet-virtio
 file user/inet/src/bin/inet.rs
-- Ok((endpoint, port.unwrap_or(0)))
-+ Ok((endpoint, port.unwrap_or(0) ^ u16::from(pick)))
+- Ok((endpoint, port))
++ Ok((endpoint, port ^ u16::from(pick)))

@@ -3,9 +3,8 @@
 //! Each endpoint keeps a few. If more arrive, they are dropped, because the
 //! network cannot be told to wait.
 
-use crate::host::Arrived;
 use crate::wire::{Echo, Message, Udp};
-use core::net::SocketAddrV4;
+use core::net::{Ipv4Addr, SocketAddrV4};
 use kest::inet::{FIRST_PICKED, Failure, LONGEST, LONGEST_ECHO, Result};
 
 /// All endpoints together, and those of one owner.
@@ -45,10 +44,18 @@ struct Datagram {
     data: [u8; LONGEST],
 }
 
+/// Pick a port that is not in use. `random` decides where the search begins.
+pub fn pick(random: u64, is_in_use: impl Fn(u16) -> bool) -> Result<u16> {
+    let count = u64::from(u16::MAX - FIRST_PICKED) + 1;
+    let begin = random % count;
+    let mut ports = (begin..begin + count).map(|at| FIRST_PICKED + (at % count) as u16);
+    ports.find(|port| !is_in_use(*port)).ok_or(Failure::Busy)
+}
+
 impl Endpoints {
     pub const EMPTY: Self = {
         const NOTHING: Datagram = Datagram {
-            from: SocketAddrV4::new(core::net::Ipv4Addr::UNSPECIFIED, 0),
+            from: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
             length: 0,
             data: [0; LONGEST],
         };
@@ -73,6 +80,12 @@ impl Endpoints {
         self.last = number;
     }
 
+    /// A number for an endpoint that is kept elsewhere.
+    pub fn next_number(&mut self) -> u64 {
+        self.last += 1;
+        self.last
+    }
+
     /// Open an endpoint for UDP at this port, or one for pings.
     pub fn open(&mut self, owner: u64, port: Option<u16>) -> Result<u64> {
         if port.is_some_and(|port| self.is_in_use(port)) {
@@ -92,16 +105,8 @@ impl Endpoints {
         Ok(self.last)
     }
 
-    /// Pick a port that is not in use. `random` decides where the search begins.
-    pub fn pick(&self, random: u64) -> Result<u16> {
-        let count = u64::from(u16::MAX - FIRST_PICKED) + 1;
-        let begin = random % count;
-        let ports = (begin..begin + count).map(|at| FIRST_PICKED + (at % count) as u16);
-        let free = ports.into_iter().find(|port| !self.is_in_use(*port));
-        free.ok_or(Failure::Busy)
-    }
-
-    fn is_in_use(&self, port: u16) -> bool {
+    /// Whether an endpoint for UDP has this port.
+    pub fn is_in_use(&self, port: u16) -> bool {
         let mut open = self.places.iter().filter(|it| it.owner.is_some());
         open.any(|it| it.port == Some(port))
     }
@@ -148,9 +153,9 @@ impl Endpoints {
 
     /// Keep what has arrived. Returns the owner of its endpoint, if there is one
     /// with room.
-    pub fn arrive(&mut self, arrived: &Arrived) -> Option<u64> {
+    pub fn arrive(&mut self, from: Ipv4Addr, message: &Message) -> Option<u64> {
         let mut open = self.places.iter_mut().filter(|it| it.owner.is_some());
-        let (endpoint, port, data) = match arrived.message {
+        let (endpoint, port, data) = match message {
             Message::Udp(udp) => (open.find(|it| it.port == Some(udp.to)), udp.from, udp.data),
             Message::Echo(echo) => {
                 let (number, data) = echo.data.split_first_chunk::<NUMBER>()?;
@@ -164,7 +169,7 @@ impl Endpoints {
         let kept = &mut endpoint.kept[(endpoint.first + endpoint.count) % KEPT];
         kept.data.get_mut(..data.len())?.copy_from_slice(data);
         kept.length = data.len();
-        kept.from = SocketAddrV4::new(arrived.from, port);
+        kept.from = SocketAddrV4::new(from, port);
         endpoint.count += 1;
         endpoint.owner
     }
@@ -197,7 +202,6 @@ impl Endpoints {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::net::Ipv4Addr;
     use std::boxed::Box;
     use std::vec::Vec;
 
@@ -213,10 +217,7 @@ mod tests {
             data: &data,
         };
         let message = Message::Echo(echo);
-        endpoints.arrive(&Arrived {
-            from: THERE,
-            message,
-        })
+        endpoints.arrive(THERE, &message)
     }
 
     /// Take all that waits at an endpoint. Returns the numbers of the pings.
@@ -296,7 +297,7 @@ mod tests {
             let data = &data[..length];
             let message = endpoints.message(1, endpoint, 7, data, &mut space);
             let (message, from) = (message.unwrap(), THERE);
-            assert_eq!(endpoints.arrive(&Arrived { from, message }), Some(1));
+            assert_eq!(endpoints.arrive(from, &message), Some(1));
             assert_eq!(endpoints.first(1, endpoint).unwrap().1, data);
             endpoints.remove_first(1, endpoint);
         }
@@ -307,10 +308,7 @@ mod tests {
     /// Let a UDP datagram arrive.
     fn arrive_udp(endpoints: &mut Endpoints, to: u16, data: &[u8]) -> Option<u64> {
         let message = Message::Udp(Udp { from: 53, to, data });
-        endpoints.arrive(&Arrived {
-            from: THERE,
-            message,
-        })
+        endpoints.arrive(THERE, &message)
     }
 
     #[test]
@@ -363,7 +361,7 @@ mod tests {
         let last = u64::from(u16::MAX - FIRST_PICKED);
         let mut picked = Vec::new();
         for owner in 0..ENDPOINTS as u64 {
-            let port = endpoints.pick(last).unwrap();
+            let port = pick(last, |port| endpoints.is_in_use(port)).unwrap();
             endpoints.open(owner, Some(port)).unwrap();
             picked.push(port);
         }
@@ -371,7 +369,8 @@ mod tests {
         let expected: Vec<_> = [u16::MAX].into_iter().chain(expected).collect();
         assert_eq!(picked, expected);
         endpoints.close_all(0);
-        assert_eq!(endpoints.pick(u64::MAX), Ok(u16::MAX));
+        let port = pick(u64::MAX, |port| endpoints.is_in_use(port));
+        assert_eq!(port, Ok(u16::MAX));
     }
 
     #[test]

@@ -1,0 +1,5 @@
+promise inet: a connection carries every byte once and in order
+scenario inet-virtio
+file user/kest/src/inet.rs
+-                     let count = received.len().min(length);
++                     let count = received.len();

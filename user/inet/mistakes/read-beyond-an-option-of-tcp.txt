@@ -1,0 +1,4 @@
+test wire::tests::options_of_tcp_are_skipped_or_their_segment_is_dropped
+file user/inet/src/wire.rs
+- let (option, rest) = options.split_at_checked(length.into())?;
++ let (option, rest) = options.split_at(options.len().min(length.into()));

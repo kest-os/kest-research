@@ -1,0 +1,4 @@
+test tcp::tests::streams_arrive_whole_over_a_bad_network
+file user/inet/src/tcp.rs
+- if !(new || more ||
++ if !(more ||

@@ -1,7 +1,8 @@
-# Two clients use the service at the same time, and the router in QEMU answers.
+# Two clients use the service at the same time. The router in QEMU answers, and
+# another host sends back what it gets over TCP.
 main check-inet
 device virtio-random
-device virtio-network
+device virtio-network echo
 service random virtio-random 00:04.0
 service net virtio-net 00:07.0
 service inet inet - 10.0.2.15/24 10.0.2.2

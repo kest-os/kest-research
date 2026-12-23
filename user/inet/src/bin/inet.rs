@@ -8,16 +8,17 @@
 
 use core::cell::UnsafeCell;
 use core::net::SocketAddrV4;
-use kest::inet::{Change, Kind, Network, Result, serve};
+use kest::inet::{Change, Failure, Kind, Network, Result, serve};
 use kest::map::Buffer;
-use kest::net::Failure;
+use kest::net;
 use kest::object::Channel;
 use kest::{Error, FOREVER, now, println, random, startup};
 use kest_inet::card::{ARRIVED, Card};
-use kest_inet::endpoints::Endpoints;
+use kest_inet::endpoints::{self, Endpoints};
 use kest_inet::host::{Host, Neighbours, Settings};
 use kest_inet::secret::Secret;
-use kest_inet::wire::{Frame, Hardware, LONGEST};
+use kest_inet::streams::Streams;
+use kest_inet::wire::{Frame, Hardware, LONGEST, Message};
 
 kest::main!(main);
 
@@ -30,6 +31,7 @@ const NO_RANDOM_NUMBERS: u64 = 4;
 /// Too large for the stack.
 struct Large {
     endpoints: Endpoints,
+    streams: Streams,
     neighbours: Neighbours,
 }
 
@@ -39,6 +41,7 @@ unsafe impl Sync for Once {}
 
 static LARGE: Once = Once(UnsafeCell::new(Large {
     endpoints: Endpoints::EMPTY,
+    streams: Streams::EMPTY,
     neighbours: Neighbours::EMPTY,
 }));
 
@@ -46,6 +49,7 @@ struct Internet<'a> {
     card: Card<'a>,
     host: Host<'a>,
     endpoints: &'a mut Endpoints,
+    streams: &'a mut Streams,
     secret: Secret,
     /// How many ports this service has picked.
     picked: u64,
@@ -76,6 +80,7 @@ fn main() -> u64 {
     // SAFETY: This is the only reference, because `main` runs once.
     let Large {
         endpoints,
+        streams,
         neighbours,
     } = unsafe { &mut *LARGE.0.get() };
     let card_address = Hardware(description.address);
@@ -88,6 +93,7 @@ fn main() -> u64 {
         card,
         host,
         endpoints,
+        streams,
         secret: Secret::new([a, b]),
         picked: 0,
     };
@@ -110,23 +116,66 @@ fn settings(arguments: &[u8]) -> Option<Settings> {
 
 impl Network for Internet<'_> {
     fn open(&mut self, owner: u64, kind: Kind, port: u16) -> Result<(u64, u16)> {
-        let pick = (kind, port) == (Kind::Udp, 0);
-        let port = match kind {
-            Kind::Echo => None,
-            Kind::Udp if pick => Some(self.endpoints.pick(self.secret.number(self.picked))?),
-            Kind::Udp => Some(port),
+        let pick = kind != Kind::Echo && port == 0;
+        let port = if pick {
+            endpoints::pick(self.secret.number(self.picked), |port| match kind {
+                Kind::Tcp => self.streams.is_in_use(port),
+                _ => self.endpoints.is_in_use(port),
+            })?
+        } else {
+            port
         };
-        let endpoint = self.endpoints.open(owner, port)?;
+        let endpoint = match kind {
+            Kind::Echo => self.endpoints.open(owner, None)?,
+            Kind::Udp => self.endpoints.open(owner, Some(port))?,
+            Kind::Tcp => {
+                let number = self.endpoints.next_number();
+                self.streams.open(owner, number, port)?;
+                number
+            }
+        };
         self.picked += u64::from(pick);
-        Ok((endpoint, port.unwrap_or(0)))
+        Ok((endpoint, port))
     }
 
     fn close(&mut self, owner: u64, endpoint: u64) -> Result<()> {
-        self.endpoints.close(owner, endpoint)
+        match self.endpoints.close(owner, endpoint) {
+            Err(Failure::NotFound) => self.streams.close(owner, endpoint, now()),
+            closed => closed,
+        }
     }
 
     fn close_all(&mut self, owner: u64) {
         self.endpoints.close_all(owner);
+        self.streams.close_all(owner, now());
+    }
+
+    fn connect(&mut self, owner: u64, endpoint: u64, to: SocketAddrV4) -> Result<()> {
+        let stream = self.streams.find_mut(owner, endpoint)?;
+        // Nobody has port zero. It stands for having none.
+        if to.port() == 0 || !self.host.is_reachable(*to.ip()) {
+            return Err(Failure::Unreachable);
+        }
+        let first = self.secret.first(stream.port(), to, now());
+        stream.connect(to, first)
+    }
+
+    fn write(&mut self, owner: u64, endpoint: u64, data: &[u8]) -> Result<usize> {
+        self.streams.find_mut(owner, endpoint)?.write(data)
+    }
+
+    fn received(&self, owner: u64, endpoint: u64) -> Result<&[u8]> {
+        self.streams.find(owner, endpoint)?.received()
+    }
+
+    fn remove(&mut self, owner: u64, endpoint: u64, count: usize) {
+        if let Ok(stream) = self.streams.find_mut(owner, endpoint) {
+            stream.remove(count);
+        }
+    }
+
+    fn finish(&mut self, owner: u64, endpoint: u64) -> Result<()> {
+        self.streams.find_mut(owner, endpoint)?.finish()
     }
 
     fn send(&mut self, owner: u64, endpoint: u64, to: SocketAddrV4, data: &[u8]) -> Result<()> {
@@ -156,25 +205,53 @@ impl Network for Internet<'_> {
             let frame = match self.card.take(&mut frame) {
                 // Another program has taken the card, but many depend on this
                 // one.
-                Err(Failure::Replaced) => self.card.take_back().map(|()| None),
+                Err(net::Failure::Replaced) => self.card.take_back().map(|()| None),
                 frame => frame,
             };
             let frame = frame.map_err(|_| Error::Gone)?;
-            let card = &self.card;
-            let arrived = frame.and_then(|frame| {
-                self.host
-                    .receive(frame, now(), &mut |frame| card.send(frame))
-            });
-            if let Some(owner) = arrived.and_then(|arrived| self.endpoints.arrive(&arrived)) {
-                changed(Change::One(owner));
+            if let Some(frame) = frame {
+                self.arrive(frame, changed);
             }
         }
         self.card.want();
-        let card = &self.card;
-        let due = self.host.tick(now(), &mut |frame| card.send(frame));
-        if self.host.has_room() {
+        let (host, card, now) = (&mut self.host, &self.card, now());
+        let send = &mut |frame: &Frame| card.send(frame);
+        host.tick(now, send);
+        if host.has_room() {
+            self.streams.release();
             changed(Change::Everyone);
         }
+        let next = self.streams.work(
+            now,
+            |owner, to, segment| host.send(owner, to, &Message::Tcp(segment), now, send),
+            |owner| changed(Change::One(owner)),
+        );
+        // Some of that may now wait for a new neighbour.
+        let due = [host.tick(now, send), next].into_iter().flatten().min();
         Ok(due.unwrap_or(FOREVER))
+    }
+}
+
+impl Internet<'_> {
+    /// Take a frame, and give what it brings to its endpoint.
+    fn arrive(&mut self, frame: &[u8], changed: &mut impl FnMut(Change)) {
+        let (card, now) = (&self.card, now());
+        let send = &mut |frame: &Frame| card.send(frame);
+        let Some(arrived) = self.host.receive(frame, now, send) else {
+            return;
+        };
+        let owner = if let Message::Tcp(segment) = &arrived.message {
+            let (owner, answer) = self.streams.arrive(arrived.from, segment, now);
+            if let Some(answer) = answer {
+                let answer = Message::Tcp(answer);
+                self.host.answer(&arrived, &answer, now, send);
+            }
+            owner
+        } else {
+            self.endpoints.arrive(arrived.from, &arrived.message)
+        };
+        if let Some(owner) = owner {
+            changed(Change::One(owner));
+        }
     }
 }

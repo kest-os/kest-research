@@ -1,0 +1,5 @@
+promise inet: connections are closed soon after their client has ended
+scenario inet-virtio
+file user/kest/src/inet.rs
+-         let due = if connects { due.min(look) } else { due };
++         let _ = connects;

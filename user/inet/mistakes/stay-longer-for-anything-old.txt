@@ -1,0 +1,4 @@
+test tcp::tests::whoever_ends_first_stays_for_a_while
+file user/inet/src/tcp.rs
+- let again = old && segment.fin && ahead + segment.count() as i32 == 0;
++ let again = old;

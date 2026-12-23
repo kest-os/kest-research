@@ -1,0 +1,6 @@
+promise inet: a connection stands, or its failure is told
+scenario inet-virtio
+file user/inet/src/bin/inet.rs
+-             let (owner, answer) = self.streams.arrive(arrived.from, segment, now);
++             let (owner, answer) = self.streams.arrive(arrived.from, segment, now);
++             let owner = owner.filter(|_| false);

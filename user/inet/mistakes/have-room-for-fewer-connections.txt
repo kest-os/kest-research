@@ -1,0 +1,5 @@
+promise inet: a client can have 8 endpoints, and gives them back
+scenario inet-virtio
+file user/inet/src/streams.rs
+- const STREAMS: usize = 64;
++ const STREAMS: usize = 56;

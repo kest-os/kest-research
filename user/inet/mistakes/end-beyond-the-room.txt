@@ -1,0 +1,4 @@
+test tcp::tests::the_end_waits_until_there_is_room
+file user/inet/src/tcp.rs
+- let mut fin = ends && whole && length < self.room();
++ let mut fin = ends && whole;

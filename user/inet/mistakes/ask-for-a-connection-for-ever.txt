@@ -1,0 +1,4 @@
+test tcp::tests::a_beginning_is_repeated_until_someone_answers
+file user/inet/src/tcp.rs
+- if self.end().is_some_and(|end| end <= now) {
++ if false {

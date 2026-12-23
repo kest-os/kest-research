@@ -355,15 +355,25 @@ pub struct Segment<'a> {
     pub reset: bool,
     /// How many more bytes the sender has room for.
     pub window: u16,
+    /// The most data that the sender takes in one segment. Only the first segment
+    /// in each direction can say it.
+    pub longest: Option<u16>,
     pub data: &'a [u8],
 }
 
 impl<'a> Segment<'a> {
     /// Without options.
     const HEADER: usize = 20;
+    /// The most data that fits.
+    pub const LONGEST: usize = Ipv4::PAYLOAD - Self::HEADER;
+    /// The option that tells the longest segment: its kind and its length. The
+    /// number follows.
+    const TELL_LONGEST: [u8; 2] = [2, 4];
     const FIN: u8 = 1;
     const SYN: u8 = 2;
     const RESET: u8 = 4;
+    /// Whoever gets this data should not wait for more of it.
+    const PUSH: u8 = 8;
     const ACK: u8 = 16;
 
     pub fn read(packet: &Ipv4, message: &'a [u8]) -> Option<Self> {
@@ -371,9 +381,10 @@ impl<'a> Segment<'a> {
         let half = |at: usize| u16::from_be_bytes([start[at], start[at + 1]]);
         let word = |at: usize| u32::from(half(at)) << 16 | u32::from(half(at + 2));
         let header = usize::from(start[12] >> 4) * 4;
-        let (_, data) = message.split_at_checked(header)?;
-        let good =
-            header >= Self::HEADER && checksum(&[&packet.cover(message.len()), message]) == 0;
+        let (header, data) = message.split_at_checked(header)?;
+        let options = header.get(Self::HEADER..)?;
+        let longest = longest(options)?;
+        let good = checksum(&[&packet.cover(message.len()), message]) == 0;
         let is = |flag: u8| start[13] & flag != 0;
         good.then_some(Self {
             from: half(0),
@@ -384,8 +395,14 @@ impl<'a> Segment<'a> {
             fin: is(Self::FIN),
             reset: is(Self::RESET),
             window: half(14),
+            longest: longest.filter(|_| is(Self::SYN)),
             data,
         })
+    }
+
+    /// How many numbers it takes up.
+    pub fn count(&self) -> u32 {
+        self.data.len() as u32 + u32::from(self.syn) + u32::from(self.fin)
     }
 
     /// The reset that answers a segment for which there is no connection. A reset
@@ -396,10 +413,9 @@ impl<'a> Segment<'a> {
         }
         // The other side only believes a reset that has the number it expects or
         // confirms exactly what it sent.
-        let sent = self.data.len() as u32 + u32::from(self.syn) + u32::from(self.fin);
         let (sequence, ack) = match self.ack {
             Some(expected) => (expected, None),
-            None => (0, Some(self.sequence.wrapping_add(sent))),
+            None => (0, Some(self.sequence.wrapping_add(self.count()))),
         };
         Some(Segment {
             from: self.to,
@@ -410,12 +426,17 @@ impl<'a> Segment<'a> {
             fin: false,
             reset: true,
             window: 0,
+            longest: None,
             data: &[],
         })
     }
 
+    fn header(&self) -> usize {
+        Self::HEADER + self.longest.map_or(0, |_| 4)
+    }
+
     fn length(&self) -> usize {
-        Self::HEADER + self.data.len()
+        self.header() + self.data.len()
     }
 
     fn write(&self, packet: &Ipv4, frame: &mut Frame) {
@@ -423,21 +444,52 @@ impl<'a> Segment<'a> {
             (self.fin, Self::FIN),
             (self.syn, Self::SYN),
             (self.reset, Self::RESET),
+            // Nobody here can say that more data follows at once.
+            (!self.data.is_empty(), Self::PUSH),
             (self.ack.is_some(), Self::ACK),
         ];
         let flags = flags.iter().filter(|(set, _)| *set);
-        let mut header = [0; Self::HEADER];
+        let mut header = [0; Self::HEADER + 4];
         header[..2].copy_from_slice(&self.from.to_be_bytes());
         header[2..4].copy_from_slice(&self.to.to_be_bytes());
         header[4..8].copy_from_slice(&self.sequence.to_be_bytes());
         header[8..12].copy_from_slice(&self.ack.unwrap_or(0).to_be_bytes());
-        header[12] = ((Self::HEADER / 4) << 4) as u8;
+        header[12] = ((self.header() / 4) << 4) as u8;
         header[13] = flags.map(|(_, flag)| flag).sum();
         header[14..16].copy_from_slice(&self.window.to_be_bytes());
-        let sum = checksum(&[&packet.cover(self.length()), &header, self.data]);
+        if let Some(longest) = self.longest {
+            header[20..22].copy_from_slice(&Self::TELL_LONGEST);
+            header[22..].copy_from_slice(&longest.to_be_bytes());
+        }
+        let header = &mut header[..self.header()];
+        let sum = checksum(&[&packet.cover(self.length()), header, self.data]);
         header[16..18].copy_from_slice(&sum.to_be_bytes());
-        frame.push(&header);
+        frame.push(header);
         frame.push(self.data);
+    }
+}
+
+/// The longest segment that these options of TCP tell, if they do. Returns
+/// `None` if they do not say correctly how long they are.
+fn longest(mut options: &[u8]) -> Option<Option<u16>> {
+    const END: u8 = 0;
+    const NOTHING: u8 = 1;
+    let mut found = None;
+    loop {
+        options = match *options {
+            [] | [END, ..] => return Some(found),
+            [NOTHING, ref rest @ ..] => rest,
+            [kind, length, ..] if length >= 2 => {
+                let (option, rest) = options.split_at_checked(length.into())?;
+                if let [high, low] = option[2..]
+                    && [kind, length] == Segment::TELL_LONGEST
+                {
+                    found = Some(u16::from_be_bytes([high, low]));
+                }
+                rest
+            }
+            _ => return None,
+        };
     }
 }
 

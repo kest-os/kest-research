@@ -1,0 +1,4 @@
+test tcp::tests::the_time_to_confirm_begins_when_a_segment_goes
+file user/inet/src/tcp.rs
+- if self.end().is_some_and(|end| end <= now) {
++ if self.end().is_some_and(|end| end <= now) && self.timer.is_some_and(|it| it <= now) {

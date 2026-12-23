@@ -1,0 +1,4 @@
+test streams::tests::a_segment_finds_only_its_own_connection
+file user/inet/src/tcp.rs
+- self.there == Some(there) && self.failure.is_none()
++ self.there.map(|it| it.port()) == Some(there.port()) && self.failure.is_none()

@@ -1,4 +1,4 @@
 test wire::tests::a_damaged_segment_is_dropped
 file user/inet/src/wire.rs
-- header >= Self::HEADER && checksum(&[&packet.cover(message.len()), message]) == 0;
-+ header >= Self::HEADER;
+- let good = checksum(&[&packet.cover(message.len()), message]) == 0;
++ let good = true;

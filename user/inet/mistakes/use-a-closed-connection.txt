@@ -1,0 +1,4 @@
+test streams::tests::nobody_reaches_the_connection_of_another
+file user/inet/src/streams.rs
+- (self.owner, self.number) == (owner, number) && !self.stream.is_closed()
++ (self.owner, self.number) == (owner, number)

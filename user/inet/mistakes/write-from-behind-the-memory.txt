@@ -1,0 +1,5 @@
+promise inet: a connection stands, or its failure is told
+scenario inet-virtio
+file user/kest/src/inet.rs
+- if empty || offset + length > memory.len() {
++ if empty {

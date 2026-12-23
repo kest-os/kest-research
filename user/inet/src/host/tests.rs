@@ -72,9 +72,16 @@ fn ping_as(owner: u64, host: &mut Host, to: Ipv4Addr, number: u16, now: u64) -> 
     })
 }
 
+/// What a host sends when a frame arrives. No program has a connection, so all of
+/// them are refused.
 fn receive(host: &mut Host, frame: &[u8], now: u64) -> Frames {
     sent(|mut send| {
-        host.receive(frame, now, &mut send);
+        if let Some(arrived) = host.receive(frame, now, &mut send)
+            && let Message::Tcp(segment) = arrived.message
+            && let Some(refusal) = segment.refusal()
+        {
+            host.answer(&arrived, &Message::Tcp(refusal), now, &mut send);
+        }
     })
 }
 
@@ -261,6 +268,7 @@ const SYN: Segment<'_> = Segment {
     fin: false,
     reset: false,
     window: 1000,
+    longest: None,
     data: b"",
 };
 
@@ -831,7 +839,7 @@ fn pings_get_through_a_bad_network() {
                 });
                 assert!(replies.len() <= 1, "one frame causes at most one");
                 cable.extend(replies.into_iter().map(|frame| (1 - to, frame)));
-                if let Some(Arrived { from, message }) = answer {
+                if let Some(Arrived { from, message, .. }) = answer {
                     assert_eq!((to, from), (0, THERE));
                     let Message::Echo(echo) = message else {
                         panic!("only pings were sent")

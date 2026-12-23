@@ -1,0 +1,6 @@
+test tcp::tests::a_segment_that_could_not_be_sent_is_not_forgotten
+file user/inet/src/tcp.rs
+- pub fn release(&mut self) {
+- self.held = false;
++ pub fn release(&mut self) {
++ self.held = false; self.output.again();

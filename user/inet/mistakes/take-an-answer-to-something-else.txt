@@ -1,0 +1,4 @@
+test tcp::tests::an_answer_to_something_else_is_refused
+file user/inet/src/tcp.rs
+- ack.wrapping_sub(first) == 1 && self.output.most == 1
++ true

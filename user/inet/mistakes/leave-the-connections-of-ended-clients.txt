@@ -1,0 +1,6 @@
+promise inet: connections are closed soon after their client has ended
+scenario inet-virtio
+file user/kest/src/inet.rs
+-             clients.forget_ended(network);
+-             look = now() + LOOK;
++             look = now() + LOOK;

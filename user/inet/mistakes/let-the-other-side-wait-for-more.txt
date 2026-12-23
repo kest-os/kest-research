@@ -1,0 +1,4 @@
+test wire::tests::a_segment_looks_as_the_standard_says
+file user/inet/src/wire.rs
+- (!self.data.is_empty(), Self::PUSH),
++ (false, Self::PUSH),

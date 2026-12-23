@@ -1,0 +1,4 @@
+test tcp::tests::whoever_ends_first_stays_for_a_while
+file user/inet/src/tcp.rs
+- if ahead == 0 && self.rest.is_none() {
++ if ahead == 0 {
