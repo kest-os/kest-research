@@ -1,0 +1,9 @@
+# Stop each writer after the disk takes its data but before TreeFS gets
+# the reply. The same native reader runs through all 40 stops.
+main check-files-stop linux busybox
+device virtio-random
+service random virtio-random 00:04.0
+service block ramdisk - 16384
+expect 40 writers stopped during an append
+expect checks passed=1 failed=0
+code 0

@@ -1,0 +1,5 @@
+promise files: stopping a writer leaves the reader and store working
+scenario files-stop-writer
+file user/kest/src/clients.rs
+- let ended = |(_, memory): &(u64, Lent)| memory.is_gone();
++ let ended = |_: &(u64, Lent)| false;
