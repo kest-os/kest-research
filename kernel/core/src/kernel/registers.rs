@@ -7,6 +7,7 @@
 use super::*;
 use crate::context::{self, FLAGS, FLOAT, FS_BASE, INITIAL_FLAGS, RIP, VECTOR_CONTROL};
 use crate::inventory::PAGE_SIZE;
+use crate::tables::ENTRIES;
 use kest_abi::registers::{self, BYTES, WORDS};
 use kest_abi::{Error, USER_END};
 
@@ -41,9 +42,10 @@ impl<H: Hardware> Kernel<'_, H> {
             return Err(Error::Occupied);
         }
         let context = self.slots.thread(thread).context;
+        let words = self.words(memory, offset);
         for index in 0..WORDS {
             let value = self.hardware.load(context, place(index));
-            let (frame, word) = self.word(memory, offset, index);
+            let (frame, word) = words(index);
             self.hardware.store(frame, word, value);
         }
         Ok(())
@@ -64,9 +66,10 @@ impl<H: Hardware> Kernel<'_, H> {
         ) {
             return Err(Error::Invalid);
         }
+        let words = self.words(memory, offset);
         let mut values = [0; WORDS];
         for (index, value) in values.iter_mut().enumerate() {
-            let (frame, word) = self.word(memory, offset, index);
+            let (frame, word) = words(index);
             *value = self.hardware.load(frame, word);
         }
         if values[registers::RIP] >= USER_END || values[registers::FS_BASE] >= USER_END {
@@ -102,10 +105,17 @@ impl<H: Hardware> Kernel<'_, H> {
         Ok(())
     }
 
-    fn word(&self, memory: Index, offset: u64, index: usize) -> (Frame, usize) {
-        let at = offset + index as u64 * 8;
-        let frame = self.page(memory, at / PAGE_SIZE);
-        (frame, (at % PAGE_SIZE / 8) as usize)
+    /// Where each word of the published layout lies in the memory. It takes
+    /// longer to find a page than to copy a word, so that happens only once.
+    fn words(&self, memory: Index, offset: u64) -> impl Fn(usize) -> (Frame, usize) + use<H> {
+        const { assert!(WORDS <= ENTRIES) };
+        let last = offset + BYTES as u64 - 1;
+        let frames = [offset, last].map(|at| self.page(memory, at / PAGE_SIZE));
+        let first = (offset % PAGE_SIZE / 8) as usize;
+        move |index| {
+            let word = first + index;
+            (frames[word / ENTRIES], word % ENTRIES)
+        }
     }
 }
 
