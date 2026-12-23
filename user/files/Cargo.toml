@@ -21,6 +21,10 @@ name = "check-files-restart"
 test = false
 
 [[bin]]
+name = "check-files-stop"
+test = false
+
+[[bin]]
 name = "check-files-swapped"
 test = false
 
