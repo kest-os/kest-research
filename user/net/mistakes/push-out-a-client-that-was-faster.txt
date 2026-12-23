@@ -1,0 +1,5 @@
+promise net: a client that was replaced cannot use the memory of the next one
+scenario net-virtio
+file user/kest/src/net.rs
+- ATTACH if words[1] != 0 && other
++ ATTACH if words[1] != 0 && !other

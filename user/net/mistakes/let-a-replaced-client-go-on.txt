@@ -1,0 +1,5 @@
+promise net: a client that was replaced cannot use the memory of the next one
+scenario net-virtio
+file user/kest/src/net.rs
+- .is_some_and(|(owner, _)| *owner != badge);
++ .is_some_and(|(owner, _)| *owner != badge && false);

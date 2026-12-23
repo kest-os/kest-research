@@ -7,7 +7,7 @@
 
 use core::cell::Cell;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use kest::net::{Failure, HEADER, NAME, Net, RECEIVE, SEND};
+use kest::net::{ATTACH, Failure, HEADER, NAME, Net, RECEIVE, SEND};
 use kest::object::{Budget, Channel, Memory, Space, sleep};
 use kest::testing::{Broken, Outcome, Report, ensure};
 use kest::{Error, PAGE, now, println, rights, startup, system, thread};
@@ -38,7 +38,8 @@ const RULES: usize = 5;
 const REPLACED: usize = 6;
 const TAKEN: usize = 7;
 const RESTARTED: usize = 8;
-const PROMISES: [&str; 9] = [
+const TAKEN_OVER: usize = 9;
+const PROMISES: [&str; 10] = [
     "a client without memory is refused",
     "the description makes sense",
     "frames arrive whole and in order",
@@ -48,6 +49,7 @@ const PROMISES: [&str; 9] = [
     "attaching again ends a receive that waits",
     "a client that takes its memory away harms only itself",
     "the next provider knows nothing of the client",
+    "a client that was replaced cannot use the memory of the next one",
 ];
 /// The one that is tested now.
 static TESTING: AtomicUsize = AtomicUsize::new(UNATTACHED);
@@ -115,7 +117,8 @@ fn run(report: &mut Report) -> core::result::Result<(), Broken> {
     test(report, RESTARTED, || {
         tester.restart(&memory)?;
         tester.ping(999, 64)
-    })
+    })?;
+    test(report, TAKEN_OVER, || tester.next_client(&memory))
 }
 
 fn test<T>(
@@ -416,6 +419,41 @@ impl Tester<'_> {
             .map_err(|_| "attaching again failed")
     }
 
+    /// Let another client take the card, and take it back.
+    fn next_client(&self, memory: &Memory) -> Outcome {
+        let next = startup::channel(NAME).badged(rights::CALL, 1);
+        let next = next.map_err(|_| "no handle")?;
+        let short = self.budget.create(2, 4).map_err(|_| "no memory")?;
+        let lent = short.memory(1).map_err(|_| "no memory")?.into_raw();
+        let attached = next.call_with(lent, [ATTACH, 0, 0, 0]);
+        let attached = matches!(attached, Ok(([0, ..], _)));
+        ensure(attached, "another client cannot attach")?;
+        // A provider that lets it receive would not answer.
+        DEADLINE.store(now() + PATIENCE, Ordering::Relaxed);
+        for refused in [
+            self.net.send(SENDING, HEADER),
+            self.net.receive(0, 100).map(|_| ()),
+            self.net.attach_again(memory),
+        ] {
+            ensure(refused == Err(Failure::Replaced), "it could")?;
+        }
+        DEADLINE.store(u64::MAX, Ordering::Relaxed);
+        self.net.attach(memory).map_err(|_| "it cannot come back")?;
+        let late = next.call([SEND, SENDING as u64, HEADER as u64, 0]);
+        let refused = matches!(late, Ok([status, ..]) if status == Failure::Replaced as u64);
+        ensure(refused, "the next one could do so in turn")?;
+        self.ping(998, 64)?;
+
+        // A client that has ended does not count.
+        let lent = short.memory(1).map_err(|_| "no memory")?.into_raw();
+        let attached = next.call_with(lent, [ATTACH, 0, 0, 0]);
+        ensure(matches!(attached, Ok(([0, ..], _))), "attaching failed")?;
+        short.destroy().map_err(|_| "no memory")?;
+        let again = self.net.attach_again(memory);
+        again.map_err(|_| "it gave way to nobody")?;
+        self.ping(997, 64)
+    }
+
     /// The next provider knows nothing about the memory of this client.
     fn restart(&self, memory: &Memory) -> Outcome {
         let system = startup::channel(system::NAME);
@@ -430,7 +468,7 @@ impl Tester<'_> {
             "the next provider describes another card",
         )?;
         self.net
-            .attach(memory)
+            .attach_again(memory)
             .map_err(|_| "attaching again failed")
     }
 

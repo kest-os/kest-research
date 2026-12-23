@@ -3,7 +3,7 @@
 //! | Request | Words | Answer |
 //! | --- | --- | --- |
 //! | [`DESCRIBE`] | | the card's address, and the largest frame |
-//! | [`ATTACH`] | and memory for transfers | its pages |
+//! | [`ATTACH`] | 1 to give way to another client, or 0, and memory for transfers | its pages |
 //! | [`SEND`] | offset in the memory, length | |
 //! | [`RECEIVE`] | offset in the memory, room | length |
 //!
@@ -11,8 +11,13 @@
 //!
 //! # What a provider promises
 //!
-//! - There is one client. Attaching again replaces its memory and refuses a
-//!   receive that still waits, with [`Failure::Replaced`].
+//! - There is one client, the last one that attached memory. Attaching refuses
+//!   a receive that still waits, with [`Failure::Replaced`]. If a client is
+//!   replaced by another, told apart by its badge, its sends and receives are
+//!   refused in the same way. So it never reaches the memory of the other. A
+//!   client that attaches after its provider was replaced should give way. Then
+//!   it is refused with [`Failure::Replaced`] if another client was faster and
+//!   still has its memory.
 //! - A send or receive without memory is refused with
 //!   [`Failure::NotAttached`]. Memory is attached to one provider only.
 //!   Nothing that the client does to it can harm the provider.
@@ -54,7 +59,7 @@ pub enum Failure {
     Invalid = 1,
     /// Another receive is waiting, or the card has no room for this frame.
     Busy = 2,
-    /// The memory was attached again.
+    /// The memory was attached again, or another client has attached its own.
     Replaced = 3,
     Device = 4,
     /// The provider ended after taking the request.
@@ -75,6 +80,13 @@ impl Failure {
         Self::Gone,
         Self::NotAttached,
     ];
+
+    /// The failure that a status other than zero stands for.
+    pub fn from_word(word: u64) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|failure| *failure as u64 == word)
+    }
 }
 
 impl From<Taken> for Failure {
@@ -119,9 +131,20 @@ impl<'a> Net<'a> {
         Ok(net)
     }
 
+    /// Become the client, in place of any other.
     pub fn attach(&self, memory: &Memory) -> Result<()> {
+        self.lend(memory, false)
+    }
+
+    /// Become the client again after the provider was replaced, unless there is
+    /// another by now.
+    pub fn attach_again(&self, memory: &Memory) -> Result<()> {
+        self.lend(memory, true)
+    }
+
+    fn lend(&self, memory: &Memory, give_way: bool) -> Result<()> {
         let lent = memory.duplicate(rights::READ | rights::WRITE)?;
-        let words = [ATTACH, 0, 0, 0];
+        let words = [ATTACH, give_way.into(), 0, 0];
         let ([status, ..], _) = self.service.call_with(lent.into_raw(), words)?;
         check(status)
     }
@@ -150,17 +173,23 @@ impl<'a> Net<'a> {
 
     /// Wait for a frame. Returns its length.
     pub fn receive(&self, offset: usize, room: usize) -> Result<usize> {
-        let [length, ..] = self.ask([RECEIVE, offset as u64, room as u64, 0])?;
-        Ok(length as usize)
+        receive(&self.service, offset, room)
     }
+}
+
+/// Wait for a frame, which goes to the memory that this program attached. This
+/// needs only the service, for a thread that does nothing else.
+pub fn receive(service: &Channel, offset: usize, room: usize) -> Result<usize> {
+    let words = [RECEIVE, offset as u64, room as u64, 0];
+    let [status, length, ..] = service.call(words)?;
+    check(status).map(|()| length as usize)
 }
 
 fn check(status: u64) -> Result<()> {
     if status == 0 {
         return Ok(());
     }
-    let known = Failure::ALL.into_iter().find(|f| *f as u64 == status);
-    Err(known.unwrap_or(Failure::Device))
+    Err(Failure::from_word(status).unwrap_or(Failure::Device))
 }
 
 /// What a provider adds to [`serve`]. Offsets and lengths are valid.
@@ -186,7 +215,8 @@ pub trait Card {
 /// Answer the client until the channel is gone. The interrupts of the device
 /// must arrive on `listen` too, because this loop waits only there.
 pub fn serve(listen: &Channel, card: &mut impl Card) -> Error {
-    let mut memory: Option<Lent> = None;
+    // The badge of the client, and its memory.
+    let mut client: Option<(u64, Lent)> = None;
     let mut receiver: Option<(Token, usize, usize)> = None;
     let answer = |token: Token, result: Result<[u64; 3]>| {
         clients::answer(token, result.map_err(|failure| failure as u64));
@@ -195,16 +225,19 @@ pub fn serve(listen: &Channel, card: &mut impl Card) -> Error {
         match listen.receive(crate::FOREVER) {
             Ok(Message::Signal(_)) => card.signal(),
             Ok(Message::Call {
+                badge,
                 words,
                 handle,
                 token,
-                ..
             }) => {
-                let place = valid(words, memory.as_ref().map_or(0, Lent::len));
+                let memory = client.as_ref().map(|(_, memory)| memory);
+                let place = valid(words, memory.map_or(0, Lent::len));
+                let other = client.as_ref().is_some_and(|(owner, _)| *owner != badge);
                 match words[0] {
-                    SEND | RECEIVE if memory.is_none() => {
+                    SEND | RECEIVE if client.is_none() => {
                         answer(token, Err(Failure::NotAttached));
                     }
+                    SEND | RECEIVE if other => answer(token, Err(Failure::Replaced)),
                     DESCRIBE => {
                         let Description { address, largest } = card.describe();
                         let mut packed = [0; 8];
@@ -212,23 +245,26 @@ pub fn serve(listen: &Channel, card: &mut impl Card) -> Error {
                         let address = u64::from_le_bytes(packed);
                         answer(token, Ok([address, largest as u64, 0]));
                     }
+                    ATTACH if words[1] != 0 && other && memory.is_some_and(|it| !it.is_gone()) => {
+                        answer(token, Err(Failure::Replaced));
+                    }
                     ATTACH => {
                         let attached = handle
                             .map(|handle| Memory::from_raw(handle.into_raw()))
                             .and_then(|memory| Lent::new(memory).ok());
-                        if attached.is_none() {
+                        let Some(memory) = attached else {
                             answer(token, Err(Failure::Invalid));
                             continue;
-                        }
+                        };
                         if let Some((old, ..)) = receiver.take() {
                             answer(old, Err(Failure::Replaced));
                         }
-                        let pages = attached.as_ref().map_or(0, Lent::len) as u64 / PAGE;
-                        memory = attached;
+                        let pages = memory.len() as u64 / PAGE;
+                        client = Some((badge, memory));
                         answer(token, Ok([pages, 0, 0]));
                     }
                     SEND => {
-                        let result = match (&memory, place) {
+                        let result = match (memory, place) {
                             (Some(memory), Some((offset, length)))
                                 if (HEADER..=card.describe().largest).contains(&length) =>
                             {
@@ -254,7 +290,8 @@ pub fn serve(listen: &Channel, card: &mut impl Card) -> Error {
             && let Some((token, offset, room)) = receiver.take()
         {
             if length <= room {
-                let result = card.take(memory.as_ref().map(|memory| (memory, offset)));
+                let memory = client.as_ref().map(|(_, memory)| (memory, offset));
+                let result = card.take(memory);
                 answer(token, result.map(|()| [length as u64, 0, 0]));
             } else {
                 let _ = card.take(None);
