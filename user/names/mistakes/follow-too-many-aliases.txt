@@ -1,0 +1,4 @@
+test message::tests::a_circle_of_aliases_ends
+file user/names/src/message.rs
+- for aliases in 0..=ALIASES {
++ for aliases in 0..=2 * ALIASES {

@@ -1,0 +1,4 @@
+test message::tests::what_an_answer_says_about_other_names_does_not_count
+file user/names/src/message.rs
+- if is_same && says == ADDRESS {
++ if says == ADDRESS {

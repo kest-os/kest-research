@@ -1,0 +1,4 @@
+test message::tests::a_name_is_no_longer_than_its_format_allows
+file user/names/src/message.rs
+- if part.len() > Self::LONGEST_PART {
++ if part.len() > Self::LONGEST {

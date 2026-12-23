@@ -1,0 +1,27 @@
+[package]
+name = "kest-names"
+version = "0.0.0"
+description = "Finds the addresses of names."
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Programs cannot be linked for the host. Only the library has tests there.
+[[bin]]
+name = "check-name-server"
+test = false
+
+[[bin]]
+name = "check-names"
+test = false
+
+[[bin]]
+name = "lookup"
+test = false
+
+[dependencies]
+kest = { path = "../kest" }
+
+[lints]
+workspace = true

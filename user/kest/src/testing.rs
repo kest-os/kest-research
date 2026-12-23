@@ -1,5 +1,7 @@
 //! What the tests of the contracts share.
 
+pub mod partner;
+
 use crate::object::{Budget, Channel, Memory, Message, Space};
 use crate::{Result, now, rights, thread};
 

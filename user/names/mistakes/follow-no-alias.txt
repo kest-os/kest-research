@@ -1,0 +1,4 @@
+test message::tests::aliases_are_followed_in_any_order
+file user/names/src/message.rs
+- Some(alias) => alias,
++ Some(_) => return Err(Failure::NoAddress),

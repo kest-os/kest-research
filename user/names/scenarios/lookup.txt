@@ -1,0 +1,21 @@
+# A person looks up names. A mistake gets a message that says what is wrong.
+service inet check-name-server -
+type with inet lookup page.test 10.0.2.3
+type with inet lookup nobody.test 10.0.2.3
+type with inet lookup page.test 10.0.2.4
+type with inet lookup page/test 10.0.2.3
+type with inet lookup page.test
+type lookup page.test 10.0.2.3
+type exit
+expect page.test: 10.0.2.100
+expect lookup: nobody.test: there is no such name
+expect lookup: exit 1
+expect lookup: page.test: cannot ask the name server: Refused
+expect lookup: exit 2
+expect lookup: page/test: this is not a name
+expect lookup: exit 2
+expect lookup NAME SERVER
+expect lookup: exit 2
+expect lookup: it needs the network
+expect lookup: exit 2
+code 0

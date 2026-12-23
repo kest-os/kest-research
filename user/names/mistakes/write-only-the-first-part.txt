@@ -1,0 +1,5 @@
+promise names: a question and its answer can take many parts
+scenario names
+file user/kest/src/inet.rs
+- data = &data[taken..];
++ data = &data[taken..][..0];

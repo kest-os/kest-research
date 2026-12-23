@@ -1,0 +1,5 @@
+promise names: a lookup ends at its deadline, and not before
+scenario names
+file user/kest/src/inet.rs
+- Err(Failure::Again) if self.deadline <= now() => return Err(Failure::TimedOut),
++ Err(Failure::Again) if self.deadline == 0 => return Err(Failure::TimedOut),
