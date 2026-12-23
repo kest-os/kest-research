@@ -205,9 +205,11 @@ The written promises count, not the test. A test only tries some cases, so a pro
 
 ## Network
 
-The service [`inet`](../user/inet/src/bin/inet.rs) connects programs to the network. It is the only client of the network driver, and several programs can use it at the same time. So far it covers Ethernet, ARP, IPv4 and ping. A program opens an endpoint, sends datagrams from it and takes the ones that have arrived. The service answers all of this at once and never waits for a client. If a program has nothing else to do, it asks the service to tell it when something changes.
+The service [`inet`](../user/inet/src/bin/inet.rs) connects programs to the network. It is the only client of the network driver, and several programs can use it at the same time. So far it covers Ethernet, ARP, IPv4, UDP and ping. A program opens an endpoint, sends datagrams from it and takes the ones that have arrived. The service answers all of this at once and never waits for a client. If a program has nothing else to do, it asks the service to tell it when something changes.
 
 The part that [decides what to send](../user/inet/src/host.rs) makes no system calls. Frames, requests and the time come in as arguments, and frames go out through a function. So the tests on the host can connect two copies of it with a simulated cable that loses, repeats, delays and damages frames.
+
+A UDP datagram does not say which program it is for, only which port. When a program closes a port and another one opens it, an answer to the first can still arrive at the second. Every machine has this problem. It is unlikely for a port that the service picked itself, because it picks one of 16,384 at random. This also makes it harder for others on the network to forge an answer. The random numbers are made from a secret, which the service gets from the random service when it starts.
 
 Whatever arrives from a network can be wrong, by accident or on purpose. A packet that is cut short, damaged or not supported is dropped, as if it had got lost on the way.
 
@@ -237,7 +239,7 @@ Kest does not live up to its [design](design.md) in these points.
 - **Fair shares.** A budget can get less than its share if others use several CPUs at once.
 - **Devices.** Nothing limits what a device can write to, so a driver has to be trusted completely.
 - **Waiting.** A call has no deadline. If a service takes a call and never answers, the caller waits until one of the two is ended.
-- **Network.** Every program that may use `inet` can reach every address. A program that gets the network card itself, with `with net`, can also send anything. `inet` takes the card back at once, but frames get lost.
+- **Network.** Every program that may use `inet` can reach every address and take every free port of UDP. If nobody has the port that a datagram was sent to, no side is told, although the [standard](https://www.rfc-editor.org/rfc/rfc1122#section-4.1.3) asks for that. A program that gets the network card itself, with `with net`, can also send anything. `inet` takes the card back at once, but frames get lost.
 - **Disk space.** Nothing limits how many files a program creates or how large they are, so one program can take all the room.
 - **Single points of failure.** The machine stops if init, the PCI service or the shell ends.
 - **Evidence.** The test of each contract is known to [reject some wrong providers](testing.md#prove-that-the-tests-notice), but others may still pass. No test can show that random bytes are unpredictable, and QEMU never loses a network frame. Only the file store has [limits on its cost](testing.md#compare-costs). Nothing measures the drivers.

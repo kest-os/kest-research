@@ -8,7 +8,7 @@
 //! answers is therefore dropped without a word. Whoever sent it notices that no
 //! answer comes, and can try again.
 
-use crate::wire::{Arp, Echo, Ethernet, Frame, Hardware, Ipv4, LONGEST};
+use crate::wire::{Arp, Echo, Ethernet, Frame, Hardware, Ipv4, LONGEST, Message};
 use core::net::Ipv4Addr;
 use kest::inet::{Failure, Result};
 
@@ -147,11 +147,11 @@ pub struct Host<'a> {
     room: bool,
 }
 
-/// An answer to a ping.
+/// What has arrived for a program.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Answer<'a> {
+pub struct Arrived<'a> {
     pub from: Ipv4Addr,
-    pub echo: Echo<'a>,
+    pub message: Message<'a>,
 }
 
 impl<'a> Host<'a> {
@@ -172,45 +172,39 @@ impl<'a> Host<'a> {
         core::mem::take(&mut self.room)
     }
 
-    /// Send a ping for a client. It is refused with [`Failure::Again`] if there
-    /// is no room to wait until the card of a neighbour is known. Only one
+    /// Send a message for a client. It is refused with [`Failure::Again`] if
+    /// there is no room to wait until the card of a neighbour is known. Only one
     /// packet waits for each of them.
-    pub fn send_echo(
+    pub fn send(
         &mut self,
         owner: u64,
         to: Ipv4Addr,
-        echo: &Echo,
+        message: &Message,
         now: u64,
         send: &mut impl FnMut(&Frame),
     ) -> Result<()> {
-        if echo.data.len() > Echo::LONGEST {
+        if !message.fits() {
             return Err(Failure::TooLong);
         }
         let next = self.settings.next_hop(to).ok_or(Failure::Unreachable)?;
         // The right card is filled in once it is known.
-        let frame = self.echo(Hardware::EVERYONE, to, echo);
+        let frame = self.frame(Hardware::EVERYONE, to, message);
         self.deliver(Some(owner), next, frame, now, send)
     }
 
-    /// The frame with a ping or an answer, which must fit.
-    fn echo(&self, card: Hardware, to: Ipv4Addr, echo: &Echo) -> Frame {
+    /// The frame with a message, which must fit.
+    fn frame(&self, card: Hardware, to: Ipv4Addr, message: &Message) -> Frame {
         let mut frame = Frame::new(&Ethernet {
             to: card,
             from: self.card,
             kind: Ethernet::IPV4,
         });
-        let header = Ipv4 {
-            from: self.settings.address,
-            to,
-            protocol: Ipv4::ICMP,
-        };
-        header.write(&mut frame, echo.length());
-        echo.write(&mut frame);
+        message.write(self.settings.address, to, &mut frame);
         frame
     }
 
-    /// Take a frame that has arrived. Returns the answer to a ping, if it is
-    /// one. This host answers the pings of others. It sends at most one frame.
+    /// Take a frame that has arrived. Returns what it brings for a program. This
+    /// host answers the pings of others itself. It sends at most one frame.
     ///
     /// Longer frames than [`LONGEST`] do not belong on this network.
     pub fn receive<'b>(
@@ -218,7 +212,7 @@ impl<'a> Host<'a> {
         frame: &'b [u8],
         now: u64,
         send: &mut impl FnMut(&Frame),
-    ) -> Option<Answer<'b>> {
+    ) -> Option<Arrived<'b>> {
         self.expire(now);
         if frame.len() > LONGEST {
             return None;
@@ -234,35 +228,29 @@ impl<'a> Host<'a> {
             return None;
         }
         let (packet, message) = Ipv4::read(payload)?;
-        if packet.to != self.settings.address
-            || !self.settings.is_other(packet.from)
-            || packet.protocol != Ipv4::ICMP
-        {
+        if packet.to != self.settings.address || !self.settings.is_other(packet.from) {
             return None;
         }
-        let echo = Echo::read(message)?;
-        if echo.answer {
-            return Some(Answer {
-                from: packet.from,
-                echo,
-            });
-        }
-        let answer = Echo {
-            answer: true,
-            ..echo
+        let from = packet.from;
+        let answer = match Message::read(&packet, message)? {
+            Message::Echo(echo) if !echo.answer => Message::Echo(Echo {
+                answer: true,
+                ..echo
+            }),
+            message => return Some(Arrived { from, message }),
         };
         // An answer takes the same way as any other packet. But a stranger must
         // not make this host ask for the cards of addresses that nobody has. A
         // sender on the same network is therefore not asked, because the frame
         // came from its card. For all others only the router is asked. If a
         // packet waits for it already, the ping gets no answer.
-        let next = self.settings.next_hop(packet.from)?;
+        let next = self.settings.next_hop(from)?;
         let mut neighbours = self.neighbours.iter().flatten();
         let neighbour = neighbours.find(|it| it.address == next);
-        let near = self.settings.is_near(packet.from);
+        let near = self.settings.is_near(from);
         let near = near.then_some(header.from);
         let card = neighbour.and_then(|it| it.card).or(near);
-        let frame = self.echo(card.unwrap_or(Hardware::EVERYONE), packet.from, &answer);
+        let frame = self.frame(card.unwrap_or(Hardware::EVERYONE), from, &answer);
         if card.is_some() {
             send(&frame);
         } else {

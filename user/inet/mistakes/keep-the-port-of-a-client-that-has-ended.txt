@@ -1,0 +1,5 @@
+promise inet: a port of UDP belongs to one endpoint until that is closed
+scenario inet-virtio
+file user/kest/src/inet.rs
+- if let Err(Failure::Busy | Failure::InUse) = opened {
++ if let Err(Failure::Busy) = opened {

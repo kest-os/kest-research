@@ -45,8 +45,8 @@ fn main() -> u64 {
 }
 
 impl Network for Partner {
-    fn open(&mut self, _: u64, _: Kind) -> Result<u64> {
-        Ok(1)
+    fn open(&mut self, _: u64, _: Kind, _: u16) -> Result<(u64, u16)> {
+        Ok((1, 0))
     }
 
     fn close(&mut self, _: u64, _: u64) -> Result<()> {

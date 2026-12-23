@@ -1,0 +1,5 @@
+promise inet: a datagram reaches the port that it was sent to
+scenario inet-virtio
+file user/kest/src/inet.rs
+- if length > ADDRESS + LONGEST {
++ if length > ADDRESS + LONGEST_ECHO {

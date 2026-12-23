@@ -1,5 +1,7 @@
 # Commands with mistakes say what is wrong, and do not disturb a ping.
+device virtio-random
 device virtio-network
+service random virtio-random 00:04.0
 service net virtio-net 00:07.0
 service inet inet - 10.0.2.15/24 10.0.2.2
 type with inet ping 10.0.2.2 &

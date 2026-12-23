@@ -1,0 +1,4 @@
+promise inet: a datagram reaches the port that it was sent to
+scenario inet-virtio
+file user/inet/src/endpoints.rs
+- let to = (to != 0).then_some(to).ok_or(Failure::Unreachable)?;

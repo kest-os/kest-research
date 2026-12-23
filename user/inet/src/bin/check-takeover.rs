@@ -6,7 +6,7 @@
 #![no_main]
 
 use core::net::{Ipv4Addr, SocketAddrV4};
-use kest::inet::{self, Inet, Kind};
+use kest::inet::{self, Inet};
 use kest::net::{self, Failure, HEADER, Net};
 use kest::object::Channel;
 use kest::testing::{Broken, Outcome, Report, ensure};
@@ -38,7 +38,7 @@ fn kept() -> Outcome {
     let service = Channel::from_raw(startup::require(inet::NAME));
     let mut inet = Inet::new(service, &space, own).map_err(|_| "no service")?;
     let before = inet.attachment();
-    let endpoint = inet.open(Kind::Echo).map_err(|_| "no endpoint")?;
+    let endpoint = inet.open_echo().map_err(|_| "no endpoint")?;
     let card = Channel::from_raw(startup::require(net::NAME));
     let card = Net::new(card, &space, &lent).map_err(|_| "no card")?;
     for number in 1..=ROUNDS {

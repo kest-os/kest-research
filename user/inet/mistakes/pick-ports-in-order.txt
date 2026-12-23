@@ -1,0 +1,5 @@
+promise inet: a port that was picked is free and hard to predict
+scenario inet-virtio
+file user/inet/src/bin/inet.rs
+- self.endpoints.pick(self.secret.number(self.picked))?
++ self.endpoints.pick(self.picked)?
