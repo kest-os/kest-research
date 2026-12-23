@@ -41,7 +41,8 @@ background, and you can go on.
           stop the program in the background with this number
   with NAME,NAME PROGRAM
           run a program that may also use what this shell has under these
-          names, such as `bundle` or a service
+          names, such as `bundle` or a service. With `files=PATH` it only
+          gets this directory of the file store.
   ls      list the programs and files in the bundle
   free    show what this shell may still use
   restart SERVICE

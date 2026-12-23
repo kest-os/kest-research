@@ -1,0 +1,5 @@
+promise files within: nothing can be reached before memory is attached
+scenario files-within
+file user/files/src/bin/within.rs
+- Some((client, top)) if client == badge => self.perform(top, words),
++ Some((_, top)) => self.perform(top, words),

@@ -1,0 +1,5 @@
+promise files within: the directory looks like a root
+scenario files-within
+file user/files/src/bin/within.rs
+- if at_top { File::ROOT } else { directory };
++ if at_top && false { File::ROOT } else { directory };

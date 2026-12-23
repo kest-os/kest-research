@@ -1,0 +1,5 @@
+promise files within: nothing outside of the directory can be reached
+scenario files-within
+file user/files/src/bin/within.rs
+- let directory = self.directory(top, File(b))?;
++ let directory = self.directory(top, File(b)).unwrap_or(File(b));

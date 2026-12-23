@@ -1,0 +1,6 @@
+promise files within: nothing outside of the directory can be reached
+scenario files-within
+file user/files/src/bin/within.rs
+- READ | WRITE | RESIZE | REMOVE => {
+-     self.check(top, file)?;
++ READ | WRITE | RESIZE | REMOVE => {

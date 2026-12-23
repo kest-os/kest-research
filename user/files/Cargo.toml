@@ -21,11 +21,23 @@ name = "check-files-restart"
 test = false
 
 [[bin]]
+name = "check-files-swapped"
+test = false
+
+[[bin]]
 name = "check-files-together"
 test = false
 
 [[bin]]
+name = "check-files-within"
+test = false
+
+[[bin]]
 name = "treefs"
+test = false
+
+[[bin]]
+name = "within"
 test = false
 
 [dependencies]

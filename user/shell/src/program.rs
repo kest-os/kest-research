@@ -7,7 +7,7 @@ use kest::launch::Launch;
 use kest::map::Mapping;
 use kest::object::{Budget, Channel, Memory};
 use kest::startup::{self, Own};
-use kest::{Error, PAGE, Result, println, rights, system};
+use kest::{Error, PAGE, Result, files, println, rights, system};
 
 /// The most handles that one command can pass on.
 const GRANTS: usize = 8;
@@ -112,13 +112,12 @@ impl Program {
             add("input", memory.duplicate(rights::READ)?)?;
         }
         for name in command.grants.split(',').filter(|name| !name.is_empty()) {
-            let own = startup::grant(name).ok_or(Error::BadHandle)?;
-            let own = Own::new(Memory::from_raw(own));
-            let access = match name {
-                startup::BUNDLE => rights::READ,
-                _ => rights::CALL,
-            };
-            add(name, own.badged(access, self.badge())?)?;
+            if let Some(path) = name.strip_prefix("files=") {
+                let files = self.files_within(shell, path)?;
+                add(files::NAME, Memory::from_raw(files.into_raw()))?;
+                continue;
+            }
+            add(name, self.pass_on(name)?)?;
         }
         let mut list = [("", 0); GRANTS];
         let mut count = 0;
@@ -127,6 +126,44 @@ impl Program {
             count += 1;
         }
         launch.start_with(file, &list[..count]).map(|_| ())
+    }
+
+    /// One of the shell's own handles, as this program gets it.
+    fn pass_on(&self, name: &str) -> Result<Memory> {
+        let own = startup::grant(name).ok_or(Error::BadHandle)?;
+        let access = match name {
+            startup::BUNDLE => rights::READ,
+            _ => rights::CALL,
+        };
+        Own::new(Memory::from_raw(own)).badged(access, self.badge())
+    }
+
+    /// Let this program see one directory of the file store as if it were
+    /// everything. `within` answers in place of the store. It runs in the
+    /// budget of this program, so both end together.
+    fn files_within(&self, shell: &Shell, path: &str) -> Result<Channel> {
+        // The store takes these for ordinary names and would create them, but
+        // no Linux program could reach them.
+        if path.split('/').any(|name| matches!(name, "." | "..")) {
+            return Err(Error::Invalid);
+        }
+        let (_, file) = shell.file("within")?;
+        let channel = self.budget.channel()?;
+        let launch = Launch {
+            space: &shell.space,
+            budget: &self.budget,
+            supervisor: None,
+            arguments: path.as_bytes(),
+        };
+        let handles = [
+            (
+                startup::LISTEN,
+                channel.duplicate(rights::RECEIVE)?.into_raw(),
+            ),
+            ("store", self.pass_on(files::NAME)?.into_raw()),
+        ];
+        launch.start(file, handles)?;
+        channel.badged(rights::CALL, self.badge())
     }
 
     /// Say what the program uses.

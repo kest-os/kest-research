@@ -90,7 +90,7 @@ This is how Kest runs [Linux programs](#linux-programs). The supervisor is an or
 
 This works today:
 
-- **Files.** `/` shows the files and directories of the file store, `/bin` the files that were loaded with the kernel and `/dev` a few devices such as `null`. If the file store is started again, files that were open fail with an I/O error. If changes were lost, the next `fsync` [says so](../user/linux/src/losses.rs).
+- **Files.** `/` shows the files and directories of the file store, or only the [one directory](#contracts) that the shell passed on, `/bin` the files that were loaded with the kernel and `/dev` a few devices such as `null`. If the file store is started again, files that were open fail with an I/O error. If changes were lost, the next `fsync` [says so](../user/linux/src/losses.rs).
 - **Processes and threads.** A program can use `fork`, `execve` and `posix_spawn`, wait for its children, send signals and use pipes. After `fork`, both processes use the [same memory](../user/linux/src/regions.rs) until one of them writes to it. All processes that one `linux` command started share a budget and end together with the first one.
 - **The terminal.** A program can read whole lines or [single keys](../user/linux/src/terminal.rs). Ctrl-C always stops all of its processes. There is no job control.
 
@@ -198,6 +198,8 @@ A contract consists of the written promises, a client, a server loop that checks
 | [files](../user/kest/src/files.rs) | [check-files](../user/files/src/bin/check-files/main.rs) | [treefs](../user/files/src/bin/treefs.rs) |
 | [random](../user/kest/src/random.rs) | [check-random](../user/random/src/bin/check-random.rs) | [virtio-random](../user/random/src/bin/virtio-random.rs) |
 
+A program can also stand between a client and a provider and use the contract on both sides. [`within`](../user/files/src/bin/within.rs) does that for the file store. It shows its client one directory as if it were the whole store and refuses everything else. The shell starts it when you type `files=PATH` after `with`. Neither the program nor the store notices, so both work unchanged.
+
 The written promises count, not the test. A test only tries some cases, so a provider that passes it can [still be wrong](#known-gaps).
 
 ## The reference machine
@@ -226,6 +228,6 @@ Kest does not live up to its [design](design.md) in these points.
 - **Fair shares.** A budget can get less than its share if others use several CPUs at once.
 - **Devices.** Nothing limits what a device can write to, so a driver has to be trusted completely.
 - **Waiting.** A call has no deadline. If a service takes a call and never answers, the caller waits until one of the two is ended.
-- **Clients.** The file store shows all clients the same files.
+- **Disk space.** Nothing limits how many files a program creates or how large they are, so one program can take all the room.
 - **Single points of failure.** The machine stops if init, the PCI service or the shell ends.
 - **Evidence.** The test of each contract is known to [reject some wrong providers](testing.md#prove-that-the-tests-notice), but others may still pass. No test can show that random bytes are unpredictable, and QEMU never loses a network frame. Only the file store has [limits on its cost](testing.md#compare-costs). Nothing measures the drivers.
