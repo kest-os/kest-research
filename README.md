@@ -56,7 +56,7 @@ Your terminal is now connected to Kest. Try these at the prompt.
 | `with bundle,random,files linux notes-linux buy milk` | A Linux program adds a line to a file. Run it without `buy milk` to see all lines, even after the next boot. |
 | `exit` | Kest stops. The last lines show that all memory was given back: `held frames=0 objects=0`. |
 
-A program can only use the console unless the command line gives it more. `with` does that: `bundle` stands for the files that were loaded with the kernel, `random` for the driver for random numbers and `files` for the file store.
+A program can only use the console unless the command line gives it more. `with` does that: `bundle` stands for the files that were loaded with the kernel, `random` for the driver for random numbers and `files` for the file store. With `files=home` instead, the program only gets the directory `home` and takes it for the whole store.
 
 Type `cargo xtask run --kvm` to run on your own CPU, which is faster than emulating one. The first boot downloads the loader [Limine](tools/xtask/src/limine.rs), and every boot verifies its checksum. If the runner cannot find UEFI firmware, set `KEST_OVMF_CODE` and `KEST_OVMF_VARS` to the firmware image and its variable template.
 

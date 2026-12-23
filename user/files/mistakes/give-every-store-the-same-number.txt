@@ -1,0 +1,5 @@
+promise files: each store has a number of its own
+scenario files-treefs-virtio
+file user/kest/src/files.rs
+- let provider = crate::now();
++ let provider = 1;

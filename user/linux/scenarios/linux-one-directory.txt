@@ -1,0 +1,19 @@
+# A Linux program that gets only one directory of the file store. It takes it
+# for the root and cannot see the notes that another program wrote elsewhere.
+device virtio-random
+device virtio-disk
+service random virtio-random 00:04.0
+service block virtio-block 00:05.0
+service files treefs -
+type with bundle,random,files linux notes-linux buy milk
+type with bundle,random,files=home/ada linux notes-linux
+type with bundle,random,files=home/ada linux notes-linux call Ada
+type with bundle,random,files=home/ada linux notes-linux
+type with bundle,random,files linux notes-linux
+type with files=home/../ada hello
+type exit
+expect There are no notes.
+expect 1. call Ada
+expect 1. buy milk
+expect hello: cannot start: Invalid
+code 0

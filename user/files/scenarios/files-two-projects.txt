@@ -1,0 +1,21 @@
+# Two programs work in a directory of their own. One is stopped while it
+# writes, and another takes its place. The store is replaced twice. The first
+# program goes on with each new store and finds what it had synced.
+service block ramdisk - 16384
+service files treefs -
+type with files=projects/one check-files-together first &
+type with files=projects/two check-files-together second &
+answer The second program is busy. | stop 2
+type restart files
+type with files=projects/two check-files-together second &
+answer The second program is busy. | stop 3
+type restart files
+type with files=projects/one check-files-together third
+type exit
+expect job 2: check-files-together: stopped
+expect files: restarted
+expect job 3: check-files-together: stopped
+expect files: restarted
+expect The first program went on with 2 other stores.
+expect checks passed=1 failed=0
+code 0

@@ -1,0 +1,11 @@
+promise files within: the directory is found again after the store was replaced
+scenario files-within
+file user/files/src/bin/within.rs
+- self.client = None;
+- let before = self.store.attach(self.names)?;
++ let old = self.client.take();
++ let before = self.store.attach(self.names)?;
++ if old.is_some() {
++     self.client = old;
++     return self.store.attach_for_good(memory);
++ }

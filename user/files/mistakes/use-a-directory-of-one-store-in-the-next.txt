@@ -1,0 +1,5 @@
+promise files within: a directory of one store is never used in the next
+scenario files-swapped
+file user/files/src/bin/within.rs
+- if attached.provider != before.provider {
++ if attached.provider != before.provider && false {

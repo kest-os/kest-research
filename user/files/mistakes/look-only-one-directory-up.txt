@@ -1,0 +1,10 @@
+promise files within: the directory looks like a root
+scenario files-within
+file user/files/src/bin/within.rs
+- if at == top {
+-     return Ok(());
+- }
++ if at == top {
++     return Ok(());
++ }
++ break;
