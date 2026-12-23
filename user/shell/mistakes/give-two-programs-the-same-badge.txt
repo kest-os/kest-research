@@ -1,0 +1,5 @@
+promise clients: each program has a badge of its own
+scenario programs-are-told-apart
+file user/shell/src/main.rs
+- self.next += 1;
++ self.next += 0;

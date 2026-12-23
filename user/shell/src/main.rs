@@ -49,8 +49,9 @@ struct Shell {
     /// Input that has arrived but not been used.
     typed: [u8; CHUNK],
     unread: core::ops::Range<usize>,
-    /// Badge of the latest program. Older ones have nothing left to say.
-    launched: u64,
+    /// The badge for the next program. No two programs have the same, so the
+    /// services and this shell can tell all of them apart.
+    next: u64,
 }
 
 fn main() -> u64 {
@@ -73,7 +74,7 @@ fn main() -> u64 {
         files,
         typed: [0; CHUNK],
         unread: 0..0,
-        launched: 0,
+        next: system::FIRST_BADGE,
     };
     if shell.listen_for_interrupts().is_err() {
         return 1;
@@ -214,8 +215,8 @@ impl Shell {
         let program = self.file(name)?;
         let input = input.map(|name| self.file(name)).transpose()?;
         let before = self.budget.usage()?;
-        self.launched += 1;
-        let badge = self.launched;
+        let badge = self.next;
+        self.next += 1;
         // This program answers Ctrl-C however busy the other one is.
         let budget = self.budget.create_with_share(
             (before.frame_limit - before.frames) / 2,
@@ -298,7 +299,7 @@ impl Shell {
                 startup::BUNDLE => rights::READ,
                 _ => rights::CALL,
             };
-            add(name, own.duplicate(access)?)?;
+            add(name, own.badged(access, badge)?)?;
         }
         let mut list = [("", 0); GRANTS];
         let mut count = 0;
