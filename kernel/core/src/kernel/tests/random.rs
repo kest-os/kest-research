@@ -45,6 +45,7 @@ impl Random {
 enum Waiting {
     Call(u64),
     Receive,
+    Memory,
 }
 
 #[derive(Debug)]
@@ -244,7 +245,7 @@ impl World {
             }
             Call::MemoryCreate => {
                 let pages = if self.random.chance(95) {
-                    self.random.below(6)
+                    self.random.below(14)
                 } else {
                     self.random.next()
                 };
@@ -552,6 +553,7 @@ impl World {
                 Some(Waiting::Call(arguments[2]))
             }
             Call::Receive => Some(Waiting::Receive),
+            Call::MemoryCreate => Some(Waiting::Memory),
             _ => None,
         };
         if let Some(waiting) = waiting {
@@ -572,6 +574,10 @@ impl World {
 
         let running = self.kernel.cpus[cpu].current == thread && self.name(thread) == name;
         if !running {
+            return;
+        }
+        if self.kernel.slots.thread(thread).making != Ref::default() {
+            // Others may do as they like before it is finished.
             return;
         }
         let status = self.kernel.register(thread, RAX);
@@ -667,6 +673,15 @@ impl World {
                 None | Some(Error::TimedOut | Error::Gone) => {}
                 Some(other) => panic!("a receive cannot end with {other:?}"),
             },
+            Waiting::Memory => {
+                let call = Call::MemoryCreate as u64;
+                *self.tally.entry((call, status)).or_default() += 1;
+                match Error::from_raw(status) {
+                    None => self.handles.push(self.kernel.register(thread, RDI)),
+                    Some(Error::Gone | Error::Limit) => {}
+                    Some(other) => panic!("memory cannot end with {other:?}"),
+                }
+            }
         }
     }
 

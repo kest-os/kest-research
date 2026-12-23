@@ -133,6 +133,30 @@ const MISTAKES: &[Mistake] = &[
         to: "",
     },
     Mistake {
+        what: "clear a large object while every other CPU waits",
+        file: "spaces.rs",
+        from: "        let end = pages.min(ready + STEP);",
+        to: "        let end = pages;",
+    },
+    Mistake {
+        what: "clear two steps before others get the kernel",
+        file: "spaces.rs",
+        from: "        self.slots.thread_mut(thread).making = self.slots.reference(memory);",
+        to: "        self.slots.thread_mut(thread).making = self.slots.reference(memory);\n        self.grow(memory);",
+    },
+    Mistake {
+        what: "leave memory behind that nobody finished",
+        file: "schedule.rs",
+        from: "        if let Some(memory) = self.slots.resolve(making) {",
+        to: "        if false && let Some(memory) = self.slots.resolve(making) {",
+    },
+    Mistake {
+        what: "return memory before it is complete",
+        file: "spaces.rs",
+        from: "            Some(memory) if self.grow(memory) => return true,",
+        to: "            Some(memory) if self.grow(memory) && false => return true,",
+    },
+    Mistake {
         what: "map writable code",
         file: "spaces.rs",
         from: "|| execute && (write || device)",

@@ -31,10 +31,15 @@ impl Audit<'_> {
         }
         let each = (ENTRIES as u64).pow(depth - 1);
         1 + (0..pages.div_ceil(each))
-            .map(|slot| {
-                let child = Frame::at(self.kernel.hardware.load(frame, slot as usize));
-                self.memory(child, depth - 1, each.min(pages - slot * each))
-            })
+            .map(
+                |slot| match self.kernel.hardware.load(frame, slot as usize) {
+                    0 => 0,
+                    child => {
+                        let pages = each.min(pages - slot * each);
+                        self.memory(Frame::at(child), depth - 1, pages)
+                    }
+                },
+            )
             .sum::<u64>()
     }
 
@@ -97,7 +102,12 @@ pub fn audit(kernel: &TestKernel) {
                     *references.entry(object).or_default() += 1;
                 }
             }
-            Node::Thread(thread) => *references.entry(thread.space).or_default() += 1,
+            Node::Thread(thread) => {
+                *references.entry(thread.space).or_default() += 1;
+                if let Some(memory) = slots.resolve(thread.making) {
+                    *references.entry(memory).or_default() += 1;
+                }
+            }
             Node::Mapping(mapping) => {
                 *references.entry(mapping.memory).or_default() += 1;
                 let counts = access.entry(mapping.memory).or_default();
@@ -226,7 +236,14 @@ pub fn audit(kernel: &TestKernel) {
                 assert!(expected > 0, "memory has neither a name nor a mapping");
                 if let Backing::Pool { root, depth } = memory.backing {
                     let held = audit.memory(root, depth, memory.pages);
-                    assert_eq!(held, spaces::frames_for(memory.pages));
+                    let all = spaces::frames_for(memory.pages);
+                    if memory.ready == memory.pages {
+                        assert_eq!(held, all);
+                    } else {
+                        // Nobody can name it before it is complete.
+                        assert!(held < all && expected == 1);
+                        assert_eq!(memory.mappings, List::default());
+                    }
                 }
                 let counts = access.get(&index).copied().unwrap_or_default();
                 assert_eq!([memory.writable, memory.executable], counts);

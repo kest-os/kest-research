@@ -37,6 +37,7 @@ impl<H: Hardware> Kernel<'_, H> {
             timed: false,
             turn: Ref::default(),
             slice: SLICE,
+            making: Ref::default(),
         };
         let index = self.insert(Node::Thread(thread), budget).inspect_err(|_| {
             self.give_back(context);
@@ -85,7 +86,15 @@ impl<H: Hardware> Kernel<'_, H> {
             }
         }
         self.cancel_timer(index);
-        let Thread { space, context, .. } = *self.slots.thread(index);
+        let Thread {
+            space,
+            context,
+            making,
+            ..
+        } = *self.slots.thread(index);
+        if let Some(memory) = self.slots.resolve(making) {
+            self.release(memory);
+        }
         self.hardware.forget(context);
         self.give_back(context);
         self.refund(self.slots[index].budget, 1, 0);
@@ -467,8 +476,13 @@ impl<H: Hardware> Kernel<'_, H> {
             self.share();
         }
         self.cpus[cpu].since = now;
-        let thread = self.slots.thread_mut(chosen);
-        thread.state = State::Running(cpu);
+        self.slots.thread_mut(chosen).state = State::Running(cpu);
+        if self.is_making(chosen) {
+            // Let others into the kernel and interrupts through, and come
+            // back at once.
+            return Next::Idle { deadline: now };
+        }
+        let thread = self.slots.thread(chosen);
         let (context, space) = (thread.context, thread.space);
         Next::Run {
             context,

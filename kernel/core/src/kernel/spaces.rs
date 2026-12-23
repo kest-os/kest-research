@@ -29,19 +29,79 @@ pub(super) fn frames_for(pages: u64) -> u64 {
 }
 
 impl<H: Hardware> Kernel<'_, H> {
+    /// Create memory and charge all of it. [`Self::grow`] takes and clears its
+    /// pages.
     pub(super) fn create_memory(&mut self, budget: Index, pages: u64) -> Result<Index, Error> {
         if !(1..=MAX_PAGES).contains(&pages) {
             return Err(Error::Invalid);
         }
         self.charge(budget, frames_for(pages), 0)?;
         let depth = depth(pages);
-        let root = self.fill(depth, pages);
+        let root = self.take_frame();
         let created = self.insert_memory(budget, pages, Backing::Pool { root, depth });
-        if created.is_err() {
-            self.empty(root, depth, pages);
+        let memory = created.inspect_err(|_| {
+            self.give_back(root);
             self.refund(budget, frames_for(pages), 0);
+        })?;
+        self.slots.memory_mut(memory).ready = u64::from(depth == 0);
+        Ok(memory)
+    }
+
+    /// Clear some more pages of an object, and the index frames that lead to
+    /// them. Returns whether any are left.
+    pub(super) fn grow(&mut self, memory: Index) -> bool {
+        let &Memory {
+            pages,
+            ready,
+            backing: Backing::Pool { root, depth },
+            ..
+        } = self.slots.memory(memory)
+        else {
+            panic!("the pool backs all memory that is cleared");
+        };
+        let end = pages.min(ready + STEP);
+        for page in ready..end {
+            let mut frame = root;
+            for level in (0..depth).rev() {
+                let slot = (page / (ENTRIES as u64).pow(level) % ENTRIES as u64) as usize;
+                let entry = self.hardware.load(frame, slot);
+                frame = if entry == 0 {
+                    let new = self.take_frame();
+                    self.hardware.store(frame, slot, new.address());
+                    new
+                } else {
+                    Frame::at(entry)
+                };
+            }
         }
-        created
+        self.slots.memory_mut(memory).ready = end;
+        end < pages
+    }
+
+    /// Let a thread make this memory before it goes on.
+    pub(super) fn hand_over(&mut self, thread: Index, memory: Index) {
+        self.slots[memory].references += 1;
+        self.slots.thread_mut(thread).making = self.slots.reference(memory);
+    }
+
+    /// Go on with the memory that a thread is making, and answer its call once
+    /// that is finished. Returns whether some is left to do. Nothing else
+    /// clears memory, so there is one step at most between two moments when
+    /// others get the kernel.
+    pub(super) fn is_making(&mut self, thread: Index) -> bool {
+        let making = self.slots.thread(thread).making;
+        if making == Ref::default() {
+            return false;
+        }
+        let result = match self.slots.resolve(making) {
+            Some(memory) if self.grow(memory) => return true,
+            Some(memory) => self.publish(thread, memory).map(|()| self.release(memory)),
+            // The budget that pays for it has ended.
+            None => Err(Error::Gone),
+        };
+        self.slots.thread_mut(thread).making = Ref::default();
+        self.finish_call(thread, result);
+        false
     }
 
     /// Wrap a physical range that the pool does not own.
@@ -63,6 +123,7 @@ impl<H: Hardware> Kernel<'_, H> {
     ) -> Result<Index, Error> {
         let memory = Memory {
             pages,
+            ready: pages,
             backing,
             mappings: List::default(),
             writable: 0,
@@ -71,25 +132,15 @@ impl<H: Hardware> Kernel<'_, H> {
         self.insert(Node::Memory(memory), budget)
     }
 
-    /// Take the frames below one index entry. The depth is at most three.
-    fn fill(&mut self, depth: u32, pages: u64) -> Frame {
-        let frame = self.take_frame();
-        if depth > 0 {
-            let each = (ENTRIES as u64).pow(depth - 1);
-            for slot in 0..pages.div_ceil(each) {
-                let child = self.fill(depth - 1, each.min(pages - slot * each));
-                self.hardware.store(frame, slot as usize, child.address());
-            }
-        }
-        frame
-    }
-
+    /// Give back a frame and what is below it. Unfinished memory has gaps.
     fn empty(&mut self, frame: Frame, depth: u32, pages: u64) {
         if depth > 0 {
             let each = (ENTRIES as u64).pow(depth - 1);
             for slot in 0..pages.div_ceil(each) {
-                let child = Frame::at(self.hardware.load(frame, slot as usize));
-                self.empty(child, depth - 1, each.min(pages - slot * each));
+                let entry = self.hardware.load(frame, slot as usize);
+                if entry != 0 {
+                    self.empty(Frame::at(entry), depth - 1, each.min(pages - slot * each));
+                }
             }
         }
         self.give_back(frame);
