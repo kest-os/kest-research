@@ -1,6 +1,5 @@
 //! The `syscall` instruction, once.
 
-use core::arch::asm;
 use kest_abi::{Call, Error};
 
 /// What the kernel left in the result registers.
@@ -18,6 +17,7 @@ pub struct Results {
 
 /// Ask the kernel for something. Memory that another handle or mapping
 /// refers to can change across this call.
+#[cfg(not(test))]
 pub fn call(call: Call, arguments: [u64; 6]) -> Result<Results, Error> {
     let [rdi, rsi, rdx, r10, r8, r9] = arguments;
     let mut results = Results::default();
@@ -26,7 +26,7 @@ pub fn call(call: Call, arguments: [u64; 6]) -> Result<Results, Error> {
     // handles permit. Unmapping memory that is still in use is the one way
     // to break this program, and `map` prevents it.
     unsafe {
-        asm!(
+        core::arch::asm!(
             "syscall",
             inout("rax") status,
             inout("rdi") rdi => results.rdi,
@@ -47,6 +47,20 @@ pub fn call(call: Call, arguments: [u64; 6]) -> Result<Results, Error> {
     } else {
         Err(Error::from_raw(status).unwrap_or(Error::UnknownCall))
     }
+}
+
+/// There is no kernel on the host. A test sees what it would have been asked.
+#[cfg(test)]
+pub fn call(call: Call, arguments: [u64; 6]) -> Result<Results, Error> {
+    ASKED.with_borrow_mut(|asked| asked.push((call, arguments)));
+    Ok(Results::default())
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub static ASKED: core::cell::RefCell<std::vec::Vec<(Call, [u64; 6])>> = const {
+        core::cell::RefCell::new(std::vec::Vec::new())
+    };
 }
 
 pub fn clock() -> u64 {

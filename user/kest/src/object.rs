@@ -213,7 +213,8 @@ pub struct Carried(u64);
 
 impl Carried {
     fn from_raw(value: u64) -> Option<Self> {
-        (value != 0).then_some(Self(value))
+        // `then_some` would also make one of zero, and closing that is a call.
+        (value != 0).then(|| Self(value))
     }
 
     pub fn into_raw(self) -> u64 {
@@ -460,5 +461,27 @@ impl Interrupt {
     /// Allow the next interrupt from this line.
     pub fn acknowledge(&self) -> Result<()> {
         call(Call::InterruptAcknowledge, [self.0, 0, 0, 0, 0, 0]).map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys::ASKED;
+
+    #[test]
+    fn a_call_enters_the_kernel_once() {
+        let channel = Channel::from_raw(7);
+        assert_eq!(channel.call([1, 2, 3, 4]), Ok([0; 4]));
+        let asked = ASKED.take();
+        assert_eq!(asked, [(Call::Call, [7, 0, 1, 2, 3, 4])]);
+    }
+
+    #[test]
+    fn only_a_handle_that_arrived_is_closed() {
+        drop(Carried::from_raw(0));
+        assert_eq!(ASKED.take(), []);
+        drop(Carried::from_raw(5));
+        assert_eq!(ASKED.take(), [(Call::Close, [5, 0, 0, 0, 0, 0])]);
     }
 }
