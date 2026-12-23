@@ -1,0 +1,4 @@
+test object::tests::a_handle_leaves_even_if_nobody_takes_the_call
+file user/kest/src/object.rs
+-             if *error != Error::Lost {
++             if false && *error != Error::Lost {
