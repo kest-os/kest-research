@@ -36,7 +36,7 @@ fn kept() -> Outcome {
     let [own, lent] = [budget.memory(1), budget.memory(1)];
     let (own, lent) = (own.map_err(failed)?, lent.map_err(failed)?);
     let service = Channel::from_raw(startup::require(inet::NAME));
-    let mut inet = Inet::new(service, &space, &own).map_err(|_| "no service")?;
+    let mut inet = Inet::new(service, &space, own).map_err(|_| "no service")?;
     let before = inet.attachment();
     let endpoint = inet.open(Kind::Echo).map_err(|_| "no endpoint")?;
     let card = Channel::from_raw(startup::require(net::NAME));

@@ -1,0 +1,4 @@
+test host::tests::there_is_always_a_place_for_the_router
+file user/inet/src/host.rs
+- router.is_some() && !known && !for_router);
++ router.is_none() && !known && !for_router);

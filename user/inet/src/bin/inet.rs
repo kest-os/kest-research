@@ -15,8 +15,8 @@ use kest::object::Channel;
 use kest::{Error, FOREVER, now, println, startup};
 use kest_inet::card::{ARRIVED, Card};
 use kest_inet::endpoints::Endpoints;
-use kest_inet::host::{Host, Settings};
-use kest_inet::wire::{Echo, Hardware, LONGEST};
+use kest_inet::host::{Host, Neighbours, Settings};
+use kest_inet::wire::{Echo, Frame, Hardware, LONGEST};
 
 kest::main!(main);
 
@@ -25,15 +25,24 @@ const WRONG_ARGUMENTS: u64 = 1;
 const NO_CARD: u64 = 2;
 const NO_MEMORY: u64 = 3;
 
-struct Once(UnsafeCell<Endpoints>);
+/// Too large for the stack.
+struct Large {
+    endpoints: Endpoints,
+    neighbours: Neighbours,
+}
+
+struct Once(UnsafeCell<Large>);
 // SAFETY: Only `main` uses it, and only one thread runs `main`, once.
 unsafe impl Sync for Once {}
 
-static ENDPOINTS: Once = Once(UnsafeCell::new(Endpoints::EMPTY));
+static LARGE: Once = Once(UnsafeCell::new(Large {
+    endpoints: Endpoints::EMPTY,
+    neighbours: Neighbours::EMPTY,
+}));
 
 struct Internet<'a> {
     card: Card<'a>,
-    host: Host,
+    host: Host<'a>,
     endpoints: &'a mut Endpoints,
 }
 
@@ -54,11 +63,16 @@ fn main() -> u64 {
     let Ok(description) = card.describe() else {
         return NO_CARD;
     };
-    let Some(host) = Host::new(Hardware(description.address), settings) else {
+    // SAFETY: This is the only reference, because `main` runs once.
+    let Large {
+        endpoints,
+        neighbours,
+    } = unsafe { &mut *LARGE.0.get() };
+    let card_address = Hardware(description.address);
+    let Some(host) = Host::new(card_address, settings, neighbours) else {
         return WRONG_ARGUMENTS;
     };
-    // SAFETY: This is the only reference, because `main` runs once.
-    let endpoints = unsafe { &mut *ENDPOINTS.0.get() };
+    // An earlier run began earlier and opened less than one in a nanosecond.
     endpoints.count_from(now());
     let mut internet = Internet {
         card,
@@ -83,37 +97,39 @@ fn settings(arguments: &[u8]) -> Option<Settings> {
 }
 
 impl Network for Internet<'_> {
-    fn open(&mut self, owner: u64, kind: Kind) -> Result<u64> {
+    fn open(&mut self, owner: usize, kind: Kind) -> Result<u64> {
         match kind {
             Kind::Echo => self.endpoints.open(owner),
         }
     }
 
-    fn close(&mut self, owner: u64, endpoint: u64) -> Result<()> {
+    fn close(&mut self, owner: usize, endpoint: u64) -> Result<()> {
         self.endpoints.close(owner, endpoint)
     }
 
-    fn close_all(&mut self, owner: u64) {
+    fn close_all(&mut self, owner: usize) {
         self.endpoints.close_all(owner);
     }
 
-    fn send(&mut self, owner: u64, endpoint: u64, to: SocketAddrV4, data: &[u8]) -> Result<()> {
+    fn send(&mut self, owner: usize, endpoint: u64, to: SocketAddrV4, data: &[u8]) -> Result<()> {
+        let mut carried = [0; _];
         let echo = Echo {
             answer: false,
-            sender: self.endpoints.sender(owner, endpoint)?,
+            // Only the number of the endpoint in the data counts.
+            sender: endpoint as u16,
             number: to.port(),
-            data,
+            data: self.endpoints.carry(owner, endpoint, data, &mut carried)?,
         };
         let card = &self.card;
-        self.host
-            .send_echo(*to.ip(), &echo, now(), &mut |frame| card.send(frame))
+        let send = &mut |frame: &Frame| card.send(frame);
+        self.host.send_echo(owner, *to.ip(), &echo, now(), send)
     }
 
-    fn first(&self, owner: u64, endpoint: u64) -> Result<(SocketAddrV4, &[u8])> {
+    fn first(&self, owner: usize, endpoint: u64) -> Result<(SocketAddrV4, &[u8])> {
         self.endpoints.first(owner, endpoint)
     }
 
-    fn remove_first(&mut self, owner: u64, endpoint: u64) {
+    fn remove_first(&mut self, owner: usize, endpoint: u64) {
         self.endpoints.remove_first(owner, endpoint);
     }
 

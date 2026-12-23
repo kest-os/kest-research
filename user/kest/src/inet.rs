@@ -19,7 +19,9 @@
 //!
 //! An endpoint of [`Kind::Echo`] sends pings and receives the answers to them.
 //! What takes the place of the port is the number of the ping. An answer has the
-//! same number and the same data.
+//! same number and the same data. A provider adds the number of the endpoint to
+//! each ping, because an answer to an old one can arrive much later. So the data
+//! of a ping has room for only [`LONGEST_ECHO`] bytes.
 //!
 //! # What a provider promises
 //!
@@ -43,8 +45,8 @@
 //! - When a send succeeds, the whole datagram has been taken from the memory. It
 //!   can still get lost on its way. If there is no room for it now, the send is
 //!   refused with [`Failure::Again`]. No way leads to some addresses, which are
-//!   refused with [`Failure::Unreachable`]. Data that is longer than
-//!   [`LONGEST`] is refused with [`Failure::TooLong`].
+//!   refused with [`Failure::Unreachable`]. Data that is too long is refused
+//!   with [`Failure::TooLong`]. No client can use up the room of all others.
 //! - Datagrams are received whole, in the order in which they arrived, and each
 //!   one at most once for each time it arrived. At least 4 are kept for each
 //!   endpoint. After that new ones are dropped. If there is none, a receive is
@@ -77,8 +79,9 @@ pub const CLOSE: u64 = 6;
 pub const NAME: &str = "inet";
 /// Bytes of the address at the start of a datagram.
 pub const ADDRESS: usize = 18;
-/// The most data in one datagram.
+/// The most data in one datagram, and in a ping.
 pub const LONGEST: usize = 1472;
+pub const LONGEST_ECHO: usize = LONGEST - 8;
 
 /// What an endpoint sends and receives.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -176,6 +179,7 @@ pub struct Endpoint(pub u64);
 /// The client's end, for one thread.
 pub struct Inet<'a> {
     service: Channel,
+    lent: Memory,
     pub memory: Mapping<'a>,
     attachment: u64,
     /// The revision before anything that this client has tried since.
@@ -183,22 +187,23 @@ pub struct Inet<'a> {
 }
 
 impl<'a> Inet<'a> {
-    /// Attach `memory`, which this program keeps paying for. One page is enough.
-    pub fn new(service: Channel, space: &'a Space, memory: &Memory) -> Result<Self> {
+    /// Attach `memory`. One page is enough.
+    pub fn new(service: Channel, space: &'a Space, memory: Memory) -> Result<Self> {
         let mut inet = Self {
             service,
-            memory: Mapping::new(space, memory, true)?,
+            memory: Mapping::new(space, &memory, true)?,
+            lent: memory,
             attachment: 0,
             revision: 0,
         };
-        inet.attach(memory)?;
+        inet.attach_again()?;
         Ok(inet)
     }
 
     /// Attach again, for example after another provider took over. All endpoints
     /// are gone.
-    pub fn attach(&mut self, memory: &Memory) -> Result<()> {
-        let lent = memory.duplicate(rights::READ | rights::WRITE)?;
+    pub fn attach_again(&mut self) -> Result<()> {
+        let lent = self.lent.duplicate(rights::READ | rights::WRITE)?;
         let words = [ATTACH, 0, 0, 0];
         let ([status, _, attachment, revision], _) =
             self.service.call_with(lent.into_raw(), words)?;
@@ -269,25 +274,26 @@ fn check(status: u64) -> Result<()> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Change {
     /// The owner of an endpoint.
-    One(u64),
+    One(usize),
     Everyone,
 }
 
 /// What a provider implements. [`serve`] has checked each request before.
 ///
-/// An `owner` is the number of an attachment. An endpoint that does not belong
-/// to it is [`Failure::NotFound`].
+/// An `owner` is a client, as a number below [`CLIENTS`]. The same client keeps
+/// it when it attaches again. If an endpoint does not belong to the owner, it is
+/// [`Failure::NotFound`].
 pub trait Network {
-    fn open(&mut self, owner: u64, kind: Kind) -> Result<u64>;
-    fn close(&mut self, owner: u64, endpoint: u64) -> Result<()>;
-    /// This owner has gone. Close whatever it had.
-    fn close_all(&mut self, owner: u64);
+    fn open(&mut self, owner: usize, kind: Kind) -> Result<u64>;
+    fn close(&mut self, owner: usize, endpoint: u64) -> Result<()>;
+    /// Close whatever this owner has.
+    fn close_all(&mut self, owner: usize);
     /// `data` has at most [`LONGEST`] bytes.
-    fn send(&mut self, owner: u64, endpoint: u64, to: SocketAddrV4, data: &[u8]) -> Result<()>;
+    fn send(&mut self, owner: usize, endpoint: u64, to: SocketAddrV4, data: &[u8]) -> Result<()>;
     /// The oldest datagram that has arrived.
-    fn first(&self, owner: u64, endpoint: u64) -> Result<(SocketAddrV4, &[u8])>;
+    fn first(&self, owner: usize, endpoint: u64) -> Result<(SocketAddrV4, &[u8])>;
     /// The oldest datagram was received.
-    fn remove_first(&mut self, owner: u64, endpoint: u64);
+    fn remove_first(&mut self, owner: usize, endpoint: u64);
     /// Do what the signals stand for and what is due. Returns when to call this
     /// again, or why the provider cannot go on.
     fn work(
@@ -298,7 +304,7 @@ pub trait Network {
 }
 
 /// Clients that a provider remembers at the same time.
-const CLIENTS: usize = 32;
+pub const CLIENTS: usize = 32;
 
 struct Client {
     badge: u64,
@@ -368,12 +374,18 @@ pub fn serve(listen: &Channel, scratch: &Buffer<'_>, network: &mut impl Network)
 }
 
 impl Clients {
-    /// The client that made a request, if it names its attachment.
-    fn client(&mut self, badge: u64, attachment: u64) -> Result<&mut Client> {
-        let mut clients = self.places.iter_mut().flatten();
-        let client = clients.find(|client| client.badge == badge);
+    /// The place of a client.
+    fn find(&self, badge: u64) -> Option<usize> {
+        let same = |place: &Option<Client>| place.as_ref().is_some_and(|it| it.badge == badge);
+        self.places.iter().position(same)
+    }
+
+    /// The client that made a request and its place, if it names its attachment.
+    fn client(&mut self, badge: u64, attachment: u64) -> Result<(usize, &mut Client)> {
+        let place = self.find(badge).ok_or(Failure::NotAttached)?;
+        let client = self.places[place].as_mut();
         let client = client.filter(|client| client.attachment == attachment);
-        client.ok_or(Failure::NotAttached)
+        client.map(|it| (place, it)).ok_or(Failure::NotAttached)
     }
 
     fn attach(
@@ -386,19 +398,16 @@ impl Clients {
             .map(|handle| Memory::from_raw(handle.into_raw()))
             .and_then(|memory| Lent::new(memory).ok())
             .ok_or(Failure::Invalid)?;
-        let same = |place: &Option<Client>| place.as_ref().is_some_and(|it| it.badge == badge);
-        let place = self.places.iter().position(same);
         let free = |place: &Option<Client>| place.as_ref().is_none_or(|it| it.memory.is_gone());
+        let place = self.find(badge);
         let place = place.or_else(|| self.places.iter().position(free));
-        let place = &mut self.places[place.ok_or(Failure::Busy)?];
-        if let Some(old) = place.take() {
-            old.leave(network);
-        }
+        let place = place.ok_or(Failure::Busy)?;
+        self.remove(place, network);
         // Later providers start later, so the time also makes the number unique
         // among theirs.
         self.last = now().max(self.last + 1);
         let pages = memory.len() as u64 / PAGE;
-        *place = Some(Client {
+        self.places[place] = Some(Client {
             badge,
             memory,
             attachment: self.last,
@@ -415,7 +424,7 @@ impl Clients {
         token: Token,
     ) -> core::result::Result<(), (Token, Failure)> {
         let client = match self.client(badge, attachment) {
-            Ok(client) => client,
+            Ok((_, client)) => client,
             Err(failure) => return Err((token, failure)),
         };
         if client.waiting.is_some() {
@@ -431,8 +440,10 @@ impl Clients {
 
     /// Note that waiting is over for some.
     fn change(&mut self, change: Change) {
-        for client in self.places.iter_mut().flatten() {
-            if [Change::Everyone, Change::One(client.attachment)].contains(&change) {
+        for (owner, place) in self.places.iter_mut().enumerate() {
+            if let Some(client) = place
+                && [Change::Everyone, Change::One(owner)].contains(&change)
+            {
                 client.revision += 1;
             }
         }
@@ -461,17 +472,20 @@ impl Clients {
         scratch: &Buffer<'_>,
         network: &mut impl Network,
     ) -> Result<[u64; 3]> {
-        let memory = &self.client(badge, attachment)?.memory;
+        let (owner, client) = self.client(badge, attachment)?;
+        let memory = &client.memory;
         match request {
             OPEN if a == Kind::Echo as u64 => {
-                let mut endpoint = network.open(attachment, Kind::Echo);
+                let mut endpoint = network.open(owner, Kind::Echo);
                 if endpoint == Err(Failure::Busy) {
                     self.forget_ended(network);
-                    endpoint = network.open(attachment, Kind::Echo);
+                    // This client may be one of those that have ended.
+                    self.client(badge, attachment)?;
+                    endpoint = network.open(owner, Kind::Echo);
                 }
                 Ok([endpoint?, 0, 0])
             }
-            CLOSE => network.close(attachment, a).map(|()| [0; 3]),
+            CLOSE => network.close(owner, a).map(|()| [0; 3]),
             SEND | RECEIVE => {
                 let (offset, length) = ((b >> 32) as usize, b as u32 as usize);
                 let inside = offset + length <= memory.len();
@@ -490,16 +504,16 @@ impl Clients {
                     scratch.mapping.copy_out(0, datagram);
                     let (to, data) = datagram.split_first_chunk().ok_or(Failure::Invalid)?;
                     let to = unpack(to).ok_or(Failure::Unreachable)?;
-                    network.send(attachment, a, to, data)?;
+                    network.send(owner, a, to, data)?;
                     return Ok([0; 3]);
                 }
-                let (from, data) = network.first(attachment, a)?;
+                let (from, data) = network.first(owner, a)?;
                 let whole = ADDRESS + data.len();
                 scratch.mapping.copy_in(0, &pack(from));
                 scratch.mapping.copy_in(ADDRESS, data);
                 // If the memory is gone, the datagram stays.
                 memory.put(offset, &scratch.memory, 0, whole.min(length))?;
-                network.remove_first(attachment, a);
+                network.remove_first(owner, a);
                 Ok([whole as u64, 0, 0])
             }
             _ => Err(Failure::Invalid),
@@ -508,19 +522,21 @@ impl Clients {
 
     /// Close what clients had that have ended.
     fn forget_ended(&mut self, network: &mut impl Network) {
-        for place in &mut self.places {
-            if let Some(client) = place.take_if(|client| client.memory.is_gone()) {
-                client.leave(network);
+        for place in 0..CLIENTS {
+            let client = self.places[place].as_ref();
+            if client.is_some_and(|client| client.memory.is_gone()) {
+                self.remove(place, network);
             }
         }
     }
-}
 
-impl Client {
-    fn leave(self, network: &mut impl Network) {
-        network.close_all(self.attachment);
-        if let Some(waiting) = self.waiting {
-            clients::answer(waiting.token, Err(Failure::Replaced as u64));
+    /// Free a place, if there is a client in it.
+    fn remove(&mut self, place: usize, network: &mut impl Network) {
+        if let Some(client) = self.places[place].take() {
+            network.close_all(place);
+            if let Some(waiting) = client.waiting {
+                clients::answer(waiting.token, Err(Failure::Replaced as u64));
+            }
         }
     }
 }

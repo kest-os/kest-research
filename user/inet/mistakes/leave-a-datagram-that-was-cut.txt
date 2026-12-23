@@ -1,7 +1,7 @@
 promise inet: a datagram that does not fit is cut short
 scenario inet-virtio
 file user/kest/src/inet.rs
-- network.remove_first(attachment, a);
+- network.remove_first(owner, a);
 + if whole <= length {
-+     network.remove_first(attachment, a);
++     network.remove_first(owner, a);
 + }

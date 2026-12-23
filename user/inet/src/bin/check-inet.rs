@@ -8,9 +8,10 @@
 use core::net::{Ipv4Addr, SocketAddrV4};
 use core::sync::atomic::{AtomicU64, Ordering};
 use kest::inet::{
-    ADDRESS, ATTACH, CLOSE, Endpoint, Failure, Inet, Kind, LONGEST, NAME, OPEN, RECEIVE, SEND, WAIT,
+    ADDRESS, ATTACH, CLOSE, Endpoint, Failure, Inet, Kind, LONGEST_ECHO, NAME, OPEN, RECEIVE, SEND,
+    WAIT,
 };
-use kest::object::{Budget, Channel, Memory, Space, sleep};
+use kest::object::{Budget, Channel, Space, sleep};
 use kest::testing::{Broken, Outcome, Report, VISITORS, crowd, ensure, visitors};
 use kest::{Error, FOREVER, now, println, rights, startup, system, thread};
 
@@ -27,6 +28,7 @@ const EARLY: &str = "a client without memory is refused";
 const WHOLE: &str = "datagrams of every length arrive whole";
 const CUT: &str = "a datagram that does not fit is cut short";
 const KEPT: &str = "4 datagrams are kept in order";
+const ROOM: &str = "a sender hears of room, and leaves some to others";
 const RULES: &str = "a request that breaks a rule changes nothing";
 const WAITING: &str = "a wait ends in time and never too late";
 const APART: &str = "clients cannot reach each other's endpoints";
@@ -42,7 +44,6 @@ type Result<T> = core::result::Result<T, &'static str>;
 struct Client<'a> {
     inet: Inet<'a>,
     raw: Channel,
-    memory: Memory,
     budget: &'a Budget,
 }
 
@@ -72,11 +73,13 @@ fn run(report: &mut Report) -> core::result::Result<(), Broken> {
     report.holds(RULES, one.rules())?;
     report.holds(OLD, one.old_attachment())?;
     report.holds(APART, one.apart(&mut two))?;
+    report.holds(ROOM, one.room(&mut two))?;
     report.holds(PLACES, one.places(&mut two, &service, &space))?;
     report.holds(TAKEN, taken(&service, &space, &budget, &mut one))?;
     report.holds(VISITORS, visitors(&service, &budget, ATTACH))?;
-    // Three clients of this test still have their memory.
-    let crowded = crowd(&service, &one.memory, 3, ATTACH, Failure::Busy as u64);
+    // The memory of three clients of this test still exists.
+    let shared = report.still(READY, budget.memory(1).map_err(|_| "no memory"))?;
+    let crowded = crowd(&service, &shared, 3, ATTACH, Failure::Busy as u64);
     report.holds(CROWD, crowded.and_then(|()| one.exchange(1, b"still here")))?;
     report.holds(RESTARTED, one.restarted())
 }
@@ -118,11 +121,10 @@ impl<'a> Client<'a> {
         let failed = |_| "attaching memory failed";
         let handle = || service.badged(rights::CALL | rights::DUPLICATE, badge);
         let memory = budget.memory(1).map_err(failed)?;
-        let inet = Inet::new(handle().map_err(failed)?, space, &memory);
+        let inet = Inet::new(handle().map_err(failed)?, space, memory);
         Ok(Self {
             inet: inet.map_err(|_| "attaching memory failed")?,
             raw: handle().map_err(failed)?,
-            memory,
             budget,
         })
     }
@@ -141,14 +143,15 @@ impl<'a> Client<'a> {
         self.inet.open(Kind::Echo).map_err(|_| "no endpoint")
     }
 
-    /// Send, however long it takes until there is room.
     fn send(&mut self, endpoint: Endpoint, number: u16, data: &[u8]) -> Outcome {
+        self.send_to(endpoint, SocketAddrV4::new(ROUTER, number), data)
+    }
+
+    /// Send, however long it takes until there is room.
+    fn send_to(&mut self, endpoint: Endpoint, to: SocketAddrV4, data: &[u8]) -> Outcome {
         let end = now() + PATIENCE;
         loop {
-            match self
-                .inet
-                .send(endpoint, SocketAddrV4::new(ROUTER, number), data)
-            {
+            match self.inet.send(endpoint, to, data) {
                 Ok(()) => return Ok(()),
                 Err(Failure::Again) => self.pause(end)?,
                 Err(_) => return Err("a send failed"),
@@ -192,7 +195,7 @@ impl<'a> Client<'a> {
     }
 
     fn answered(&mut self, endpoint: Endpoint, number: u16, data: &[u8]) -> Outcome {
-        let mut answer = [0; LONGEST];
+        let mut answer = [0; LONGEST_ECHO];
         let (found, length) = self.receive(endpoint, &mut answer)?;
         ensure(found == number, "another ping was answered")?;
         ensure(&answer[..length] == data, "the data has changed")
@@ -209,14 +212,14 @@ impl<'a> Client<'a> {
     }
 
     fn lengths(&mut self) -> Outcome {
-        let mut data = [0; LONGEST];
+        let mut data = [0; LONGEST_ECHO];
         for (at, byte) in data.iter_mut().enumerate() {
             *byte = (at * 7 + at / 256) as u8;
         }
         let endpoint = self.open()?;
         ensure(self.is_empty(endpoint), "a new endpoint is not empty")?;
-        let lengths = (0..40).chain((40..LONGEST).step_by(97));
-        for (number, length) in lengths.chain([LONGEST - 1, LONGEST]).enumerate() {
+        let lengths = (0..40).chain((40..LONGEST_ECHO).step_by(97));
+        for (number, length) in lengths.chain([LONGEST_ECHO - 1, LONGEST_ECHO]).enumerate() {
             self.send(endpoint, number as u16, &data[..length])?;
             // It has been taken, so this must not change it.
             self.inet.memory.copy_in(ADDRESS, &[0xee; 64]);
@@ -304,7 +307,7 @@ impl<'a> Client<'a> {
         }
         refused(self.ask(CLOSE, number + 1, 0), Failure::NotFound)?;
         refused(
-            self.ask(SEND, number, (ADDRESS + LONGEST + 1) as u64),
+            self.ask(SEND, number, (ADDRESS + LONGEST_ECHO + 1) as u64),
             Failure::TooLong,
         )?;
         // An address that stands for no IPv4 address.
@@ -379,7 +382,7 @@ impl<'a> Client<'a> {
         ensure(second == Err(Failure::Busy as u64), "two waits are open")?;
         ensure(self.is_empty(endpoint), "something has arrived")?;
         // Attaching again ends it.
-        self.inet.attach(&self.memory).map_err(failed)?;
+        self.inet.attach_again().map_err(failed)?;
         self.sleep()?;
         let ended = ENDED.load(Ordering::Acquire);
         ensure(ended == 1 + Failure::Replaced as u64, "an old wait goes on")
@@ -425,13 +428,30 @@ impl<'a> Client<'a> {
         other.inet.close(theirs).map_err(|_| "closing failed")
     }
 
+    fn room(&mut self, other: &mut Self) -> Outcome {
+        let endpoint = self.open()?;
+        // Nobody has these addresses, so a provider may keep what is sent there
+        // until it gives up.
+        for host in 100..200 {
+            let to = SocketAddrV4::new(Ipv4Addr::new(10, 0, 2, host), 1);
+            match self.inet.send(endpoint, to, b"to nobody") {
+                Ok(()) => continue,
+                Err(Failure::Again) => {}
+                Err(_) => return Err("a send failed"),
+            }
+            other.exchange(7, b"not in the way")?;
+            // Nothing arrives here that could end the wait.
+            self.send_to(endpoint, to, b"to nobody")?;
+            break;
+        }
+        self.inet.close(endpoint).map_err(|_| "closing failed")
+    }
+
     fn old_attachment(&mut self) -> Outcome {
         let old = self.open()?;
         let before = self.inet.attachment();
         self.send(old, 1, b"old")?;
-        self.inet
-            .attach(&self.memory)
-            .map_err(|_| "attaching failed")?;
+        self.inet.attach_again().map_err(|_| "attaching failed")?;
         let new = self.open()?;
         ensure(self.inet.attachment() != before, "two have the same number")?;
         // A thread may still hold requests that were meant for before.
@@ -459,26 +479,28 @@ impl<'a> Client<'a> {
         }
         // Others open everything that is left, end without a word, and leave it
         // to a client that was there before.
-        for round in 0..3 {
+        for _ in 0..3 {
             let budget = self.budget.create(64, 128).map_err(|_| "no budget")?;
             let mut others = [const { None }; 28];
+            let mut count = open.len();
             let mut full = false;
             for (badge, place) in (100..).zip(&mut others) {
                 let other = place.insert(Client::new(service, badge, space, &budget)?);
                 let opened = (0..8).filter(|_| other.inet.open(Kind::Echo).is_ok());
-                full = opened.count() < 8;
+                let opened = opened.count();
+                count += opened;
+                full = opened < 8;
                 if full {
                     break;
                 }
             }
+            ensure(!full || count >= 64, "there is no room for 64")?;
             if full {
                 let refused = last.inet.open(Kind::Echo);
                 ensure(
                     refused == Err(Failure::Busy),
                     "a full service says something else",
                 )?;
-            } else {
-                ensure(round == 0, "there is more room than before")?;
             }
             drop(others);
             budget.destroy().map_err(|_| "no budget")?;
@@ -499,34 +521,40 @@ impl<'a> Client<'a> {
         system::restart(&system, NAME).map_err(|_| "it cannot be restarted")?;
         let refused = self.inet.receive(endpoint, &mut []);
         ensure(refused == Err(Failure::NotAttached), "it was served")?;
-        self.inet
-            .attach(&self.memory)
-            .map_err(|_| "attaching failed")?;
-        ensure(self.inet.attachment() > before, "a number came twice")?;
+        self.inet.attach_again().map_err(|_| "attaching failed")?;
+        ensure(self.inet.attachment() != before, "a number came twice")?;
         let gone = self.inet.receive(endpoint, &mut []);
         ensure(gone == Err(Failure::NotFound), "an endpoint is still open")?;
         self.exchange(3, b"after a restart")
     }
 }
 
-/// Lend memory and take it away, while an answer waits and before a send.
+/// Lend memory and take it away while an answer waits.
 fn taken(service: &Channel, space: &Space, budget: &Budget, other: &mut Client<'_>) -> Outcome {
     let failed = |_| "the test cannot run";
-    let mut client = Client::new(service, 3, space, budget)?;
     let short = budget.create(2, 4).map_err(failed)?;
-    let memory = short.memory(1).map_err(failed)?;
-    let attached = client.inet.attach(&memory);
-    attached.map_err(|_| "attaching failed")?;
-    let endpoint = client.open()?;
+    let (raw, attachment, endpoint) = {
+        let mut client = Client::new(service, 3, space, &short)?;
+        let mut endpoint = client.open()?;
+        for _ in 1..8 {
+            endpoint = client.open()?;
+        }
+        client.send(endpoint, 1, b"an answer waits")?;
+        client.sleep()?;
+        (client.raw, client.inet.attachment(), endpoint)
+    };
     short.destroy().map_err(failed)?;
+    let ask = |request, a| {
+        let answer = raw.call([request, attachment, a, ADDRESS as u64]);
+        answer.map_or(0, |[status, ..]| status)
+    };
     for request in [SEND, RECEIVE] {
-        let answer = client.ask(request, endpoint.0, ADDRESS as u64);
-        let refused = [Failure::NotAttached, Failure::Again].map(|failure| Err(failure as u64));
-        ensure(refused.contains(&answer), "memory that is gone was used")?;
+        let refused = ask(request, endpoint.0) == Failure::NotAttached as u64;
+        ensure(refused, "memory that is gone was used")?;
     }
     other.exchange(4, b"unharmed")?;
-    let again = client.inet.attach(&client.memory);
-    again.map_err(|_| "attaching again failed")?;
-    client.exchange(5, b"back again")?;
-    Ok(())
+    // When a provider looks for room, it may find that this very client has
+    // ended.
+    ensure(ask(OPEN, Kind::Echo as u64) != 0, "it got a ninth endpoint")?;
+    Client::new(service, 3, space, budget)?.exchange(5, b"back again")
 }

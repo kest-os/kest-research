@@ -1,0 +1,7 @@
+promise inet: a sender hears of room, and leaves some to others
+scenario inet-virtio
+file user/inet/src/host.rs
+- if slot.take_if(|neighbour| neighbour.is_over(now)).is_some() {
+-     self.room = true;
+- }
++ slot.take_if(|neighbour| neighbour.is_over(now));

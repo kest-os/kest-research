@@ -5,7 +5,7 @@
 
 use core::net::{Ipv4Addr, SocketAddrV4};
 use kest::inet::{Endpoint, Failure, Inet, Kind, NAME, Result};
-use kest::object::{Channel, Memory};
+use kest::object::Channel;
 use kest::{now, println, startup};
 
 kest::main!(main);
@@ -43,33 +43,49 @@ fn main() -> u64 {
     }
 }
 
+struct Ping<'a> {
+    inet: Inet<'a>,
+    endpoint: Endpoint,
+    target: Ipv4Addr,
+    /// Counts the pings, and when this one began.
+    number: u16,
+    start: u64,
+    sent: bool,
+}
+
 /// Returns how many pings were answered.
 fn run(service: Channel, target: Ipv4Addr) -> Result<u32> {
     let (space, budget) = (startup::space(), startup::budget());
-    let memory = budget.memory(1)?;
-    let mut inet = Inet::new(service, &space, &memory)?;
-    let mut endpoint = inet.open(Kind::Echo)?;
+    let inet = Inet::new(service, &space, budget.memory(1)?)?;
+    let mut ping = Ping {
+        endpoint: inet.open(Kind::Echo)?,
+        inet,
+        target,
+        number: 0,
+        start: 0,
+        sent: false,
+    };
     let mut answered = 0;
-    for number in 1..=PINGS {
-        let start = now();
+    while ping.number < PINGS {
+        ping.number += 1;
+        ping.start = now();
+        ping.sent = false;
+        let number = ping.number;
         let mut missing = true;
-        let mut sent = false;
         // Until the next ping is due, late answers can still arrive.
-        while now() < start + SECOND && (missing || number < PINGS) {
-            match step(&mut inet, endpoint, target, number, start, &mut sent) {
+        while now() < ping.start + SECOND && (missing || number < PINGS) {
+            match ping.step() {
                 Ok(None) => {}
-                Ok(Some(late)) if late != number || !missing => {
-                    println!("{target}: late answer {late}");
-                }
-                Ok(Some(_)) => {
+                Ok(Some((answer, time))) if answer == number && missing && time < SECOND => {
                     missing = false;
                     answered += 1;
-                    let time = (now() - start) / 1000;
-                    println!("{target}: answer {number} after {time} us");
+                    println!("{target}: answer {number} after {} us", time / 1000);
                 }
-                // Another service has taken over. What was on its way is lost.
+                Ok(Some((late, _))) => println!("{target}: late answer {late}"),
+                // Another service has taken over.
                 Err(Failure::Lost | Failure::NotAttached) => {
-                    endpoint = attach_again(&mut inet, &memory)?;
+                    ping.inet.attach_again()?;
+                    ping.endpoint = ping.inet.open(Kind::Echo)?;
                 }
                 Err(failure) => return Err(failure),
             }
@@ -81,32 +97,36 @@ fn run(service: Channel, target: Ipv4Addr) -> Result<u32> {
     Ok(answered)
 }
 
-fn attach_again(inet: &mut Inet<'_>, memory: &Memory) -> Result<Endpoint> {
-    inet.attach(memory)?;
-    inet.open(Kind::Echo)
-}
-
-/// Send the ping unless that is done, and look for an answer. If there is none,
-/// wait until something happens. Returns the number of the ping that was
-/// answered.
-fn step(
-    inet: &mut Inet<'_>,
-    endpoint: Endpoint,
-    target: Ipv4Addr,
-    number: u16,
-    start: u64,
-    sent: &mut bool,
-) -> Result<Option<u16>> {
-    if !*sent {
-        match inet.send(endpoint, SocketAddrV4::new(target, number), TEXT) {
-            Ok(()) => *sent = true,
-            Err(Failure::Again) => {}
-            Err(failure) => return Err(failure),
+impl Ping<'_> {
+    /// Send the ping unless that is done, and look for an answer. If there is
+    /// none, wait until something happens. Returns the number of the ping that
+    /// was answered, and how long that took.
+    fn step(&mut self) -> Result<Option<(u16, u64)>> {
+        const TIME: usize = size_of::<u64>();
+        let mut data = [0; TIME + TEXT.len()];
+        if !self.sent {
+            data[..TIME].copy_from_slice(&self.start.to_le_bytes());
+            data[TIME..].copy_from_slice(TEXT);
+            let to = SocketAddrV4::new(self.target, self.number);
+            match self.inet.send(self.endpoint, to, &data) {
+                Err(Failure::Again) => {}
+                // If the service was lost, nobody knows whether it has sent
+                // this one. Another try could send it twice.
+                result => {
+                    self.sent = matches!(result, Ok(()) | Err(Failure::Lost));
+                    result?;
+                }
+            }
         }
-    }
-    match inet.receive(endpoint, &mut []) {
-        Ok((from, _)) => Ok((*from.ip() == target).then_some(from.port())),
-        Err(Failure::Again) => inet.wait(start + SECOND).map(|_| None),
-        Err(failure) => Err(failure),
+        let (from, length) = match self.inet.receive(self.endpoint, &mut data) {
+            Err(Failure::Again) => return self.inet.wait(self.start + SECOND).map(|_| None),
+            received => received?,
+        };
+        let (time, text) = data.split_at(TIME);
+        if *from.ip() != self.target || length != data.len() || text != TEXT {
+            return Ok(None);
+        }
+        let start = u64::from_le_bytes(time.try_into().expect("it has eight bytes"));
+        Ok(Some((from.port(), now().saturating_sub(start))))
     }
 }
