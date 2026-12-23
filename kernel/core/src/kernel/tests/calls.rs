@@ -685,6 +685,49 @@ fn whoever_makes_large_memory_shares_the_cpu() {
 }
 
 #[test]
+fn a_program_takes_back_what_it_lent() {
+    let mut rig = Rig::new();
+    let service = rig.child(0);
+    let client = rig.make(Call::BudgetCreate, &[rig.budget, 100, 10]);
+    let memory = rig.make(Call::MemoryCreate, &[client, 50]);
+    let lent = rig.give(&service, memory, rights::READ | rights::WRITE, 0);
+    let own = rig.make(Call::MemoryCreate, &[rig.budget, 1]);
+    let target = rig.give(&service, own, rights::WRITE, 0);
+    let copy = [target, 0, lent, 0, 8];
+    rig.call(service.thread, Call::MemoryCopy, &copy).unwrap();
+
+    // Whoever only borrows it cannot end it.
+    let refused = rig.call(service.thread, Call::Destroy, &[lent]);
+    assert_eq!(refused, Err(Error::Denied));
+    let used = rig.numbers(client)[1];
+    rig.call(rig.init, Call::Destroy, &[memory]).unwrap();
+    assert!(rig.numbers(client)[1] + 50 <= used, "the frames are free");
+    let gone = rig.call(service.thread, Call::MemoryCopy, &copy);
+    assert_eq!(gone, Err(Error::Gone));
+    // The rest of the budget goes on.
+    rig.make(Call::MemoryCreate, &[client, 50]);
+}
+
+#[test]
+fn a_channel_can_end_while_others_use_it() {
+    let mut rig = Rig::new();
+    let (caller, taken) = (rig.child(0), rig.child(0));
+    let channel = rig.make(Call::ChannelCreate, &[rig.budget]);
+    let port = rig.give(&caller, channel, rights::CALL, 1);
+    let other = rig.give(&taken, channel, rights::CALL, 2);
+    // One call has been taken, and one still waits.
+    rig.start(taken.thread, Call::Call, &[other, 0]);
+    let token = rig.call(rig.init, Call::Receive, &[channel, 0]).unwrap()[R12];
+    rig.start(caller.thread, Call::Call, &[port, 0]);
+    rig.call(rig.init, Call::Destroy, &[channel]).unwrap();
+    assert_eq!(rig.result(caller.thread), Err(Error::Gone));
+    let again = rig.call(caller.thread, Call::Call, &[port, 0]);
+    assert_eq!(again, Err(Error::Gone));
+    rig.call(rig.init, Call::Reply, &[token, 0, 7]).unwrap();
+    assert_eq!(rig.result(taken.thread).unwrap()[RDX], 7);
+}
+
+#[test]
 fn only_a_stopped_thread_shows_its_registers() {
     let mut rig = Rig::new();
     let channel = rig.make(Call::ChannelCreate, &[rig.budget]);

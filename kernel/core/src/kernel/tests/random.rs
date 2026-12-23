@@ -227,10 +227,8 @@ impl World {
                 ]
             }
             Call::Destroy => {
-                let wanted = |node: &Node| {
-                    matches!(node, Node::Budget(_) | Node::Space(_) | Node::Thread(_))
-                };
-                [self.handle(thread, wanted, rights::DESTROY), 0, 0, 0, 0, 0]
+                let any = |_: &Node| true;
+                [self.handle(thread, any, rights::DESTROY), 0, 0, 0, 0, 0]
             }
             Call::BudgetCreate => {
                 let (frames, objects) = (self.random.below(70), self.random.below(60));
