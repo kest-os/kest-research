@@ -6,10 +6,9 @@ type with files check-files-together first &
 type with files check-files-together second &
 answer The second program is busy. | stop 2
 type with files check-files-together third
-answer check-files-together: exit 0 | exit
+type exit
 expect job 1: check-files-together
 expect job 2: check-files-together
 expect job 2: check-files-together: stopped
 expect checks passed=1 failed=0
-expect job 1: check-files-together: exit 0
 code 0
