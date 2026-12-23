@@ -1,0 +1,7 @@
+# Clients do not notice when a transfer takes several requests, as it does on
+# a device with a small limit.
+main check-block 16384
+device virtio-disk
+service block virtio-block 00:05.0 3
+expect checks passed=
+code 0

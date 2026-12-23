@@ -4,7 +4,7 @@ main linux losses-linux
 device virtio-random
 device virtio-disk
 service random virtio-random 00:04.0
-service block virtio-block 00:05.0 151
+service block virtio-block 00:05.0 4 151
 service files treefs -
 expect Lost the storage in the step Read.
 expect Lost the storage in the step Change.
