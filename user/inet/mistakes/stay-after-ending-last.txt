@@ -1,0 +1,4 @@
+test tcp::tests::whoever_ends_last_leaves_at_once
+file user/inet/src/tcp.rs
+- self.last = self.output.has_ended();
++ self.last = true;

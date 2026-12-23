@@ -1,0 +1,4 @@
+test tcp::tests::it_waits_longer_if_answers_usually_take_longer
+file user/inet/src/tcp.rs
+- if self.sent == self.most && self.timed.is_none() {
++ if self.timed.is_none() {

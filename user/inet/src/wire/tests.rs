@@ -17,7 +17,7 @@ const UDP_ZERO: &str = "02000000000202000000000108004500001e000040004011\
     26cd0a0000010a00000212340007000affffd99c00000000000000000000000000000000";
 /// It carries five bytes and the end of the connection.
 const SEGMENT: &str = "02000000000202000000000108004500002d000040004006\
-    26c90a0000010a00000212340007fffffffe010203045011200085b200004b6573742100";
+    26c90a0000010a00000212340007fffffffe010203045019200085aa00004b6573742100";
 const REFUSAL: &str = "020000000001020000000002080045000028000040004006\
     26ce0a0000020a00000100071234010203040000000050040000859d0000000000000000";
 /// The beginning of a connection, with options.
@@ -75,6 +75,7 @@ const SENT: Segment<'_> = Segment {
     fin: true,
     reset: false,
     window: 0x2000,
+    longest: None,
     data: b"Kest!",
 };
 
@@ -194,6 +195,7 @@ fn a_segment_looks_as_the_standard_says() {
         syn: true,
         fin: false,
         window: 64240,
+        longest: Some(1460),
         // The options are no data.
         data: b"",
         ..SENT
@@ -252,13 +254,9 @@ fn a_damaged_segment_is_dropped() {
     for length in 0..message.len() {
         assert_eq!(Segment::read(&packet, &message[..length]), None, "{length}");
     }
-    // The checksum is right, but the header is not as long as it says.
-    for (words, data) in [
-        (5, Some(&b"Kest!"[..])),
-        (6, Some(b"!")),
-        (4, None),
-        (7, None),
-    ] {
+    // The checksum is right, but the header is not as long as it says. With 6
+    // words, the data would be an option that is longer than the header.
+    for (words, data) in [(5, Some(&b"Kest!"[..])), (4, None), (6, None), (7, None)] {
         let mut other = message.to_vec();
         other[12] = words << 4;
         other[16..18].fill(0);
@@ -266,6 +264,47 @@ fn a_damaged_segment_is_dropped() {
         other[16..18].copy_from_slice(&sum.to_be_bytes());
         let read = Segment::read(&packet, &other).map(|segment| segment.data);
         assert_eq!(read, data, "{words} words");
+    }
+}
+
+#[test]
+fn a_segment_of_any_length_arrives_as_it_was_sent() {
+    let data: Vec<u8> = (0..Segment::LONGEST).map(|at| (at * 7) as u8).collect();
+    for (syn, longest) in [(false, None), (true, None), (true, Some(0x1234))] {
+        let room = data.len() - longest.map_or(0, |_| 4);
+        for length in [0, 1, 2, room - 1, room] {
+            let segment = Segment {
+                syn,
+                longest,
+                data: &data[..length],
+                ..SENT
+            };
+            assert!(Message::Tcp(segment).fits());
+            let mut frame = Frame::new(&ethernet(B, Ethernet::IPV4));
+            Message::Tcp(segment).write(FROM, TO, &mut frame);
+            assert_eq!(read_segment(frame.bytes()), Some(segment));
+        }
+    }
+}
+
+#[test]
+fn options_of_tcp_are_skipped_or_their_segment_is_dropped() {
+    for (options, expected) in [
+        (&[][..], Some(None)),
+        (&[2, 4, 5, 0xb4], Some(Some(1460))),
+        // Others before it, which this host does not know.
+        (&[1, 3, 3, 7, 2, 4, 2, 0], Some(Some(512))),
+        // What follows the end means nothing.
+        (&[0, 2, 4, 5], Some(None)),
+        // A longest segment with another length than it has to have.
+        (&[2, 3, 5, 0], Some(None)),
+        // These do not say how long they are, or not correctly.
+        (&[1, 1, 1, 8], None),
+        (&[8, 0, 0, 0], None),
+        (&[8, 1, 0, 0], None),
+        (&[8, 5, 0, 0], None),
+    ] {
+        assert_eq!(longest(options), expected, "{options:?}");
     }
 }
 

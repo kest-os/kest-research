@@ -1,0 +1,4 @@
+test tcp::tests::only_the_exact_number_ends_a_connection
+file user/inet/src/tcp.rs
+- if !waiting.is_empty() || self.input.finished {
++ if self.failure.is_none() && !waiting.is_empty() || self.input.finished {

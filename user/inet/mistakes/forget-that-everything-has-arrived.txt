@@ -1,0 +1,4 @@
+test tcp::tests::a_stream_that_has_ended_stays_whole
+file user/inet/src/tcp.rs
+- if !waiting.is_empty() || self.input.finished {
++ if !waiting.is_empty() || self.input.finished && self.failure.is_none() {

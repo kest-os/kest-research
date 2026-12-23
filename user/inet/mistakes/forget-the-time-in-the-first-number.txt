@@ -1,0 +1,4 @@
+test secret::the_first_number_depends_on_the_connection_and_the_time
+file user/inet/src/secret.rs
+- (secret as u32).wrapping_add((now >> 12) as u32)
++ (secret as u32).wrapping_add((now >> 63) as u32)

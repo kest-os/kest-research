@@ -1,0 +1,4 @@
+test tcp::tests::a_confirmation_lies_within_the_room_that_is_left
+file user/inet/src/tcp.rs
+- self.first.wrapping_add(self.most.min(self.window))
++ self.first.wrapping_add(self.most)

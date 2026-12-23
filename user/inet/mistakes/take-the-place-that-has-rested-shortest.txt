@@ -1,0 +1,4 @@
+test streams::tests::a_new_connection_takes_the_place_that_has_rested_longest
+file user/inet/src/streams.rs
+- let (_, at) = free.min().ok_or(Failure::Busy)?;
++ let (_, at) = free.max().ok_or(Failure::Busy)?;

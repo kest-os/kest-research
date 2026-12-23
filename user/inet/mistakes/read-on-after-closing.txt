@@ -1,0 +1,4 @@
+test tcp::tests::unread_bytes_end_a_closed_connection_early
+file user/inet/src/tcp.rs
+- if !data.is_empty() && self.is_closed() {
++ if false {

@@ -1,0 +1,8 @@
+promise inet: a connection stands, or its failure is told
+scenario inet-virtio
+file user/inet/src/bin/inet.rs
+-                 let number = self.endpoints.next_number();
++                 if self.endpoints.is_in_use(port) {
++                     return Err(Failure::InUse);
++                 }
++                 let number = self.endpoints.next_number();

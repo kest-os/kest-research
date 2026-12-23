@@ -1,4 +1,4 @@
 test host::tests::strangers_cannot_fill_the_table
 file user/inet/src/host.rs
-- let near = near.then_some(header.from);
-+ let near = near.then_some(header.from).filter(|_| false);
+- let near = near.then_some(arrived.card);
++ let near = near.then_some(arrived.card).filter(|_| false);

@@ -1,0 +1,4 @@
+test tcp::tests::each_direction_ends_on_its_own
+file user/inet/src/tcp.rs
+- if !waiting.is_empty() || self.input.finished {
++ if !waiting.is_empty() || self.input.finished || self.output.end != End::Open {

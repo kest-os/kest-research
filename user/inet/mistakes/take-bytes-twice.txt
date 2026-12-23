@@ -1,0 +1,4 @@
+test tcp::tests::bytes_are_taken_once_and_in_order
+file user/inet/src/tcp.rs
+- let data = segment.data.get(ahead.unsigned_abs() as usize..);
++ let data = segment.data.get(0..);

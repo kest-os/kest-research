@@ -94,6 +94,25 @@ impl Network for Partner {
         self.answer = None;
     }
 
+    // A ping needs no connection.
+    fn connect(&mut self, _: u64, _: u64, _: SocketAddrV4) -> Result<()> {
+        Err(Failure::Invalid)
+    }
+
+    fn write(&mut self, _: u64, _: u64, _: &[u8]) -> Result<usize> {
+        Err(Failure::Invalid)
+    }
+
+    fn received(&self, _: u64, _: u64) -> Result<&[u8]> {
+        Err(Failure::Invalid)
+    }
+
+    fn remove(&mut self, _: u64, _: u64, _: usize) {}
+
+    fn finish(&mut self, _: u64, _: u64) -> Result<()> {
+        Err(Failure::Invalid)
+    }
+
     fn work(
         &mut self,
         _: u64,

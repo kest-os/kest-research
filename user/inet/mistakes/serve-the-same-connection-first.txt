@@ -1,0 +1,3 @@
+test streams::tests::everyone_gets_room_at_some_time
+file user/inet/src/streams.rs
+- self.first = (self.first + 1) % STREAMS;

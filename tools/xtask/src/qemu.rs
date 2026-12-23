@@ -96,7 +96,15 @@ pub enum Device {
     VirtioRandom,
     /// A VirtIO network card at `00:07.0`. QEMU itself is the other end: a
     /// router at 10.0.2.2 for the network 10.0.2.0/24.
-    VirtioNetwork,
+    VirtioNetwork(Others),
+}
+
+/// Who else is on the network, besides the router.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Others {
+    Nobody,
+    /// A host at 10.0.2.100 that sends back what it gets over TCP on port 7.
+    Echo,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -113,7 +121,7 @@ pub enum Disk {
 pub const BY_HAND: [Device; 3] = [
     Device::VirtioRandom,
     Device::VirtioDisk(Disk::Kept),
-    Device::VirtioNetwork,
+    Device::VirtioNetwork(Others::Nobody),
 ];
 
 impl Device {
@@ -127,7 +135,8 @@ impl Device {
             "nvme-disk 4k" => Self::NvmeDisk(Disk::LargeSectors),
             "virtio-disk flush-error" => Self::VirtioDisk(Disk::FlushError),
             "nvme-disk flush-error" => Self::NvmeDisk(Disk::FlushError),
-            "virtio-network" => Self::VirtioNetwork,
+            "virtio-network" => Self::VirtioNetwork(Others::Nobody),
+            "virtio-network echo" => Self::VirtioNetwork(Others::Echo),
             "virtio-random" => Self::VirtioRandom,
             _ => return None,
         })
@@ -172,8 +181,14 @@ impl Device {
                 qemu.args(["-device", "virtio-rng-pci,addr=04.0,disable-legacy=on"]);
                 Ok(())
             }
-            Self::VirtioNetwork => {
-                qemu.args(["-netdev", "user,id=network,restrict=on", "-device"])
+            Self::VirtioNetwork(others) => {
+                let network = "user,id=network,restrict=on";
+                // QEMU speaks TCP and starts this program for each connection.
+                let echo = match others {
+                    Others::Nobody => "",
+                    Others::Echo => ",guestfwd=tcp:10.0.2.100:7-cmd:cat",
+                };
+                qemu.args(["-netdev", &format!("{network}{echo}"), "-device"])
                     .arg("virtio-net-pci,addr=07.0,disable-legacy=on,netdev=network,romfile=");
                 Ok(())
             }

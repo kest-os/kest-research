@@ -1,0 +1,5 @@
+promise inet: a connection stands, or its failure is told
+scenario inet-virtio
+file user/kest/src/inet.rs
+- let empty = request == READ && length == 0;
++ let empty = false;

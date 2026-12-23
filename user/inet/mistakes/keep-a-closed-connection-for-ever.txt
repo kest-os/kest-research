@@ -1,0 +1,4 @@
+test tcp::tests::a_closed_connection_ends_in_any_case
+file user/inet/src/tcp.rs
+- self.closed.is_some_and(|end| end <= now)
++ false

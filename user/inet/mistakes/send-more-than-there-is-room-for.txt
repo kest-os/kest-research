@@ -1,0 +1,4 @@
+test tcp::tests::nothing_goes_beyond_the_room_of_the_other_side
+file user/inet/src/tcp.rs
+- rest.len().min(allowed).min(self.segment).min(self.room());
++ rest.len().min(allowed).min(self.segment);

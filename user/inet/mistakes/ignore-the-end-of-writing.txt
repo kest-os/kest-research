@@ -1,0 +1,5 @@
+promise inet: each direction of a connection ends on its own
+scenario inet-virtio
+file user/inet/src/bin/inet.rs
+-         self.streams.find_mut(owner, endpoint)?.finish()
++         self.streams.find_mut(owner, endpoint).map(|_| ())

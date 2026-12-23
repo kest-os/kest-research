@@ -1,4 +1,4 @@
-//! The internet service: datagrams to and from other machines.
+//! The internet service: datagrams and connections to other machines.
 //!
 //! | Request | Words | Answer |
 //! | --- | --- | --- |
@@ -6,6 +6,10 @@
 //! | [`OPEN`] | attachment, [`Kind`], port | endpoint, its port |
 //! | [`SEND`] | attachment, endpoint, span | |
 //! | [`RECEIVE`] | attachment, endpoint, span | length |
+//! | [`CONNECT`] | attachment, endpoint, span | |
+//! | [`WRITE`] | attachment, endpoint, span | how many bytes were taken |
+//! | [`READ`] | attachment, endpoint, span | how many bytes were returned |
+//! | [`FINISH`] | attachment, endpoint | |
 //! | [`WAIT`] | attachment, revision, deadline | revision |
 //! | [`CLOSE`] | attachment, endpoint | |
 //!
@@ -15,7 +19,8 @@
 //! In memory, a datagram begins with the address of the other side. This takes
 //! [`ADDRESS`] bytes: an IPv6 address and a port, each with the most significant
 //! byte first. An IPv4 address is written as an IPv6 address that stands for it,
-//! such as `::ffff:10.0.2.2`. The data follows. Lengths count both.
+//! such as `::ffff:10.0.2.2`. The data follows. Lengths count both. To connect,
+//! the span holds only the address.
 //!
 //! An endpoint of [`Kind::Udp`] has a port of this machine. It sends UDP
 //! datagrams from there, and receives those that anyone sends there. Zero stands
@@ -27,6 +32,12 @@
 //! same number and the same data. A provider adds the number of the endpoint to
 //! each ping, because an answer to an old one can arrive much later. So the data
 //! of a ping has room for only [`LONGEST_ECHO`] bytes.
+//!
+//! An endpoint of [`Kind::Tcp`] is one end of a connection. It carries a stream
+//! of bytes in each direction, without any marks where one write ends and the
+//! next begins. [`SEND`] and [`RECEIVE`] are only for the other kinds, and
+//! [`CONNECT`], [`WRITE`], [`READ`] and [`FINISH`] only for this one. All other
+//! endpoints are refused with [`Failure::NotFound`].
 //!
 //! # What a provider promises
 //!
@@ -44,13 +55,15 @@
 //!   is true of answers to pings. But a UDP datagram that was sent to an old
 //!   endpoint can reach the next one with the same port.
 //! - A client can have at least 8 endpoints, and all together at least 64. One
-//!   more is refused with [`Failure::Busy`]. The number of an endpoint never
-//!   names another one. That of a closed one, or of another client, is refused
-//!   with [`Failure::NotFound`].
+//!   more is refused with [`Failure::Busy`]. Connections may be counted apart
+//!   from the other kinds. The number of an endpoint never names another one.
+//!   That of a closed one, or of another client, is refused with
+//!   [`Failure::NotFound`].
 //! - A port of UDP belongs to one endpoint at a time, on all addresses of this
 //!   machine. Until it is closed, another client that asks for the port is
-//!   refused with [`Failure::InUse`]. A port that the provider picked is
-//!   [`FIRST_PICKED`] or a later one, and nobody can predict it.
+//!   refused with [`Failure::InUse`]. The same is true of the ports of TCP, which
+//!   are others. A port that the provider picked is [`FIRST_PICKED`] or a later
+//!   one, and nobody can predict it.
 //! - Only a wait keeps its client waiting. All other requests are answered at
 //!   once, and a request that is refused has changed nothing.
 //! - When a send succeeds, the whole datagram has been taken from the memory. It
@@ -64,12 +77,42 @@
 //!   refused with [`Failure::Again`].
 //! - A receive tells the whole length of the datagram. If the span is shorter,
 //!   the rest is lost. A span always has room for the address.
+//! - An endpoint connects at most once. Before that, writes and reads are
+//!   refused with [`Failure::Invalid`], and then with [`Failure::Again`] until
+//!   the connection stands. A write of nothing succeeds as soon as it stands.
+//! - A connection delivers all bytes in order and each of them once, or it
+//!   fails. A write takes as many bytes as there is room for, and is refused
+//!   with [`Failure::Again`] if there is none. That they were taken does not
+//!   mean that they have arrived. Only the other side can say so. While the
+//!   other side answers that it has no room, this can take any time.
+//! - A read returns at least one byte, or [`Failure::Again`]. It returns nothing
+//!   once the other side has finished and all bytes before that were read. This
+//!   stays so, even if the connection fails later. The other direction still
+//!   works then.
+//! - After a finish, writes are refused with [`Failure::Invalid`]. The other
+//!   side reads what was written before, and then the end. An endpoint can
+//!   finish as soon as it connects, and doing it again changes nothing.
+//! - If a connection fails, writes are refused at once, also after a finish, and
+//!   reads as soon as the bytes that have arrived were read. Both are refused with
+//!   the same failure from then on: [`Failure::Refused`] if nobody takes the
+//!   connection, [`Failure::Reset`] if the other side ends it early, and
+//!   [`Failure::TimedOut`] if it has not confirmed for about 3 minutes what was
+//!   sent. If nothing is sent, nobody notices that the other side is gone.
+//! - When an endpoint is closed, the provider still delivers what was written.
+//!   But if bytes have arrived that nobody has read, or arrive later, it ends the
+//!   connection early. Until both sides know the end, and for about 2 minutes at
+//!   most, the endpoint counts towards the limits. Its port can stay in use for a
+//!   minute after the other side was last heard of, so nothing from the old
+//!   connection can reach a new one. If a client ends or attaches again, all its
+//!   endpoints are closed. A provider notices within about a second that a client
+//!   with connections has ended.
 //! - The revision changes whenever a request that was refused with
-//!   [`Failure::Again`] could succeed now, and maybe at other times. A wait ends
-//!   as soon as the revision differs from the one that it names, and at its
-//!   deadline. So a client first remembers the revision, then tries everything
-//!   that it is interested in, and then waits. One wait can be open for each
-//!   client, and another is refused with [`Failure::Busy`].
+//!   [`Failure::Again`] would get another answer now, and maybe at other times.
+//!   But it need not change for what the client did itself, such as closing the
+//!   endpoint. A wait ends as soon as the revision differs from the one that it
+//!   names, and at its deadline. So a client first remembers the revision, then
+//!   tries everything that it is interested in, and then waits. One wait can be
+//!   open for each client, and another is refused with [`Failure::Busy`].
 //!
 //! A provider implements [`Network`] and hands it to [`serve`]. The program
 //! `check-inet` tests a provider against the router that QEMU simulates.
@@ -85,6 +128,10 @@ pub const SEND: u64 = 3;
 pub const RECEIVE: u64 = 4;
 pub const WAIT: u64 = 5;
 pub const CLOSE: u64 = 6;
+pub const CONNECT: u64 = 7;
+pub const WRITE: u64 = 8;
+pub const READ: u64 = 9;
+pub const FINISH: u64 = 10;
 
 /// The name under which programs receive the service.
 pub const NAME: &str = "inet";
@@ -104,6 +151,7 @@ pub const FIRST_PICKED: u16 = 49152;
 pub enum Kind {
     Echo = 1,
     Udp = 2,
+    Tcp = 3,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -130,10 +178,16 @@ pub enum Failure {
     NotAttached = 10,
     /// Another endpoint has this port.
     InUse = 11,
+    /// Nobody takes connections there.
+    Refused = 12,
+    /// The other side has ended the connection early.
+    Reset = 13,
+    /// The other side does not answer any more.
+    TimedOut = 14,
 }
 
 impl Failure {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 14] = [
         Self::Invalid,
         Self::NotFound,
         Self::Again,
@@ -145,6 +199,9 @@ impl Failure {
         Self::Gone,
         Self::NotAttached,
         Self::InUse,
+        Self::Refused,
+        Self::Reset,
+        Self::TimedOut,
     ];
 }
 
@@ -260,6 +317,43 @@ impl<'a> Inet<'a> {
         Ok((Endpoint(endpoint), port as u16))
     }
 
+    /// Open an endpoint for a connection, from any free port of this machine.
+    pub fn open_tcp(&self) -> Result<Endpoint> {
+        let [endpoint, _] = self.ask(OPEN, Kind::Tcp as u64, 0)?;
+        Ok(Endpoint(endpoint))
+    }
+
+    /// Begin to connect. A [`write`](Self::write) of nothing tells how far that
+    /// has come.
+    pub fn connect(&self, endpoint: Endpoint, to: SocketAddrV4) -> Result<()> {
+        self.memory.copy_in(0, &pack(to));
+        let span = span(0, ADDRESS);
+        self.ask(CONNECT, endpoint.0, span).map(|_| ())
+    }
+
+    /// Write to a connection. Returns how many bytes were taken.
+    pub fn write(&self, endpoint: Endpoint, data: &[u8]) -> Result<usize> {
+        let length = data.len().min(self.memory.len());
+        self.memory.copy_in(0, &data[..length]);
+        let [taken, _] = self.ask(WRITE, endpoint.0, span(0, length))?;
+        Ok(length.min(taken as usize))
+    }
+
+    /// Read from a connection. Returns how many bytes there were, or zero if the
+    /// other side has finished. `data` must have room for something.
+    pub fn read(&self, endpoint: Endpoint, data: &mut [u8]) -> Result<usize> {
+        let room = data.len().min(self.memory.len());
+        let [length, _] = self.ask(READ, endpoint.0, span(0, room))?;
+        let length = room.min(length as usize);
+        self.memory.copy_out(0, &mut data[..length]);
+        Ok(length)
+    }
+
+    /// Say that nothing more will be written.
+    pub fn finish(&self, endpoint: Endpoint) -> Result<()> {
+        self.ask(FINISH, endpoint.0, 0).map(|_| ())
+    }
+
     pub fn close(&self, endpoint: Endpoint) -> Result<()> {
         self.ask(CLOSE, endpoint.0, 0).map(|_| ())
     }
@@ -304,7 +398,7 @@ fn check(status: u64) -> Result<()> {
     Err(known.unwrap_or(Failure::Gone))
 }
 
-/// Whose requests may succeed now that were refused with [`Failure::Again`].
+/// Whose requests may get another answer now than [`Failure::Again`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Change {
     /// The owner of an endpoint.
@@ -329,6 +423,15 @@ pub trait Network {
     fn first(&self, owner: u64, endpoint: u64) -> Result<(SocketAddrV4, &[u8])>;
     /// The oldest datagram was received.
     fn remove_first(&mut self, owner: u64, endpoint: u64);
+    fn connect(&mut self, owner: u64, endpoint: u64, to: SocketAddrV4) -> Result<()>;
+    /// Returns how many bytes were taken.
+    fn write(&mut self, owner: u64, endpoint: u64, data: &[u8]) -> Result<usize>;
+    /// The next bytes that have arrived on a connection. There are none if the
+    /// other side has finished.
+    fn received(&self, owner: u64, endpoint: u64) -> Result<&[u8]>;
+    /// So many of these bytes were read.
+    fn remove(&mut self, owner: u64, endpoint: u64, count: usize);
+    fn finish(&mut self, owner: u64, endpoint: u64) -> Result<()>;
     /// Do what the signals stand for and what is due. Returns when to call this
     /// again, or why the provider cannot go on.
     fn work(
@@ -340,6 +443,9 @@ pub trait Network {
 
 /// Clients that a provider remembers at the same time.
 const CLIENTS: usize = 32;
+/// How often to look whether a client has ended whose connections would have to be
+/// closed, in nanoseconds.
+const LOOK: u64 = 1_000_000_000;
 
 struct Client {
     badge: u64,
@@ -347,6 +453,9 @@ struct Client {
     attachment: u64,
     revision: u64,
     waiting: Option<Waiting>,
+    /// It has asked for a connection, so someone on another machine may wait for
+    /// it.
+    connects: bool,
 }
 
 /// A wait that has not been answered.
@@ -372,11 +481,18 @@ pub fn serve(listen: &Channel, scratch: &Buffer<'_>, network: &mut impl Network)
         last: 0,
     };
     let mut signals = 0;
+    let mut look = 0;
     loop {
+        if clients.places.iter().flatten().any(|it| it.connects) && look <= now() {
+            clients.forget_ended(network);
+            look = now() + LOOK;
+        }
         let due = match network.work(signals, &mut |change| clients.change(change)) {
             Ok(due) => due.min(clients.end_waits(now())),
             Err(error) => return error,
         };
+        let connects = clients.places.iter().flatten().any(|it| it.connects);
+        let due = if connects { due.min(look) } else { due };
         signals = 0;
         let (badge, words, handle, token) = match listen.receive(due) {
             Ok(Message::Call {
@@ -447,6 +563,7 @@ impl Clients {
             attachment: self.last,
             revision: 0,
             waiting: None,
+            connects: false,
         });
         Ok([pages, self.last, 0])
     }
@@ -508,11 +625,12 @@ impl Clients {
         let owner = badge;
         match request {
             OPEN => {
-                let kind = [Kind::Echo, Kind::Udp].into_iter();
-                let kind = kind.into_iter().find(|kind| *kind as u64 == a);
+                let mut kinds = [Kind::Echo, Kind::Udp, Kind::Tcp].into_iter();
+                let kind = kinds.find(|kind| *kind as u64 == a);
                 let port = u16::try_from(b).ok();
-                let port = port.filter(|port| *port == 0 || kind == Some(Kind::Udp));
+                let port = port.filter(|port| *port == 0 || kind != Some(Kind::Echo));
                 let (kind, port) = kind.zip(port).ok_or(Failure::Invalid)?;
+                self.client(badge, attachment)?.connects |= kind == Kind::Tcp;
                 let mut opened = network.open(owner, kind, port);
                 if let Err(Failure::Busy | Failure::InUse) = opened {
                     self.forget_ended(network);
@@ -554,6 +672,37 @@ impl Clients {
                 network.remove_first(owner, a);
                 Ok([whole as u64, 0, 0])
             }
+            CONNECT | WRITE | READ => {
+                let (offset, length) = ((b >> 32) as usize, b as u32 as usize);
+                // To read nothing would look like the end of the stream.
+                let empty = request == READ && length == 0;
+                if empty || offset + length > memory.len() {
+                    return Err(Failure::Invalid);
+                }
+                // Whoever has more asks again.
+                let length = length.min(scratch.mapping.len());
+                if request == READ {
+                    let received = network.received(owner, a)?;
+                    let count = received.len().min(length);
+                    scratch.mapping.copy_in(0, &received[..count]);
+                    // If the memory is gone, the bytes stay.
+                    memory.put(offset, &scratch.memory, 0, count)?;
+                    network.remove(owner, a, count);
+                    return Ok([count as u64, 0, 0]);
+                }
+                memory.get(offset, &scratch.memory, 0, length)?;
+                let mut bytes = [0; PAGE as usize];
+                let bytes = &mut bytes[..length];
+                scratch.mapping.copy_out(0, bytes);
+                if request == WRITE {
+                    let taken = network.write(owner, a, bytes)?;
+                    return Ok([taken as u64, 0, 0]);
+                }
+                let to = <&[u8; ADDRESS]>::try_from(&*bytes).map_err(|_| Failure::Invalid)?;
+                let to = unpack(to).ok_or(Failure::Unreachable)?;
+                network.connect(owner, a, to).map(|()| [0; 3])
+            }
+            FINISH => network.finish(owner, a).map(|()| [0; 3]),
             _ => Err(Failure::Invalid),
         }
     }

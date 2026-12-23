@@ -1,0 +1,5 @@
+test tcp::tests::a_reset_is_tried_only_once
+file user/inet/src/tcp.rs
+- self.reset = self.input.expected.is_some();
+- self.held = false;
++ self.reset = self.input.expected.is_some();

@@ -2,7 +2,8 @@
 //!
 //! The other side is the router that QEMU simulates at 10.0.2.2. It answers
 //! every ping, and it refuses every request for a file over TFTP. This protocol
-//! uses UDP, so these requests and refusals test that.
+//! uses UDP, so these requests and refusals test that. Another host at 10.0.2.100
+//! sends back what it gets over TCP on port 7, and refuses all other connections.
 #![no_std]
 #![no_main]
 
@@ -10,8 +11,8 @@ use core::net::{Ipv4Addr, SocketAddrV4};
 use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering};
 use kest::inet::{
-    ADDRESS, ATTACH, CLOSE, Endpoint, FIRST_PICKED, Failure, Inet, Kind, LONGEST, LONGEST_ECHO,
-    NAME, OPEN, RECEIVE, SEND, WAIT,
+    ADDRESS, ATTACH, CLOSE, CONNECT, Endpoint, FINISH, FIRST_PICKED, Failure, Inet, Kind, LONGEST,
+    LONGEST_ECHO, NAME, OPEN, READ, RECEIVE, SEND, WAIT, WRITE,
 };
 use kest::object::{Budget, Channel, Space, sleep};
 use kest::testing::{Broken, Outcome, Report, VISITORS, crowd, ensure, visitors};
@@ -20,10 +21,16 @@ use kest::{Error, FOREVER, now, println, rights, startup, system, thread};
 kest::main!(main);
 
 const ROUTER: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
+const ECHO: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(10, 0, 2, 100), 7);
 /// Longer than any answer from the router takes, in nanoseconds.
 const PATIENCE: u64 = 5_000_000_000;
 /// Time for several answers to arrive, in nanoseconds.
 const MOMENT: u64 = 100_000_000;
+
+/// Everything that a client can ask for once it is attached.
+const REQUESTS: [u64; 9] = [
+    OPEN, SEND, RECEIVE, WAIT, CLOSE, CONNECT, WRITE, READ, FINISH,
+];
 
 const READY: &str = "the test can run";
 const EARLY: &str = "a client without memory is refused";
@@ -38,6 +45,10 @@ const OLD: &str = "nothing reaches the endpoints of an old attachment";
 const UDP: &str = "a datagram reaches the port that it was sent to";
 const PORTS: &str = "a port of UDP belongs to one endpoint until that is closed";
 const PICKED: &str = "a port that was picked is free and hard to predict";
+const CONNECTS: &str = "a connection stands, or its failure is told";
+const STREAM: &str = "a connection carries every byte once and in order";
+const ENDS: &str = "each direction of a connection ends on its own";
+const GONE: &str = "connections are closed soon after their client has ended";
 const PLACES: &str = "a client can have 8 endpoints, and gives them back";
 const CROWD: &str = "there is room for 32 clients";
 const TAKEN: &str = "a client that takes its memory away harms only itself";
@@ -79,6 +90,11 @@ fn run(report: &mut Report) -> core::result::Result<(), Broken> {
     report.holds(RULES, one.rules())?;
     report.holds(OLD, one.old_attachment())?;
     report.holds(APART, one.apart(&mut two))?;
+    // What the next one sends to nobody would wake the service during these.
+    report.holds(CONNECTS, one.connects(&two))?;
+    report.holds(STREAM, one.stream(&two))?;
+    report.holds(ENDS, one.ends())?;
+    report.holds(GONE, one.gone(&service, &space))?;
     report.holds(ROOM, one.room(&mut two, &service, &space))?;
     report.holds(UDP, one.udp(&mut two))?;
     report.holds(PLACES, one.places(&mut two, &service, &space))?;
@@ -114,8 +130,13 @@ extern "C" fn watch(timer: u64) -> ! {
     }
 }
 
+fn refused(answer: core::result::Result<u64, u64>, failure: Failure) -> Outcome {
+    let refused = answer == Err(failure as u64);
+    ensure(refused, "a wrong answer to a wrong request")
+}
+
 fn early(service: &Channel) -> Outcome {
-    for request in [OPEN, SEND, RECEIVE, WAIT, CLOSE] {
+    for request in REQUESTS {
         for attachment in [0, 1, u64::MAX] {
             let answer = service.call([request, attachment, 1, ADDRESS as u64]);
             let refused = answer.map(|[status, ..]| status) == Ok(Failure::NotAttached as u64);
@@ -290,17 +311,11 @@ impl<'a> Client<'a> {
     }
 
     fn rules(&mut self) -> Outcome {
-        let refused = |answer, failure: Failure| {
-            ensure(
-                answer == Err(failure as u64),
-                "a wrong answer to a wrong request",
-            )
-        };
         let endpoint = self.open()?;
         let number = endpoint.0;
         let good = (ADDRESS + 1) as u64;
         refused(self.ask(0, 0, 0), Failure::Invalid)?;
-        refused(self.ask(CLOSE + 1, 0, 0), Failure::Invalid)?;
+        refused(self.ask(FINISH + 1, 0, 0), Failure::Invalid)?;
         let (echo, udp) = (Kind::Echo as u64, Kind::Udp as u64);
         for (kind, port) in [
             (0, 0),
@@ -482,7 +497,7 @@ impl<'a> Client<'a> {
         budget.destroy().map_err(|_| "no budget")?;
 
         let endpoint = self.open()?;
-        if let Some(to) = self.fill(endpoint, 100..200)? {
+        if let Some(to) = self.fill(endpoint, 101..200)? {
             other.exchange(7, b"not in the way")?;
             // Nothing arrives here that could end the wait.
             self.send_to(endpoint, to, b"to nobody")?;
@@ -580,6 +595,194 @@ impl<'a> Client<'a> {
         ensure(!same, "they follow each other")
     }
 
+    /// Open an endpoint and begin to connect it.
+    fn connect(&self, to: SocketAddrV4) -> Result<Endpoint> {
+        let endpoint = self.inet.open_tcp().map_err(|_| "no endpoint")?;
+        let connected = self.inet.connect(endpoint, to);
+        connected.map_err(|_| "it does not connect")?;
+        Ok(endpoint)
+    }
+
+    /// Wait until a connection stands. Returns why it does not.
+    fn outcome(&mut self, endpoint: Endpoint) -> Result<core::result::Result<usize, Failure>> {
+        let end = now() + PATIENCE;
+        loop {
+            match self.inet.write(endpoint, b"") {
+                Err(Failure::Again) => self.pause(end)?,
+                outcome => return Ok(outcome),
+            }
+        }
+    }
+
+    /// Read what arrives next. Returns how much that is.
+    fn read(&mut self, endpoint: Endpoint, data: &mut [u8]) -> Result<usize> {
+        let end = now() + PATIENCE;
+        loop {
+            match self.inet.read(endpoint, data) {
+                Err(Failure::Again) => self.pause(end)?,
+                read => return read.map_err(|_| "a read failed"),
+            }
+        }
+    }
+
+    fn connects(&mut self, other: &Self) -> Outcome {
+        let mut byte = [0];
+        // The ports of TCP are others than those of UDP.
+        let udp = other.open_udp(1000)?;
+        let kind = Kind::Tcp as u64;
+        let tcp = self.ask(OPEN, kind, 1000);
+        let tcp = tcp.map_err(|_| "a port of UDP stands in the way")?;
+        for client in [&*self, other] {
+            refused(client.ask(OPEN, kind, 1000), Failure::InUse)?;
+        }
+        self.close(Endpoint(tcp))?;
+        other.close(udp)?;
+
+        let endpoint = self.inet.open_tcp().map_err(|_| "no endpoint")?;
+        let early = self.inet.write(endpoint, b"");
+        ensure(early == Err(Failure::Invalid), "it writes to nobody")?;
+        let whole = ADDRESS as u64;
+        for span in [0, whole - 1, whole + 1, kest::PAGE << 32 | whole, u64::MAX] {
+            refused(self.ask(CONNECT, endpoint.0, span), Failure::Invalid)?;
+        }
+        for (address, port) in [([10, 0, 2, 15], 7), ([0; 4], 7), ([10, 0, 2, 100], 0)] {
+            let to = SocketAddrV4::new(address.into(), port);
+            let refused = self.inet.connect(endpoint, to);
+            ensure(
+                refused == Err(Failure::Unreachable),
+                "it connects to nobody",
+            )?;
+        }
+        // None of these has changed anything.
+        let connected = self.inet.connect(endpoint, ECHO);
+        ensure(connected == Ok(()), "it does not connect")?;
+        ensure(self.outcome(endpoint)? == Ok(0), "it does not stand")?;
+        let empty = self.inet.read(endpoint, &mut byte);
+        ensure(empty == Err(Failure::Again), "something has arrived")?;
+        let twice = self.inet.connect(endpoint, ECHO);
+        ensure(twice == Err(Failure::Invalid), "it connects twice")?;
+        // Neither another client nor a request for datagrams finds it.
+        let hidden = [
+            other.inet.write(endpoint, b"x").err(),
+            other.inet.read(endpoint, &mut byte).err(),
+            other.inet.finish(endpoint).err(),
+            other.inet.close(endpoint).err(),
+            self.inet.send(endpoint, ECHO, b"x").err(),
+        ];
+        let hidden = hidden.iter().all(|it| *it == Some(Failure::NotFound));
+        ensure(hidden, "someone else uses it")?;
+        refused(self.ask(READ, endpoint.0, 0), Failure::Invalid)?;
+        for request in [WRITE, READ] {
+            for span in [kest::PAGE + 1, kest::PAGE << 32 | 1, u64::MAX] {
+                refused(self.ask(request, endpoint.0, span), Failure::Invalid)?;
+            }
+        }
+        // Nothing has happened to it. The answer ends a wait, however soon it comes.
+        while self.wait(now())? {}
+        let wrote = self.inet.write(endpoint, b"x");
+        ensure(wrote == Ok(1), "it takes no bytes")?;
+        self.pause(now() + PATIENCE)?;
+        let read = self.read(endpoint, &mut byte)?;
+        ensure((read, byte) == (1, *b"x"), "it got another answer")?;
+        self.close(endpoint)?;
+        let closed = self.inet.write(endpoint, b"");
+        ensure(closed == Err(Failure::NotFound), "it is still open")?;
+
+        let endpoint = self.connect(SocketAddrV4::new(*ECHO.ip(), 9))?;
+        for _ in 0..2 {
+            let wrote = self.outcome(endpoint)?;
+            ensure(wrote == Err(Failure::Refused), "it hides the refusal")?;
+            let read = self.inet.read(endpoint, &mut byte);
+            ensure(read == Err(Failure::Refused), "a read tells another")?;
+        }
+        self.close(endpoint)
+    }
+
+    /// Two clients send different streams at the same time, in pieces of many
+    /// lengths.
+    fn stream(&self, other: &Self) -> Outcome {
+        const BYTES: usize = 100_000;
+        let byte = |client: usize, at: usize| (at + at / 251 + client * 100) as u8;
+        let clients = [self, other];
+        let endpoints = [self.connect(ECHO)?, other.connect(ECHO)?];
+        let [mut written, mut read] = [[0; 2]; 2];
+        let mut data = [0; 4096];
+        let end = now() + 2 * PATIENCE;
+        while read != [BYTES; 2] {
+            ensure(now() < end, "it takes too long")?;
+            for number in 0..2 {
+                let (client, endpoint) = (&clients[number].inet, endpoints[number]);
+                let at = written[number];
+                let length = (at * 7 % 4096 + 1).min(BYTES - at);
+                for (index, place) in data[..length].iter_mut().enumerate() {
+                    *place = byte(number, at + index);
+                }
+                match client.write(endpoint, &data[..length]) {
+                    Ok(count) => written[number] += count,
+                    Err(Failure::Again) => {}
+                    Err(_) => return Err("a write failed"),
+                }
+                let at = read[number];
+                let length = at * 5 % 4096 + 1;
+                match client.read(endpoint, &mut data[..length]) {
+                    Ok(0) => return Err("it has ended"),
+                    Ok(count) => {
+                        let mut bytes = data[..count].iter().enumerate();
+                        let right = bytes.all(|(index, it)| *it == byte(number, at + index));
+                        ensure(right, "other bytes have arrived")?;
+                        read[number] += count;
+                    }
+                    Err(Failure::Again) => {}
+                    Err(_) => return Err("a read failed"),
+                }
+            }
+        }
+        for (client, endpoint) in clients.iter().zip(endpoints) {
+            client.close(endpoint)?;
+        }
+        Ok(())
+    }
+
+    fn ends(&mut self) -> Outcome {
+        let endpoint = self.connect(ECHO)?;
+        ensure(self.outcome(endpoint)? == Ok(0), "it does not stand")?;
+        let wrote = self.inet.write(endpoint, b"the last bytes");
+        ensure(wrote == Ok(14), "it takes no bytes")?;
+        ensure(self.inet.finish(endpoint) == Ok(()), "it does not end")?;
+        let more = self.inet.write(endpoint, b"more");
+        ensure(more == Err(Failure::Invalid), "it writes after the end")?;
+        // The other side sends everything back, and then ends too.
+        let (mut data, mut length) = ([0; 20], 0);
+        loop {
+            match self.read(endpoint, &mut data[length..])? {
+                0 => break,
+                count => length += count,
+            }
+        }
+        ensure(&data[..length] == b"the last bytes", "other bytes came")?;
+        let again = self.inet.read(endpoint, &mut data);
+        ensure(again == Ok(0), "it has not ended for ever")?;
+        self.close(endpoint)
+    }
+
+    /// A closed connection keeps its place until the other side has answered. So a
+    /// client that finds all places free at once had them closed before it came.
+    fn gone(&self, service: &Channel, space: &Space) -> Outcome {
+        let connect_and_end = || {
+            let budget = self.budget.create(4, 8).map_err(|_| "no budget")?;
+            let mut client = Client::new(service, 5, space, &budget)?;
+            for _ in 0..8 {
+                let endpoint = client.connect(ECHO)?;
+                ensure(client.outcome(endpoint)? == Ok(0), "it does not stand")?;
+            }
+            drop(client);
+            budget.destroy().map_err(|_| "no budget")
+        };
+        connect_and_end()?;
+        (0..15).try_for_each(|_| self.sleep())?;
+        connect_and_end()
+    }
+
     fn old_attachment(&mut self) -> Outcome {
         let old = self.open()?;
         let before = self.inet.attachment();
@@ -589,7 +792,7 @@ impl<'a> Client<'a> {
         ensure(self.inet.attachment() != before, "two have the same number")?;
         // A thread may still hold requests that were meant for before.
         for endpoint in [old, new] {
-            for request in [OPEN, SEND, RECEIVE, WAIT, CLOSE] {
+            for request in REQUESTS {
                 let words = [request, before, endpoint.0, ADDRESS as u64];
                 let answer = self.raw.call(words).map(|[status, ..]| status);
                 let refused = answer == Ok(Failure::NotAttached as u64);
@@ -606,20 +809,21 @@ impl<'a> Client<'a> {
     }
 
     fn places(&mut self, last: &mut Self, service: &Channel, space: &Space) -> Outcome {
-        let mut open = [None; 8];
-        for place in &mut open {
-            *place = Some(self.open()?);
-        }
         // Others open everything that is left, end without a word, and leave it
         // to a client that was there before.
-        for _ in 0..3 {
+        for kind in [Kind::Echo, Kind::Udp, Kind::Tcp].map(|kind| kind as u64) {
+            let mut open = [Endpoint(0); 8];
+            for place in &mut open {
+                let opened = self.ask(OPEN, kind, 0);
+                *place = Endpoint(opened.map_err(|_| "it cannot have 8")?);
+            }
             let budget = self.budget.create(64, 128).map_err(|_| "no budget")?;
             let mut others = [const { None }; 28];
             let mut count = open.len();
             let mut full = false;
             for (badge, place) in (100..).zip(&mut others) {
                 let other = place.insert(Client::new(service, badge, space, &budget)?);
-                let opened = (0..8).filter(|_| other.inet.open_echo().is_ok());
+                let opened = (0..8).filter(|_| other.ask(OPEN, kind, 0).is_ok());
                 let opened = opened.count();
                 count += opened;
                 full = opened < 8;
@@ -629,20 +833,20 @@ impl<'a> Client<'a> {
             }
             ensure(!full || count >= 64, "there is no room for 64")?;
             if full {
-                let refused = last.inet.open_echo();
-                ensure(
-                    refused == Err(Failure::Busy),
-                    "a full service says something else",
-                )?;
+                refused(last.ask(OPEN, kind, 0), Failure::Busy)?;
             }
             drop(others);
             budget.destroy().map_err(|_| "no budget")?;
+            let opened = last.ask(OPEN, kind, 0);
+            last.close(Endpoint(opened.map_err(|_| "there is no room again")?))?;
             last.exchange(6, b"there is room again")?;
-        }
-        for (number, endpoint) in open.into_iter().flatten().enumerate() {
-            self.send(endpoint, number as u16, b"mine")?;
-            self.answered(endpoint, number as u16, b"mine")?;
-            self.close(endpoint)?;
+            for (number, endpoint) in (0..).zip(open) {
+                if kind == Kind::Echo as u64 {
+                    self.send(endpoint, number, b"mine")?;
+                    self.answered(endpoint, number, b"mine")?;
+                }
+                self.close(endpoint)?;
+            }
         }
         Ok(())
     }
