@@ -412,8 +412,9 @@ impl Scenario {
                 self.script.len()
             )),
             End::Failed(reason) => Err(reason.clone()),
-            End::Running(cpus) => Err(format!("did not halt:{cpus}")),
-            end => Err(format!("did not halt ({end:?})")),
+            End::Running(cpus) => Err(format!("did not halt: {cpus}")),
+            End::TimedOut(cpus) => Err(format!("did not finish in time: {cpus}")),
+            End::Exited => Err("the machine stopped on its own".to_owned()),
         };
         verdict.map_err(|reason| Failure {
             reason,
