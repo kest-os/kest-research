@@ -4,7 +4,7 @@ Kest is experimental. There are no supported releases or security updates. Do no
 
 ## Reporting a vulnerability
 
-Select **Report a vulnerability** on [Kest's Security tab](https://github.com/kest-os/kest/security). Keep security reports out of public issues, pull requests and the project board.
+Select **Report a vulnerability** on [the active project's Security tab](https://github.com/kest-os/kest/security). Identify this repository as `kest-os/kest-research`. Keep security reports out of public issues, pull requests and the project board.
 
 Include the commit, steps to reproduce, expected behaviour and what happened. A failing test or a relevant excerpt from the boot log helps. Remove sensitive information before sharing logs.
 

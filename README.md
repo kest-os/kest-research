@@ -1,8 +1,10 @@
-# Kest
+# Kest research
 
-[![CI](https://github.com/kest-os/kest/actions/workflows/ci.yml/badge.svg)](https://github.com/kest-os/kest/actions/workflows/ci.yml)
+This repository preserves the original Rust implementation of Kest for research. Active development continues in [kest-os/kest](https://github.com/kest-os/kest) on a FreeBSD base.
 
-Kest is an experimental operating system written in Rust. The [goal](docs/design.md) is a general-purpose alternative to Linux. Today it boots to a text shell on an x86-64 PC emulated by QEMU.
+If you already have the Rust tree, check `git remote -v` before fetching. If `origin` still points to `kest-os/kest`, run `git remote set-url origin https://github.com/kest-os/kest-research.git` in the Rust checkout. Clone the FreeBSD project separately.
+
+The [Rust system](docs/design.md) boots to a text shell on an x86-64 PC emulated by QEMU.
 
 The shell, drivers and file store run as separate programs. You can stop a runaway job or restart the file store from the prompt.
 
@@ -18,8 +20,8 @@ On x86-64 Linux, install Git, [rustup](https://rustup.rs) and the packages below
 | Fedora, Arch | `gcc binutils qemu-system-x86 edk2-ovmf curl tar xz` |
 
 ```sh
-git clone https://github.com/kest-os/kest
-cd kest
+git clone https://github.com/kest-os/kest-research
+cd kest-research
 rustup toolchain install
 cargo xtask run
 ```
@@ -52,7 +54,7 @@ Run `cargo xtask test` to check your build. See [where the code is](docs/archite
 
 ## Contributing
 
-Read the [contributing guide](CONTRIBUTING.md) before proposing a change. Report [security issues](SECURITY.md) privately.
+This repository is a research reference. See [the active project](https://github.com/kest-os/kest) to contribute. Report [security issues](SECURITY.md) privately.
 
 ## License
 
