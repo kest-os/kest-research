@@ -1,15 +1,12 @@
-//! The memory of one Linux process.
+//! Track the address ranges of a Linux process.
 //!
-//! Linux programs reserve far more than they touch, and change and cut up
-//! mappings at will. A region therefore gets memory only when someone
-//! touches it, and each piece of memory has a kernel mapping of its own.
+//! Programs often reserve more memory than they use. Allocate memory on
+//! first access and map each piece separately. The kernel mappings act as
+//! a cache of this table. Changing a region removes its mapping. The next
+//! access faults, the server restores the mapping and the thread retries.
 //!
-//! The mappings are only a cache of this table. Changing a region removes
-//! its mapping, and the next touch brings it back. A thread that touches a
-//! region meanwhile faults, waits for this program and then tries again.
-//!
-//! A copy of a process first has the same memory. Neither may write to it.
-//! The first touch that wants to gets memory of its own.
+//! After a fork, parent and child share read-only memory. The first write
+//! gives the writer a private copy.
 
 use crate::list::List;
 use crate::{Errno, Result};

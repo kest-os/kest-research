@@ -1,30 +1,25 @@
-//! The console service: a stream of bytes in each direction.
+//! The console service carries input, output and Ctrl-C. The first reply
+//! word is zero on success or an [`Error`]. The table lists the remaining words.
 //!
-//! | Request | Words | Answer |
+//! | Request | Arguments | Result |
 //! | --- | --- | --- |
-//! | [`WRITE`] | length, 16 bytes | |
-//! | [`READ`] | | length, 16 bytes. Waits for at least one byte. |
-//! | [`INTERRUPT`] | | Waits until someone presses Ctrl-C. |
+//! | [`WRITE`] | length, up to 16 bytes | |
+//! | [`READ`] | | length, up to 16 bytes. Waits for at least one byte. |
+//! | [`INTERRUPT`] | | Waits for Ctrl-C. |
 //!
-//! The first word of every answer is zero or an [`Error`].
+//! Any client can write. A badge with [`READER`] set lets a program read
+//! input. Badge zero lets the main program both read and wait for Ctrl-C.
+//! Other attempts return [`Error::Denied`]. Ctrl-C never appears in the input.
 //!
-//! A client's badge says what it may do. Every client may write. One whose
-//! badge has the bit [`READER`] may also read, so whoever starts programs
-//! decides which of them gets what is typed. Only a client without a badge can
-//! wait for Ctrl-C. This is the main program, which stops the others. Other
-//! requests are refused with [`Error::Denied`].
+//! Once a client starts a line, the driver normally keeps other writers
+//! waiting until that client finishes the line, reads input or runs out of
+//! time. This keeps output from different programs legible.
 //!
-//! A line that a client has begun is not mixed with what others write, unless
-//! it takes long to end. Reading ends it as well.
-//!
-//! Ctrl-C does not appear as input. The service remembers nothing about its
-//! clients between calls. If the driver is replaced, calls that wait fail with
-//! [`Error::Lost`], and the clients ask again.
-//!
-//! A driver has room for a limited number of clients that wait. It cannot
-//! tell whether one of them has ended meanwhile. So if the room is used up, it
-//! answers the one that has waited longest with [`Error::Lost`] to make room.
-//! If none has waited for long, it refuses the new one with [`Error::Limit`].
+//! A replacement driver needs no client registration. Pending calls fail with
+//! [`Error::Lost`] and clients can ask again. The driver has limited room for
+//! waiting readers and cannot tell when they exit. When full, it cancels the
+//! oldest wait with [`Error::Lost`] to make room. If all waits are recent, the
+//! new request gets [`Error::Limit`].
 
 use crate::object::Channel;
 use crate::startup::{self, Own};

@@ -1,5 +1,4 @@
-//! Asks another machine for an answer and says how long it took:
-//! `ping ADDRESS`.
+//! Send four echo requests and report each round-trip time.
 #![no_std]
 #![no_main]
 
@@ -11,8 +10,7 @@ use kest::{now, println, startup};
 kest::main!(main);
 
 const PINGS: u16 = 4;
-/// Pings begin this far apart, in nanoseconds. An answer that takes longer
-/// does not count.
+/// Send one request per second. Only replies within that second count.
 const SECOND: u64 = 1_000_000_000;
 const TEXT: &[u8] = b"Is anybody there? Kest asks.";
 
@@ -22,22 +20,26 @@ const CANNOT_RUN: u64 = 2;
 fn main() -> u64 {
     let target = core::str::from_utf8(startup::arguments()).unwrap_or("");
     let Ok(target) = target.trim().parse() else {
-        println!("ping ADDRESS");
+        if target.trim().is_empty() {
+            println!("usage: with inet ping IPV4");
+        } else {
+            println!("ping: expected an IPv4 address, got '{target}'");
+        }
         return CANNOT_RUN;
     };
     let Some(service) = startup::grant(NAME) else {
-        println!("ping: it needs the network, as in `with inet ping`");
+        println!("ping: no network access. Try `with inet ping {target}`");
         return CANNOT_RUN;
     };
     match run(Channel::from_raw(service), target) {
         Ok(0) => NO_ANSWER,
         Ok(_) => 0,
         Err(Failure::Unreachable) => {
-            println!("ping: no way leads to {target}");
+            println!("ping: cannot reach {target}");
             CANNOT_RUN
         }
         Err(failure) => {
-            println!("ping: the network does not work: {failure:?}");
+            println!("ping: cannot ping {target} ({failure})");
             CANNOT_RUN
         }
     }
@@ -47,7 +49,6 @@ struct Ping<'a> {
     inet: Inet<'a>,
     endpoint: Endpoint,
     target: Ipv4Addr,
-    /// Counts the pings, and when this one began.
     number: u16,
     start: u64,
     is_sent: bool,
@@ -98,9 +99,8 @@ fn run(service: Channel, target: Ipv4Addr) -> Result<u32> {
 }
 
 impl Ping<'_> {
-    /// Send the ping unless that is done, and look for an answer. If there is
-    /// none, wait until something happens. Returns the number of the ping that
-    /// was answered and, if that is this one, how long it took.
+    /// Send at most once, then wait for a reply or the deadline. A late reply
+    /// carries its sequence number but no time for the current request.
     fn step(&mut self) -> Result<Option<(u16, Option<u64>)>> {
         const TIME: usize = size_of::<u64>();
         let mut data = [0; TIME + TEXT.len()];
@@ -110,8 +110,8 @@ impl Ping<'_> {
             let to = SocketAddrV4::new(self.target, self.number);
             match self.inet.send(self.endpoint, to, &data) {
                 Err(Failure::Again) => {}
-                // If the service was lost, nobody knows whether it has sent
-                // this one. Another try could send it twice.
+                // The service may have sent the request before it stopped.
+                // Retrying on `Lost` could send a duplicate.
                 result => {
                     self.is_sent = matches!(result, Ok(()) | Err(Failure::Lost));
                     result?;

@@ -15,12 +15,10 @@ use kest_files::treefs::{BLOCK, Disk, Page, Tables, Volume};
 kest::main!(main);
 
 const SECTORS: u64 = (BLOCK / SECTOR) as u64;
-/// One bit for each block of 32 GiB. What lies behind is not used, and a disk
-/// of more than twice that size is refused.
+/// The bitmap covers the first 32 GiB. Reject disks over twice that size.
 const WORDS: usize = (32 << 30) / BLOCK / 64;
 
-/// Blocks that one request to the disk can move. A step of the volume writes
-/// fewer.
+/// Maximum blocks per disk request. Each step writes fewer blocks.
 const TRANSFER: u32 = 32;
 
 /// Too large for the stack.
@@ -38,7 +36,7 @@ static LARGE: Once = Once(UnsafeCell::new(Large {
     tables: Tables::EMPTY,
 }));
 
-/// The program's codes when it cannot go on.
+/// Distinguish unusable storage from a lost disk driver.
 const UNUSABLE: u64 = 1;
 const LOST_DISK: u64 = 2;
 
@@ -159,7 +157,7 @@ fn main() -> u64 {
     let (block, sectors) = match connected {
         Ok(connected) => connected,
         Err(failure) => {
-            println!("treefs: no disk: {failure:?}");
+            println!("treefs: cannot open the disk ({failure})");
             return LOST_DISK;
         }
     };
@@ -177,7 +175,7 @@ fn main() -> u64 {
             serve(&listen, buffer, &mut Server { volume, buffer }) as u64
         }
         Err(reason) => {
-            println!("treefs: cannot use the disk: {reason:?}");
+            println!("treefs: {reason}");
             UNUSABLE
         }
     }

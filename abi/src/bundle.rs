@@ -1,8 +1,8 @@
-//! The bundle: the first program and the files it can start.
+//! The bundle contains the first program and the files available at boot.
 //!
-//! The first page holds a header and a directory. Every file starts on a
-//! page of its own, so the kernel can map the whole bundle read-only. The
-//! first program has a fixed layout because no loader runs before it.
+//! The first page holds the header and directory. Files start on page
+//! boundaries so the kernel can map the bundle read-only. The first program
+//! needs a fixed layout because it starts before any user-space loader.
 
 use crate::PAGE;
 

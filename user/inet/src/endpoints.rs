@@ -1,7 +1,5 @@
-//! Where datagrams wait until a program takes them.
-//!
-//! Each endpoint keeps a few. If more arrive, they are dropped, because the
-//! network cannot be told to wait.
+//! Each endpoint has a bounded queue of datagrams. The network cannot
+//! wait for a reader, so a full queue drops new arrivals.
 
 use crate::wire::{Echo, Message, Udp};
 use core::net::{Ipv4Addr, SocketAddrV4};

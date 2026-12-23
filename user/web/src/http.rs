@@ -1,28 +1,21 @@
-//! Asks a web server for a page, over HTTP.
+//! Build an HTTP request and parse the response as it arrives.
 //!
-//! [RFC 9112](https://www.rfc-editor.org/rfc/rfc9112) describes the format. An
-//! answer consists of lines that say something about the page, an empty line,
-//! and the page. It can be wrong, by accident or on purpose. In particular, it
-//! has several ways to say where the page ends. If they disagree, the answer is
-//! refused, because whoever guesses may take something else for the page.
+//! [HTTP/1.1](https://www.rfc-editor.org/rfc/rfc9112) allows several ways to
+//! mark the end of a body. Reject conflicting headers because guessing where
+//! the body ends could include bytes from the next response.
 
 use core::fmt::{self, Write};
 use kest::inet;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Failure {
-    /// This is not an address of a page.
     NotAnAddress,
-    /// An address that begins with `https`.
     NeedsEncryption,
-    /// The answer breaks the rules.
     Damaged,
-    /// The answer ended before the page did.
+    /// The connection closed before the end of the body.
     CutShort,
-    /// The page has a form that nobody asked for. For example, it is compressed, or
-    /// only a part of it was sent.
+    /// An unsupported response, such as compressed or partial content.
     Unknown,
-    /// The connection failed.
     Inet(inet::Failure),
 }
 
@@ -35,19 +28,19 @@ impl From<inet::Failure> for Failure {
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotAnAddress => f.write_str("this is not an address such as http://NAME/PAGE"),
-            Self::NeedsEncryption => f.write_str("https needs encryption, which Kest lacks"),
-            Self::Damaged => f.write_str("the answer of the web server makes no sense"),
-            Self::CutShort => f.write_str("the connection ended before the page did"),
-            Self::Unknown => f.write_str("the web server sent the page in an unknown form"),
-            Self::Inet(failure) => write!(f, "the connection failed: {failure:?}"),
+            Self::NotAnAddress => f.write_str("expected a URL like http://HOST/PATH"),
+            Self::NeedsEncryption => f.write_str("HTTPS is not supported"),
+            Self::Damaged => f.write_str("invalid HTTP response"),
+            Self::CutShort => f.write_str("incomplete HTTP response"),
+            Self::Unknown => f.write_str("unsupported HTTP response format"),
+            Self::Inet(failure) => failure.fmt(f),
         }
     }
 }
 
 pub type Result<T> = core::result::Result<T, Failure>;
 
-/// Where a page is.
+/// The parts of a URL needed to connect and send the request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Address<'a> {
     pub host: &'a str,
@@ -57,11 +50,10 @@ pub struct Address<'a> {
 }
 
 impl<'a> Address<'a> {
-    /// The port of a web server, unless the address names another one.
     const PORT: u16 = 80;
 
     pub fn new(text: &'a str) -> Result<Self> {
-        // Anything else could end a line of the request and begin another one.
+        // A line break in the URL could inject a header into the request.
         let is_plain = text.bytes().all(|byte| byte.is_ascii_graphic());
         let parts = text.split_once("://").filter(|_| is_plain);
         let (kind, rest) = parts.ok_or(Failure::NotAnAddress)?;
@@ -71,7 +63,7 @@ impl<'a> Address<'a> {
         if !kind.eq_ignore_ascii_case("http") {
             return Err(Failure::NotAnAddress);
         }
-        // What follows is for whoever shows the page.
+        // A URL fragment belongs to the client, so omit it from the request.
         let rest = rest.split('#').next().unwrap_or(rest);
         let (server, page) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
         let (host, port) = server.split_once(':').unwrap_or((server, ""));
@@ -87,7 +79,6 @@ impl<'a> Address<'a> {
     }
 }
 
-/// What to send to the server.
 pub struct Request {
     bytes: [u8; Self::LONGEST],
     length: usize,

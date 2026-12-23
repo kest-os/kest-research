@@ -1,4 +1,4 @@
-//! Starting another program.
+//! Load a program into a new space and transfer its startup handles.
 
 use crate::elf::Program;
 use crate::map::Mapping;
@@ -10,21 +10,19 @@ pub const STACK_TOP: u64 = 0xc0_0000;
 /// The page below the stack stays unmapped.
 pub const STACK_PAGES: u64 = 16;
 
-/// How to start a program.
 pub struct Launch<'a> {
-    /// This program's own space, to fill the new program's memory.
+    /// Map the child's memory here while filling it.
     pub space: &'a Space,
-    /// Pays for everything. Destroying it stops the program.
+    /// Destroy this budget to stop the child and reclaim its resources.
     pub budget: &'a Budget,
-    /// Learns about exits and faults. The new program cannot reach it.
+    /// Receives exits and faults. The child gets no handle to this channel.
     pub supervisor: Option<&'a Channel>,
     pub arguments: &'a [u8],
 }
 
 impl Launch<'_> {
-    /// Load `file` and start it with exactly the listed handles, besides
-    /// its own space and a share of its own budget. The handles leave this
-    /// program even if the launch fails.
+    /// Start the child with its space, budget and the listed grants.
+    /// This consumes every grant, even on failure.
     pub fn start<const N: usize>(&self, file: &[u8], grants: [(&str, u64); N]) -> Result<Space> {
         self.start_with(file, &grants)
     }
@@ -34,9 +32,8 @@ impl Launch<'_> {
         let started = self.build(file, grants);
         if started.is_err() {
             for &(_, handle) in grants {
-                // The new program may already have received some of them. Then
-                // the number is not valid here any more, and closing it does
-                // nothing.
+                // Transferred handles are already invalid here, so closing
+                // the whole list releases just the handles we still own.
                 drop(Channel::from_raw(handle));
             }
         }

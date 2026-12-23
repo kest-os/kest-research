@@ -1,4 +1,4 @@
-//! All connections of this host.
+//! Manage TCP connections and local ports for this host.
 
 use crate::tcp::Stream;
 use crate::wire::Segment;

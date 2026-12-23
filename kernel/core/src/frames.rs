@@ -1,8 +1,6 @@
-//! Which frames of physical memory are free.
-//!
-//! A [`Pool`] keeps one bit per managed frame. It never touches the frames
-//! themselves. [`crate::kernel::Kernel`] clears a frame before anyone can
-//! use it and gives it back only once nothing can reach it.
+//! [`Pool`] tracks free frames with one bit per managed frame. It never
+//! accesses the frames themselves. [`crate::kernel::Kernel`] clears each
+//! frame before use and returns it only when nothing can reach it.
 
 use crate::inventory::{Extent, PAGE_SIZE};
 

@@ -1,10 +1,8 @@
-//! The frame inventory: which frames of physical memory the kernel may use.
+//! Build a list of usable frame ranges from the loader's memory map.
 //!
-//! [`calculate`] validates the loader's memory map and returns its usable
-//! RAM as extents, without frame zero. It refuses any map that contradicts
-//! itself, exceeds [`RAM_LIMIT`] or calls the memory of the kernel
-//! image or the module usable. It only calculates: it neither publishes the
-//! result nor grants access to any frame.
+//! [`calculate`] excludes frame zero. It rejects contradictory maps, maps
+//! beyond [`RAM_LIMIT`] and maps that mark the image or module as usable.
+//! Computing the inventory grants no access to the frames.
 
 pub const PAGE_SIZE: u64 = 4096;
 /// The kernel accepts RAM up to this physical address.

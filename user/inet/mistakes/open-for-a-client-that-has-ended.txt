@@ -1,5 +1,4 @@
 promise inet: a client that takes its memory away harms only itself
 scenario inet-virtio
 file user/kest/src/inet.rs
-- // This client may be one of those that have ended.
 - self.client(badge, attachment)?;

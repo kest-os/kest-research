@@ -11,7 +11,8 @@ pub const NONE: Index = 0;
 pub const INDEX_BITS: u32 = 24;
 pub const MAX_SLOTS: usize = 1 << INDEX_BITS;
 
-/// Names an object and stays wrong forever once that object is gone.
+/// Reusing the slot changes its generation, so this reference stays
+/// invalid after the original object is gone.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Ref {
     pub index: Index,

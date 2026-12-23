@@ -1,4 +1,4 @@
-//! The other program's memory, made of kernel objects.
+//! Back a Linux process's memory with Kest objects.
 
 use crate::server::Server;
 use kest::object::{Budget, Memory, Space};

@@ -1,30 +1,26 @@
-//! What each boot must show.
-//!
-//! The scenarios for the system as a whole are here. Those for one component
-//! live beside it in `user/*/scenarios`, so that adding a component never
-//! changes the runner. Each file is one scenario, named after the file:
+//! Each scenario boots Kest once and checks the result. System scenarios
+//! live here. Each file in `user/*/scenarios` defines one component scenario
+//! and gives it its name.
 //!
 //! ```text
-//! # Lines that start with a hash are comments.
-//! main PROGRAM [ARGUMENTS]          runs instead of the shell
+//! # Lines beginning with a hash are comments.
+//! main PROGRAM [ARGUMENTS]          Run this program in place of the shell
 //! service NAME PROGRAM FUNCTION [ARGUMENTS]
-//!                                   a line for the services file, see init
-//! device virtio-disk                attach a device, see qemu.rs
-//! clock counted                     time passes with each instruction, on one CPU
-//! expect TEXT                       must appear, after the one before
-//! type TEXT                         typed at the next prompt
-//! ahead TEXT                        typed together with the line before
-//! answer QUESTION | TEXT            typed when a program asks this
-//! code NUMBER                       how the main program must end
+//!                                   Add an entry to init's services file
+//! device virtio-disk                Attach a device (see qemu.rs)
+//! clock counted                     Advance time by instruction count on one CPU
+//! expect TEXT                       Match output in the order listed
+//! type TEXT                         Type at the next shell prompt
+//! ahead TEXT                        Send with the previous line
+//! answer PROMPT | TEXT              Type when the program prints PROMPT
+//! code NUMBER                       Require this exit code
 //! ```
 //!
-//! If the main program tests a contract, each line `check NAME ok` names a
-//! promise that held. Any other line that starts with `check ` is a failure.
+//! In a contract test, each `check NAME ok` line records a passing check.
+//! Any other line beginning with `check ` fails the scenario.
 //!
-//! The bundle holds only the components whose programs a scenario names in
-//! one of these lines, each with all of its programs. So a test that starts
-//! others finds them if they live beside it, and a component that does not
-//! build stops only the scenarios that need it.
+//! The runner includes whole components so tests can start their helpers.
+//! A component that fails to build affects only scenarios that need it.
 
 use crate::build::{self, Component, Image};
 use crate::bundle::File;
@@ -114,8 +110,7 @@ fn shell(name: &str, lines: &[&str], texts: &[&str], code: u64) -> Scenario {
 
 /// Every boot that concerns the system as a whole.
 pub fn all() -> Vec<Scenario> {
-    // A crash, a runaway program and one that takes all it can get leave
-    // the shell exactly as they found it.
+    // The shell must still launch a program after a fault, a hang and an exhausted budget.
     let mut recovery = shell(
         "recovery",
         &["crash", "spin", "greedy", "crash", "hello", "exit"],
@@ -123,13 +118,14 @@ pub fn all() -> Vec<Scenario> {
             "crash: fault 14 at 0x",
             "address 0xdead0000\n",
             "spin: stopped\n",
-            "Got ",
+            "greedy: allocated ",
             "crash: fault 14 at 0x",
             "Hello from user space.\n",
         ],
         0,
     );
-    let interrupt = ("Spinning. Press Ctrl-C.\n".into(), "\u{3}".into());
+    const SPINNING: &str = "spin: running\n";
+    let interrupt = (SPINNING.into(), "\u{3}".into());
     recovery.script.insert(2, interrupt);
     // The console driver ends while a program runs. The next one still stops
     // the program, and a Ctrl-C at the prompt stops nothing.
@@ -140,13 +136,12 @@ pub fn all() -> Vec<Scenario> {
         0,
     );
     let steps = [
-        ("Spinning. Press Ctrl-C.\n".into(), "\u{1c}".into()),
+        (SPINNING.into(), "\u{1c}".into()),
         ("init: restarted the console\n".into(), "\u{3}".into()),
     ];
     restart.script.splice(1..1, steps);
-    // Programs run in the background while the shell goes on. Ctrl-C stops only
-    // the one in front. A program that crashes is gone at once, and what is
-    // being typed meanwhile is not lost.
+    // Ctrl-C must spare background jobs. A job that faults while the user
+    // types a command must leave the partial input intact.
     let mut background = shell(
         "background",
         &["spin &"],
@@ -156,19 +151,19 @@ pub fn all() -> Vec<Scenario> {
             "spin: stopped\n",
             "job 1: spin, ",
             "job 1: spin: stopped\n",
-            "stop: there is no job 1\n",
+            "stop: no such job 1\n",
             "job 5: crash: fault 14 at 0x",
             "kest> exit 5\n",
         ],
         5,
     );
     for (text, typed) in [
-        ("Spinning. Press Ctrl-C.\n", "hello\rspin\r"),
-        ("Spinning. Press Ctrl-C.\n", "\u{3}"),
+        (SPINNING, "hello\rspin\r"),
+        (SPINNING, "\u{3}"),
         ("spin: stopped\n", "jobs\r"),
         ("job 1: spin, ", "stop 1\r"),
         ("job 1: spin: stopped\n", "stop 1\rspin &\r"),
-        ("Spinning. Press Ctrl-C.\n", "crash &\rexi"),
+        (SPINNING, "crash &\rexi"),
         ("job 5: crash: fault 14", "t 5\r"),
     ] {
         background.script.push((text.into(), typed.into()));
@@ -237,7 +232,7 @@ pub fn all() -> Vec<Scenario> {
     ]
 }
 
-/// The scenarios that components bring along, if their names contain this.
+/// Find scenarios beside each component, filtering by scenario name.
 pub fn beside_programs(
     root: &Path,
     filter: &str,
@@ -274,38 +269,53 @@ fn parse(name: &str, text: &str) -> Result<Scenario, String> {
     let mut texts = Vec::new();
     let mut devices = Vec::new();
     let mut script: Vec<Step> = Vec::new();
-    for line in text.lines() {
+    for (index, line) in text.lines().enumerate() {
         let line = line.trim_end();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let bad = || format!("cannot understand `{line}`");
-        let (key, value) = line.split_once(' ').ok_or_else(bad)?;
+        let bad = |reason: &str| format!("line {}: {reason} in `{line}`", index + 1);
+        let (key, value) = line.split_once(' ').ok_or_else(|| bad("missing value"))?;
         match key {
             "main" if main.is_none() => main = Some(value.to_owned()),
             "clock" if value == "counted" => cpu = Cpu::Counted,
             "service" => services += &format!("{value}\n"),
-            "device" => devices.push(Device::parse(value).ok_or_else(bad)?),
+            "device" => devices
+                .push(Device::parse(value).ok_or_else(|| bad("unknown device or disk option"))?),
             "expect" => texts.push(value.to_owned()),
             "type" => script.push((PROMPT.into(), format!("{value}\r"))),
             "ahead" => {
-                let (_, typed) = script.last_mut().ok_or_else(bad)?;
+                let (_, typed) = script
+                    .last_mut()
+                    .ok_or_else(|| bad("`ahead` needs an earlier `type` or `answer`"))?;
                 *typed += &format!("{value}\r");
             }
             "answer" => {
-                let (question, text) = value.split_once(" | ").ok_or_else(bad)?;
+                let (question, text) = value
+                    .split_once(" | ")
+                    .ok_or_else(|| bad("expected `answer PROMPT | TEXT`"))?;
                 script.push((question.into(), format!("{text}\r")));
             }
-            "code" if code.is_none() => code = Some(value.parse().map_err(|_| bad())?),
-            _ => return Err(bad()),
+            "code" if code.is_none() => {
+                code = Some(
+                    value
+                        .parse()
+                        .map_err(|_| bad("expected a numeric exit code"))?,
+                )
+            }
+            "main" | "code" => return Err(bad("duplicate directive")),
+            "clock" => return Err(bad("expected `clock counted`")),
+            _ => return Err(bad("unknown directive")),
         }
     }
-    let code = code.ok_or("missing the exit code")?;
+    let code = code.ok_or("missing `code NUMBER`")?;
     if texts.is_empty() {
-        return Err("a scenario must expect something".into());
+        return Err("missing `expect TEXT`".into());
     }
     if cpu == Cpu::Counted && !devices.is_empty() {
-        return Err("a device answers in its own time, so nothing can be counted".into());
+        return Err(
+            "`clock counted` cannot be used with devices because their timing varies".into(),
+        );
     }
     let mut scenario = scenario(
         name,
@@ -315,8 +325,7 @@ fn parse(name: &str, text: &str) -> Result<Scenario, String> {
     scenario.devices = devices;
     scenario.cpu = cpu;
     if cpu == Cpu::Counted {
-        // QEMU runs the CPUs of such a machine one after the other, so more of
-        // them would only make the boot slower.
+        // QEMU runs CPUs in sequence with this clock, so extra CPUs only slow the boot.
         scenario.cpus = 1;
     }
     scenario.script = script;
@@ -493,7 +502,10 @@ impl Scenario {
             Expect::Checks(least) => {
                 let verified = checks(text)?;
                 if verified.checks.len() < *least {
-                    return Err(format!("only {} checks ran", verified.checks.len()));
+                    return Err(format!(
+                        "expected at least {least} checks, saw {}",
+                        verified.checks.len()
+                    ));
                 }
                 stopped(text, 0)?;
                 Ok(verified)
@@ -708,6 +720,21 @@ mod tests {
         assert!(fault(text, "x", "cd").is_err());
         assert!(fault(&text.replace("rip=1\n\n", "rip=2\n\n"), "x", "ab").is_err());
         assert!(fault(&format!("{text}{text}"), "x", "ab").is_err());
+    }
+
+    #[test]
+    fn a_scenario_error_points_to_the_line_and_explains_the_fix() {
+        for (line, reason) in [
+            ("code three", "expected a numeric exit code"),
+            ("answer who", "expected `answer PROMPT | TEXT`"),
+            ("ahead next", "`ahead` needs an earlier `type` or `answer`"),
+            ("device floppy", "unknown device or disk option"),
+            ("typo x", "unknown directive"),
+        ] {
+            let text = format!("# scenario\n\n{line}\n");
+            let error = parse("example", &text).err().unwrap();
+            assert_eq!(error, format!("line 3: {reason} in `{line}`"));
+        }
     }
 
     #[test]

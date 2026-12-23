@@ -1,4 +1,4 @@
-//! Takes memory until its budget runs out.
+//! Allocate memory in smaller and smaller chunks until even one page fails.
 #![no_std]
 #![no_main]
 
@@ -14,12 +14,12 @@ fn main() -> u64 {
         match budget.memory(size) {
             Ok(memory) => {
                 pages += size;
-                // Keep it without a wrapper that would close it.
+                // Keep every allocation until the shell destroys this budget.
                 memory.into_raw();
             }
             Err(_) => size /= 2,
         }
     }
-    println!("Got {pages} pages. Everyone else still has theirs.");
+    println!("greedy: allocated {pages} pages");
     0
 }

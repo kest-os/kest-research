@@ -1,18 +1,16 @@
-//! Shows a program one directory of a file store as if it were all of it.
+//! Present one directory as the root of a file store.
 //!
-//! This program stands between the file store and one client, and both sides
-//! use the [files contract](kest::files). Whoever starts the client gives it
-//! the channel of this program instead of the store's. The path of the
-//! directory is the argument, and what is missing of it is created.
+//! The launcher gives the client a channel to `within`. Both sides use the
+//! [files contract](kest::files). The argument names the directory. Missing
+//! components are created on startup.
 //!
-//! Anyone can guess the number of a file, so a number alone gives no access.
-//! Before each request this program asks the store where the file is, and
-//! passes the request on only if the way up leads through the directory.
-//! Another client of the store could move the file away just after that. Then
-//! the request still reaches it, as if it had come a moment earlier.
+//! A client can guess file numbers. Before forwarding a request, walk the
+//! file's parents to check that it belongs to this directory. Another client
+//! can move the file after the check. A request already checked can still
+//! reach it, as if it had arrived just before the move.
 //!
-//! The client's memory goes to the store itself. So the contents of files
-//! never pass through here, and the store checks lengths and names as always.
+//! The client lends memory directly to the store, which checks lengths and
+//! names. File contents never pass through this program.
 #![no_std]
 #![no_main]
 
@@ -83,7 +81,7 @@ impl View<'_> {
                     _ => Err(Failure::NotAttached),
                 }
             };
-            // A client that has ended no longer cares.
+            // The client may have exited while the store handled the request.
             let _ = token.reply(match result {
                 Ok([a, b, c]) => [0, a, b, c],
                 Err(failure) => [failure as u64, 0, 0, 0],

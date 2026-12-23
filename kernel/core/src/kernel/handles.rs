@@ -1,4 +1,5 @@
-//! The names that programs use for objects.
+//! Handles name objects within one space. A handle value combines a slot
+//! index with a generation so an old name cannot refer to a new object.
 
 use super::*;
 use kest_abi::Error;
@@ -30,10 +31,9 @@ impl<H: Hardware> Kernel<'_, H> {
         Ok(self.handle_value(index))
     }
 
-    /// Whether a handle keeps its object alive. A handle to a channel does so
-    /// only if it can receive, because callers must not wait for an answer
-    /// that nobody can give. A space's handle to itself does not. Otherwise a
-    /// space would keep itself alive after its last thread has ended.
+    /// Only a receiver keeps a channel alive. Otherwise callers could
+    /// wait forever after the last receiver left. Ignore a space's handle
+    /// to itself too, so its last thread can release the space.
     fn counts(&self, holder: Index, object: Index, rights: u64) -> bool {
         match self.slots[object].node {
             Node::Channel(_) => rights & kest_abi::rights::RECEIVE != 0,

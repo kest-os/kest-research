@@ -1,14 +1,12 @@
-//! What providers remember about their clients.
+//! Track the transfer buffer each client lent to a service, keyed by badge.
 
 use crate::PAGE;
 use crate::map::Lent;
 use crate::object::{Carried, Memory, Token};
 
-/// Clients that a provider remembers at the same time. A client that has
-/// ended keeps its place until another one needs it.
+/// Reclaim a former client's slot only when a new client needs it.
 const MOST: usize = 32;
 
-/// The memory that each client lent, by the client's badge.
 pub struct Clients([Option<(u64, Lent)>; MOST]);
 
 /// Why a client's memory was not attached.
@@ -30,8 +28,7 @@ impl Clients {
         self.0.iter().position(is)
     }
 
-    /// Find a place for a new client. If the memory in a place is gone, its
-    /// client has ended or can no longer use it, so the place is free too.
+    /// A revoked buffer makes its slot reusable even if the client is still running.
     fn free(&self) -> Option<usize> {
         let ended = |(_, memory): &(u64, Lent)| memory.is_gone();
         let mut places = self.0.iter();
@@ -43,8 +40,7 @@ impl Clients {
         Some(memory)
     }
 
-    /// Use the memory behind `handle` for this client from now on. Returns
-    /// its pages.
+    /// Replace the current buffer only after validating the new one. Return its page count.
     pub fn attach(&mut self, badge: u64, handle: Option<Carried>) -> Result<u64, Refusal> {
         let place = self.known(badge).or_else(|| self.free());
         let place = place.ok_or(Refusal::Full)?;
@@ -60,7 +56,7 @@ impl Clients {
 
 /// Answer with zero and three words, or with what went wrong.
 pub fn answer(token: Token, result: Result<[u64; 3], u64>) {
-    // A client that has ended no longer cares.
+    // The caller may have exited while the provider handled the request.
     let _ = token.reply(match result {
         Ok([a, b, c]) => [0, a, b, c],
         Err(failure) => [failure, 0, 0, 0],

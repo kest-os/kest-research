@@ -1,10 +1,10 @@
-//! The contract between the kernel and user programs.
+//! System calls shared by Kest programs and the kernel.
 //!
-//! A program asks for something with `syscall`. RAX selects the [`Call`]
-//! and the arguments follow in RDI, RSI, RDX, R10, R8 and R9. The kernel
-//! puts zero or an [`Error`] in RAX and the results in the registers that
-//! each call names. Except for RCX and R11, which the instruction itself
-//! overwrites, a register that carries no result keeps its value.
+//! Set RAX to the [`Call`] number and put the arguments in RDI, RSI, RDX,
+//! R10, R8 and R9, in that order. After `syscall`, RAX holds zero on success
+//! or an [`Error`]. Each call specifies its result registers. The instruction
+//! overwrites RCX and R11. Every other register that carries no result
+//! keeps its value.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -43,11 +43,11 @@ macro_rules! numbered {
     };
 }
 
-/// What the CPU time of the whole machine is divided into.
+/// Total CPU shares available to the first budget.
 pub const SHARES: u64 = 1000;
 
 numbered! {
-    /// What a program can ask of the kernel.
+    /// System call numbers and arguments in register order.
     Call {
         /// End the calling thread. `code`, `all`. If `all` is not zero, the
         /// other threads in the space end first. The supervisor hears the
@@ -57,30 +57,31 @@ numbered! {
         Yield = 1,
         /// Nanoseconds since boot, in RDI.
         Clock = 2,
-        /// Give up a handle. `handle`.
+        /// Release `handle`. Other handles to the same object remain valid.
         Close = 3,
-        /// Make another handle with some of the same rights. `handle`,
-        /// `rights`, `badge`. A badge can be set once and never changed.
+        /// Copy `handle` with the requested `rights` and `badge`. The copy
+        /// cannot gain rights or change an existing nonzero badge.
         Duplicate = 4,
         /// Describe an object. `handle`. Returns a [`Kind`] in RDI and its
         /// numbers in RSI, RDX, R10, R8, R9, R12 and R13.
         Inspect = 5,
-        /// End an object, whoever uses it. `handle`. A budget, space or thread
-        /// stops with everything inside it. Memory disappears from every
-        /// space, and calls that wait in a channel fail.
+        /// Destroy the object named by `handle` even if others use it.
+        /// Destroying a budget stops its descendants. Destroying a space
+        /// stops its threads. Destroying memory removes all its mappings.
+        /// Destroying a channel fails pending calls.
         Destroy = 6,
-        /// Move part of a budget into a new one. `budget`, `frames`,
-        /// `objects`, `share`. The share is of its CPU time, in parts of
-        /// [`SHARES`], and something must remain. If it is zero, the threads
-        /// run on the turns of the budget that this one is taken from.
+        /// Reserve `frames` and `objects` from `budget` for a child.
+        /// The fourth argument, `share`, assigns CPU time out of [`SHARES`].
+        /// A positive share must leave some for the parent. Zero makes
+        /// the child run on the parent's turns.
         BudgetCreate = 7,
         /// Take zeroed pages. `budget`, `pages`.
         MemoryCreate = 8,
-        /// Make an empty address space. `budget`, `supervisor`. The
-        /// supervisor is a channel handle that learns about exits and
-        /// faults, or zero. A third argument that is not zero makes the
-        /// space foreign: its threads cannot call the kernel, and their
-        /// calls go to the supervisor as [`Message::Foreign`].
+        /// Create a space with `budget`, `supervisor` and `foreign`.
+        /// The supervisor channel receives exits and faults. A nonzero
+        /// `foreign` flag also routes system calls to the supervisor as
+        /// [`Message::Foreign`]. Only ordinary spaces may omit the
+        /// supervisor by passing zero.
         SpaceCreate = 9,
         /// Map memory. `space`, `memory`, `address`, `offset` in pages,
         /// `pages`, `rights`.
@@ -125,9 +126,9 @@ numbered! {
         DeviceMemoryCreate = 25,
         /// Stop the machine. `machine`, `code`.
         Shutdown = 26,
-        /// Where a device finds one page of memory. `machine`, `memory`,
-        /// `page`. Address in RDI. The caller must stop the device before
-        /// the memory goes away, because the kernel cannot.
+        /// Return the device address in RDI. Arguments are `machine`,
+        /// `memory` and `page`. Stop the device before releasing the
+        /// memory because the kernel cannot stop it from writing.
         MemoryAddress = 27,
         /// Copy between two memory objects without mapping either. `to`,
         /// `offset`, `from`, `offset`, `bytes`, at most [`COPY_BYTES`]. If
@@ -150,7 +151,7 @@ numbered! {
     Error {
         /// No such call.
         UnknownCall = 1,
-        /// The handle is not one of this space's.
+        /// The handle or reply token is invalid in this space.
         BadHandle = 2,
         /// The handle names a different kind of object.
         WrongKind = 3,
@@ -158,11 +159,12 @@ numbered! {
         Denied = 4,
         /// An argument is out of range or not aligned.
         Invalid = 5,
-        /// The budget cannot pay for it.
+        /// The request exceeds a budget or a resource limit.
         Limit = 6,
         /// The object was destroyed.
         Gone = 7,
-        /// Something is already there.
+        /// The request conflicts with an existing mapping or interrupt.
+        /// For example, a program cannot write to executable memory.
         Occupied = 8,
         /// The deadline passed.
         TimedOut = 9,
@@ -171,12 +173,30 @@ numbered! {
     }
 }
 
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::UnknownCall => "unknown system call",
+            Self::BadHandle => "invalid handle or reply token",
+            Self::WrongKind => "wrong object type",
+            Self::Denied => "access denied",
+            Self::Invalid => "invalid argument",
+            Self::Limit => "resource limit reached",
+            Self::Gone => "object unavailable",
+            Self::Occupied => "resource in use",
+            Self::TimedOut => "operation timed out",
+            Self::Lost => "no reply, outcome unknown",
+        })
+    }
+}
+
 numbered! {
     /// What a handle names.
     Kind {
-        /// RSI frame limit, RDX frames used, R10 object limit, R8 objects
-        /// used, R9 nanoseconds of CPU time, with that of its budgets that
-        /// have ended.
+        /// RSI and RDX give the frame limit and usage. R10 and R8 do the
+        /// same for objects. R9 counts CPU nanoseconds, including time used
+        /// by child budgets that have ended. R12 gives the CPU share and
+        /// R13 the portion assigned to children.
         Budget = 1,
         /// RSI threads, RDX mappings.
         Space = 2,
@@ -222,16 +242,17 @@ numbered! {
         /// The last thread of a supervised space ended. RDI badge, RDX its
         /// code.
         Exit = 2,
-        /// A supervised thread faulted and waits. RDI badge, RSI badge of the
-        /// thread, RDX vector, R10 address, R8 instruction, R9 error code,
-        /// R12 the reply token. A reply whose first word is zero ends the
-        /// thread. One retries the instruction.
+        /// A thread stopped on a fault. RDI and RSI hold the supervisor
+        /// and thread badges. RDX holds the vector, R10 the fault address,
+        /// R8 the instruction address, R9 the error code and R12 the reply
+        /// token. Reply with zero to end the thread or one to retry.
+        /// An instruction address outside user space prevents resumption.
         Fault = 3,
-        /// A thread of a foreign space executed `syscall` and waits. RDI
-        /// badge, RSI badge of the thread, RDX its RAX, R10, R8 and R9 its
-        /// RDI, RSI and RDX, R12 the reply token. A reply whose first word
-        /// is zero ends the thread. Otherwise it continues with the second
-        /// word in RAX.
+        /// A thread stopped on a foreign system call. RDI and RSI hold the
+        /// supervisor and thread badges. RDX, R10, R8 and R9 carry the
+        /// caller's RAX, RDI, RSI and RDX respectively. R12 holds the reply
+        /// token. A zero first reply word ends the thread. Otherwise the
+        /// thread resumes with the second word in RAX.
         Foreign = 4,
     }
 }

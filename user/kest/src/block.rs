@@ -1,45 +1,40 @@
-//! The block service: numbered sectors of 512 bytes that keep their value.
+//! The block service reads and writes 512-byte sectors. Attach a transfer
+//! buffer before reading, writing or flushing. The first reply word is zero
+//! on success or a [`Failure`]. The table lists the remaining words.
 //!
-//! | Request | Words | Answer |
+//! | Request | Arguments | Result |
 //! | --- | --- | --- |
-//! | [`DESCRIBE`] | | sectors, one if they cannot be written, and one if they end with the provider |
-//! | [`ATTACH`] | and memory for transfers | its pages |
-//! | [`READ`] | first sector, count, offset in the memory | |
-//! | [`WRITE`] | first sector, count, offset in the memory | |
+//! | [`DESCRIBE`] | | sector count, read-only flag, volatile flag |
+//! | [`ATTACH`] | transfer memory | pages |
+//! | [`READ`] | first sector, sector count, byte offset in memory | |
+//! | [`WRITE`] | first sector, sector count, byte offset in memory | |
 //! | [`FLUSH`] | | |
-//!
-//! The first word of every answer is zero or a [`Failure`].
 //!
 //! # What a provider promises
 //!
-//! - Each client, told apart by its badge, has its own memory. Attaching
-//!   again replaces it. A request without memory is refused with
-//!   [`Failure::NotAttached`]. Memory is attached to one provider only, so a
-//!   client whose provider was replaced attaches again. A flush is refused
-//!   as well, so nobody is told that writes are safe which another provider
-//!   may have lost.
-//! - There is room for at least 32 clients at a time, and another is refused
-//!   with [`Failure::Busy`]. A client whose memory is gone, for example
-//!   because it has ended, makes room for others.
-//! - Nothing that a client does to its memory can harm the provider or
-//!   another client.
-//! - A read or write covers whole sectors, at least one and at most what the
-//!   memory holds. The offset is a multiple of 512. A request that breaks a
-//!   rule is refused with [`Failure::Invalid`], and one that reaches past
-//!   the last sector with [`Failure::OutOfRange`]. A write to a disk that
-//!   describes itself as read-only is refused with [`Failure::ReadOnly`]. A
-//!   refused request changes neither the sectors nor the memory.
-//! - A read returns what the last successful write to each sector left, by
-//!   any client. Sectors that were not named keep their value.
-//! - After a successful flush, every earlier successful write survives the
-//!   end of the provider, unless it describes its sectors as volatile.
-//! - After [`Failure::Device`], or if the provider ends during a write, the
-//!   sectors it named hold their old or their new value, each by itself. A
-//!   client that takes its memory away during a write gets the same answer.
+//! - The badge identifies the client. Each client has its own buffer and
+//!   attaching again replaces it. Changes to that memory cannot harm the
+//!   provider or other clients.
+//! - At least 32 clients can attach at once. A full provider returns
+//!   [`Failure::Busy`]. It can reuse a slot once the client's memory is gone.
+//! - Attachments end with the provider. Until the client attaches again,
+//!   reads, writes and even flushes return [`Failure::NotAttached`]. The new
+//!   provider cannot confirm that the previous one saved a write.
+//! - A transfer must cover at least one whole sector, fit in the buffer
+//!   and start at a multiple of 512 bytes. Otherwise it fails with
+//!   [`Failure::Invalid`]. Crossing the end of the disk gives
+//!   [`Failure::OutOfRange`]. Writing to a read-only disk gives
+//!   [`Failure::ReadOnly`]. These errors leave the disk and buffer unchanged.
+//! - A read sees the last successful write to each sector by any client.
+//!   Sectors outside the write keep their contents.
+//! - A successful flush preserves all earlier successful writes across a
+//!   provider restart unless the disk reports that it is volatile.
+//! - If a write fails with [`Failure::Device`] or the provider stops during
+//!   the write, each sector can hold its old or new value independently.
+//!   The same applies if the client revokes its buffer during the write.
 //!
-//! A provider implements [`Disk`] and hands it to [`serve`], which makes
-//! every check above. The program `check-block` tests a provider against these
-//! promises.
+//! Implement [`Disk`] and pass it to [`serve`], which checks requests before
+//! calling the driver. Run `check-block` to test the provider.
 
 use crate::clients::{Clients, Refusal, answer};
 use crate::map::{Lent, Mapping, Taken};
@@ -59,22 +54,36 @@ pub const NAME: &str = "block";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u64)]
 pub enum Failure {
-    /// The request makes no sense.
     Invalid = 1,
-    /// It reaches past the last sector.
+    /// The transfer would cross the end of the disk.
     OutOfRange = 2,
     ReadOnly = 3,
-    /// The device failed, or a write lost its memory. The outcome is unknown.
+    /// A device error or a revoked buffer left the transfer's outcome unknown.
     Device = 4,
     /// The provider has no room for another client.
     Busy = 5,
-    /// The provider ended after taking the request.
+    /// The provider accepted the request but stopped before replying.
+    /// The operation may already have taken effect.
     Lost = 6,
-    /// The provider is gone, or never saw the request.
+    /// The provider is unavailable or never received the request.
     Gone = 7,
-    /// This client has not attached memory to this provider, or has since
-    /// destroyed it.
+    /// The client has no transfer buffer attached to this provider.
     NotAttached = 8,
+}
+
+impl core::fmt::Display for Failure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Invalid => "invalid disk request",
+            Self::OutOfRange => "transfer past the end of the disk",
+            Self::ReadOnly => "read-only disk",
+            Self::Device => "disk transfer failed, outcome unknown",
+            Self::Busy => "too many disk clients",
+            Self::Lost => "no reply from the disk driver, outcome unknown",
+            Self::Gone => "disk driver unavailable",
+            Self::NotAttached => "no transfer buffer attached",
+        })
+    }
 }
 
 impl Failure {
@@ -121,19 +130,18 @@ pub type Result<T> = core::result::Result<T, Failure>;
 pub struct Description {
     pub sectors: u64,
     pub read_only: bool,
-    /// The sectors last only as long as the provider.
+    /// A provider restart discards the data even after a flush.
     pub volatile: bool,
 }
 
 /// A client with its transfer memory.
 pub struct Block<'a> {
     service: Channel,
-    /// Where every transfer passes through.
     pub memory: Mapping<'a>,
 }
 
 impl<'a> Block<'a> {
-    /// Attach `memory`, which this program keeps paying for.
+    /// Lend a buffer while keeping its cost in the client's budget.
     pub fn new(service: Channel, space: &'a Space, memory: &Memory) -> Result<Self> {
         let block = Self {
             service,
@@ -143,7 +151,7 @@ impl<'a> Block<'a> {
         Ok(block)
     }
 
-    /// Attach again, for example after another provider took over.
+    /// Attach a buffer to a replacement provider.
     pub fn attach(&self, memory: &Memory) -> Result<()> {
         let lent = memory.duplicate(rights::READ | rights::WRITE)?;
         let words = [ATTACH, 0, 0, 0];
@@ -151,7 +159,7 @@ impl<'a> Block<'a> {
         check(status)
     }
 
-    /// Send any request, valid or not. For the contract's test.
+    /// Bypass client checks so contract tests can send malformed requests.
     pub fn ask(&self, words: [u64; 4]) -> Result<[u64; 3]> {
         let [status, a, b, c] = self.service.call(words)?;
         check(status)?;
@@ -250,9 +258,8 @@ pub fn transfer(words: [u64; 4], disk: Description, memory: usize) -> Result<Tra
     })
 }
 
-/// What a provider implements: moving sectors between the disk and a client's
-/// memory. [`serve`] has already checked that the sectors exist and that they
-/// fit into the memory.
+/// Transfer sectors between disk and client memory. [`serve`] checks
+/// the sector range and buffer bounds before calling the driver.
 pub trait Disk {
     fn describe(&self) -> Description;
 
@@ -264,7 +271,7 @@ pub trait Disk {
     /// change its memory at any time.
     fn write(&mut self, transfer: Transfer, memory: &Lent) -> Result<()>;
 
-    /// Make every finished write survive the end of this program.
+    /// Persist completed writes unless the device reports volatile storage.
     fn flush(&mut self) -> Result<()>;
 }
 
@@ -305,8 +312,7 @@ pub fn serve(listen: &Channel, disk: &mut impl Disk) -> Error {
                 }
                 Ok([0; 3])
             }),
-            // The client attached no memory here, so it may have written to the
-            // provider before this one, which may have lost the writes.
+            // A replacement provider cannot confirm writes made by its predecessor.
             FLUSH if memory.is_none() => Err(Failure::NotAttached),
             FLUSH => disk.flush().map(|()| [0; 3]),
             _ => Err(Failure::Invalid),

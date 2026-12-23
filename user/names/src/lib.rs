@@ -1,15 +1,10 @@
-//! Finds the addresses of names, such as those of web sites.
+//! Look up IPv4 addresses with DNS. The caller chooses the server and must
+//! trust it because the reply is unauthenticated.
 //!
-//! [`lookup`] asks a name server. The user or the program chooses which one, and
-//! has to trust it: nothing proves that an answer is true. [`message`] writes the
-//! question and reads the answer without any system call.
-//!
-//! The question goes over TCP, which every name server
-//! [must accept](https://www.rfc-editor.org/rfc/rfc7766#section-5). Most other
-//! systems ask over UDP first. That takes less time, but then a program has to
-//! ask again when a packet is lost, and over TCP when the answer is long.
-//! It would also have to make forged answers unlikely, which `inet` does for
-//! every connection.
+//! [`lookup`] uses TCP so it can read long replies without first trying UDP
+//! and retrying over TCP. TCP also handles lost packets. DNS servers
+//! [must support TCP](https://www.rfc-editor.org/rfc/rfc7766#section-5).
+//! [`message`] encodes queries and checks replies without making system calls.
 #![no_std]
 
 #[cfg(test)]
@@ -22,26 +17,23 @@ use core::net::{Ipv4Addr, SocketAddrV4};
 use kest::inet::{self, Connection, Inet};
 use message::{Addresses, Name, Question};
 
-/// Where name servers wait for questions.
 const PORT: u16 = 53;
-/// The longest answer that is read. This is enough for 200 addresses.
+/// Limit the stack space used for a DNS reply.
 const LONGEST: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Failure {
-    /// No machine can have such a name.
     NotAName,
     NoSuchName,
     /// The name exists, but has no IPv4 address.
     NoAddress,
-    /// The server knows no address and does not ask others, so there may be one.
+    /// The reply leaves open whether another server could supply an address.
     Unknown,
-    /// The answer breaks the rules, or belongs to another question.
+    /// Malformed reply or a reply to another query.
     Damaged,
     TooLong,
-    /// The server says with this code that it has no answer.
+    /// DNS response code.
     Server(u8),
-    /// The server cannot be reached.
     Inet(inet::Failure),
 }
 
@@ -54,22 +46,21 @@ impl From<inet::Failure> for Failure {
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotAName => f.write_str("this is not a name"),
-            Self::NoSuchName => f.write_str("there is no such name"),
-            Self::NoAddress => f.write_str("the name has no IPv4 address"),
-            Self::Unknown => f.write_str("the name server knows no address and asks no others"),
-            Self::Damaged => f.write_str("the answer of the name server makes no sense"),
-            Self::TooLong => f.write_str("the answer of the name server is too long"),
-            Self::Server(code) => write!(f, "the name server has no answer: error {code}"),
-            Self::Inet(failure) => write!(f, "cannot ask the name server: {failure:?}"),
+            Self::NotAName => f.write_str("invalid host name"),
+            Self::NoSuchName => f.write_str("name not found"),
+            Self::NoAddress => f.write_str("no IPv4 address"),
+            Self::Unknown => f.write_str("DNS lookup inconclusive"),
+            Self::Damaged => f.write_str("invalid DNS response"),
+            Self::TooLong => f.write_str("DNS response too long"),
+            Self::Server(code) => write!(f, "DNS error {code}"),
+            Self::Inet(failure) => write!(f, "DNS query failed ({failure})"),
         }
     }
 }
 
 pub type Result<T> = core::result::Result<T, Failure>;
 
-/// Ask the name server for the IPv4 addresses of a name. There is at least one,
-/// and the server decides about their order.
+/// Return one or more IPv4 addresses in the order supplied by the DNS server.
 pub fn lookup(
     inet: &mut Inet<'_>,
     server: Ipv4Addr,
@@ -89,7 +80,7 @@ pub fn lookup(
     message::read_answer(&name, answer)
 }
 
-/// Read as many bytes as there is room for.
+/// A short TCP read can split either the length or the reply.
 fn fill(server: &mut Connection<'_, '_>, mut room: &mut [u8]) -> Result<()> {
     while !room.is_empty() {
         let count = server.read(room)?;

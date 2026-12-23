@@ -172,8 +172,8 @@ pub fn linux_programs(root: &Path, environment: &[(&str, &str)]) -> Result<Vec<P
         .collect()
 }
 
-/// The Linux programs that others have built. Only tests use them, so they
-/// are not part of the bundle that `cargo xtask build` makes.
+/// Download the prebuilt Linux programs used only in tests. The regular
+/// bundle excludes them.
 pub fn foreign_programs(root: &Path) -> Result<Vec<Packed>> {
     let list = foreign_list(root)?;
     let cache = download::cache()?;
@@ -199,16 +199,23 @@ fn foreign_list(root: &Path) -> Result<String> {
 /// The name, digest and address on each line of the list.
 fn foreign(list: &str) -> Result<Vec<[&str; 3]>> {
     list.lines()
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(|line| {
+        .enumerate()
+        .filter(|(_, line)| !line.is_empty() && !line.starts_with('#'))
+        .map(|(index, line)| {
             let fields: Vec<_> = line.split(' ').collect();
-            <[&str; 3]>::try_from(fields).map_err(|_| format!("cannot understand `{line}`").into())
+            <[&str; 3]>::try_from(fields).map_err(|_| {
+                format!(
+                    "linux/foreign.txt:{}: expected NAME SHA256 URL, got `{line}`",
+                    index + 1
+                )
+                .into()
+            })
         })
         .collect()
 }
 
-/// The names of the programs in `src/bin`. Cargo leaves files of removed
-/// programs behind, so ask the sources and not the output directory.
+/// Cargo leaves old executables behind. Read `src/bin` to avoid bundling
+/// programs that no longer exist.
 fn binaries(source: &Path) -> Result<Vec<String>> {
     let mut names = Vec::new();
     if let Ok(entries) = fs::read_dir(source.join("bin")) {
@@ -245,8 +252,8 @@ pub fn all_programs(root: &Path, environment: &[(&str, &str)]) -> Result<Built> 
     programs(root, &components, environment)
 }
 
-/// What someone at the console can start: all but the tests, for which the
-/// bundle has no room, and everything beside the program that runs first.
+/// Leave tests out to keep the bundle small. If the user selects a test,
+/// include its whole component so it can start its helpers.
 pub fn everyday(programs: Built, first: Option<&str>) -> Vec<Packed> {
     let mut all = Vec::new();
     for (_, mut files) in programs {
@@ -429,6 +436,15 @@ mod tests {
     use super::*;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn a_bad_linux_program_entry_names_the_file_line_and_fields() {
+        let error = foreign("# fixture\n\nbusybox missing-url").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "linux/foreign.txt:3: expected NAME SHA256 URL, got `busybox missing-url`"
+        );
+    }
 
     #[test]
     fn the_build_id_is_read_from_the_one_note_that_holds_it() -> Result<()> {

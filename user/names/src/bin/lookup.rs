@@ -1,4 +1,4 @@
-//! Asks a name server for the IPv4 addresses of a name: `lookup NAME SERVER`.
+//! Print the IPv4 addresses a DNS server returns for a host.
 #![no_std]
 #![no_main]
 
@@ -9,7 +9,7 @@ use kest_names::{Failure, lookup};
 
 kest::main!(main);
 
-/// Enough time for `inet` to send again what got lost, in nanoseconds.
+/// Allow five seconds for the query, including TCP retries.
 const PATIENCE: u64 = 5_000_000_000;
 
 const NO_ADDRESS: u64 = 1;
@@ -18,14 +18,16 @@ const CANNOT_RUN: u64 = 2;
 fn main() -> u64 {
     let arguments = core::str::from_utf8(startup::arguments()).unwrap_or("");
     let mut words = arguments.split_whitespace();
-    let name = words.next();
-    let server = words.next().and_then(|word| word.parse().ok());
-    let (Some(name), Some(server), None) = (name, server, words.next()) else {
-        println!("lookup NAME SERVER");
+    let (Some(name), Some(server), None) = (words.next(), words.next(), words.next()) else {
+        println!("usage: with inet lookup NAME DNS_IP");
+        return CANNOT_RUN;
+    };
+    let Ok(server) = server.parse() else {
+        println!("lookup: expected an IPv4 address for the DNS server, got '{server}'");
         return CANNOT_RUN;
     };
     let Some(service) = startup::grant(NAME) else {
-        println!("lookup: it needs the network, as in `with inet lookup`");
+        println!("lookup: no network access. Try `with inet lookup {name} {server}`");
         return CANNOT_RUN;
     };
     let (space, budget) = (startup::space(), startup::budget());

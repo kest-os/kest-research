@@ -1,12 +1,9 @@
-//! What a computer on an IPv4 network does between its card and its programs.
+//! Route IPv4 packets over Ethernet.
 //!
-//! To reach an address on the same network, a host needs to know which card has
-//! it. It asks everyone, and the owner answers. Whatever is further away goes
-//! to a router on the same network, which passes it on.
-//!
-//! Packets can get lost, and nobody says so. A packet for a neighbour that never
-//! answers is therefore dropped without a word. Whoever sent it notices that no
-//! answer comes, and can try again.
+//! For a local destination, broadcast an ARP request to learn the card's
+//! address. For a remote destination, look up the local router instead.
+//! Drop the packet if the neighbour never replies. As with other packet
+//! loss, the sender has to detect a timeout and decide whether to retry.
 
 use crate::wire::{Arp, Echo, Ethernet, Frame, Hardware, Ipv4, LONGEST, Message};
 use core::net::Ipv4Addr;
@@ -14,17 +11,15 @@ use kest::inet::{Failure, Result};
 
 /// How many neighbours the host remembers.
 const NEIGHBOURS: usize = 32;
-/// How many places a single client can hold that nobody else may take yet.
-/// Otherwise a client that sends to many addresses would leave no room for
-/// others.
+/// Limit each client's pending lookups so a burst of new destinations
+/// cannot fill the entire neighbour table.
 const EACH: usize = 4;
-/// How often it asks a neighbour for its card before it gives up.
+/// Maximum number of ARP requests per lookup.
 const QUESTIONS: u32 = 3;
 /// How long it waits for each answer, in nanoseconds. It never asks the same
 /// neighbour more often than that.
 const PATIENCE: u64 = 1_000_000_000;
-/// How long it believes an answer, in nanoseconds. After that it asks again,
-/// because another card may have the address by then.
+/// Refresh cached addresses after a minute in case a new card owns the IP.
 const BELIEVED: u64 = 60_000_000_000;
 
 /// The place of a host in its network.
@@ -169,8 +164,8 @@ impl<'a> Host<'a> {
         })
     }
 
-    /// Whether a packet that was refused with [`Failure::Again`] before the last
-    /// call of this may be taken now.
+    /// Has space opened up since the last check? A client that received
+    /// [`Failure::Again`] can then retry.
     pub fn has_room(&mut self) -> bool {
         core::mem::take(&mut self.room)
     }
@@ -211,10 +206,8 @@ impl<'a> Host<'a> {
         frame
     }
 
-    /// Take a frame that has arrived. Returns what it brings for a program. This
-    /// host answers the pings of others itself. It sends at most one frame.
-    ///
-    /// Longer frames than [`LONGEST`] do not belong on this network.
+    /// Deliver an incoming frame or answer a ping here. Process at most
+    /// one outgoing frame per arrival. Drop frames larger than [`LONGEST`].
     pub fn receive<'b>(
         &mut self,
         frame: &'b [u8],
@@ -231,7 +224,7 @@ impl<'a> Host<'a> {
             self.receive_arp(&Arp::read(payload)?, send);
             return None;
         }
-        // Nobody sends a packet for a single host to all cards.
+        // This host handles only IPv4 frames addressed to its own card.
         if header.kind != Ethernet::IPV4 || !own {
             return None;
         }

@@ -1,5 +1,5 @@
-//! The first program. It receives everything the machine has and decides
-//! what to pass on.
+//! Create the first program and give it the machine handle so it can
+//! decide which resources to pass on.
 
 use super::*;
 use crate::context::{R8, R10, RDX, RSI};

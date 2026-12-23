@@ -36,8 +36,8 @@ fn number<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
 }
 
 impl<'a> Image<'a> {
-    /// Accept a program that needs no other file. A movable one goes to
-    /// `base`.
+    /// Reject executables that need an interpreter. Load position-independent
+    /// executables at `base`.
     pub fn parse(file: &'a [u8], base: u64) -> Option<Self> {
         let half = |at| number(file, at).map(u16::from_le_bytes);
         let kind = half(16)?;
@@ -70,7 +70,7 @@ impl<'a> Image<'a> {
         u64::from_le_bytes(number(self.file, 24)?).checked_add(self.base)
     }
 
-    /// The segments to load, or `None` for one that makes no sense.
+    /// Yield `None` for a malformed loadable segment.
     pub fn segments(&self) -> impl Iterator<Item = Option<Segment<'a>>> + '_ {
         (0..self.count)
             .filter(|&index| self.kind(index) == Some(LOAD) && self.word(index, 40) != Some(0))

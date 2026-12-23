@@ -1,9 +1,6 @@
-//! Messages from the first program.
-//!
-//! The console is one of the services that this program keeps alive, so it
-//! must never wait for the console itself. It puts messages in a queue. A
-//! second thread, which does nothing else, takes them out and waits for as
-//! long as it takes. Messages that do not fit are dropped.
+//! `init` must be able to restart the console while printing a diagnostic.
+//! A separate thread waits on the console. If the queue fills, `init` drops
+//! messages so the supervisor can keep running.
 
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -13,11 +10,11 @@ use kest::{Error, FOREVER, Result, rights, thread};
 
 const BYTES: usize = 4096;
 static QUEUE: [AtomicU8; BYTES] = [const { AtomicU8::new(0) }; BYTES];
-/// Bytes ever put in and taken out. Only one thread changes each.
+/// Cumulative byte counts. Each counter has one writer.
 static WRITTEN: AtomicUsize = AtomicUsize::new(0);
 static PRINTED: AtomicUsize = AtomicUsize::new(0);
 
-/// How long the last messages may take before the machine stops anyway.
+/// Give the writer half a second to drain the queue at shutdown.
 const PATIENCE: u64 = 500_000_000;
 
 pub struct Log {

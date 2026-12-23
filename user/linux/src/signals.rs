@@ -1,7 +1,5 @@
-//! Delivering signals.
-//!
-//! A signal reaches a thread that is stopped here, for a call or a fault.
-//! One that only computes learns about it with its next call.
+//! Deliver signals while the server handles a thread's system call or fault.
+//! A thread that keeps computing can therefore delay delivery indefinitely.
 
 use crate::clock;
 use crate::process::Origin;

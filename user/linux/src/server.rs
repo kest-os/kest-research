@@ -1,4 +1,4 @@
-//! Serves Linux programs: their threads and what those wait for.
+//! Track Linux threads and resume them when a pending operation completes.
 
 use crate::files::{Descriptors, Lock};
 use crate::pipes::{Side, Text};

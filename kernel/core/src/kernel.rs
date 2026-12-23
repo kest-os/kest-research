@@ -1,21 +1,18 @@
-//! The kernel as a state machine.
+//! The kernel handles one event at a time across all CPUs. The image reports
+//! each event through [`Kernel::event`] and calls [`Kernel::next`] to find out
+//! what to run. Host tests drive the same two calls with simulated CPUs.
 //!
-//! The image reports what happened on a CPU with [`Kernel::event`] and asks
-//! what to do next with [`Kernel::next`]. One event runs at a time across
-//! all CPUs. Everything a program can cause goes through these two calls,
-//! so the host tests can drive the same code with simulated CPUs.
-//!
-//! | Module | Decides |
+//! | Module | Responsibility |
 //! | --- | --- |
-//! | `slots` | Which object a name refers to |
-//! | `budgets` | Who pays, and what ends together |
-//! | `handles` | What a program can name |
-//! | `spaces` | What a program can reach |
-//! | `channels` | Who hears a message and who may answer |
-//! | `schedule` | Which thread runs |
-//! | `calls` | What each call checks before it acts |
-//! | `registers` | What a supervisor may see and set in a thread |
-//! | `start` | What the first program receives |
+//! | `slots` | Look up objects and detect stale names |
+//! | `budgets` | Charge resources and track object lifetimes |
+//! | `handles` | Give each space names for the objects it can use |
+//! | `spaces` | Map memory into address spaces |
+//! | `channels` | Deliver messages and match replies to callers |
+//! | `schedule` | Choose the next thread |
+//! | `calls` | Check and dispatch system calls |
+//! | `registers` | Control which registers a supervisor can read or change |
+//! | `start` | Give the first program its initial objects |
 
 mod budgets;
 mod calls;

@@ -1,7 +1,5 @@
-//! One CPU at a time.
-//!
-//! Core handles one event at a time across all CPUs. A lock keeps the others
-//! out, in the order they arrived.
+//! A ticket lock lets core handle one event at a time across all CPUs.
+//! Waiting CPUs enter in the order they took tickets.
 
 use core::cell::UnsafeCell;
 use core::hint::spin_loop;

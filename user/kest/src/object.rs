@@ -35,8 +35,8 @@ macro_rules! objects {
                 self.badged(rights, 0)
             }
 
-            /// End the object, whoever else uses it. A budget, space or
-            /// thread stops with everything inside it.
+            /// Destroy the underlying object even if other handles refer
+            /// to it. Drop this wrapper to close just this handle.
             pub fn destroy(self) -> Result<()> {
                 call(Call::Destroy, [self.0, 0, 0, 0, 0, 0]).map(|_| ())
             }
@@ -81,10 +81,11 @@ pub struct Usage {
     pub frames: u64,
     pub object_limit: u64,
     pub objects: u64,
-    /// Nanoseconds.
+    /// CPU time in nanoseconds, including child budgets that have ended.
     pub cpu_time: u64,
-    /// Shares of the CPU, and how many of them other budgets have now.
+    /// Total share assigned to this budget.
     pub share: u64,
+    /// Portion of that share reserved for children.
     pub shares_given: u64,
 }
 
@@ -98,13 +99,12 @@ fn inspect(handle: u64, kind: Kind) -> Result<Results> {
 }
 
 impl Budget {
-    /// Take a part out of this budget. Its threads run on the turns of this
-    /// one.
+    /// Reserve resources for a child that runs on this budget's CPU turns.
     pub fn create(&self, frames: u64, objects: u64) -> Result<Budget> {
         self.create_with_share(frames, objects, 0)
     }
 
-    /// Take a part with a share of the CPU, in parts of [`kest_abi::SHARES`].
+    /// Give the child `share` of the machine's [`kest_abi::SHARES`] CPU shares.
     pub fn create_with_share(&self, frames: u64, objects: u64, share: u64) -> Result<Budget> {
         let arguments = [self.0, frames, objects, share, 0, 0];
         Ok(Budget(call(Call::BudgetCreate, arguments)?.rdi))
@@ -304,8 +304,7 @@ pub enum Message {
     Signal(u64),
     /// The last thread of a supervised space ended.
     Exit { badge: u64, code: u64 },
-    /// A supervised thread faulted. It waits until someone answers or destroys
-    /// its budget.
+    /// The thread is stopped at the fault until the supervisor replies or the thread ends.
     Fault {
         badge: u64,
         thread: u64,

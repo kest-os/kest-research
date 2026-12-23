@@ -1,10 +1,9 @@
-//! Booting an image on the reference machine.
+//! Boot Kest on the reference machine, QEMU's `q35` board with four CPUs,
+//! 256 MiB of RAM, UEFI firmware and a serial port.
 //!
-//! The reference machine is QEMU's `q35` board with four emulated CPUs, 256
-//! MiB of RAM, UEFI firmware and a serial port. This file is its
-//! definition. Every boot starts from a fresh run directory: a new copy of
-//! the firmware variables and a boot partition that QEMU synthesises from
-//! plain files. Nothing a previous run left behind can influence the next.
+//! Each boot gets fresh firmware variables and a boot partition built from
+//! files in its run directory. Interactive boots keep the data disk in
+//! `target/kest/disk.raw`. Scenarios start with fresh disks.
 
 use crate::{Result, build::OUTPUT, limine};
 use std::env;
@@ -67,7 +66,7 @@ pub struct Guest<'a> {
     pub devices: &'a [Device],
 }
 
-/// What executes the instructions of a machine.
+/// How QEMU executes guest instructions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Cpu {
     Emulated,
@@ -117,7 +116,7 @@ pub enum Disk {
     Kept,
 }
 
-/// What a machine has that someone uses by hand.
+/// Devices available in an interactive boot.
 pub const BY_HAND: [Device; 3] = [
     Device::VirtioRandom,
     Device::VirtioDisk(Disk::Kept),
@@ -580,7 +579,7 @@ fn is_halted(cpu: &str) -> Result<bool> {
     Ok(crate::observe::register(cpu, "HLT")? == 1)
 }
 
-/// What each CPU did and where, for whoever reads the failure.
+/// Capture the last known instruction on each CPU to diagnose a failed boot.
 fn whereabouts(dump: &str) -> String {
     let place = |cpu: &str| -> Result<String> {
         let state = if is_halted(cpu)? { "waited" } else { "ran" };

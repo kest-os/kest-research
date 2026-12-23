@@ -1,8 +1,8 @@
-//! The few things the kernel's logic asks of the machine.
+//! The interface between core and the machine.
 //!
-//! The image implements this with real memory and registers. The host tests
-//! implement it with a simulated machine that keeps stale translations for
-//! as long as real hardware may. Nothing else connects core to a machine.
+//! The image implements these operations with memory and CPU registers.
+//! The host simulator can retain stale address translations as long as a
+//! real CPU could, so tests can catch missing invalidations.
 
 use crate::frames::Frame;
 

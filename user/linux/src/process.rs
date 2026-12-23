@@ -1,8 +1,7 @@
-//! Programs that start others: how each begins, is replaced and ends.
+//! Create, replace and end Linux processes.
 //!
-//! A new process gets a copy of the memory of the one that started it, or
-//! borrows it while that one waits. It gets new memory when it starts another
-//! program.
+//! A child gets a copy of its parent's memory or borrows it while the parent
+//! waits. Loading a new executable replaces that memory.
 
 use crate::calls::only;
 use crate::files::{CURRENT, Open};

@@ -1,17 +1,15 @@
-//! Prints text that someone else has written.
-//!
-//! A terminal obeys some characters instead of showing them. They can delete
-//! what is on the screen or make other text look as if Kest had printed it.
+//! Print an HTTP response without letting terminal commands through.
+//! A control sequence could erase output or make a server's text look
+//! like a message from Kest.
 
-/// Print a text as it arrives. `read` returns how many bytes there were, or zero
-/// at the end. What is printed next begins on a line of its own, even after a
-/// failure.
+/// Stream text until `read` returns zero. Finish the last line on error
+/// too, so a diagnostic cannot run into the server's output.
 pub fn copy<E>(
     mut read: impl FnMut(&mut [u8]) -> Result<usize, E>,
     mut print: impl FnMut(&str),
 ) -> Result<(), E> {
     let mut bytes = [0; 1024];
-    // The beginning of a character whose end has not arrived yet.
+    // Carry an incomplete UTF-8 character across reads.
     let mut kept = 0;
     let mut is_in_line = false;
     let result = loop {

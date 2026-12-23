@@ -1,8 +1,5 @@
-//! Stopping PCI functions without waiting for it.
-//!
-//! The PCI service is supervised like any other. If this program's first
-//! thread waited for an answer, it could not hear that the service has
-//! ended. A second thread asks instead and signals the outcome.
+//! Reset PCI functions on a separate thread. If the PCI service exits during
+//! a reset, the main thread must still be free to receive its exit report.
 
 use crate::SERVICES;
 use core::sync::atomic::{AtomicU64, Ordering};

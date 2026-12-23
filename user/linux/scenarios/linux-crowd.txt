@@ -1,19 +1,19 @@
-# Too many programs are refused, one that uses up all memory ends alone, and
-# those that are left behind end with the first.
+# Hitting a process or memory limit must leave the parent running.
+# When the parent exits, the server must stop all remaining children.
 device virtio-random
 service random virtio-random 00:04.0
 type with bundle,random linux crowd-linux
 type with bundle,random linux crowd-linux sleepy
 type exit
-expect too long: Some(ArgumentListTooLong)
-expect started many: true
-expect then: Some(WouldBlock)
-expect and again: Some(WouldBlock)
-expect refused copies: 100
-expect refused large ones: [100, 100, 100, 100, 100, 100, 100, 100]
+expect oversized argument list: Some(ArgumentListTooLong)
+expect started over 20 children: true
+expect next spawn: Some(WouldBlock)
+expect spawn after replacing each child: Some(WouldBlock)
+expect failed forks: 100
+expect failed forks with fragmented memory: [100, 100, 100, 100, 100, 100, 100, 100]
 expect linux: out of memory
-expect ate everything: Some(9)
-expect left three behind
-expect started many: true
-expect left three behind
+expect signal after exhausting memory: Some(9)
+expect exiting with three children still running
+expect started over 20 children: true
+expect exiting with three children still running
 code 0
