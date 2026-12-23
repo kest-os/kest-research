@@ -1,33 +1,47 @@
 # Engineering guide
 
-These rules apply to people and coding agents. Follow the [quick start](README.md#quick-start) for setup. Run `cargo xtask` to list commands.
-
-Read the [design](docs/design.md) for the principles Kest must uphold and the [architecture](docs/architecture.md) for what works today and what does not yet. To write a program, driver or service, the [testing guide](docs/testing.md#write-a-driver-or-service) and its [contract](docs/architecture.md#contracts) are enough.
+These rules apply to people and coding agents. See the [quick start](README.md#quick-start) for setup. Read the [design](docs/design.md) for Kest's principles and the [architecture](docs/architecture.md) for what works today.
 
 ## Before you start
 
-- Stay within scope. For changes larger than a fix, find or open an issue first. Report [security issues](SECURITY.md) privately.
-- Maintainers and their agents use the [Linear roadmap](https://linear.app/kest-os/initiative/make-kest-a-general-purpose-alternative-to-linux-6b2856fb367a) (Kest OS, `KES`). Group work by outcome in projects. Track status and blockers on the issues. Public contributors use [GitHub Issues](https://github.com/kest-os/kest/issues). Keep the original issue up to date without duplicating it across trackers.
-- In Linear, give each issue one outcome, one area and one type. Start the title with a verb and add at most one sentence of context. Keep implementation details in the PR. Open issues only for work that could start soon. Describe later outcomes in their project.
-- Read the issue, its comments and linked decisions for acceptance criteria, blockers and approved scope.
-- Get the maintainer's design approval before changing authority, isolation or the kernel boundary. Record the decision on the issue. If implementation is tracked separately, link directly to the approval. Ask again only for changes outside its scope.
-- Ask before adding a dependency, changing a pinned input or the reference machine, or editing a licence. Raise any conflict with these rules.
+For anything larger than a fix, find or open an issue. Read its comments and linked decisions. Stay within the approved scope and keep the issue up to date with progress and blockers. Report [security issues](SECURITY.md) privately.
+
+Public contributors use [GitHub Issues](https://github.com/kest-os/kest/issues). Maintainers and their agents use [Linear](https://linear.app/kest-os/initiative/make-kest-a-general-purpose-alternative-to-linux-6b2856fb367a). Keep each issue in its original tracker.
+
+In Linear, group work by outcome in Kest OS (`KES`) projects. Describe later work in the project. Open an issue when work can start soon. Give it one outcome, one area and one type. Start the title with a verb, add at most one sentence of context and leave implementation details for the PR.
+
+Get the maintainer's design approval before changing authority, isolation or the kernel boundary. Record the decision on the issue. Link to that approval from any separate implementation issue. Ask again only if the scope changes.
+
+Ask before adding a dependency, changing a pinned input or the [reference machine](docs/architecture.md#the-reference-machine), or editing a licence. Raise any conflict with these rules. For the [compiler](rust-toolchain.toml) and [loader](tools/xtask/src/limine.rs), update versions and digests together and cite the source.
 
 ## Making a change
 
-- The kernel knows [objects](docs/architecture.md#objects), never particular programs. A new program, service or driver must not change the kernel or the runner. If it seems to need that, stop and raise it.
-- Put kernel decisions and validation in [core](kernel/core). It reaches the machine only through the [hardware interface](kernel/core/src/hardware.rs), which the [image](kernel/src) implements. Keep `unsafe` out of core, [abi](abi) and the [runner](tools/xtask).
-- Keep the kernel under 10,000 lines without its tests. Going past that needs the maintainer's approval.
-- Keep unsafe blocks small. Explain each with a `SAFETY:` comment and document what callers of unsafe functions must guarantee.
-- Check everything a call needs before the first change, so a refused call leaves no trace.
-- Validate loader and machine inputs before use. Give unsupported inputs a [named rejection](kernel/core/src/reject.rs). Use memory only when its ownership and mapping are clear.
-- Test every new or changed behaviour. Reproduce defects first and watch each new test fail on a broken implementation. Never weaken a check to get a pass.
-- Run `cargo xtask test` before every commit. Agents must run it themselves and report the result.
-- Commit one logical change at a time. Use an imperative subject of at most 72 characters. Explain why in the body, including any changed expectation and the failing case behind it.
+- A new [program](docs/testing.md#write-a-program), [driver or service](docs/testing.md#write-a-driver-or-service) must leave the kernel and runner unchanged. If that seems impossible, stop and explain why.
+- Keep the kernel under 10,000 lines excluding tests unless the maintainer approves an exception. The kernel knows only [objects](docs/architecture.md#objects).
+- Put decisions and validation in [core](kernel/core). Only the [hardware interface](kernel/core/src/hardware.rs) connects core to the machine. The [image](kernel/src) implements it.
+- Keep `unsafe` out of core, [abi](abi) and the [runner](tools/xtask). Keep unsafe blocks small, explain each with a `SAFETY:` comment and document what callers of unsafe functions must guarantee.
+- Validate a call before changing anything. Check loader and machine inputs before use. Give unsupported inputs a [named rejection](kernel/core/src/reject.rs). Establish ownership and mappings before using memory.
+- Test every new or changed behaviour. Reproduce defects first. Watch each new test fail on a broken implementation. Never weaken a check or contract to get a pass. Follow the [testing guide](docs/testing.md). Save [boot logs and the matching image](docs/testing.md#diagnose-a-failed-boot) before retrying a failure.
+
+## Writing
+
+Write for a Rust programmer who uses Linux and just cloned Kest. Start with what they want to do or understand. Keep the README to what Kest does, its limits and how to run it. Put explanations in `docs`.
+
+Read the code and run every command you show. If you can't verify a claim, ask or leave it out. Keep each fact in one place and link to it, or test that the copies agree. Keep dates, history and plans out of the code and docs.
+
+Use ordinary words. Name who does what and keep the verb close to its subject. Use the [glossary](#glossary) and explain unfamiliar terms on first use. Cut details the reader can do without. Give a difficult idea room for an example.
+
+> The file store stopped before it replied. It may already have added your line. Check the file before you try again.
+
+In comments, explain why the code works this way or what could go wrong. Give constants meaningful names. Make each comment understandable from its function alone.
+
+Read the passage aloud. If you stumble, check the idea first. Rewrite the part you had to read twice. Fix the text around your change and leave unrelated edits for another PR.
 
 ## Pull requests
 
-Open a PR against `main` explaining what changed and why. Justify changes to unsafe code, assembly, linking or memory management. A person or agent may merge only the revision that meets all three conditions.
+Run `cargo xtask test` before every commit. Agents must run it themselves and report the result. Commit one logical change at a time. Use an imperative subject of at most 72 characters. Explain why in the body, including any changed expectation and the case that failed.
+
+Open a PR against `main`. Explain what changed and why. Justify changes to unsafe code, assembly, linking or memory management. Merge only when all three conditions hold.
 
 1. The branch is up to date with `main` and [CI](.github/workflows/ci.yml) passes.
 2. [Codex](.github/workflows/review.yml) reviewed the latest commit and has no outstanding findings. Comment `@codex review` if it hasn't started.
@@ -35,60 +49,9 @@ Open a PR against `main` explaining what changed and why. Justify changes to uns
 
 ## Review guidelines
 
-- For each kernel change, ask what a hostile program could do with it on another CPU at the same time. Check ownership, charges, stale names and what happens when an object ends half way.
-- Check expected results independently. Flag any weaker invariant, missing test, stale result or failure accepted for the wrong reason.
-- Inspect changes to the runner and workflows before trusting their results.
-
-## Writing
-
-Write for a programmer who cloned Kest an hour ago. They know Rust and use Linux, but they do not know Kest's terms or PC hardware. This applies to the README, docs, comments and messages. Use plain technical English, like this:
-
-> Drivers, filesystems, and system services run as isolated user-space processes, and most can be restarted without a reboot.
-
-- Read the code first. Check every claim against it, including the ones already in the text. Run every command you show. If you cannot find the reason for something, ask or leave it out. Never guess.
-- Explain fewer things, but explain them properly. Cut what the reader does not need for using or changing this part of Kest. Do not squeeze the same facts into fewer words. If a rewrite gets longer, look for more to cut.
-- Join a fact to its reason with "because", "so" or "but". A row of short, flat statements makes the reader guess how they connect.
-- Make sure the reader can tell what each "it", "one" or "other" stands for. If not, repeat the noun.
-- State facts. Leave out slogans, sayings, jokes, clever phrasing and praise such as "powerful" or "robust". Write "most" or "some" when "all" is not true.
-- Use the [glossary](#glossary). Explain a term in ordinary words the first time a page uses it.
-- Give each fact one home. Link to it or test that the copies agree. Keep dates, milestones, history and plans out of code and docs.
-
-### Docs
-
-Start with what something is and what it is for. Then explain how it works and why. Give an example where a general statement is hard to picture: a command and its output, a number or a failure the reader could run into. Say plainly what does not work yet.
-
-The README only says what Kest is, what works, what does not and how to run it. Everything else belongs in `docs`.
-
-> **Unclear:** Creating a budget moves its whole limit out of the parent. A charge that fits therefore never fails because another program used the memory.
->
-> **Clear:** The shell gives each program a budget with half of the memory it has left. That memory is set aside at once, so a program that takes all it can get, like `greedy`, only uses up its own share.
-
-### Comments
-
-Explain what the code cannot show: the reason, or what would go wrong otherwise. If the code already says it, leave the comment out. A comment must make sense to someone who reads only that function. Name meaningful constants.
-
-> **Unclear:** A damaged list must not lead in circles.
->
-> **Clear:** A faulty device could link its capability list into a loop, so stop after as many entries as fit in its configuration space.
-
-Before you finish, read the text once as that programmer and rewrite every sentence you had to read twice. Fix the text around code you change, but leave unrelated text for its own PR.
-
-## Testing
-
-- Cover kernel decisions in the [simulator](docs/testing.md#simulate-the-kernel). Extend the audit when you add state, and the random programs when you add a call. For every new rule add the [mistake](tools/xtask/src/stress.rs) that would break it.
-- Test what only a real CPU shows with a [check](user/check/src/bin/check.rs), and faults in the kernel itself with a [fault](kernel/src/selftest/faults.rs).
-- Test programs at the console with a [scenario](tools/xtask/src/scenario.rs). A component's scenarios live beside it in `user/*/scenarios`.
-- A [contract](docs/architecture.md#contracts) lists its promises, and its test checks them. Change both together, and never weaken a promise so that one provider passes.
-
-PRs run `cargo xtask test --against DIR`. Keep every base test, scenario and check by name. Renaming a test removes its old name. CI also tests the [review policy](.github/review.py) offline with `python3 -B .github/test_review.py`.
-
-Scheduled and manual CI runs add `cargo xtask stress` and an independent build on another distribution release. Replay stress runs with the printed `KEST_SEED`. Run manual CI on each release candidate before publication.
-
-## Building and debugging
-
-- The [compiler](rust-toolchain.toml) and [loader](tools/xtask/src/limine.rs) are pinned. Change versions and digests together and cite their source. The [runner](tools/xtask/src/qemu.rs) defines the reference machine. QEMU and firmware come from the host.
-- User programs use their own profile, [linker script](user/program.ld) and target directory. Build them through the runner.
-- Save the [boot logs](docs/testing.md#diagnose-a-failed-boot) and matching image before retrying. Use them to [locate the saved instruction](docs/testing.md#locate-a-fatal-report).
+- For kernel changes, consider a hostile program running on another CPU. Check ownership, charges, stale names and what happens if an object ends during a call.
+- Inspect runner and workflow changes before trusting results. Verify expectations independently. Flag weaker guarantees, missing tests, stale results and failures accepted for the wrong reason.
+- Read changed instructions without the PR description. Follow them from the stated starting point. Flag the first place you had to guess, and say what you expected to happen.
 
 ## Glossary
 

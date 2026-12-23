@@ -1,97 +1,77 @@
 # Design
 
-These are the principles that every change to Kest is judged by. The [architecture](architecture.md) explains how Kest works today and lists [where it falls short](architecture.md#known-gaps) of them.
+Kest aims to be a general-purpose operating system for PCs, servers and embedded devices. You should be able to install it, use a desktop, build Kest itself and update it without another operating system. The [architecture](architecture.md) describes what runs today and [what still falls short](architecture.md#known-gaps).
 
 ## What Kest is for
 
-Kest aims to be a general-purpose alternative to Linux on personal computers, servers and embedded devices.
-
-- **Its own system.** Users should be able to install Kest, use its desktop, build programs and update it without another operating system underneath. Linux programs should run too, but Kest's own interfaces are not shaped by them.
-- **Made for developers.** A developer should be able to build Kest on Kest. They should be able to give a build, a test suite or a coding agent access to one project, see what it is waiting for and stop it without disturbing other work.
-- **Clear ownership.** Users should be able to see which program may use what, who uses up the memory and what is left after a crash, without attaching a debugger.
-
-## Small on purpose
-
-If one person can read the whole system, many people can change it. So every line, dependency and page of documentation has to be worth the time it takes to read.
-
-- Remove the cause of a problem. If callers need a workaround, change the interface that forces them to.
-- Count ideas before lines. Code that is shorter but harder to follow is not simpler. Never give up correctness to save lines.
-- Add an abstraction for callers that exist today. If a special case is in the way, first try to delete it.
-- Let evidence decide. Before you build on an idea, run the smallest experiment that could prove it wrong.
+Suppose you ask a coding agent to build a project. You should be able to give it that directory, see how much memory the build uses and find out why it stopped making progress. If you cancel the build, your editor should keep working. You should be able to tell which files the build changed without attaching a debugger.
 
 ## Three questions
 
-Ask these wherever one program uses something that belongs to another.
+Ask these questions whenever one program uses a resource that another program controls.
 
-1. **Who may do this?** A program needs a handle for everything it uses. It gets no access because of its name, its user or where it runs.
-2. **Who pays for it?** Each frame of memory and each object is charged to one budget, until it is really free again.
-3. **What is left after a failure?** Say whether the program has stopped, whether its memory is free and which of its changes took effect. If nobody knows whether an operation happened, report that. Never repeat it silently, because it could then happen twice.
+1. **Who has access?** A handle grants specific operations on one object. A program's name, user and location grant nothing.
+2. **Who pays?** One budget pays for each object and each frame of memory until Kest can safely reuse it.
+3. **What survived?** Say what stopped, which resources are free and which changes took effect. If the outcome is uncertain, tell the caller.
 
 ## What belongs in the kernel
 
-The kernel holds only what it needs to enforce the answers to these questions: starting and stopping threads, memory mappings, interrupts, the memory that devices may reach, handles and budgets. It has to be able to stop a program without help from that program or from any service. Its [objects](architecture.md#objects) are the complete list of what it provides.
+The kernel must be able to stop any program without help from that program or a service. It controls threads, memory mappings, interrupts, device access, handles and budgets through a few [objects](architecture.md#objects).
 
-Everything else belongs in programs. Each program has its own address space, so it can crash and start again without the others.
-
-The kernel never knows about a particular program. If a program seems to need a special case in the kernel, either the objects are wrong or the work belongs in a program. Before you move work into the kernel, ask what only the kernel can enforce and what damage a mistake there could do. Speed is a reason only if a repeatable measurement of a real program shows it.
+Drivers, file stores and support for Linux programs belong in user space. Adding a program should change neither the kernel nor the [runner](testing.md). If a proposal needs kernel code, explain what only the kernel can enforce and how much damage a mistake could do. A performance argument needs a repeatable measurement of a real workload.
 
 ## Replacing one part
 
-A developer or a coding agent should be able to understand, replace and test one component without learning the rest of Kest or asking anyone else.
+A developer or coding agent should be able to replace one component by reading its contract and running its tests. For example, a new disk driver must work with the existing file store.
 
-A **component** is a driver, a service, a compatibility layer, a library or a tuned routine. What others can observe defines it: results, limits, errors and work that goes on after a caller has ended. Everything else about it is private and can change at any time. A component is accepted if it keeps its [contract](architecture.md#contracts), passes the test of that contract and is as fast as the one it replaces. Who or what wrote it does not matter.
+A [contract](architecture.md#contracts) covers what clients can observe, including results, errors, limits and work that continues after a caller exits. The implementation is free to change.
 
-Components stand on the kernel, the contracts and the tests of the contracts. These stay small. Change them only for a reason that no component could take care of.
+Keep shared rules small. If several clients need the same workaround, fix the interface. Try removing a special case first. Add an abstraction only when existing callers need it. Shorter code is worth keeping only if it's still easy to follow.
 
-Two examples show whether this works. Adding a [program](testing.md#write-a-program) changes neither the kernel nor the runner. Replacing a disk driver changes no client. If a change to one part forces changes in others, the interface between them needs work.
+### Evidence
 
-## Evidence
+Try the smallest experiment that could disprove an idea. Derive expected results independently, for example from a simpler model, a reference program or the page tables of a halted machine. Reproduce a failure and see the test reject the broken version.
 
-A test must not rely on the code that it tests. Compare a decision with a simple model, output with that of a reference program, and what the kernel reports with the page tables of the halted machine. A test counts only after a wrong implementation has failed it. When you find a failure, reduce it to a case that others can repeat.
-
-Before you optimise something, decide on the workload, the version to compare with and the cost that you accept elsewhere. Use the same checks for code that people wrote and code that was generated. Report memory use and code size as well as time. Judge a candidate by the whole workload and limit its worst case separately, so that one slightly slower case does not rule out a large gain. If the results are unclear, keep the existing code. Refuse a faster version that weakens a [guarantee](#three-questions).
+Before comparing implementations, choose the workload, baseline and acceptable costs. Require the same guarantees and tests for every candidate, whoever wrote it. Measure time, memory and code size. Require the replacement to be at least as fast overall and set a separate limit on the worst case. Keep the current version if the evidence is unclear.
 
 ## Access and stopping
 
-A handle allows certain operations on one object. The kernel checks it every time it is used. A program receives only the handles that whoever starts it passes on. When a number is used again for a new handle, whoever held the old one cannot use the new one.
+The kernel checks a handle on every use. Reusing a slot must never give the old handle access to a new object.
 
-A **workload** is everything that shares a budget and stops together, such as a build with all its processes. Stopping one workload must leave the others able to run, and nothing can resume a workload that was stopped for good. Keep enough memory aside for the programs that supervise it and report about it.
+A workload includes everything that shares a budget, such as a build and its child processes. Ending the budget stops them permanently. Reserve enough memory for supervisors to keep running and report what happened.
 
-A service limits how much work and memory it spends on each client and on all of them together. These limits must still hold after the service was restarted. If a client ends, work that it started still counts towards its limit until that work is done.
-
-A client can take back memory that it lent at any moment, so a service copies from this memory and never maps it.
+A service must bound its work and memory both per client and in total. Restarting the service must preserve those limits. Work still counts against a departed client until it finishes. A client can reclaim lent memory at any time, so services copy from it instead of mapping it.
 
 ## Waiting
 
-While a program waits for a service, others keep running. Waiting costs a program none of its handles, its memory or its remaining CPU time. A supervisor can end the wait without help from the service. It never waits for something that it supervises itself, because it could then no longer restart it.
+Other programs keep running while a caller waits. A wait must preserve the caller's handles, memory and remaining CPU time. A supervisor must be able to end the wait without the service's help. A supervisor that waits on its own service could be stuck when the service needs a restart.
 
-Only the program that took a call may answer it, and at most once. An answer, the end of the service and the end of the caller can come at the same moment. They still take effect one after the other, so everyone agrees on what happened. An answer that comes too late never reaches another caller.
+Only the receiver may reply, and only once. If a reply races with either program ending, the kernel must put the events in one order. A late reply must never reach a different caller.
 
-If a call is withdrawn before the service took it, the service has done nothing. If the service took it and the answer is lost, nobody knows whether it took effect. A service that says it has received a write has not promised that the data is on the disk, or that a device no longer uses the memory it came from.
+If the caller withdraws a request before delivery, the service has done nothing. After delivery the answer matters. A file store could append a line and crash before replying. Retrying automatically could add the line twice. Even a successful write alone says nothing about whether the data reached disk or the device finished using the caller's memory.
 
 ## Compatibility
 
-Linux programs run through a component of their own, and the rest of Kest does not know about them. If that component runs several programs, it may only promise isolation between them where the kernel enforces it. It uses the same services as Kest's own programs, so both can read the same files. Access to a file never gives access to the disk that it is on.
+Keep Linux conventions in the [Linux program](architecture.md#linux-programs). It uses the same services as native programs. Both can open the same file without gaining access to the underlying disk. Promise isolation between Linux processes only where the kernel enforces it.
 
-Let real programs decide which part of Linux to support next. Compare their output, errors and exit codes with Linux on the same input, and include cases where access is denied or only part of a request succeeds.
+Let real programs guide compatibility work. Compare output, errors and exit codes with Linux on identical inputs. Include denied access and partial results.
 
-Judge a driver by the service that it provides, including after an interrupted operation. Say which physical devices were tested and which were only [emulated](architecture.md#the-reference-machine). Before a device goes to another program, make sure that it no longer writes to the memory of the old one and sends no interrupts to it. If this could affect a third program, refuse.
+Test a driver through its service, including interrupted operations. Distinguish [emulated devices](architecture.md#the-reference-machine) from physical ones. Before handing a device to another program, ensure it has stopped writing to the previous owner's memory and sending interrupts to that owner. Refuse the handoff if another program could be harmed.
 
 ## What is trusted
 
-Kest trusts the computer that builds it, QEMU, the firmware, the loader and the files on the boot partition. The kernel checks what the loader says for mistakes and for things that it does not support. It relies on the loader to pass pointers to readable memory.
+Kest trusts the build host, QEMU, firmware, loader and files on the boot partition. The kernel checks the loader's data but relies on the loader to supply readable pointers.
 
-Programs are not trusted. Whatever a program does, it must not break the kernel or a program that it holds no handle to. There are two exceptions. A program with the handle to the machine is trusted completely. So is one that controls a device which can write to memory by itself, because nothing limits where such a device writes.
+Programs must be unable to damage the kernel or unrelated programs. Two exceptions require full trust. A program with the machine handle controls the hardware. A driver can direct its device to write anywhere in memory.
 
-Kest does not protect against a malicious host or loader, malicious devices, someone with physical access or side channels such as timing. Nobody has reviewed its security independently. Only boot images that you have built yourself.
+Kest assumes the host, loader and devices are trustworthy. It doesn't protect against physical access or side channels such as timing. There has been no independent security review. Only boot images you built yourself.
 
 ## Memory
 
-These rules hold for every frame, which is 4 KiB of physical memory. Knowing the address of a frame never gives permission to use or free it.
+A frame is 4 KiB of physical memory. Knowing its address grants no rights.
 
-- Check the whole memory map of the loader before using any of it. Leave out frame zero and memory whose owner is unclear. Refuse to boot if the map says that the kernel's own memory or the bundle is free. Do not use the loader's memory until nothing needs it any more.
-- Each frame in use has one owner. Sharing it does not create a second owner, and nobody pays twice.
-- If there is not enough memory for a request, nothing changes, and the program gets an ordinary error. Two owners for one frame are a bug in the kernel.
-- Before a frame gets a new owner, remove the old mappings and make every CPU forget them. If that is not certain, do not reuse the frame and keep charging its owner for it. Waiting for some time is not enough. Clear the frame before the new owner can see it.
-- No memory is writable and executable at the same time, whichever programs map it.
-- The kernel's own page tables contain nothing without a purpose. Pages beside stacks stay unmapped, so an overflow is noticed. The [direct map](architecture.md#address-spaces) gives the kernel access to all frames, so a mistake in the kernel can damage any program. In return, no CPU has to wait for another one to reach memory. Only the image uses it, for the frames that core names through the [hardware interface](../kernel/core/src/hardware.rs), for the kernel's own tables and to read the bundle.
+- Validate the entire memory map before using it. Exclude frame zero and memory with unclear ownership. Refuse to boot if the map marks the kernel or bundle as free. Keep the loader's memory until its last use.
+- Each live frame has one owner, even if several programs share it. Two owners indicate a kernel bug. If a request exceeds available memory, return an error and change nothing.
+- Before reuse, remove old mappings and make every CPU discard cached translations. Until that is certain, keep charging the old owner. A timeout proves nothing. Clear the frame before the new owner can read it.
+- Never allow writable and executable mappings of the same memory at once. Keep an unmapped page beside each kernel stack to catch overflow.
+- Map only what the kernel needs. The [direct map](architecture.md#address-spaces) lets the image reach memory without waiting for another CPU. A mistake there can damage any program. Use it only for frames that core names through the [hardware interface](../kernel/core/src/hardware.rs), the kernel's own tables and the bundle.
