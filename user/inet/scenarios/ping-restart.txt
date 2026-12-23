@@ -1,5 +1,5 @@
 # First the driver is replaced and then the service, each between two pings.
-# Only what was on its way may be lost.
+# Only what was on its way may be lost, and nothing is sent twice.
 device virtio-network
 service net virtio-net 00:07.0
 service inet inet - 10.0.2.15/24 10.0.2.2
@@ -10,4 +10,5 @@ answer ping: exit 0 | exit
 expect net: restarted
 expect inet: restarted
 expect 10.0.2.2: answer 4 after
+expect 10.0.2.2: 4 sent,
 code 0

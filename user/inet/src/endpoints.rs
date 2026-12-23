@@ -27,7 +27,7 @@ pub struct Endpoints {
 
 struct Endpoint {
     /// Nobody if this place is free.
-    owner: Option<usize>,
+    owner: Option<u64>,
     /// Never that of another one, not even after a restart.
     number: u64,
     /// The oldest datagram, and how many there are.
@@ -69,7 +69,7 @@ impl Endpoints {
         self.last = number;
     }
 
-    pub fn open(&mut self, owner: usize) -> Result<u64> {
+    pub fn open(&mut self, owner: u64) -> Result<u64> {
         let own = self.places.iter().filter(|it| it.owner == Some(owner));
         if own.count() == EACH {
             return Err(Failure::Busy);
@@ -83,13 +83,13 @@ impl Endpoints {
         Ok(self.last)
     }
 
-    pub fn close(&mut self, owner: usize, number: u64) -> Result<()> {
+    pub fn close(&mut self, owner: u64, number: u64) -> Result<()> {
         let place = self.place(owner, number)?;
         self.places[place].owner = None;
         Ok(())
     }
 
-    pub fn close_all(&mut self, owner: usize) {
+    pub fn close_all(&mut self, owner: u64) {
         let own = self.places.iter_mut().filter(|it| it.owner == Some(owner));
         own.for_each(|endpoint| endpoint.owner = None);
     }
@@ -98,7 +98,7 @@ impl Endpoints {
     /// uses.
     pub fn carry<'a>(
         &self,
-        owner: usize,
+        owner: u64,
         number: u64,
         data: &[u8],
         carried: &'a mut Carried,
@@ -113,7 +113,7 @@ impl Endpoints {
 
     /// Keep the answer to a ping. Returns the owner of its endpoint, if there
     /// is one with room.
-    pub fn arrive(&mut self, answer: &Answer) -> Option<usize> {
+    pub fn arrive(&mut self, answer: &Answer) -> Option<u64> {
         let (number, data) = answer.echo.data.split_first_chunk::<NUMBER>()?;
         let number = u64::from_be_bytes(*number);
         let mut open = self.places.iter_mut().filter(|it| it.owner.is_some());
@@ -130,7 +130,7 @@ impl Endpoints {
     }
 
     /// The oldest datagram at an endpoint.
-    pub fn first(&self, owner: usize, number: u64) -> Result<(SocketAddrV4, &[u8])> {
+    pub fn first(&self, owner: u64, number: u64) -> Result<(SocketAddrV4, &[u8])> {
         let endpoint = &self.places[self.place(owner, number)?];
         if endpoint.count == 0 {
             return Err(Failure::Again);
@@ -139,7 +139,7 @@ impl Endpoints {
         Ok((kept.from, &kept.data[..kept.length]))
     }
 
-    pub fn remove_first(&mut self, owner: usize, number: u64) {
+    pub fn remove_first(&mut self, owner: u64, number: u64) {
         if let Ok(place) = self.place(owner, number) {
             let endpoint = &mut self.places[place];
             endpoint.first = (endpoint.first + 1) % KEPT;
@@ -147,7 +147,7 @@ impl Endpoints {
         }
     }
 
-    fn place(&self, owner: usize, number: u64) -> Result<usize> {
+    fn place(&self, owner: u64, number: u64) -> Result<usize> {
         let mut places = self.places.iter();
         let place = places.position(|it| it.owner == Some(owner) && it.number == number);
         place.ok_or(Failure::NotFound)
@@ -165,7 +165,7 @@ mod tests {
     const THERE: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
 
     /// Let the answer to a ping of this endpoint arrive.
-    fn arrive(endpoints: &mut Endpoints, endpoint: u64, number: u16, data: &[u8]) -> Option<usize> {
+    fn arrive(endpoints: &mut Endpoints, endpoint: u64, number: u16, data: &[u8]) -> Option<u64> {
         let data = [&endpoint.to_be_bytes(), data].concat();
         let echo = Echo {
             answer: true,
@@ -177,7 +177,7 @@ mod tests {
     }
 
     /// Take all that waits at an endpoint. Returns the numbers of the pings.
-    fn numbers(endpoints: &mut Endpoints, owner: usize, number: u64) -> Vec<u16> {
+    fn numbers(endpoints: &mut Endpoints, owner: u64, number: u64) -> Vec<u16> {
         let mut numbers = Vec::new();
         while let Ok((from, _)) = endpoints.first(owner, number) {
             numbers.push(from.port());
@@ -268,7 +268,7 @@ mod tests {
     #[test]
     fn nobody_can_take_all_places() {
         let mut endpoints = Box::new(Endpoints::EMPTY);
-        for owner in 0..ENDPOINTS / EACH {
+        for owner in 0..(ENDPOINTS / EACH) as u64 {
             for _ in 0..EACH {
                 endpoints.open(owner).unwrap();
             }

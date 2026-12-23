@@ -65,6 +65,7 @@ fn run(report: &mut Report) -> core::result::Result<(), Broken> {
     report.still(READY, start_watch(&space, &budget))?;
     let mut one = report.still(READY, Client::new(&service, 1, &space, &budget))?;
     let mut two = report.still(READY, Client::new(&service, 2, &space, &budget))?;
+    let first = report.still(READY, one.open())?;
     // All other tests rely on this.
     report.holds(WAITING, one.waiting(&space))?;
     report.holds(WHOLE, one.lengths())?;
@@ -73,7 +74,7 @@ fn run(report: &mut Report) -> core::result::Result<(), Broken> {
     report.holds(RULES, one.rules())?;
     report.holds(OLD, one.old_attachment())?;
     report.holds(APART, one.apart(&mut two))?;
-    report.holds(ROOM, one.room(&mut two))?;
+    report.holds(ROOM, one.room(&mut two, &service, &space))?;
     report.holds(PLACES, one.places(&mut two, &service, &space))?;
     report.holds(TAKEN, taken(&service, &space, &budget, &mut one))?;
     report.holds(VISITORS, visitors(&service, &budget, ATTACH))?;
@@ -81,7 +82,7 @@ fn run(report: &mut Report) -> core::result::Result<(), Broken> {
     let shared = report.still(READY, budget.memory(1).map_err(|_| "no memory"))?;
     let crowded = crowd(&service, &shared, 3, ATTACH, Failure::Busy as u64);
     report.holds(CROWD, crowded.and_then(|()| one.exchange(1, b"still here")))?;
-    report.holds(RESTARTED, one.restarted())
+    report.holds(RESTARTED, one.restarted(first))
 }
 
 fn start_watch(space: &Space, budget: &Budget) -> Outcome {
@@ -222,7 +223,7 @@ impl<'a> Client<'a> {
         for (number, length) in lengths.chain([LONGEST_ECHO - 1, LONGEST_ECHO]).enumerate() {
             self.send(endpoint, number as u16, &data[..length])?;
             // It has been taken, so this must not change it.
-            self.inet.memory.copy_in(ADDRESS, &[0xee; 64]);
+            self.inet.memory().copy_in(ADDRESS, &[0xee; 64]);
             self.answered(endpoint, number as u16, &data[..length])?;
         }
         ensure(self.is_empty(endpoint), "an answer came twice")?;
@@ -311,7 +312,7 @@ impl<'a> Client<'a> {
             Failure::TooLong,
         )?;
         // An address that stands for no IPv4 address.
-        self.inet.memory.copy_in(0, &[0x20; ADDRESS]);
+        self.inet.memory().copy_in(0, &[0x20; ADDRESS]);
         refused(self.ask(SEND, number, good), Failure::Unreachable)?;
         for address in [
             Ipv4Addr::UNSPECIFIED,
@@ -428,21 +429,42 @@ impl<'a> Client<'a> {
         other.inet.close(theirs).map_err(|_| "closing failed")
     }
 
-    fn room(&mut self, other: &mut Self) -> Outcome {
-        let endpoint = self.open()?;
-        // Nobody has these addresses, so a provider may keep what is sent there
-        // until it gives up.
+    /// Send to addresses that nobody has, until there is no more room. A
+    /// provider may keep what is sent there until it gives up. Returns where the
+    /// refused datagram should have gone, if one was.
+    fn fill(&mut self, endpoint: Endpoint) -> Result<Option<SocketAddrV4>> {
         for host in 100..200 {
             let to = SocketAddrV4::new(Ipv4Addr::new(10, 0, 2, host), 1);
             match self.inet.send(endpoint, to, b"to nobody") {
-                Ok(()) => continue,
-                Err(Failure::Again) => {}
+                Ok(()) => {}
+                Err(Failure::Again) => return Ok(Some(to)),
                 Err(_) => return Err("a send failed"),
             }
+        }
+        Ok(None)
+    }
+
+    fn room(&mut self, other: &mut Self, service: &Channel, space: &Space) -> Outcome {
+        let budget = self.budget.create(4, 8).map_err(|_| "no budget")?;
+        let mut short = Client::new(service, 4, space, &budget)?;
+        let endpoint = short.open()?;
+        short.fill(endpoint)?;
+        drop(short);
+        budget.destroy().map_err(|_| "no budget")?;
+        // The next client may be kept in the same place as that one.
+        let budget = self.budget.create(4, 8).map_err(|_| "no budget")?;
+        let next = Client::new(service, 5, space, &budget)?;
+        let to = SocketAddrV4::new(Ipv4Addr::new(10, 0, 2, 200), 1);
+        let sent = next.inet.send(next.open()?, to, b"to nobody");
+        ensure(sent.is_ok(), "it pays for a client that has ended")?;
+        drop(next);
+        budget.destroy().map_err(|_| "no budget")?;
+
+        let endpoint = self.open()?;
+        if let Some(to) = self.fill(endpoint)? {
             other.exchange(7, b"not in the way")?;
             // Nothing arrives here that could end the wait.
             self.send_to(endpoint, to, b"to nobody")?;
-            break;
         }
         self.inet.close(endpoint).map_err(|_| "closing failed")
     }
@@ -514,7 +536,8 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
-    fn restarted(&mut self) -> Outcome {
+    /// `first` was the first endpoint of this test.
+    fn restarted(&mut self, first: Endpoint) -> Outcome {
         let endpoint = self.open()?;
         let before = self.inet.attachment();
         let system = startup::channel(system::NAME);
@@ -525,6 +548,11 @@ impl<'a> Client<'a> {
         ensure(self.inet.attachment() != before, "a number came twice")?;
         let gone = self.inet.receive(endpoint, &mut []);
         ensure(gone == Err(Failure::NotFound), "an endpoint is still open")?;
+        // Providers that count in the same way must not begin at the same number.
+        ensure(
+            self.open()? != first,
+            "an endpoint has the name of an old one",
+        )?;
         self.exchange(3, b"after a restart")
     }
 }

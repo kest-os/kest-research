@@ -61,7 +61,7 @@ fn ping(host: &mut Host, to: Ipv4Addr, number: u16, now: u64) -> Frames {
     ping_as(0, host, to, number, now)
 }
 
-fn ping_as(owner: usize, host: &mut Host, to: Ipv4Addr, number: u16, now: u64) -> Frames {
+fn ping_as(owner: u64, host: &mut Host, to: Ipv4Addr, number: u16, now: u64) -> Frames {
     sent(|mut send| {
         let result = host.send_echo(owner, to, &echo(number, b"data"), now, &mut send);
         assert!([Ok(()), Err(Failure::Again)].contains(&result));
@@ -403,7 +403,7 @@ fn near(number: usize) -> Ipv4Addr {
 
 /// Ping this address for a client that has few others.
 fn ping_near(host: &mut Host, number: usize, now: u64) -> Frames {
-    ping_as(number / EACH, host, near(number), 1, now)
+    ping_as((number / EACH) as u64, host, near(number), 1, now)
 }
 
 /// As many as the host remembers if it does not know the router.
@@ -425,24 +425,55 @@ fn a_new_neighbour_takes_the_place_of_the_oldest() {
     assert_eq!(read_arp(&ping(&mut here, near(0), 1, now)[0]).to.1, near(0));
 }
 
-/// A client that sends to many silent addresses only hurts itself.
+/// A client that sends to many addresses only hurts itself, whether or not
+/// they answer.
 #[test]
 fn a_client_waits_for_few_neighbours_at_a_time() {
+    for answered in [false, true] {
+        let mut here = host(HERE);
+        let mut asks = |owner, number, now| {
+            let asked = !ping_as(owner, &mut here, near(number), 1, now).is_empty();
+            if asked && answered {
+                receive(&mut here, &answer(near(number)), now);
+            }
+            asked
+        };
+        for number in 0..20 {
+            assert_eq!(asks(7, number, number as u64), number < EACH);
+        }
+        for number in 20..20 + EACH {
+            assert!(asks(8, number, SECOND - 1));
+        }
+        // A place that is in use for a second can be given to someone else. Those
+        // who are silent are asked twice more.
+        let later = if answered { SECOND } else { 3 * SECOND };
+        let mut frames = 0;
+        for now in [SECOND, 2 * SECOND] {
+            frames += tick(&mut here, now).len();
+        }
+        assert_eq!(frames > 0, !answered);
+        assert!(!ping_as(7, &mut here, near(10), 1, later).is_empty());
+    }
+}
+
+/// Whoever was refused because of its own limit hears when to try again.
+#[test]
+fn a_client_hears_when_it_may_ask_for_more_neighbours() {
     let mut here = host(HERE);
-    let asks =
-        |here: &mut Host, owner, number| !ping_as(owner, here, near(number), 1, 0).is_empty();
-    for number in 0..20 {
-        assert_eq!(asks(&mut here, 7, number), number < EACH);
+    for number in 0..EACH {
+        let now = 10 * number as u64;
+        assert_eq!(ping(&mut here, near(number), 1, now).len(), 1);
+        receive(&mut here, &answer(near(number)), now);
     }
-    for number in 20..20 + EACH {
-        assert!(asks(&mut here, 8, number));
-    }
-    // Once one has answered, there is room for the next.
     here.has_room();
-    receive(&mut here, &answer(near(0)), 0);
+    let first = near(EACH);
+    assert!(ping(&mut here, first, 1, 100).is_empty());
+    let due = here.tick(100, &mut |_| {}).unwrap();
+    assert_eq!(due, SECOND);
+    assert!(!here.has_room());
+    tick(&mut here, due);
     assert!(here.has_room());
-    assert!(asks(&mut here, 7, 10));
-    assert!(!asks(&mut here, 7, 11));
+    assert_eq!(ping(&mut here, first, 1, due).len(), 1);
 }
 
 /// Without the router nobody reaches anything outside of the network.
@@ -560,7 +591,10 @@ fn a_silent_neighbour_leaves_when_nobody_wants_it() {
 /// Whoever was refused hears when to try again, whatever makes the room.
 #[test]
 fn a_refused_packet_is_taken_once_there_is_room() {
-    let send = |here: &mut Host, to, now| here.send_echo(0, to, &echo(1, &[]), now, &mut |_| {});
+    let send_as = |owner, here: &mut Host, to, now| {
+        here.send_echo(owner, to, &echo(1, &[]), now, &mut |_| {})
+    };
+    let send = |here: &mut Host, to, now| send_as(0, here, to, now);
     // The card gets known.
     let mut here = host(HERE);
     assert_eq!(send(&mut here, THERE, 0), Ok(()));
@@ -602,18 +636,24 @@ fn a_refused_packet_is_taken_once_there_is_room() {
     // can go long before it would be forgotten.
     let mut here = host(HERE);
     for number in 0..OTHERS {
-        assert_eq!(send(&mut here, near(number), number as u64), Ok(()));
+        let sent = send_as(
+            (number / EACH) as u64,
+            &mut here,
+            near(number),
+            number as u64,
+        );
+        assert_eq!(sent, Ok(()));
         receive(&mut here, &answer(near(number)), number as u64);
     }
     here.has_room();
     let last = near(OTHERS);
-    assert_eq!(send(&mut here, last, 100), Err(Failure::Again));
+    assert_eq!(send_as(99, &mut here, last, 100), Err(Failure::Again));
     let due = here.tick(100, &mut |_| {}).unwrap();
     assert!(!here.has_room());
     assert_eq!(due, SECOND, "when the first of them can go");
     tick(&mut here, due);
     assert!(here.has_room());
-    assert_eq!(send(&mut here, last, due), Ok(()));
+    assert_eq!(send_as(99, &mut here, last, due), Ok(()));
 }
 
 /// It must not matter whether the answer or the timer is handled first.

@@ -1,5 +1,5 @@
 promise inet: nothing reaches the endpoints of an old attachment
 scenario inet-virtio
 file user/kest/src/inet.rs
-- client.filter(|client| client.attachment == attachment);
-+ client.filter(|_| true);
+- clients.find(|it| (it.badge, it.attachment) == (badge, attachment));
++ clients.find(|it| it.badge == badge);

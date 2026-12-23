@@ -50,7 +50,9 @@ struct Ping<'a> {
     /// Counts the pings, and when this one began.
     number: u16,
     start: u64,
-    sent: bool,
+    is_sent: bool,
+    /// How many were sent.
+    sent: u32,
 }
 
 /// Returns how many pings were answered.
@@ -63,20 +65,21 @@ fn run(service: Channel, target: Ipv4Addr) -> Result<u32> {
         target,
         number: 0,
         start: 0,
-        sent: false,
+        is_sent: false,
+        sent: 0,
     };
     let mut answered = 0;
     while ping.number < PINGS {
         ping.number += 1;
         ping.start = now();
-        ping.sent = false;
+        ping.is_sent = false;
         let number = ping.number;
         let mut missing = true;
         // Until the next ping is due, late answers can still arrive.
         while now() < ping.start + SECOND && (missing || number < PINGS) {
             match ping.step() {
                 Ok(None) => {}
-                Ok(Some((answer, time))) if answer == number && missing && time < SECOND => {
+                Ok(Some((_, Some(time)))) if missing && time < SECOND => {
                     missing = false;
                     answered += 1;
                     println!("{target}: answer {number} after {} us", time / 1000);
@@ -94,17 +97,18 @@ fn run(service: Channel, target: Ipv4Addr) -> Result<u32> {
             println!("{target}: no answer {number}");
         }
     }
+    println!("{target}: {} sent, {answered} answered", ping.sent);
     Ok(answered)
 }
 
 impl Ping<'_> {
     /// Send the ping unless that is done, and look for an answer. If there is
     /// none, wait until something happens. Returns the number of the ping that
-    /// was answered, and how long that took.
-    fn step(&mut self) -> Result<Option<(u16, u64)>> {
+    /// was answered and, if that is this one, how long it took.
+    fn step(&mut self) -> Result<Option<(u16, Option<u64>)>> {
         const TIME: usize = size_of::<u64>();
         let mut data = [0; TIME + TEXT.len()];
-        if !self.sent {
+        if !self.is_sent {
             data[..TIME].copy_from_slice(&self.start.to_le_bytes());
             data[TIME..].copy_from_slice(TEXT);
             let to = SocketAddrV4::new(self.target, self.number);
@@ -113,7 +117,8 @@ impl Ping<'_> {
                 // If the service was lost, nobody knows whether it has sent
                 // this one. Another try could send it twice.
                 result => {
-                    self.sent = matches!(result, Ok(()) | Err(Failure::Lost));
+                    self.is_sent = matches!(result, Ok(()) | Err(Failure::Lost));
+                    self.sent += u32::from(self.is_sent);
                     result?;
                 }
             }
@@ -122,11 +127,11 @@ impl Ping<'_> {
             Err(Failure::Again) => return self.inet.wait(self.start + SECOND).map(|_| None),
             received => received?,
         };
-        let (time, text) = data.split_at(TIME);
+        let (start, text) = data.split_at(TIME);
         if *from.ip() != self.target || length != data.len() || text != TEXT {
             return Ok(None);
         }
-        let start = u64::from_le_bytes(time.try_into().expect("it has eight bytes"));
-        Ok(Some((from.port(), now().saturating_sub(start))))
+        let same = from.port() == self.number && start == self.start.to_le_bytes();
+        Ok(Some((from.port(), same.then(|| now() - self.start))))
     }
 }

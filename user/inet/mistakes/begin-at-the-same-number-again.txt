@@ -1,0 +1,4 @@
+promise inet: the next provider knows nothing of the client
+scenario inet-virtio
+file user/inet/src/bin/inet.rs
+- endpoints.count_from(now());

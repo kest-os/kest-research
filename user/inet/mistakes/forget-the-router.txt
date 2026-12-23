@@ -1,6 +1,0 @@
-test host::tests::there_is_always_a_place_for_the_router
-file user/inet/src/host.rs
-- known = true;
-- continue;
-+ known = true;
-+ neighbour.asked_at

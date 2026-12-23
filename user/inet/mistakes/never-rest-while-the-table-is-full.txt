@@ -1,4 +1,4 @@
 test host::tests::there_is_always_a_place_for_the_router
 file user/inet/src/host.rs
-- if self.crowded && free > now {
-+ if self.crowded {
+- if self.crowded.is_some() && neighbour.can_go_at() > now {
++ if self.crowded.is_some() {

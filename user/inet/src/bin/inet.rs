@@ -97,21 +97,21 @@ fn settings(arguments: &[u8]) -> Option<Settings> {
 }
 
 impl Network for Internet<'_> {
-    fn open(&mut self, owner: usize, kind: Kind) -> Result<u64> {
+    fn open(&mut self, owner: u64, kind: Kind) -> Result<u64> {
         match kind {
             Kind::Echo => self.endpoints.open(owner),
         }
     }
 
-    fn close(&mut self, owner: usize, endpoint: u64) -> Result<()> {
+    fn close(&mut self, owner: u64, endpoint: u64) -> Result<()> {
         self.endpoints.close(owner, endpoint)
     }
 
-    fn close_all(&mut self, owner: usize) {
+    fn close_all(&mut self, owner: u64) {
         self.endpoints.close_all(owner);
     }
 
-    fn send(&mut self, owner: usize, endpoint: u64, to: SocketAddrV4, data: &[u8]) -> Result<()> {
+    fn send(&mut self, owner: u64, endpoint: u64, to: SocketAddrV4, data: &[u8]) -> Result<()> {
         let mut carried = [0; _];
         let echo = Echo {
             answer: false,
@@ -125,11 +125,11 @@ impl Network for Internet<'_> {
         self.host.send_echo(owner, *to.ip(), &echo, now(), send)
     }
 
-    fn first(&self, owner: usize, endpoint: u64) -> Result<(SocketAddrV4, &[u8])> {
+    fn first(&self, owner: u64, endpoint: u64) -> Result<(SocketAddrV4, &[u8])> {
         self.endpoints.first(owner, endpoint)
     }
 
-    fn remove_first(&mut self, owner: usize, endpoint: u64) {
+    fn remove_first(&mut self, owner: u64, endpoint: u64) {
         self.endpoints.remove_first(owner, endpoint);
     }
 

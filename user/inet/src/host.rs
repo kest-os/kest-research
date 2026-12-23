@@ -14,8 +14,9 @@ use kest::inet::{Failure, Result};
 
 /// How many neighbours the host remembers.
 const NEIGHBOURS: usize = 32;
-/// For how many of them one client can wait at the same time. Otherwise a
-/// client that sends to many silent addresses would leave no room for others.
+/// How many places a single client can hold that nobody else may take yet.
+/// Otherwise a client that sends to many addresses would leave no room for
+/// others.
 const EACH: usize = 4;
 /// How often it asks a neighbour for its card before it gives up.
 const QUESTIONS: u32 = 3;
@@ -98,8 +99,9 @@ impl Neighbours {
 /// Another host on the same network.
 struct Neighbour {
     address: Ipv4Addr,
-    /// The client whose packet made this host ask for the card.
-    owner: Option<usize>,
+    /// The client whose packet made this host ask for the card, or nobody if the
+    /// host itself wanted to send one.
+    owner: Option<u64>,
     /// Not known until it answers.
     card: Option<Hardware>,
     /// A packet for it that waits until the card is known.
@@ -122,10 +124,14 @@ impl Neighbour {
         self.due() <= now && (self.card.is_some() || self.asked == QUESTIONS)
     }
 
-    /// Whether another may take its place. If this host forgot someone whom it
-    /// has just asked, it could ask again too soon.
+    /// Whether another may take its place, if its card is known. If this host
+    /// forgot someone whom it has just asked, it could ask again too soon.
     fn can_go(&self, now: u64) -> bool {
-        self.card.is_some() && self.asked_at + PATIENCE <= now
+        self.card.is_some() && self.can_go_at() <= now
+    }
+
+    fn can_go_at(&self) -> u64 {
+        self.asked_at + PATIENCE
     }
 }
 
@@ -135,8 +141,8 @@ pub struct Host<'a> {
     card: Hardware,
     settings: Settings,
     neighbours: &'a mut [Option<Neighbour>; NEIGHBOURS],
-    /// A packet was refused because every place for a neighbour was taken.
-    crowded: bool,
+    /// Since when someone waits for a place for a neighbour.
+    crowded: Option<u64>,
     /// A packet that was refused with [`Failure::Again`] may be taken now.
     room: bool,
 }
@@ -155,7 +161,7 @@ impl<'a> Host<'a> {
             card,
             settings,
             neighbours: &mut neighbours.0,
-            crowded: false,
+            crowded: None,
             room: false,
         })
     }
@@ -171,7 +177,7 @@ impl<'a> Host<'a> {
     /// packet waits for each of them.
     pub fn send_echo(
         &mut self,
-        owner: usize,
+        owner: u64,
         to: Ipv4Addr,
         echo: &Echo,
         now: u64,
@@ -277,11 +283,9 @@ impl<'a> Host<'a> {
         }
         let neighbours = self.neighbours.iter().flatten();
         let due = neighbours.map(|neighbour| {
-            // Someone wants a place, and from then on this one may be free. If
-            // it could go already, it is kept for another reason.
-            let free = neighbour.asked_at + PATIENCE;
-            if self.crowded && free > now {
-                free
+            // Someone may wait until this neighbour can go.
+            if self.crowded.is_some() && neighbour.can_go_at() > now {
+                neighbour.can_go_at()
             } else {
                 neighbour.due()
             }
@@ -297,9 +301,12 @@ impl<'a> Host<'a> {
                 self.room = true;
             }
         }
-        if self.crowded && self.free_place(false, now).is_some() {
-            self.crowded = false;
-            self.room = true;
+        if let Some(since) = self.crowded {
+            let mut neighbours = self.neighbours.iter().flatten();
+            if neighbours.any(|it| it.can_go(now) && !it.can_go(since)) {
+                self.crowded = None;
+                self.room = true;
+            }
         }
     }
 
@@ -339,7 +346,7 @@ impl<'a> Host<'a> {
     /// card is known.
     fn deliver(
         &mut self,
-        owner: Option<usize>,
+        owner: Option<u64>,
         to: Ipv4Addr,
         mut frame: Frame,
         now: u64,
@@ -352,13 +359,8 @@ impl<'a> Host<'a> {
             send(&frame);
             return Ok(());
         }
-        let silent = self.neighbours.iter().flatten();
-        let silent = silent.filter(|it| it.card.is_none() && it.owner == owner);
-        if owner.is_some() && silent.count() >= EACH {
-            return Err(Failure::Again);
-        }
-        let Some(place) = self.free_place(self.settings.router == Some(to), now) else {
-            self.crowded = true;
+        let Some(place) = self.free_place(owner, to, now) else {
+            self.crowded.get_or_insert(now);
             return Err(Failure::Again);
         };
         self.neighbours[place] = Some(Neighbour {
@@ -374,29 +376,25 @@ impl<'a> Host<'a> {
     }
 
     /// A place for a new neighbour: a free one or, if there is none, that of the
-    /// one that would be forgotten first. Everybody needs the router. So it
-    /// never loses its place, and the last one is kept for it.
-    fn free_place(&self, for_router: bool, now: u64) -> Option<usize> {
-        let router = self.settings.router;
-        let mut known = false;
-        let mut count = 0;
-        let mut first = None;
-        for (place, slot) in self.neighbours.iter().enumerate() {
-            let since = match slot {
-                None => 0,
-                Some(neighbour) if Some(neighbour.address) == router => {
-                    known = true;
-                    continue;
-                }
-                Some(neighbour) if neighbour.can_go(now) => neighbour.asked_at,
-                Some(_) => continue,
-            };
-            count += 1;
-            let candidate = (since, place);
-            first = Some(first.map_or(candidate, |first: (u64, usize)| first.min(candidate)));
+    /// one that would be forgotten first. If there is a router, the first place
+    /// is only for it, because everybody needs it.
+    fn free_place(&self, owner: Option<u64>, to: Ipv4Addr, now: u64) -> Option<usize> {
+        if self.settings.router == Some(to) {
+            return Some(0);
         }
-        let kept = usize::from(router.is_some() && !known && !for_router);
-        first.filter(|_| count > kept).map(|(_, place)| place)
+        let first = usize::from(self.settings.router.is_some());
+        let others = &self.neighbours[first..];
+        let own = others.iter().flatten().filter(|it| it.owner == owner);
+        if own.filter(|it| !it.can_go(now)).count() >= EACH {
+            return None;
+        }
+        let free = (first..)
+            .zip(others)
+            .filter_map(|(place, slot)| match slot {
+                None => Some((0, place)),
+                Some(neighbour) => neighbour.can_go(now).then_some((neighbour.asked_at, place)),
+            });
+        free.min().map(|(_, place)| place)
     }
 }
 
