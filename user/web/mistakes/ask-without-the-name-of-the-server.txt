@@ -1,0 +1,5 @@
+test http::tests::a_request_has_the_format_that_servers_know
+file user/web/src/http.rs
+- write!(self, "GET {root}{page} HTTP/1.1\r\nHost: {host}")?;
++ let _ = host;
++ write!(self, "GET {root}{page} HTTP/1.1\r\nHost: ")?;

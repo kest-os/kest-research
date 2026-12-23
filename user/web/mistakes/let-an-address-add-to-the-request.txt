@@ -1,0 +1,4 @@
+test http::tests::an_address_cannot_change_the_request
+file user/web/src/http.rs
+- let is_plain = text.bytes().all(|byte| byte.is_ascii_graphic());
++ let is_plain = true;

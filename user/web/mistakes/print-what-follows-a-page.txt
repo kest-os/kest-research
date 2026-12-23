@@ -1,0 +1,5 @@
+test http::tests::a_page_ends_where_the_answer_says
+file user/web/src/http.rs
+- let most = room.len().min(usize::try_from(*left).unwrap_or(usize::MAX));
++ let most = room.len();
++ *left = (*left).max(most as u64);

@@ -1,0 +1,6 @@
+# A page comes in pieces and tries to clear the screen.
+main get http://page.test/ 10.0.2.3
+service inet check-web-server -
+expect This is for é
+expect �[2Jok
+code 0

@@ -1,0 +1,4 @@
+test http::tests::what_comes_before_a_page_ends
+file user/web/src/http.rs
+- *left = left.checked_sub(1).ok_or(Failure::Damaged)?;
++ *left = left.saturating_sub(1);

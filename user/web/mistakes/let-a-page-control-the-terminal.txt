@@ -1,0 +1,4 @@
+test text::tests::what_a_terminal_obeys_is_not_printed
+file user/web/src/text.rs
+- character.is_control() && !['\n', '\t'].contains(&character)
++ character.is_ascii_control() && !['\n', '\t'].contains(&character)

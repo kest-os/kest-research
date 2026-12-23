@@ -1,0 +1,4 @@
+test http::tests::some_answers_have_no_page
+file user/web/src/http.rs
+- (204 | 304, ..) => Rest::Bytes(0),
++ (204, ..) => Rest::Bytes(0),

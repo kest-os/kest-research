@@ -1,0 +1,4 @@
+test text::tests::what_is_printed_next_begins_on_its_own_line
+file user/web/src/text.rs
+- if is_in_line || kept > 0 {
++ if kept > 0 {

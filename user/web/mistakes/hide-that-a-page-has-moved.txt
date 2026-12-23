@@ -1,0 +1,4 @@
+test http::tests::a_page_can_have_moved
+file user/web/src/http.rs
+- head.moved = Some(line);
++ head.moved = None;

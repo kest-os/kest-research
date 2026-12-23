@@ -215,6 +215,8 @@ A UDP datagram does not say which program it is for, only which port. When a pro
 
 A program that knows only the name of another machine uses the library [`names`](../user/names/src/lib.rs), as [`lookup`](../user/names/src/bin/lookup.rs) does. It asks a name server for the address, through a connection of the program itself. So the program needs nothing but `inet`, and an answer that makes the library fail harms only this program. Nothing in Kest knows a name server yet. The user has to give its address, as in `with inet lookup NAME SERVER`.
 
+The program [`get`](../user/web/src/bin/get.rs) prints the source of a web page: `with inet get http://NAME/PAGE NAME-SERVER`. It takes every page for UTF-8 and [replaces](../user/web/src/text.rs) the characters that a terminal would obey instead of showing them. Otherwise a page could delete what is on the screen or pretend to be the shell. It only knows HTTP. Most web sites use it only to say that the page is at an address with `https`, which needs encryption.
+
 Whatever arrives from a network can be wrong, by accident or on purpose. A packet that is cut short, damaged or not supported is dropped, as if it had got lost on the way.
 
 ## The reference machine
