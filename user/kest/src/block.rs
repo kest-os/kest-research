@@ -169,21 +169,30 @@ impl<'a> Block<'a> {
         self.memory.len()
     }
 
+    /// Read whole sectors into the start of the memory.
+    pub fn fetch(&self, sector: u64, bytes: usize) -> Result<()> {
+        self.ask([READ, sector, count(bytes)?, 0]).map(|_| ())
+    }
+
+    /// Write whole sectors from the start of the memory.
+    pub fn send(&self, sector: u64, bytes: usize) -> Result<()> {
+        self.ask([WRITE, sector, count(bytes)?, 0]).map(|_| ())
+    }
+
     /// Read whole sectors into `bytes`.
     pub fn read(&self, sector: u64, bytes: &mut [u8]) -> Result<()> {
-        self.ask([READ, sector, count(bytes.len())?, 0])?;
+        self.fetch(sector, bytes.len())?;
         self.memory.copy_out(0, bytes);
         Ok(())
     }
 
     /// Write whole sectors from `bytes`.
     pub fn write(&self, sector: u64, bytes: &[u8]) -> Result<()> {
-        let count = count(bytes.len())?;
         if bytes.len() > self.memory.len() {
             return Err(Failure::Invalid);
         }
         self.memory.copy_in(0, bytes);
-        self.ask([WRITE, sector, count, 0]).map(|_| ())
+        self.send(sector, bytes.len())
     }
 
     pub fn flush(&self) -> Result<()> {

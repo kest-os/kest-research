@@ -9,6 +9,7 @@
 //! Nothing on the disk says which blocks are free. [`Volume::open`] finds
 //! out by following every pointer, and checks all of them on the way.
 
+mod batch;
 mod format;
 #[cfg(test)]
 mod tests;
@@ -16,17 +17,26 @@ mod usage;
 
 pub use format::{BLOCK, Page};
 
+use batch::Batch;
+use core::ops::Range;
 use format::{
     FANOUT, MAX_HEIGHT, Pointer, RECORDS, Record, Root, SLOTS, TABLES, blocks, height, span,
 };
 use kest::files::{Failure, File, Name, Result};
 use usage::Usage;
 
-/// Blocks that move between the store and a disk. A failure means that the
-/// disk refused, and that each sector of a write holds its old or new value.
+/// A disk, and the memory that blocks pass through on their way. A failure
+/// means that the disk refused, and that each sector of a write holds its old
+/// or new value.
 pub trait Disk {
-    fn read(&mut self, block: u32, page: &mut Page) -> Result<()>;
-    fn write(&mut self, block: u32, page: &Page) -> Result<()>;
+    /// How many blocks the memory holds, at least one.
+    fn capacity(&self) -> u32;
+    fn copy_out(&self, at: u32, page: &mut Page);
+    fn copy_in(&mut self, at: u32, page: &Page);
+    /// Read blocks into the memory, from its start.
+    fn read(&mut self, blocks: Range<u32>) -> Result<()>;
+    /// Write blocks from the start of the memory.
+    fn write(&mut self, blocks: Range<u32>) -> Result<()>;
     /// Every write so far survives a crash.
     fn flush(&mut self) -> Result<()>;
 }
@@ -118,7 +128,7 @@ type Sink<'a> = &'a mut dyn FnMut(usize, &[u8]) -> Result<()>;
 
 /// An open store.
 pub struct Volume<'a, D> {
-    disk: D,
+    disk: Batch<D>,
     blocks: u32,
     usage: Usage<'a>,
     tables: &'a mut Tables,
@@ -154,7 +164,7 @@ impl<'a, D: Disk> Volume<'a, D> {
         tables.files.fill(None);
         tables.held.fill(None);
         let mut volume = Self {
-            disk,
+            disk: Batch::new(disk, blocks),
             blocks,
             usage: Usage::new(bitmaps, blocks),
             tables,
@@ -268,6 +278,7 @@ impl<'a, D: Disk> Volume<'a, D> {
                 && (level == 0
                     || (0..FANOUT).all(|at| Pointer::get(page, at).is_valid(self.blocks)));
             if !intact {
+                self.disk.forget();
                 return Err(Failure::Device);
             }
         }
@@ -296,8 +307,11 @@ impl<'a, D: Disk> Volume<'a, D> {
         Pointer::get(&self.tables.pages[level], index)
     }
 
-    /// Give up the blocks that are no longer needed, whichever they are.
+    /// Wait for the writes of a step. Then give up the blocks that are no
+    /// longer needed, whichever they are.
     fn finish<T>(&mut self, change: &Change, result: Result<T>) -> Result<T> {
+        let written = self.disk.settle();
+        let result = result.and_then(|value| written.map(|()| value));
         let list = match result {
             Ok(_) => &change.replaced,
             Err(_) => &change.taken,

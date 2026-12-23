@@ -4,6 +4,7 @@
 #![no_main]
 
 use core::cell::UnsafeCell;
+use core::ops::Range;
 use kest::block::{self, Block, SECTOR};
 use kest::files::{Failure, File, Name, Result, Store, serve};
 use kest::map::{Buffer, Lent};
@@ -17,6 +18,10 @@ const SECTORS: u64 = (BLOCK / SECTOR) as u64;
 /// One bit for each block of 32 GiB. What lies behind is not used, and a disk
 /// of more than twice that size is refused.
 const WORDS: usize = (32 << 30) / BLOCK / 64;
+
+/// Blocks that one request to the disk can move. A step of the volume writes
+/// fewer.
+const TRANSFER: u32 = 32;
 
 /// Too large for the stack.
 struct Large {
@@ -57,12 +62,26 @@ fn done(result: block::Result<()>) -> Result<()> {
 }
 
 impl Disk for Service<'_> {
-    fn read(&mut self, block: u32, page: &mut Page) -> Result<()> {
-        done(self.block.read(u64::from(block) * SECTORS, page))
+    fn capacity(&self) -> u32 {
+        TRANSFER
     }
 
-    fn write(&mut self, block: u32, page: &Page) -> Result<()> {
-        done(self.block.write(u64::from(block) * SECTORS, page))
+    fn copy_out(&self, at: u32, page: &mut Page) {
+        self.block.memory.copy_out(at as usize * BLOCK, page);
+    }
+
+    fn copy_in(&mut self, at: u32, page: &Page) {
+        self.block.memory.copy_in(at as usize * BLOCK, page);
+    }
+
+    fn read(&mut self, blocks: Range<u32>) -> Result<()> {
+        let sector = u64::from(blocks.start) * SECTORS;
+        done(self.block.fetch(sector, blocks.len() * BLOCK))
+    }
+
+    fn write(&mut self, blocks: Range<u32>) -> Result<()> {
+        let sector = u64::from(blocks.start) * SECTORS;
+        done(self.block.send(sector, blocks.len() * BLOCK))
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -123,11 +142,11 @@ fn main() -> u64 {
     // SAFETY: This is the only place that refers to it, and `main` runs once.
     let large = unsafe { &mut *LARGE.0.get() };
     let space = startup::space();
-    let page = || startup::budget().memory(BLOCK as u64 / PAGE);
-    let Ok(buffer) = page().and_then(|memory| Buffer::new(&space, memory)) else {
+    let memory = |blocks| startup::budget().memory(u64::from(blocks) * BLOCK as u64 / PAGE);
+    let Ok(buffer) = memory(1).and_then(|memory| Buffer::new(&space, memory)) else {
         return UNUSABLE;
     };
-    let Ok(memory) = page() else {
+    let Ok(memory) = memory(TRANSFER) else {
         return UNUSABLE;
     };
     let service = Channel::from_raw(startup::require(block::NAME));
