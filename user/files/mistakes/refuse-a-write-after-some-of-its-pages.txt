@@ -1,0 +1,5 @@
+promise files: a write that loses its memory says whether it changed anything
+scenario files-treefs
+file user/kest/src/map.rs
+- if failure == Taken.into() {
++ if false {

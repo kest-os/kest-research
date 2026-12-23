@@ -49,7 +49,9 @@
 //!   one that takes a file for a directory or the other way around, puts a
 //!   directory below itself, or renames or removes the root. One that does
 //!   not fit is refused with [`Failure::NoSpace`]. None of them changes
-//!   anything.
+//!   anything, and neither does a request without memory. After
+//!   [`Failure::Device`] a part of the request may be done. That is also the
+//!   answer if a client takes its memory away during a write.
 //! - At least 64 files and directories, files of at least a quarter of the
 //!   disk and at least a third of the disk in total are possible.
 //! - **If the provider ends, the next one finds exactly the state of the
@@ -92,7 +94,7 @@ pub enum Failure {
     Invalid = 1,
     NotFound = 2,
     NoSpace = 3,
-    /// The disk failed. The outcome is unknown.
+    /// The disk failed, or a write lost its memory. The outcome is unknown.
     Device = 4,
     /// The provider has no room for another client.
     Busy = 5,
@@ -432,7 +434,8 @@ fn perform(
             } else if c == 0 {
                 Err(Failure::Invalid)
             } else {
-                store.write(file, b, c as usize, memory).map(|()| [0; 3])
+                let write = |memory: &Lent| store.write(file, b, c as usize, memory);
+                memory.change(Failure::Device, write).map(|()| [0; 3])
             }
         }
         RESIZE => store.resize(file, b).map(|()| [0; 3]),

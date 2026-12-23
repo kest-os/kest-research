@@ -1,0 +1,5 @@
+promise block: a write that loses its memory says whether it changed anything
+scenario block-virtio-split
+file user/kest/src/map.rs
+- if failure == Taken.into() {
++ if false {

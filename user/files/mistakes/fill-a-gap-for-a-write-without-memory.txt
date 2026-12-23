@@ -1,0 +1,4 @@
+promise files: clients cannot reach each other's memory
+scenario files-treefs
+file user/kest/src/map.rs
+- self.memory.pages().map_err(|_| Taken)?;

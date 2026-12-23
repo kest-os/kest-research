@@ -152,6 +152,24 @@ impl Lent {
         self.bytes == 0
     }
 
+    /// Carry out a request that changes something with what is in this memory.
+    /// [`Taken`] tells the client that nothing has changed. If the memory
+    /// disappears during `request`, a part may have, and that is `unknown`.
+    pub fn change<F: From<Taken> + PartialEq>(
+        &self,
+        unknown: F,
+        request: impl FnOnce(&Self) -> core::result::Result<(), F>,
+    ) -> core::result::Result<(), F> {
+        self.memory.pages().map_err(|_| Taken)?;
+        request(self).map_err(|failure| {
+            if failure == Taken.into() {
+                unknown
+            } else {
+                failure
+            }
+        })
+    }
+
     /// Copy from this program's memory to the client's.
     pub fn put(&self, offset: usize, source: &Memory, from: usize, bytes: usize) -> Copied {
         let result = self.memory.copy_from(offset, source, from, bytes);
