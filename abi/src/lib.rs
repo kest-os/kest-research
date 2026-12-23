@@ -174,7 +174,8 @@ numbered! {
     /// What a handle names.
     Kind {
         /// RSI frame limit, RDX frames used, R10 object limit, R8 objects
-        /// used, R9 nanoseconds of CPU time.
+        /// used, R9 nanoseconds of CPU time, with that of its budgets that
+        /// have ended.
         Budget = 1,
         /// RSI threads, RDX mappings.
         Space = 2,

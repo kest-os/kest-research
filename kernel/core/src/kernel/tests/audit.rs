@@ -286,6 +286,13 @@ pub fn audit(kernel: &TestKernel) {
         .collect();
     assert!(deadlines.is_sorted());
 
+    let charged = all.iter().map(|&index| match &slots[index].node {
+        Node::Budget(budget) => budget.cpu_time,
+        _ => 0,
+    });
+    let charged: u64 = charged.sum();
+    assert_eq!(charged, kernel.hardware.worked, "somebody's time is lost");
+
     let used = kernel.pool.managed() - kernel.pool.free();
     assert_eq!(audit.frames.len() as u64, used, "frames leaked");
 

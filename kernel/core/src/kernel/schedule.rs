@@ -55,6 +55,17 @@ impl<H: Hardware> Kernel<'_, H> {
         Ok(index)
     }
 
+    /// Charge for the time that the thread on a CPU has had until now.
+    pub(super) fn charge_time(&mut self, cpu: usize) {
+        let now = self.hardware.now();
+        let Cpu { current, since, .. } = self.cpus[cpu];
+        if current != NONE {
+            let budget = self.slots[current].budget;
+            self.slots.budget_mut(budget).cpu_time += now.saturating_sub(since);
+            self.cpus[cpu].since = now;
+        }
+    }
+
     /// End a thread wherever it is.
     pub(super) fn kill(&mut self, index: Index) {
         match self.slots.thread(index).state {
@@ -64,6 +75,7 @@ impl<H: Hardware> Kernel<'_, H> {
                 if cpu != self.cpu {
                     self.quiesce();
                 }
+                self.charge_time(cpu);
                 self.cpus[cpu].current = NONE;
             }
             State::Ready => self.dequeue(index),

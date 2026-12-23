@@ -64,6 +64,8 @@ pub struct Budget {
     frames: u64,
     object_limit: u64,
     objects: u64,
+    /// Nanoseconds that its threads have run, and those of its children that
+    /// have ended.
     cpu_time: u64,
     /// Shares of the CPU, and how many of them children have.
     share: u64,
@@ -342,18 +344,12 @@ impl<'a, H: Hardware> Kernel<'a, H> {
     /// Account for whatever ended the last [`Next`] on this CPU.
     pub fn event(&mut self, cpu: usize, event: Event) {
         self.begin(cpu);
-        let now = self.hardware.now();
+        self.charge_time(cpu);
         let current = self.cpus[cpu].current;
-        if current != NONE {
-            let budget = self.slots[current].budget;
-            let spent = now.saturating_sub(self.cpus[cpu].since);
-            self.slots.budget_mut(budget).cpu_time += spent;
-            self.cpus[cpu].since = now;
-        }
         match event {
             Event::Line(line) => {
                 if current != NONE {
-                    self.pause(current, now);
+                    self.pause(current, self.hardware.now());
                 }
                 self.interrupting = true;
                 self.interrupt(line);
