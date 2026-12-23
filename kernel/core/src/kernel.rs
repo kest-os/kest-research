@@ -52,13 +52,14 @@ pub const SLICE: u64 = 5_000_000;
 /// How many pages one event clears at most. Every other CPU that needs the
 /// kernel waits for that long. The simulator interrupts smaller steps.
 pub const STEP: u64 = if cfg!(test) { 4 } else { 64 };
-/// How long a thread that was woken here waits for this CPU before an idle
-/// one takes it. Most wakers wait themselves soon, and changing CPUs costs
-/// more than a call and its answer.
+/// How long a thread that was just woken waits for the CPU that woke it,
+/// before an idle CPU takes it. The thread that woke it usually stops soon to
+/// wait for an answer, and moving to another CPU takes longer than a call and
+/// its answer.
 pub const PATIENCE: u64 = 20_000;
 
-/// Frames and objects taken from a parent. Children take from this budget
-/// in turn, so a charge that fits never fails for lack of memory.
+/// Frames, objects and CPU time that were set aside from a parent. Nobody else
+/// can use them, so a charge that is within the limit always succeeds.
 pub struct Budget {
     frame_limit: u64,
     frames: u64,
@@ -140,7 +141,8 @@ pub struct Thread {
     /// had left of its slice.
     turn: Ref,
     slice: u64,
-    /// The memory that its last call still makes. It keeps that alive.
+    /// The memory that its last call is still creating. This reference keeps
+    /// the memory from being freed meanwhile.
     making: Ref,
 }
 
@@ -163,8 +165,8 @@ enum Backing {
 
 pub struct Memory {
     pages: u64,
-    /// Pages that have been cleared. The object gets a name only once that is
-    /// all of them.
+    /// How many pages have been cleared. Programs get a handle only when all
+    /// of them have been, because the others may hold data of another program.
     ready: u64,
     backing: Backing,
     mappings: List,
@@ -267,9 +269,11 @@ pub struct Kernel<'a, H> {
     cpus: [Cpu; CPUS],
     /// The CPU whose event is being handled.
     cpu: usize,
-    /// No CPU uses a user page table until this event ends.
+    /// Every CPU has stopped using the page tables of programs until this
+    /// event ends, so they need not be asked again.
     quiet: bool,
-    /// An interrupt or the clock wakes threads now, and not a program.
+    /// Threads that wake up now were waiting for an interrupt or a deadline,
+    /// and not for a program.
     interrupting: bool,
     stopped: Option<u64>,
 }

@@ -29,8 +29,9 @@ impl<H: Hardware> Kernel<'_, H> {
         frame
     }
 
-    /// The caller has removed every way to reach the frame. Where a CPU might
-    /// still use an old one, it has quiesced them all during this event.
+    /// Make a frame free. The caller must have removed every mapping of it. If
+    /// a CPU could still remember one, the caller must also have quiesced all
+    /// CPUs during this event.
     pub(super) fn give_back(&mut self, frame: Frame) {
         self.pool.give_back(frame);
     }
@@ -73,7 +74,8 @@ impl<H: Hardware> Kernel<'_, H> {
         Ok(())
     }
 
-    /// A budget that nobody can name and that holds nothing has no use.
+    /// Free a budget if it holds nothing and no handle names it, because then
+    /// nobody can use it any more.
     fn retire(&mut self, budget: Index) {
         if self.slots[budget].references == 0
             && self.slots.budget(budget).owned == List::default()
