@@ -1,8 +1,9 @@
 //! The driver for a VirtIO block device.
 //!
-//! With a number as its argument it finishes that many requests and ends
-//! while the device works on the next one, so that a scenario can show
-//! another driver taking over the same device.
+//! Two numbers as arguments let a scenario show what is rare otherwise. The
+//! driver moves at most as many pages with each request as the first says.
+//! It finishes as many requests as the second says and ends while the device
+//! works on the next one, so that another driver takes over the same device.
 #![no_std]
 #![no_main]
 
@@ -43,9 +44,7 @@ const FIRST_SECTOR: usize = 8;
 const HEADER_BYTES: u32 = 16;
 const STATUS: usize = 16;
 const DATA: usize = PAGE;
-/// Less than what the contract's test moves at once, so that it also covers
-/// transfers that need several requests.
-const DATA_PAGES: usize = 4;
+const DATA_PAGES: usize = 64;
 
 const DONE: u8 = 0;
 /// No device answers this, so a status that was never written is no success.
@@ -71,14 +70,25 @@ fn main() -> u64 {
     let function = Function::new(Channel::from_raw(startup::require(pci::NAME)));
     let listen = Channel::from_raw(startup::require(startup::LISTEN));
     let space = startup::space();
-    match VirtioDisk::open(&function, &space) {
+    let text = core::str::from_utf8(startup::arguments()).unwrap_or("");
+    let mut numbers = text.split_whitespace().map(str::parse);
+    let mut next = || numbers.next().and_then(core::result::Result::ok);
+    let pages = next().map_or(DATA_PAGES, |pages: u64| {
+        pages.clamp(1, DATA_PAGES as u64) as usize
+    });
+    match VirtioDisk::open(&function, &space, pages, next()) {
         Ok(mut disk) => block::serve(&listen, &mut disk) as u64,
         Err(error) => error as u64,
     }
 }
 
 impl<'a> VirtioDisk<'a> {
-    fn open(function: &'a Function, space: &'a Space) -> Result<Self> {
+    fn open(
+        function: &'a Function,
+        space: &'a Space,
+        pages: usize,
+        left: Option<u64>,
+    ) -> Result<Self> {
         let device = Device::open(
             function,
             space,
@@ -125,16 +135,15 @@ impl<'a> VirtioDisk<'a> {
             *address = function.address(&buffer, page * PAGE)?;
         }
         device.run()?;
-        let text = core::str::from_utf8(startup::arguments()).unwrap_or("");
         Ok(Self {
             device,
             queue,
             events,
             buffer,
             addresses,
-            most: pieces.clamp(1, DATA_PAGES.min(room)) * PAGE,
+            most: pages.min(room).min(pieces.max(1)) * PAGE,
             description,
-            left: text.trim().parse().unwrap_or(u64::MAX),
+            left: left.unwrap_or(u64::MAX),
         })
     }
 

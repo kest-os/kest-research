@@ -1,9 +1,9 @@
 # A driver ends while its device works on a request. Its device is stopped,
 # another driver takes over, and every sector holds what the contract says.
-# With this number drivers end during both halves of a write and two flushes.
+# With these numbers drivers end during both halves of a write and two flushes.
 main check-block-restart
 device virtio-disk
-service block virtio-block 00:05.0 77
+service block virtio-block 00:05.0 4 77
 expect init: restarted virtio-block
 expect init: restarted virtio-block
 expect block: 40 rounds survived 4 lost requests
