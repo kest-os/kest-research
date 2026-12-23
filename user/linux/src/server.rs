@@ -1,10 +1,10 @@
 //! Serves Linux programs: their threads and what those wait for.
 
 use crate::files::{Descriptors, Lock};
-use crate::input::{ARRIVED, Input};
 use crate::pipes::{Side, Text};
 use crate::process::{End, FIRST, Processes};
 use kest::files::Files;
+use kest::input::{ARRIVED, Input};
 use kest::map::Buffer;
 use kest::object::{self, Budget, Channel, Message, Space, Token};
 use kest::{FOREVER, PAGE, now, print, println, registers as at};

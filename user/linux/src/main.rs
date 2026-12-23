@@ -15,7 +15,6 @@
 mod calls;
 mod clock;
 mod files;
-mod input;
 mod machine;
 mod pipes;
 mod process;
@@ -23,8 +22,8 @@ mod server;
 mod signals;
 
 use core::cell::UnsafeCell;
-use input::Input;
 use kest::files::Files;
+use kest::input::Input;
 use kest::map::Buffer;
 use kest::object::{Channel, Memory, Space};
 use kest::{Error, PAGE, Result, bundle, println, startup};
