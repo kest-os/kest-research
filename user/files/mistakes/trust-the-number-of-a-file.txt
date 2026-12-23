@@ -1,6 +1,6 @@
 promise files within: nothing outside of the directory can be reached
 scenario files-within
 file user/files/src/bin/within.rs
-- READ | WRITE | APPEND | RESIZE | REMOVE => {
+- READ | WRITE | APPEND | RESIZE | REMOVE | LOCK => {
 -     self.check(top, file)?;
-+ READ | WRITE | APPEND | RESIZE | REMOVE => {
++ READ | WRITE | APPEND | RESIZE | REMOVE | LOCK => {

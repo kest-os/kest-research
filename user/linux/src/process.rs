@@ -474,7 +474,7 @@ impl Server<'_> {
             let old = core::mem::replace(&mut thread.handle, handle);
             let _ = old.destroy();
         }
-        self.tables.files.close_marked();
+        self.close_marked();
         self.tables.processes.release(old);
         self.hand_back();
         Ok(())
@@ -531,7 +531,7 @@ impl Server<'_> {
         }
         self.tables.processes.own().state = State::Ended(how);
         self.end_threads(None);
-        self.tables.files.close_all();
+        self.close_all();
         self.tables.processes.release(process.memory);
         self.hand_back();
         for child in &mut self.tables.processes.all {

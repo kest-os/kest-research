@@ -1,9 +1,9 @@
 //! Track Linux threads and resume them when a pending operation completes.
 
-use crate::files::{Descriptors, Lock};
+use crate::files::Descriptors;
 use crate::pipes::{Side, Text};
 use crate::process::{End, FIRST, Processes};
-use kest::files::Files;
+use kest::files::{Files, Lock};
 use kest::input::{ARRIVED, Input};
 use kest::map::Buffer;
 use kest::object::{self, Budget, Channel, Message, Space, Token};
@@ -15,6 +15,9 @@ use kest_linux::{Errno, Result, encode};
 
 /// The code if this program itself cannot go on.
 pub const CANNOT_RUN: u64 = 126;
+
+/// Ask about locks held by another launch every ten milliseconds.
+pub const LOCK_RETRY: u64 = 10_000_000;
 
 /// Of all processes together.
 pub const THREADS: usize = 128;
@@ -553,7 +556,7 @@ impl<'a> Server<'a> {
         }
         self.next_deadline = FOREVER;
         for index in 0..THREADS {
-            let Some(thread) = &self.tables.threads[index] else {
+            let Some(thread) = &mut self.tables.threads[index] else {
                 continue;
             };
             if thread.deadline > now {
@@ -561,6 +564,11 @@ impl<'a> Server<'a> {
                 continue;
             }
             match thread.wait {
+                Wait::Lock { .. } => {
+                    thread.deadline = now + LOCK_RETRY;
+                    self.next_deadline = self.next_deadline.min(thread.deadline);
+                    self.tables.files.unlocked = true;
+                }
                 Wait::Futex { .. } => self.finish(index, Err(Errno::TIMEDOUT)),
                 _ => self.finish(index, Ok(0)),
             }

@@ -7,7 +7,7 @@
 
 use kest::files::{
     self, APPEND, ATTACH, CREATE_NEW, DESCRIBE, FIND, Facts, Failure, File, Files, Kind, LIST,
-    READ, REMOVE, RENAME, RESIZE, Result, WRITE,
+    LOCK, Lock, READ, REMOVE, RENAME, RESIZE, Result, WRITE,
 };
 use kest::object::{Channel, Memory, Space};
 use kest::testing::{Broken, Outcome, Report, ensure};
@@ -18,7 +18,7 @@ kest::main!(main);
 const STORE: &str = "store";
 const TEXT: &[u8] = b"text";
 /// One more than the highest number of a request.
-const LAST_REQUEST: u64 = CREATE_NEW + 1;
+const LAST_REQUEST: u64 = LOCK + 1;
 /// How far from each known number to guess others.
 const GUESSES: u64 = 2048;
 
@@ -178,7 +178,7 @@ impl<'a> Both<'a> {
         let (beside, _) = create(whole, above, b"beside", Kind::File).map_err(failed)?;
         let (inside, _) = view.find(File::ROOT, b"one", None).map_err(failed)?;
         for file in [secret, beside, above, directory] {
-            for request in [DESCRIBE, READ, WRITE, APPEND, RESIZE, REMOVE, LIST] {
+            for request in [DESCRIBE, READ, WRITE, APPEND, RESIZE, REMOVE, LIST, LOCK] {
                 let answer = view.ask([request, file.0, 0, 1]);
                 ensure(answer == Err(Failure::NotFound), "it was reached")?;
             }
@@ -222,7 +222,25 @@ impl<'a> Both<'a> {
         let (file, _) = view.find(File::ROOT, b"one", None).map_err(failed)?;
         let same = holds_text(view, file);
         ensure(same == Ok(true), "it cannot be read inside")?;
+        let exclusive = Some(Lock::Exclusive);
+        ensure(
+            view.try_lock(file, 1, exclusive) == Ok(true),
+            "no lock inside",
+        )?;
         whole.rename(file, File::ROOT, b"one").map_err(failed)?;
+        ensure(
+            whole.try_lock(file, 1, exclusive) == Ok(false),
+            "moving lost a lock",
+        )?;
+        ensure(
+            view.try_lock(file, 1, None) == Ok(true),
+            "the owner could not release its lock",
+        )?;
+        ensure(
+            whole.try_lock(file, 1, exclusive) == Ok(true),
+            "the file stayed locked",
+        )?;
+        whole.try_lock(file, 1, None).map_err(failed)?;
         let gone = view.read(file, 0, 1) == Err(Failure::NotFound);
         ensure(gone, "it can be read outside")?;
         whole.rename(file, directory, b"one").map_err(failed)?;

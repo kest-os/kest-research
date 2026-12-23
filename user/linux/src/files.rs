@@ -3,9 +3,9 @@
 use crate::calls::only;
 use crate::pipes::{PIPES, Pipe, Side};
 use crate::process::PROCESSES;
-use crate::server::{Server, Wait};
+use crate::server::{LOCK_RETRY, Server, Wait};
 use core::ops::ControlFlow;
-use kest::files::{self, Failure, File, Files, Name};
+use kest::files::{self, Failure, File, Files, Lock, Name};
 use kest::{FOREVER, PAGE, bundle};
 use kest_linux::losses::Losses;
 use kest_linux::path::{self, Directory, LONGEST, Place, Tree};
@@ -92,13 +92,6 @@ struct Description {
     /// The losses that its users have heard about.
     losses: u64,
     lock: Option<Lock>,
-}
-
-/// Keeps others who open the same file from having a lock that conflicts.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Lock {
-    Shared,
-    Exclusive,
 }
 
 /// Refers to an open file.
@@ -197,20 +190,6 @@ impl Descriptors {
         }
     }
 
-    pub fn close_all(&mut self) {
-        for file in 0..DESCRIPTORS as u64 {
-            let _ = self.close(file);
-        }
-    }
-
-    pub fn close_marked(&mut self) {
-        for file in 0..DESCRIPTORS as u64 {
-            if self.own(file).is_ok_and(|descriptor| descriptor.marked) {
-                let _ = self.close(file);
-            }
-        }
-    }
-
     /// Whether anyone has a descriptor for this side of a pipe.
     pub fn has_side(&self, slot: usize, side: Side) -> bool {
         let mut all = self.descriptions.iter().flatten();
@@ -295,20 +274,19 @@ impl Descriptors {
         Ok(index as u64)
     }
 
-    fn close(&mut self, file: u64) -> Result<u64> {
-        let description = self.get(file)?;
+    /// Return the open file when its last descriptor goes away.
+    fn close(&mut self, file: u64) -> Result<Option<Description>> {
+        let slot = usize::from(self.own(file)?.slot);
+        let description = self.descriptions[slot].as_mut().ok_or(Errno::BADF)?;
+        self.descriptors[self.current][file as usize] = None;
         description.users -= 1;
-        let last = description.users == 0;
-        // This also ends the wait of those who want a lock on this one.
-        self.unlocked |= last;
-        if let Some(Descriptor { slot, .. }) = self.descriptors[self.current][file as usize].take()
-            && last
-            && let Some(description) = self.descriptions[usize::from(slot)].take()
-            && let Open::Pipe(..) = description.open
-        {
-            self.changed = true;
+        if description.users != 0 {
+            return Ok(None);
         }
-        Ok(0)
+        // This also ends the wait of those who want a lock on this one.
+        self.unlocked = true;
+        self.changed |= matches!(description.open, Open::Pipe(..));
+        Ok(self.descriptions[slot].take())
     }
 
     /// Another descriptor for the same open file, the first free one from
@@ -322,47 +300,6 @@ impl Descriptors {
         self.get(file)?.users += 1;
         self.descriptors[self.current][index] = Some(Descriptor { slot, marked });
         Ok(index as u64)
-    }
-
-    fn replace(&mut self, file: u64, target: u64, marked: bool) -> Result<u64> {
-        let slot = self.own(file)?.slot;
-        if target >= DESCRIPTORS as u64 {
-            return Err(Errno::BADF);
-        }
-        if file != target {
-            let _ = self.close(target);
-            self.get(file)?.users += 1;
-            self.descriptors[self.current][target as usize] = Some(Descriptor { slot, marked });
-        }
-        Ok(target)
-    }
-
-    /// Change the lock of an open file, or try to. Whoever asks for another
-    /// lock first gives up the one it has, even if it then has to wait.
-    fn lock(&mut self, number: u64, wanted: Option<Lock>) -> Result<bool> {
-        let mut all = self.descriptions.iter_mut().flatten();
-        let description = all.find(|description| description.number == number);
-        let description = description.ok_or(Errno::BADF)?;
-        // Someone else may lock the file that has the name now.
-        if description.open == Open::Lost && wanted.is_some() {
-            return Err(Errno::IO);
-        }
-        if description.lock == wanted {
-            return Ok(true);
-        }
-        let gives_up = description.lock.take().is_some();
-        let open = description.open;
-        self.unlocked |= gives_up;
-        let conflict = |other: &Description| match (wanted, other.lock) {
-            (None, _) | (_, None) | (Some(Lock::Shared), Some(Lock::Shared)) => false,
-            _ => open == other.open,
-        };
-        let free = !self.descriptions.iter().flatten().any(conflict);
-        let mut all = self.descriptions.iter_mut().flatten();
-        if free && let Some(description) = all.find(|other| other.number == number) {
-            description.lock = wanted;
-        }
-        Ok(free)
     }
 
     fn is_open(&mut self, file: File) -> bool {
@@ -674,15 +611,50 @@ impl Server<'_> {
     }
 
     pub fn close(&mut self, file: u64) -> Result<u64> {
-        self.tables.files.close(file)
+        if let Some(description) = self.tables.files.close(file)?
+            && let Open::File(stored) = description.open
+            && description.lock.is_some()
+        {
+            self.ask(|files| files.try_lock(stored, description.number, None))?;
+        }
+        Ok(0)
     }
 
     pub fn duplicate(&mut self, file: u64, first: u64, marked: bool) -> Result<u64> {
         self.tables.files.duplicate(file, first, marked)
     }
 
+    pub fn close_all(&mut self) {
+        for file in 0..DESCRIPTORS as u64 {
+            let _ = self.close(file);
+        }
+    }
+
+    pub fn close_marked(&mut self) {
+        for file in 0..DESCRIPTORS as u64 {
+            if self
+                .tables
+                .files
+                .own(file)
+                .is_ok_and(|descriptor| descriptor.marked)
+            {
+                let _ = self.close(file);
+            }
+        }
+    }
+
     pub fn replace(&mut self, file: u64, target: u64, marked: bool) -> Result<u64> {
-        self.tables.files.replace(file, target, marked)
+        let slot = self.tables.files.own(file)?.slot;
+        if target >= DESCRIPTORS as u64 {
+            return Err(Errno::BADF);
+        }
+        if file != target {
+            let _ = self.close(target);
+            self.tables.files.get(file)?.users += 1;
+            let files = &mut self.tables.files;
+            files.descriptors[files.current][target as usize] = Some(Descriptor { slot, marked });
+        }
+        Ok(target)
     }
 
     fn size(&mut self, open: Open) -> Result<u64> {
@@ -1165,6 +1137,37 @@ impl Server<'_> {
         }
     }
 
+    /// Waiters name the open file even if its descriptor has been reused.
+    fn try_lock(&mut self, number: u64, wanted: Option<Lock>) -> Result<bool> {
+        let all = &self.tables.files.descriptions;
+        let slot = all
+            .iter()
+            .position(|entry| entry.is_some_and(|d| d.number == number));
+        let slot = slot.ok_or(Errno::BADF)?;
+        let description = all[slot].ok_or(Errno::BADF)?;
+        let free = match description.open {
+            Open::File(file) => self.ask(|files| files.try_lock(file, number, wanted))?,
+            Open::Lost if wanted.is_some() => return Err(Errno::IO),
+            // Only this launch sees its pipes and special files.
+            open => !all.iter().flatten().any(|other| {
+                other.number != number
+                    && other.open == open
+                    && matches!(
+                        (wanted, other.lock),
+                        (Some(Lock::Exclusive), Some(_)) | (Some(_), Some(Lock::Exclusive))
+                    )
+            }),
+        };
+        // A failed conversion also gives up the previous lock.
+        let next = if free { wanted } else { None };
+        self.tables.files.unlocked |= description.lock.is_some() && description.lock != next;
+        self.tables.files.descriptions[slot]
+            .as_mut()
+            .ok_or(Errno::BADF)?
+            .lock = next;
+        Ok(free)
+    }
+
     /// Returns nothing if the thread waits for others to give up their lock.
     pub fn lock(&mut self, index: usize, file: u64, request: u64) -> Result<Option<u64>> {
         const SHARED: u64 = 1;
@@ -1178,13 +1181,18 @@ impl Server<'_> {
             _ => return Err(Errno::INVAL),
         };
         let number = self.tables.files.get(file)?.number;
-        if self.tables.files.lock(number, wanted)? {
+        if self.try_lock(number, wanted)? {
             return Ok(Some(0));
         }
         if request & DO_NOT_WAIT != 0 {
             return Err(Errno::AGAIN);
         }
-        self.wait(index, Wait::Lock { number, wanted }, FOREVER);
+        // Another launch can release its lock without sending us an event.
+        let deadline = match self.tables.files.kind(file)? {
+            Open::File(_) => kest::now() + LOCK_RETRY,
+            _ => FOREVER,
+        };
+        self.wait(index, Wait::Lock { number, wanted }, deadline);
         Ok(None)
     }
 
@@ -1200,7 +1208,7 @@ impl Server<'_> {
                 if let Some(thread) = self.thread(index)
                     && let Wait::Lock { number, wanted } = thread.wait
                 {
-                    match self.tables.files.lock(number, wanted) {
+                    match self.try_lock(number, wanted) {
                         Ok(false) => {}
                         result => self.finish(index, result.map(|_| 0)),
                     }

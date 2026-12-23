@@ -1,0 +1,9 @@
+device virtio-random
+service random virtio-random 00:04.0
+service block ramdisk - 16384
+service files treefs -
+type with bundle,random,files=shared linux check-linux-lock hold &
+type with bundle,random,files=shared linux check-linux-lock try
+type exit
+expect exclusive lock passed between programs
+code 0

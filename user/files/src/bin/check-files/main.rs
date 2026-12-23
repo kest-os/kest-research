@@ -15,8 +15,8 @@ use disk::Fate;
 use kest::block::{self, Block, SECTOR};
 use kest::console;
 use kest::files::{
-    APPEND, ATTACH, CREATE_NEW, DESCRIBE, FIND, Facts, Failure, File, Files, Kind, LIST,
-    NAME_BYTES, Name, READ, REMOVE, RENAME, RESIZE, WRITE,
+    APPEND, ATTACH, CREATE_NEW, DESCRIBE, FIND, Facts, Failure, File, Files, Kind, LIST, LOCK,
+    Lock, NAME_BYTES, Name, READ, REMOVE, RENAME, RESIZE, WRITE,
 };
 use kest::launch::Launch;
 use kest::map::{Mapping, table};
@@ -61,6 +61,7 @@ const FOREIGN: &str = "a disk that holds something else is left alone";
 const EMPTY_STORE: &str = "a blank disk becomes an empty store";
 const OWN_NUMBER: &str = "each store has a number of its own";
 const EXCLUSIVE: &str = "only one client can create a file under a new name";
+const LOCKS: &str = "only one owner can hold an exclusive lock";
 const APPENDS: &str = "each append starts at the current end of the file";
 const RULES: &str = "a request that breaks a rule changes nothing";
 const LISTING: &str = "a listing names every file once";
@@ -239,6 +240,7 @@ fn run(store: &str, seed: u64, report: &mut Report) -> Result<(), Broken> {
     report.holds(LISTING, tester.listing(&store))?;
     report.holds(TREE, tester.tree(&store))?;
     report.holds(STRANGERS, tester.strangers(&store))?;
+    report.holds(LOCKS, tester.locks(&store))?;
     report.holds(TAKEN, tester.thefts(&store))?;
     report.holds(VISITORS, visitors(&store.any, &startup::budget(), ATTACH))?;
     let busy = Failure::Busy as u64;
@@ -846,6 +848,9 @@ impl<'a> Tester<'a> {
             ([CREATE_NEW, ROOT, 6, 1], Failure::Invalid),
             ([CREATE_NEW, file.0, 6, 0], Failure::Invalid),
             ([CREATE_NEW, missing, 6, 0], Failure::NotFound),
+            ([LOCK, ROOT, 0, 1], Failure::Invalid),
+            ([LOCK, directory.0, 0, 1], Failure::Invalid),
+            ([LOCK, missing, 0, 1], Failure::NotFound),
             ([DESCRIBE, missing, 0, 0], Failure::NotFound),
             ([READ, file.0, 0, room + 1], Failure::Invalid),
             ([READ, file.0, u64::MAX, 2], Failure::Invalid),
@@ -998,6 +1003,7 @@ impl<'a> Tester<'a> {
             for words in [
                 [FIND, 0, 1, 0],
                 [CREATE_NEW, 0, 1, 0],
+                [LOCK, file.0, 1, Lock::Exclusive as u64],
                 [READ, file.0, 0, 1],
                 [WRITE, file.0, 0, 1],
                 [APPEND, file.0, 0, 1],
@@ -1041,6 +1047,71 @@ impl<'a> Tester<'a> {
             "a refused request changed something",
         )?;
         files.remove(file).map_err(|_| "removing failed")
+    }
+
+    fn locks(&mut self, store: &Running) -> Outcome {
+        let files = self.connect(store)?;
+        let failed = |_| "no second client";
+        let short = startup::budget().create(2, 4).map_err(failed)?;
+        let memory = short.memory(1).map_err(failed)?;
+        let service = store.other.duplicate(rights::CALL).map_err(failed)?;
+        let other = Files::new(service, self.space, &memory).map_err(|_| "attaching failed")?;
+        let file = files
+            .create_new(File::ROOT, b"locked")
+            .map_err(|_| "no file")?;
+        self.is_new(file)?;
+        let exclusive = Some(Lock::Exclusive);
+        let shared = Some(Lock::Shared);
+        let first = |mode| files.try_lock(file, 1, mode);
+        let second = |mode| other.try_lock(file, 1, mode);
+        ensure(first(exclusive) == Ok(true), "no lock")?;
+        let invalid = files.ask([LOCK, file.0, 1, 3]);
+        ensure(
+            invalid == Err(Failure::Invalid),
+            "an unknown lock was accepted",
+        )?;
+        ensure(second(None) == Ok(true), "giving up an absent lock failed")?;
+        ensure(
+            second(shared) == Ok(false),
+            "another client shared an exclusive lock",
+        )?;
+        ensure(
+            files.try_lock(file, 2, exclusive) == Ok(false),
+            "a second owner got the lock",
+        )?;
+        ensure(
+            first(shared) == Ok(true),
+            "the owner could not share its lock",
+        )?;
+        ensure(second(shared) == Ok(true), "two clients could not share")?;
+        ensure(
+            first(exclusive) == Ok(false),
+            "the other reader was ignored",
+        )?;
+        ensure(
+            second(exclusive) == Ok(true),
+            "a failed upgrade kept a lock",
+        )?;
+        for owner in 1..=256 {
+            let lock = other.try_lock(file, owner, shared);
+            ensure(lock == Ok(true), "too few locks fit")?;
+        }
+        let full = other.try_lock(file, 257, shared);
+        ensure(
+            full == Err(Failure::NoSpace),
+            "the client exceeded its limit",
+        )?;
+        ensure(first(shared) == Ok(true), "one client used another's share")?;
+        ensure(first(exclusive) == Ok(false), "a full set lost its locks")?;
+        other.attach(&memory).map_err(|_| "reattaching failed")?;
+        ensure(first(exclusive) == Ok(true), "a lock survived reattachment")?;
+        ensure(first(None) == Ok(true), "release failed")?;
+        ensure(second(exclusive) == Ok(true), "the lock stayed taken")?;
+        drop(other);
+        short.destroy().map_err(failed)?;
+        ensure(first(exclusive) == Ok(true), "a lock outlived its memory")?;
+        files.remove(file).map_err(|_| "a lock prevented removal")?;
+        ensure(first(None) == Ok(true), "the removed file kept its lock")
     }
 
     /// Take the memory of a client away at any moment of a large write.

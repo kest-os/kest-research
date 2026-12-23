@@ -6,7 +6,7 @@
 use core::cell::UnsafeCell;
 use core::ops::Range;
 use kest::block::{self, Block, SECTOR};
-use kest::files::{Facts, Failure, File, Kind, Name, Result, Store, serve};
+use kest::files::{Facts, Failure, File, Kind, Locks, Name, Result, Store, serve};
 use kest::map::{Buffer, Lent};
 use kest::object::Channel;
 use kest::{PAGE, println, startup};
@@ -25,6 +25,7 @@ const TRANSFER: u32 = 32;
 struct Large {
     bitmaps: [[u64; WORDS]; 2],
     tables: Tables,
+    locks: Locks,
 }
 
 struct Once(UnsafeCell<Large>);
@@ -34,6 +35,7 @@ unsafe impl Sync for Once {}
 static LARGE: Once = Once(UnsafeCell::new(Large {
     bitmaps: [[0; WORDS]; 2],
     tables: Tables::EMPTY,
+    locks: Locks::EMPTY,
 }));
 
 /// Distinguish unusable storage from a lost disk driver.
@@ -172,7 +174,12 @@ fn main() -> u64 {
         Ok(volume) => {
             let listen = Channel::from_raw(startup::require(startup::LISTEN));
             let buffer = &buffer;
-            serve(&listen, buffer, &mut Server { volume, buffer }) as u64
+            serve(
+                &listen,
+                buffer,
+                &mut large.locks,
+                &mut Server { volume, buffer },
+            ) as u64
         }
         Err(reason) => {
             println!("treefs: {reason}");

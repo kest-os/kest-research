@@ -19,6 +19,7 @@
 //! | [`RENAME`] | file, new directory, new name length | |
 //! | [`REMOVE`] | file | |
 //! | [`LIST`] | directory, previous file or zero | file, kind, name length |
+//! | [`LOCK`] | file, owner, [`Lock`] or zero to release | one on success, zero on conflict |
 //! | [`SYNC`] | | |
 //!
 //! # What a provider promises
@@ -65,6 +66,16 @@
 //! - The store holds at least 64 entries. One file can occupy at least a
 //!   quarter of the disk and all files together at least a third.
 //!
+//! ## Advisory locks
+//!
+//! - Only other locks on the same file can conflict. A client chooses an
+//!   owner number for each open file. Two clients can use the same number.
+//! - A shared lock allows other shared locks. An exclusive lock excludes
+//!   all others. Changing a lock gives up the previous lock on that file
+//!   even if the new one conflicts. Releasing an absent lock succeeds.
+//! - Each client can hold 256 locks. They end when the client attaches
+//!   again, its buffer is revoked or the provider stops. Sync never saves them.
+//!
 //! ## Recovery
 //!
 //! - A replacement provider recovers exactly the last successful sync. If
@@ -77,6 +88,9 @@
 //!
 //! Implement [`Store`] and pass it to [`serve`]. Run `check-files` to test the
 //! provider.
+
+mod locks;
+pub use locks::Locks;
 
 use crate::clients::{Clients, Refusal, answer};
 use crate::map::{Buffer, Lent, Mapping, Taken};
@@ -95,6 +109,7 @@ pub const SYNC: u64 = 9;
 pub const DESCRIBE: u64 = 10;
 pub const APPEND: u64 = 11;
 pub const CREATE_NEW: u64 = 12;
+pub const LOCK: u64 = 13;
 
 pub const NAME_BYTES: usize = 64;
 /// The name under which programs receive the service.
@@ -183,6 +198,13 @@ impl Kind {
         let known = [Self::File, Self::Directory];
         known.into_iter().find(|kind| *kind as u64 == word)
     }
+}
+
+/// Shared locks can coexist. An exclusive lock must be the only one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Lock {
+    Shared = 1,
+    Exclusive = 2,
 }
 
 /// Metadata returned by [`DESCRIBE`].
@@ -307,6 +329,14 @@ impl<'a> Files<'a> {
         Ok(File(file))
     }
 
+    /// Try to change this owner's lock, or release it with `None`.
+    /// A conflict returns false and leaves the owner without a lock.
+    pub fn try_lock(&self, file: File, owner: u64, wanted: Option<Lock>) -> Result<bool> {
+        let mode = wanted.map_or(0, |lock| lock as u64);
+        let [locked, ..] = self.ask([LOCK, file.0, owner, mode])?;
+        Ok(locked == 1)
+    }
+
     pub fn describe(&self, file: File) -> Result<Facts> {
         let [size, kind, directory] = self.ask([DESCRIBE, file.0, 0, 0])?;
         facts(kind, size, File(directory))
@@ -404,7 +434,12 @@ pub trait Store {
 /// Answer clients one at a time until the channel is gone.
 ///
 /// `scratch` is a buffer of at least one page that names pass through.
-pub fn serve(listen: &Channel, scratch: &Buffer<'_>, store: &mut impl Store) -> Error {
+pub fn serve(
+    listen: &Channel,
+    scratch: &Buffer<'_>,
+    locks: &mut Locks,
+    store: &mut impl Store,
+) -> Error {
     let mut clients = Clients::new();
     // The next provider starts later, so it cannot have the same number.
     let provider = crate::now();
@@ -420,10 +455,15 @@ pub fn serve(listen: &Channel, scratch: &Buffer<'_>, store: &mut impl Store) -> 
             Err(error) => return error,
         };
         let result = if words[0] == ATTACH {
-            let attached = clients.attach(badge, handle);
-            attached
-                .map(|pages| [pages, provider, 0])
+            clients
+                .attach(badge, handle)
+                .map(|pages| {
+                    locks.clear(&clients, badge);
+                    [pages, provider, 0]
+                })
                 .map_err(Failure::from)
+        } else if words[0] == LOCK {
+            locks.change(&clients, badge, words, store)
         } else {
             let memory = clients.memory(badge).ok_or(Failure::NotAttached);
             memory.and_then(|memory| perform(words, memory, scratch, store))
