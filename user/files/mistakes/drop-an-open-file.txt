@@ -1,0 +1,5 @@
+promise files: only open readers keep a removed file
+scenario files-treefs
+file user/files/src/treefs.rs
+- if self.tables.readers[slot] == 0 {
++ if true {

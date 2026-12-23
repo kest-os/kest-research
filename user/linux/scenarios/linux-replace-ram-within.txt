@@ -1,0 +1,13 @@
+device virtio-random
+service random virtio-random 00:04.0
+service block ramdisk - 16384
+service files treefs -
+type with bundle,random,files=shared linux check-linux-replace change &
+type with bundle,random,files=shared linux check-linux-replace read
+type restart files
+type with bundle,random,files=shared linux check-linux-replace verify
+type exit
+expect open readers kept both files
+expect files: restarted
+expect new readers found only the new files
+code 0

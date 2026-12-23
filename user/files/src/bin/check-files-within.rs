@@ -6,8 +6,9 @@
 #![no_main]
 
 use kest::files::{
-    self, APPEND, ATTACH, CREATE_NEW, DESCRIBE, FIND, Facts, Failure, File, Files, Kind, LIST,
-    LOCK, Lock, READ, REMOVE, RENAME, RESIZE, Result, WRITE,
+    self, APPEND, ATTACH, CLOSE, CREATE_NEW, DESCRIBE, FIND, Facts, Failure, File, Files, Kind,
+    LIST, LOCK, Lock, OPEN, OPEN_NEW, OPEN_OR_CREATE, Opening, READ, READ_OPEN, REMOVE, RENAME,
+    RESIZE, Result, WRITE,
 };
 use kest::object::{Channel, Memory, Space};
 use kest::testing::{Broken, Outcome, Report, ensure};
@@ -18,7 +19,7 @@ kest::main!(main);
 const STORE: &str = "store";
 const TEXT: &[u8] = b"text";
 /// One more than the highest number of a request.
-const LAST_REQUEST: u64 = LOCK + 1;
+const LAST_REQUEST: u64 = CLOSE + 1;
 /// How far from each known number to guess others.
 const GUESSES: u64 = 2048;
 
@@ -188,6 +189,10 @@ impl<'a> Both<'a> {
             for words in [
                 [FIND, file.0, 3, Kind::File as u64],
                 [CREATE_NEW, file.0, 3, 0],
+                [OPEN, file.0, 3, 0],
+                [OPEN_NEW, file.0, 3, 0],
+                [OPEN_OR_CREATE, file.0, 3, 0],
+                [READ_OPEN, file.0, 0, 1],
                 [RENAME, file.0, 0, 3],
                 [RENAME, inside.0, file.0, 3],
             ] {
@@ -222,6 +227,22 @@ impl<'a> Both<'a> {
         let (file, _) = view.find(File::ROOT, b"one", None).map_err(failed)?;
         let same = holds_text(view, file);
         ensure(same == Ok(true), "it cannot be read inside")?;
+        let (held, _) = view
+            .open(File::ROOT, b"held", Opening::New)
+            .map_err(failed)?;
+        whole.rename(held, File::ROOT, b"held").map_err(failed)?;
+        whole.memory.copy_in(0, TEXT);
+        whole.write(held, 0, TEXT.len()).map_err(failed)?;
+        ensure(
+            view.read_open(held, 0, 1) == Err(Failure::NotFound),
+            "a reader followed a file outside",
+        )?;
+        whole.remove(held).map_err(failed)?;
+        ensure(
+            view.read_open(held, 0, 1) == Err(Failure::NotFound),
+            "removal exposed an outside write",
+        )?;
+        view.close(held).map_err(failed)?;
         let exclusive = Some(Lock::Exclusive);
         ensure(
             view.try_lock(file, 1, exclusive) == Ok(true),

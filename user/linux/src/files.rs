@@ -5,7 +5,7 @@ use crate::pipes::{PIPES, Pipe, Side};
 use crate::process::PROCESSES;
 use crate::server::{LOCK_RETRY, Server, Wait};
 use core::ops::ControlFlow;
-use kest::files::{self, Failure, File, Files, Lock, Name};
+use kest::files::{self, Failure, File, Files, Lock, Name, Opening};
 use kest::{FOREVER, PAGE, bundle};
 use kest_linux::losses::Losses;
 use kest_linux::path::{self, Directory, LONGEST, Place, Tree};
@@ -435,19 +435,22 @@ impl Server<'_> {
 
     /// Ask the file service. If its provider was replaced, every open file
     /// is lost, and the next request reaches the new one.
-    fn ask<T>(&mut self, request: impl Fn(&Files<'_>) -> kest::files::Result<T>) -> Result<T> {
+    fn ask<T>(&mut self, request: impl FnOnce(&Files<'_>) -> kest::files::Result<T>) -> Result<T> {
         self.request(false, request)
     }
 
     /// The same for a request that changes something.
-    fn change<T>(&mut self, request: impl Fn(&Files<'_>) -> kest::files::Result<T>) -> Result<T> {
+    fn change<T>(
+        &mut self,
+        request: impl FnOnce(&Files<'_>) -> kest::files::Result<T>,
+    ) -> Result<T> {
         self.request(true, request)
     }
 
     fn request<T>(
         &mut self,
         changes: bool,
-        request: impl Fn(&Files<'_>) -> kest::files::Result<T>,
+        request: impl FnOnce(&Files<'_>) -> kest::files::Result<T>,
     ) -> Result<T> {
         let files = self.files.as_ref().ok_or(Errno::ROFS)?;
         let result = request(files);
@@ -569,7 +572,7 @@ impl Server<'_> {
         let place = self.follow(path)?;
         let kept = flags & (ACCESS | APPEND | IMPATIENT | LASTING | WHOLLY | CLOSE_LATER);
         let exclusive = flags & CREATE != 0 && flags & ONLY_NEW != 0;
-        if exclusive
+        if flags & DIRECTORY == 0
             && let Place::Entry {
                 directory: Directory::Stored(directory),
                 name,
@@ -577,9 +580,31 @@ impl Server<'_> {
             } = place
         {
             Name::new(name).ok_or(Errno::NAMETOOLONG)?;
-            // A new file is already empty. Truncating it in another
-            // request could discard a write made after creation.
-            let file = self.change(|files| files.create_new(directory, name))?;
+            if self.files.is_none() && flags & CREATE == 0 {
+                return Err(Errno::NOENT);
+            }
+            let (file, kind) = self.open_stored(directory, name, flags, exclusive)?;
+            if kind == files::Kind::Directory {
+                if writes {
+                    return Err(Errno::ISDIR);
+                }
+                return self
+                    .tables
+                    .files
+                    .add(Open::Directory(Directory::Stored(file)), kept);
+            }
+            // An exclusive create already left an empty file. A second
+            // truncate could discard someone else's intervening write.
+            let provider = self.tables.files.provider;
+            if !exclusive
+                && flags & EMPTY != 0
+                && let Err(error) = self.change(|files| files.resize(file, 0))
+            {
+                if self.tables.files.provider == provider {
+                    self.close_reader(file)?;
+                }
+                return Err(error);
+            }
             return self.tables.files.add(Open::File(file), kept);
         }
         let open = match (self.visit(place), place) {
@@ -587,14 +612,7 @@ impl Server<'_> {
             (Err(Errno::NOENT), Place::Entry { slash: true, .. }) if flags & CREATE != 0 => {
                 return Err(Errno::ISDIR);
             }
-            (
-                Err(Errno::NOENT),
-                Place::Entry {
-                    directory, name, ..
-                },
-            ) if flags & CREATE != 0 => {
-                Open::File(self.create_in(directory, name, files::Kind::File)?)
-            }
+            (Err(Errno::NOENT), _) if flags & CREATE != 0 => return Err(Errno::ACCES),
             (found, _) => found?,
         };
         match open {
@@ -602,20 +620,58 @@ impl Server<'_> {
             Open::Program(..) if flags & (ACCESS | EMPTY) != 0 => return Err(Errno::ACCES),
             Open::Directory(_) => {}
             _ if flags & DIRECTORY != 0 => return Err(Errno::NOTDIR),
-            Open::File(file) if flags & EMPTY != 0 => {
-                self.change(|files| files.resize(file, 0))?;
-            }
             _ => {}
         }
         self.tables.files.add(open, kept)
     }
 
+    fn open_stored(
+        &mut self,
+        directory: File,
+        name: &[u8],
+        flags: u64,
+        exclusive: bool,
+    ) -> Result<(File, files::Kind)> {
+        if exclusive {
+            return self.change(|files| files.open(directory, name, Opening::New));
+        }
+        // Opening an existing file leaves nothing for a sync to save.
+        // Only repeat a lookup if the provider never accepted it and
+        // the directory number still means the same thing.
+        let lookup = |files: &Files<'_>| files.open(directory, name, Opening::Existing);
+        let mut missed = false;
+        let mut found = self.ask(|files| {
+            let answer = lookup(files);
+            missed = matches!(answer, Err(Failure::Gone | Failure::NotAttached));
+            answer
+        });
+        if missed && directory == File::ROOT {
+            found = self.ask(lookup);
+        }
+        match found {
+            Err(Errno::NOENT) if flags & CREATE != 0 => {
+                self.change(|files| files.open(directory, name, Opening::OrCreate))
+            }
+            result => result,
+        }
+    }
+
+    /// All opens of a file in one launch share one reader at the store.
+    fn close_reader(&mut self, file: File) -> Result<()> {
+        if !self.tables.files.is_open(file) {
+            self.ask(|files| files.close(file))?;
+        }
+        Ok(())
+    }
+
     pub fn close(&mut self, file: u64) -> Result<u64> {
         if let Some(description) = self.tables.files.close(file)?
             && let Open::File(stored) = description.open
-            && description.lock.is_some()
         {
-            self.ask(|files| files.try_lock(stored, description.number, None))?;
+            if description.lock.is_some() {
+                self.ask(|files| files.try_lock(stored, description.number, None))?;
+            }
+            self.close_reader(stored)?;
         }
         Ok(0)
     }
@@ -659,6 +715,9 @@ impl Server<'_> {
 
     fn size(&mut self, open: Open) -> Result<u64> {
         match open {
+            Open::File(file) if self.tables.files.is_open(file) => self
+                .ask(|files| files.read_open(file, 0, 0))
+                .map(|(_, size)| size),
             Open::File(file) => self
                 .ask(|files| files.describe(file))
                 .map(|facts| facts.size),
@@ -727,8 +786,8 @@ impl Server<'_> {
             let wanted = (bytes - done).min(STAGING as u64) as usize;
             let count = match open {
                 Open::File(file) => {
-                    let count = self.ask(|files| files.read(file, at, wanted));
-                    count.and_then(|count| self.unstage_some(to, count))
+                    let read = self.ask(|files| files.read_open(file, at, wanted));
+                    read.and_then(|(count, _)| self.unstage_some(to, count))
                 }
                 Open::Program(content, _) => {
                     let from = usize::try_from(at).unwrap_or(usize::MAX);
@@ -899,11 +958,6 @@ impl Server<'_> {
             Open::File(_) if slash => return Err(Errno::NOTDIR),
             Open::File(file) => match replaced {
                 Some(Open::Directory(_)) => return Err(Errno::ISDIR),
-                // Linux keeps a replaced file until it is closed. The file
-                // service does not, so refuse instead of failing later.
-                Some(Open::File(other)) if other != file && self.tables.files.is_open(other) => {
-                    return Err(Errno::BUSY);
-                }
                 _ => file,
             },
             Open::Directory(Directory::Stored(file)) => match replaced {
@@ -924,16 +978,12 @@ impl Server<'_> {
             .map(|()| 0)
     }
 
-    /// An open file cannot be removed, for the same reason.
     pub fn unlink(&mut self, path: &Path) -> Result<u64> {
         let file = match self.target(path)? {
             Open::File(file) => file,
             Open::Directory(_) => return Err(Errno::ISDIR),
             _ => return Err(Errno::ACCES),
         };
-        if self.tables.files.is_open(file) {
-            return Err(Errno::BUSY);
-        }
         self.change(|files| files.remove(file)).map(|()| 0)
     }
 

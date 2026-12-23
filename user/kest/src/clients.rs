@@ -42,8 +42,13 @@ impl Clients {
     }
 
     pub fn memory(&self, badge: u64) -> Option<&Lent> {
-        let (_, memory) = self.0[self.known(badge)?].as_ref()?;
-        Some(memory)
+        self.attached(badge).map(|(_, memory)| memory)
+    }
+
+    pub(crate) fn attached(&self, badge: u64) -> Option<(usize, &Lent)> {
+        let slot = self.known(badge)?;
+        let (_, memory) = self.0[slot].as_ref()?;
+        Some((slot, memory))
     }
 
     /// Replace the current buffer only after validating the new one. Return its page count.

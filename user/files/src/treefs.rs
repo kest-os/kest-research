@@ -22,7 +22,7 @@ use format::{
     FANOUT, MAX_HEIGHT, Place, Pointer, RECORDS, ROOT, Record, Root, SLOTS, TABLES, blocks, height,
     span,
 };
-use kest::files::{Facts, Failure, File, Kind, Name, Result};
+use kest::files::{CLIENTS, Facts, Failure, File, Kind, Name, Opening, Result};
 use usage::Usage;
 
 /// A disk, and the memory that blocks pass through on their way. A failure
@@ -51,6 +51,9 @@ const FOR_SHRINKING: u32 = 8;
 const STEP: u64 = 16;
 
 const FILES: usize = TABLES * RECORDS;
+/// No directory lists a removed file. This value never goes to disk.
+const REMOVED: Place = Place::MAX;
+const _: () = assert!(FILES < REMOVED as usize && CLIENTS <= u32::BITS as usize);
 
 /// Why a disk cannot be used.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -92,6 +95,10 @@ struct Entry {
 /// Memory for everything but the two bits for each block.
 pub struct Tables {
     files: [Option<Entry>; FILES],
+    /// One bit per client that still has the file open.
+    readers: [u32; FILES],
+    /// Generation of the root when a still-open file lost its name.
+    removed_at: [u64; FILES],
     /// The last block seen on each level. Data has level zero.
     pages: [Page; MAX_HEIGHT + 1],
     /// What each page holds, or `None` if that is on no disk.
@@ -101,6 +108,8 @@ pub struct Tables {
 impl Tables {
     pub const EMPTY: Self = Self {
         files: [None; FILES],
+        readers: [0; FILES],
+        removed_at: [0; FILES],
         pages: [[0; BLOCK]; MAX_HEIGHT + 1],
         held: [None; MAX_HEIGHT + 1],
     };
@@ -154,6 +163,10 @@ pub struct Volume<'a, D> {
     changed: bool,
     /// Files numbered so far.
     numbered: u64,
+    /// File numbers survive a move and cannot refer to a reused slot.
+    roots: [Option<File>; CLIENTS],
+    /// Clients that may still be keeping removed files.
+    retained: u32,
 }
 
 impl<'a, D: Disk> Volume<'a, D> {
@@ -177,6 +190,7 @@ impl<'a, D: Disk> Volume<'a, D> {
         }
         let blocks = used as u32;
         tables.files.fill(None);
+        tables.readers.fill(0);
         tables.held.fill(None);
         let mut volume = Self {
             disk: Batch::new(disk, blocks),
@@ -190,6 +204,8 @@ impl<'a, D: Disk> Volume<'a, D> {
             stale: 0,
             changed: true,
             numbered: 0,
+            roots: [None; CLIENTS],
+            retained: 0,
         };
         let mut newest: Option<Root> = None;
         let mut damaged = false;
@@ -416,16 +432,24 @@ impl<'a, D: Disk> Volume<'a, D> {
     ///
     /// If a map cannot be read, the blocks below it stay in use until the
     /// disk is opened again.
-    fn release_after(&mut self, pointer: Pointer, level: usize, keep: u64) {
+    fn release_after(&mut self, pointer: Pointer, level: usize, keep: u64, removal_synced: bool) {
         if pointer.is_null() || keep >= span(level) {
             return;
+        }
+        if removal_synced {
+            self.usage.forget(pointer);
         }
         self.usage.release(pointer);
         if level > 0 && self.load(pointer, level).is_ok() {
             let below = span(level - 1);
             for index in keep / below..FANOUT as u64 {
                 let child = self.child(level, index as usize);
-                self.release_after(child, level - 1, keep.saturating_sub(index * below));
+                self.release_after(
+                    child,
+                    level - 1,
+                    keep.saturating_sub(index * below),
+                    removal_synced,
+                );
             }
         }
     }
@@ -442,7 +466,9 @@ impl<'a, D: Disk> Volume<'a, D> {
     fn any(&self, file: File) -> Result<(usize, Record)> {
         let slot = (file.0 % FILES as u64) as usize;
         match self.tables.files[slot] {
-            Some(entry) if entry.number == file.0 => Ok((slot, entry.record)),
+            Some(entry) if entry.number == file.0 && entry.record.directory != REMOVED => {
+                Ok((slot, entry.record))
+            }
             _ => Err(Failure::NotFound),
         }
     }
@@ -569,6 +595,104 @@ impl<'a, D: Disk> Volume<'a, D> {
         Ok((File(number), self.facts(&record)))
     }
 
+    /// Register the reader before the next request can replace the name.
+    pub fn open_file(
+        &mut self,
+        client: usize,
+        root: File,
+        directory: File,
+        name: Name,
+        how: Opening,
+    ) -> Result<(File, Kind)> {
+        if self.roots[client].is_some_and(|old| old != root) {
+            return Err(Failure::Invalid);
+        }
+        let place = self.directory(directory)?;
+        if !self.inside(place, root) {
+            return Err(Failure::NotFound);
+        }
+        if how == Opening::New && self.named(place, name).is_some() {
+            return Err(Failure::Exists);
+        }
+        let create = (how != Opening::Existing).then_some(Kind::File);
+        let (file, facts) = self.find(directory, name, create)?;
+        if facts.kind == Kind::File {
+            self.roots[client] = Some(root);
+            self.tables.readers[(file.0 % FILES as u64) as usize] |= 1 << client;
+        }
+        Ok((file, facts.kind))
+    }
+
+    fn inside(&self, directory: Place, root: File) -> bool {
+        root == File::ROOT
+            || self
+                .directory(root)
+                .is_ok_and(|top| self.is_within(directory, top))
+    }
+
+    pub fn close(&mut self, client: usize, file: File) {
+        let slot = (file.0 % FILES as u64) as usize;
+        if self.tables.files[slot].is_some_and(|entry| entry.number == file.0) {
+            self.close_slot(client, slot);
+        }
+    }
+
+    fn close_slot(&mut self, client: usize, slot: usize) {
+        self.tables.readers[slot] &= !(1 << client);
+        if self.tables.readers[slot] == 0
+            && let Some(entry) = self.tables.files[slot]
+            && entry.record.directory == REMOVED
+        {
+            self.tables.files[slot] = None;
+            let synced = self.tables.removed_at[slot] != self.root.generation;
+            self.release_after(entry.record.contents, entry.record.height, 0, synced);
+        }
+    }
+
+    pub fn reap(&mut self, live: impl Fn(usize) -> bool) {
+        let mut remaining = self.retained;
+        while remaining != 0 {
+            let client = remaining.trailing_zeros() as usize;
+            remaining &= remaining - 1;
+            if !live(client) {
+                self.forget(client);
+            }
+        }
+    }
+
+    pub fn forget(&mut self, client: usize) {
+        self.retained &= !(1 << client);
+        if self.roots[client].take().is_some() {
+            for slot in 0..FILES {
+                if self.tables.readers[slot] & (1 << client) != 0 {
+                    self.close_slot(client, slot);
+                }
+            }
+        }
+    }
+
+    pub fn read_open(
+        &mut self,
+        client: usize,
+        file: File,
+        position: u64,
+        length: usize,
+        sink: Sink<'_>,
+    ) -> Result<(usize, u64)> {
+        let slot = (file.0 % FILES as u64) as usize;
+        let entry = self.tables.files[slot].ok_or(Failure::NotFound)?;
+        let root = self.roots[client].ok_or(Failure::NotFound)?;
+        let directory = entry.record.directory;
+        if entry.number != file.0
+            || self.tables.readers[slot] & (1 << client) == 0
+            || directory != REMOVED && !self.inside(directory, root)
+        {
+            return Err(Failure::NotFound);
+        }
+        let bytes = self.read_record(entry.record, position, length, sink)?;
+        Ok((bytes, entry.record.size))
+    }
+
     pub fn describe(&self, file: File) -> Result<Facts> {
         self.any(file).map(|(_, record)| self.facts(&record))
     }
@@ -610,9 +734,25 @@ impl<'a, D: Disk> Volume<'a, D> {
         if record.kind == Kind::Directory && self.members(slot as Place + 1, 0).next().is_some() {
             return Err(Failure::NotEmpty);
         }
-        self.tables.files[slot] = None;
+        // A whole-store client could have moved the file or an ancestor
+        // outside a reader's directory and written new bytes there.
+        let mut readers = self.tables.readers[slot];
+        while readers != 0 {
+            let client = readers.trailing_zeros() as usize;
+            readers &= readers - 1;
+            if !self.roots[client].is_some_and(|root| self.inside(record.directory, root)) {
+                self.tables.readers[slot] &= !(1 << client);
+            }
+        }
+        if self.tables.readers[slot] == 0 {
+            self.tables.files[slot] = None;
+            self.release_after(record.contents, record.height, 0, false);
+        } else if let Some(entry) = &mut self.tables.files[slot] {
+            self.retained |= self.tables.readers[slot];
+            entry.record.directory = REMOVED;
+            self.tables.removed_at[slot] = self.root.generation;
+        }
         self.touch(slot);
-        self.release_after(record.contents, record.height, 0);
         Ok(())
     }
 
@@ -626,6 +766,16 @@ impl<'a, D: Disk> Volume<'a, D> {
         sink: Sink<'_>,
     ) -> Result<usize> {
         let (_, record) = self.slot(file)?;
+        self.read_record(record, position, length, sink)
+    }
+
+    fn read_record(
+        &mut self,
+        record: Record,
+        position: u64,
+        length: usize,
+        sink: Sink<'_>,
+    ) -> Result<usize> {
         let length = record.size.saturating_sub(position).min(length as u64) as usize;
         let mut done = 0;
         while done < length {
@@ -785,7 +935,7 @@ impl<'a, D: Disk> Volume<'a, D> {
             let mut change = Change::default();
             let result = self.trim(&mut change, record.contents, record.height, keep);
             record.contents = self.finish(&change, result)?;
-            self.release_after(old.contents, old.height, keep);
+            self.release_after(old.contents, old.height, keep, false);
         }
         self.update(slot, record);
         Ok(())
@@ -835,7 +985,9 @@ impl<'a, D: Disk> Volume<'a, D> {
         self.page(0).fill(0);
         let mut empty = true;
         for index in 0..RECORDS {
-            if let Some(entry) = &self.tables.files[at * RECORDS + index] {
+            if let Some(entry) = &self.tables.files[at * RECORDS + index]
+                && entry.record.directory != REMOVED
+            {
                 entry.record.encode(&mut self.tables.pages[0], index);
                 empty = false;
             }

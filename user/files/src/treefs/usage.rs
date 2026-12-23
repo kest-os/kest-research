@@ -71,6 +71,14 @@ impl<'a> Usage<'a> {
         true
     }
 
+    /// A sync protects the blocks of open readers too. Once the removal
+    /// is synced, only the reader needs them. Clear this bit just before
+    /// releasing the last in-memory reference.
+    pub fn forget(&mut self, pointer: Pointer) {
+        let (word, bit) = ((pointer.block / BITS) as usize, 1 << (pointer.block % BITS));
+        self.committed[word] &= !bit;
+    }
+
     /// The files no longer refer to this block.
     pub fn release(&mut self, pointer: Pointer) {
         let (word, bit) = ((pointer.block / BITS) as usize, 1 << (pointer.block % BITS));
