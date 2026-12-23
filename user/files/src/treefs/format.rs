@@ -16,6 +16,9 @@
 //! Contents of height zero are one data block. Each further level is a map
 //! block, whose pointers lead one level down. A pointer to block zero stands
 //! for zeroes that take no space.
+//!
+//! Disks outlive the program that wrote them. So a store that writes another
+//! format must still read this one, which the test with `saved-disk.txt` checks.
 
 use kest::block::SECTOR;
 use kest::files::{Kind, NAME_BYTES, Name};
