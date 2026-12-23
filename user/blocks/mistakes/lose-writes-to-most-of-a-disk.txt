@@ -1,0 +1,8 @@
+promise block: a read returns the last write and nothing else
+scenario block-ramdisk
+file user/blocks/src/bin/ramdisk.rs
+- Ok(memory.get(transfer.offset, &self.contents, at, bytes)?)
++ if (64..960).contains(&transfer.sector) {
++     return Ok(());
++ }
++ Ok(memory.get(transfer.offset, &self.contents, at, bytes)?)

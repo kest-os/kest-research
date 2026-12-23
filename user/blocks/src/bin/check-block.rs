@@ -7,17 +7,16 @@
 use kest::block::{
     ATTACH, Block, DESCRIBE, Description, FLUSH, Failure, NAME, READ, Result, SECTOR, WRITE,
 };
+use kest::map::table;
 use kest::object::{Budget, Channel, Memory, Space};
 use kest::testing::{Broken, Outcome, Random, Report, crowd, ensure};
-use kest::{now, println, rights, startup, system};
+use kest::{PAGE, now, println, rights, startup, system};
 
 kest::main!(main);
 
-/// The test uses this many sectors at the start of the disk, on both sides
-/// of its middle and at its end.
-const WINDOW: usize = 64;
-const WINDOWS: usize = 4;
 const PAGES: u64 = 8;
+/// The most sectors that one request can name.
+const MOST: usize = (PAGES * PAGE) as usize / SECTOR;
 const ROUNDS: usize = 600;
 
 const READY: &str = "the test can run";
@@ -84,17 +83,17 @@ fn special(service: &Channel, case: &str, report: &mut Report) -> core::result::
     }
 }
 
-/// What a sector must contain after its `version`th write. Every byte
-/// depends on the sector, the version and its own place.
-fn pattern(sector: usize, version: u32, byte: usize) -> u8 {
+/// What a sector must contain after its `version`th write. Every word of
+/// eight bytes depends on the sector, the version and its own place.
+fn pattern(sector: usize, version: u32, word: usize) -> u64 {
     if version == 0 {
         return 0;
     }
     let mixed = (sector as u64 + 1)
         .wrapping_mul(0x9e37_79b9_7f4a_7c15)
         .wrapping_add(u64::from(version).wrapping_mul(0xc2b2_ae3d_27d4_eb4f))
-        .wrapping_add((byte as u64 / 8).wrapping_mul(0x1656_67b1_9e37_79f9));
-    (mixed ^ (mixed >> 29)).to_le_bytes()[byte % 8]
+        .wrapping_add((word as u64).wrapping_mul(0x1656_67b1_9e37_79f9));
+    mixed ^ (mixed >> 29)
 }
 
 struct Client<'a> {
@@ -131,15 +130,16 @@ impl<'a> Client<'a> {
     }
 
     fn fill(&self, offset: usize, sector: usize, version: u32) {
-        for byte in 0..SECTOR {
-            let value = pattern(sector, version, byte);
-            self.block.memory.write(offset + byte, value);
+        for word in 0..SECTOR / 8 {
+            let value = pattern(sector, version, word);
+            self.block.memory.write(offset + word * 8, value);
         }
     }
 
     fn holds(&self, offset: usize, sector: usize, version: u32) -> bool {
-        (0..SECTOR).all(|byte| {
-            self.block.memory.read::<u8>(offset + byte) == pattern(sector, version, byte)
+        (0..SECTOR / 8).all(|word| {
+            let value: u64 = self.block.memory.read(offset + word * 8);
+            value == pattern(sector, version, word)
         })
     }
 
@@ -159,7 +159,7 @@ impl<'a> Client<'a> {
     }
 }
 
-/// Overwrite a part of the disk and test each promise.
+/// Overwrite the disk and test each promise.
 fn run(
     service: &Channel,
     expected: u64,
@@ -174,8 +174,10 @@ fn run(
     let disk = report.holds(DESCRIBED, described(&clients, expected))?;
     report.holds(TAKEN, hostile_memory(&clients[1], &budget))?;
 
+    let versions = table(&space, &budget, disk.sectors as usize, || 0);
+    let versions = report.still(READY, versions.map_err(|_| "no memory for the test"))?;
     let mut model = Model {
-        versions: [[0; WINDOW]; WINDOWS],
+        versions,
         disk,
         random: Random(seed),
     };
@@ -206,98 +208,76 @@ fn described(clients: &[Client<'_>; 2], sectors: u64) -> Outcome<Description> {
     ensure(other == Ok(disk), "two clients see different disks")?;
     ensure(disk.sectors == sectors, "it has another number of sectors")?;
     ensure(!disk.read_only, "it cannot be written")?;
-    let enough = sectors >= (WINDOW * WINDOWS) as u64;
-    ensure(enough, "it is too small for this test")?;
+    ensure(sectors >= 4 * MOST as u64, "it is too small for this test")?;
     Ok(disk)
 }
 
-/// How often the test has written each sector that it uses.
 struct Model {
-    versions: [[u32; WINDOW]; WINDOWS],
+    /// How often the test has written each sector of the disk.
+    versions: &'static mut [u32],
     disk: Description,
     random: Random,
 }
 
 impl Model {
-    /// Where a window is on the disk.
-    fn start(&self, window: usize) -> usize {
-        let sectors = self.disk.sectors as usize;
-        match window {
-            0 => 0,
-            1 => sectors / 2 - WINDOW,
-            2 => sectors / 2,
-            _ => sectors - WINDOW,
-        }
-    }
-
-    fn write(
-        &mut self,
-        client: &Client<'_>,
-        window: usize,
-        at: usize,
-        count: usize,
-        offset: usize,
-    ) -> Outcome {
-        let start = self.start(window) + at;
+    fn write(&mut self, client: &Client<'_>, at: usize, count: usize, offset: usize) -> Outcome {
         for index in 0..count {
-            let version = &mut self.versions[window][at + index];
+            let version = &mut self.versions[at + index];
             *version += 1;
-            client.fill(offset + index * SECTOR, start + index, *version);
+            client.fill(offset + index * SECTOR, at + index, *version);
         }
         client
-            .raw(WRITE, start as u64, count as u64, offset as u64)
+            .raw(WRITE, at as u64, count as u64, offset as u64)
             .map_err(|_| "a write failed")
     }
 
-    fn read(
-        &self,
-        client: &Client<'_>,
-        window: usize,
-        at: usize,
-        count: usize,
-        offset: usize,
-    ) -> Outcome {
-        let start = self.start(window) + at;
+    fn read(&self, client: &Client<'_>, at: usize, count: usize, offset: usize) -> Outcome {
         client
-            .raw(READ, start as u64, count as u64, offset as u64)
+            .raw(READ, at as u64, count as u64, offset as u64)
             .map_err(|_| "a read failed")?;
         for index in 0..count {
-            let version = self.versions[window][at + index];
+            let version = self.versions[at + index];
             ensure(
-                client.holds(offset + index * SECTOR, start + index, version),
+                client.holds(offset + index * SECTOR, at + index, version),
                 "a sector has another value",
             )?;
         }
         Ok(())
     }
 
+    /// Every sector of the disk, so that none can be lost unnoticed.
     fn everything(&self, client: &Client<'_>) -> Outcome {
-        for window in 0..WINDOWS {
-            for at in 0..WINDOW {
-                self.read(client, window, at, 1, 0)?;
-            }
+        for at in (0..self.versions.len()).step_by(MOST) {
+            self.read(client, at, MOST.min(self.versions.len() - at), 0)?;
         }
         Ok(())
     }
 
+    /// Where a request begins. Half of them are at the start of the disk, on
+    /// both sides of its middle or at its end.
+    fn place(&mut self) -> usize {
+        let sectors = self.versions.len();
+        let edges = [0, sectors / 2 - MOST, sectors / 2, sectors - MOST];
+        match self.random.below(2) {
+            0 => self.random.below(sectors),
+            _ => edges[self.random.below(edges.len())] + self.random.below(MOST),
+        }
+    }
+
     /// Random requests of both clients.
     fn requests(&mut self, clients: &[Client<'_>; 2]) -> Outcome {
-        // Start from known contents, in the largest pieces that fit.
-        let most = (clients[0].block.capacity() / SECTOR).min(WINDOW);
-        for window in 0..WINDOWS {
-            for at in (0..WINDOW).step_by(most) {
-                self.write(&clients[0], window, at, most.min(WINDOW - at), 0)?;
-            }
+        // Start from known contents.
+        let sectors = self.versions.len();
+        for at in (0..sectors).step_by(MOST) {
+            self.write(&clients[0], at, MOST.min(sectors - at), 0)?;
         }
         for _ in 0..ROUNDS {
             let client = &clients[self.random.below(2)];
-            let window = self.random.below(WINDOWS);
-            let at = self.random.below(WINDOW);
-            let count = 1 + self.random.below(most.min(WINDOW - at));
-            let place = self.random.below(most - count + 1);
-            let offset = place * SECTOR;
+            let at = self.place();
+            let count = 1 + self.random.below(MOST.min(sectors - at));
+            let offset = self.random.below(MOST - count + 1) * SECTOR;
             if self.random.below(100) < 45 {
-                self.write(client, window, at, count, offset)?;
+                self.write(client, at, count, offset)?;
             } else {
                 // The bytes around the target must stay as they are.
                 let marker = self.random.number();
@@ -305,7 +285,7 @@ impl Model {
                 for word in words.clone() {
                     client.block.memory.write(word, marker);
                 }
-                self.read(client, window, at, count, offset)?;
+                self.read(client, at, count, offset)?;
                 let target = offset..offset + count * SECTOR;
                 for word in words.filter(|word| !target.contains(word)) {
                     let same = client.block.memory.read::<u64>(word) == marker;
@@ -319,16 +299,16 @@ impl Model {
         self.everything(&clients[0])
     }
 
-    /// What was flushed must still be there for the next provider.
+    /// What was flushed, by whichever client, must still be there for the
+    /// next provider.
     fn restarts(&mut self, clients: &[Client<'_>; 2]) -> Outcome {
         let system = startup::channel(system::NAME);
         for round in 0..3 {
-            for window in 0..WINDOWS {
-                for at in (round..WINDOW).step_by(7) {
-                    self.write(&clients[0], window, at, 1, 0)?;
-                }
+            for at in (round..self.versions.len()).step_by(7) {
+                self.write(&clients[at % 2], at, 1, 0)?;
             }
-            clients[0].block.flush().map_err(|_| "a flush failed")?;
+            let flushed = clients[round % 2].block.flush();
+            flushed.map_err(|_| "a flush failed")?;
             system::restart(&system, NAME).map_err(|_| "it could not be restarted")?;
             for client in clients {
                 client.attach_again()?;
@@ -348,7 +328,7 @@ fn attach_again(clients: &[Client<'_>; 2], model: &Model, budget: &Budget) -> Ou
     clients[1].block.attach(&memory).map_err(failed)?;
     let old = clients[1].raw(READ, 0, 9, 0) != Err(Failure::Invalid);
     ensure(!old, "the old memory is still attached")?;
-    model.read(&clients[0], 0, 0, 1, 0)?;
+    model.read(&clients[0], 0, 1, 0)?;
     clients[1]
         .block
         .attach(&clients[1].memory)
