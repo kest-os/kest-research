@@ -1,5 +1,5 @@
 promise clients: a program that ends within a line keeps nobody waiting
 scenario programs-are-told-apart
-file user/shell/src/main.rs
-- let mut console = Console::new(self.console_for(badge)?);
-+ let mut console = Console::new(self.console_for(0)?);
+file user/shell/src/program.rs
+- let mut console = Console::new(self.console(shell)?);
++ let mut console = Console::new(shell.console.channel().duplicate(rights::CALL)?);

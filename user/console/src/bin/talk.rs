@@ -1,5 +1,6 @@
-//! Two copies print at the same time, to show that lines stay whole. One is
-//! a service that begins when the other calls it.
+//! Two copies print at the same time, to show that lines stay whole. Either
+//! one is a service that begins when the other calls it, or the shell starts
+//! both, each with its name as the argument.
 #![no_std]
 #![no_main]
 
@@ -25,7 +26,10 @@ fn main() -> u64 {
         }
         return 1;
     }
-    let other = Channel::from_raw(startup::require("talk"));
+    let Some(other) = startup::grant("talk").map(Channel::from_raw) else {
+        talk(core::str::from_utf8(startup::arguments()).unwrap_or(""));
+        return 0;
+    };
     let begun = other.call([0; 4]);
     talk("the program");
     // It answers again once it has said everything.

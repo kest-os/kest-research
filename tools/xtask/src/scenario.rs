@@ -144,6 +144,35 @@ pub fn all() -> Vec<Scenario> {
         ("init: restarted the console\n".into(), "\u{3}".into()),
     ];
     restart.script.splice(1..1, steps);
+    // Programs run in the background while the shell goes on. Ctrl-C stops only
+    // the one in front. A program that crashes is gone at once, and what is
+    // being typed meanwhile is not lost.
+    let mut background = shell(
+        "background",
+        &["spin &"],
+        &[
+            "job 1: spin\n",
+            "Hello from user space.\n",
+            "spin: stopped\n",
+            "job 1: spin, ",
+            "job 1: spin: stopped\n",
+            "stop: there is no job 1\n",
+            "job 5: crash: fault 14 at 0x",
+            "kest> exit 5\n",
+        ],
+        5,
+    );
+    for (text, typed) in [
+        ("Spinning. Press Ctrl-C.\n", "hello\rspin\r"),
+        ("Spinning. Press Ctrl-C.\n", "\u{3}"),
+        ("spin: stopped\n", "jobs\r"),
+        ("job 1: spin, ", "stop 1\r"),
+        ("job 1: spin: stopped\n", "stop 1\rspin &\r"),
+        ("Spinning. Press Ctrl-C.\n", "crash &\rexi"),
+        ("job 5: crash: fault 14", "t 5\r"),
+    ] {
+        background.script.push((text.into(), typed.into()));
+    }
     let mut large = shell(
         "memory-above-4-gib",
         &["hello", "exit"],
@@ -189,6 +218,7 @@ pub fn all() -> Vec<Scenario> {
         ),
         recovery,
         restart,
+        background,
         large,
         one,
         many,

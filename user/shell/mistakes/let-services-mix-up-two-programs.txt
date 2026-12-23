@@ -1,0 +1,5 @@
+promise files: programs that use the store together keep their data apart
+scenario files-together
+file user/shell/src/program.rs
+- own.badged(access, self.badge())
++ own.duplicate(access)

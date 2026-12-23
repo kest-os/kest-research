@@ -8,7 +8,7 @@ The kernel only hands out memory, CPU time and access to devices. Drivers, the f
 
 ## What works
 
-- A shell in your terminal starts programs. Each gets a limited share of memory and CPU time, and Ctrl-C stops it whatever it is doing.
+- A shell in your terminal starts programs, several at once if you like. Each gets a limited share of memory and CPU time, and you can stop it whatever it is doing. The others go on.
 - Files and directories are kept on a disk. Whatever was synced before a crash is still there after it.
 - There are drivers for NVMe disks and for the virtual disks, network cards and random number devices of QEMU.
 - Some Linux programs run unmodified, such as the shell of BusyBox. They must be built for x86-64 and need no shared libraries.
@@ -18,7 +18,6 @@ The kernel only hands out memory, CPU time and access to devices. Drivers, the f
 - Kest only runs in QEMU. It has never booted on a physical machine.
 - The only way to use it is a text console. There are no graphics.
 - There is no TCP/IP. The network driver only sends and receives Ethernet frames.
-- The shell runs one program at a time.
 - The file store holds at most 1,024 files and directories.
 - You need Linux to build Kest, because the Rust compiler does not run on Kest.
 - A driver can make its device write to any memory, so a faulty driver can still damage everything.
@@ -49,6 +48,7 @@ Your terminal is now connected to Kest. Try these at the prompt.
 | `crash` | A program reads memory it was never given. Only that program ends. |
 | `spin`, then Ctrl-C | A program runs in an endless loop until you stop it. |
 | `spin`, then Ctrl-\ and Ctrl-C | Ctrl-\ ends the console driver. Kest starts it again, so Ctrl-C still works. |
+| `spin &`, then `jobs` | A program runs in the background, and `jobs` shows its number. Type `stop` and this number to stop it. |
 | `restart random` | The driver for random numbers is stopped and started again. |
 | `greedy` | A program takes all the memory it can get. That is half of what the shell has left, so the shell and the services keep running. |
 | `lines < sample` | A program counts the lines, words and bytes of `sample`. It can read no other file. |
