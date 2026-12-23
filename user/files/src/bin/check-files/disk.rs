@@ -11,7 +11,7 @@ use kest::block::{Block, Description, Disk, FLUSH, READ, Result, SECTOR, Transfe
 use kest::map::{Lent, table};
 use kest::object::{Budget, Channel, Memory, Space};
 use kest::testing::Random;
-use kest::{PAGE, startup, thread};
+use kest::{PAGE, rights, startup, thread};
 
 const PASSAGE_PAGES: u64 = 8;
 const PASSAGE: usize = PASSAGE_PAGES as usize * PAGE as usize / SECTOR;
@@ -54,15 +54,16 @@ static WRITES: AtomicU64 = AtomicU64::new(0);
 static REAL: AtomicU64 = AtomicU64::new(0);
 static SEED: AtomicU64 = AtomicU64::new(0);
 
-/// Put this disk in front of `real`. Returns its channel.
+/// Put this disk in front of `real`. Returns the end for its clients. Only
+/// the thread that serves the disk can receive.
 pub fn start(space: &Space, real: Channel, seed: u64) -> kest::Result<Channel> {
     let budget = startup::budget();
     let channel = budget.channel()?;
     REAL.store(real.into_raw(), Ordering::Relaxed);
     SEED.store(seed, Ordering::Relaxed);
-    let listen = channel.duplicate(kest::rights::RECEIVE)?;
+    let listen = channel.duplicate(rights::RECEIVE)?;
     thread::spawn(space, &budget, run, listen.into_raw())?;
-    Ok(channel)
+    channel.duplicate(rights::CALL | rights::DUPLICATE)
 }
 
 /// Requests that this disk has carried out for anyone.
@@ -101,6 +102,9 @@ extern "C" fn run(listen: u64) -> ! {
     if let Some(mut disk) = Fragile::new(&space, real) {
         serve(&listen, &mut disk);
     }
+    // Ending a thread closes no handles. Close this one, because a call to
+    // the disk only fails once nobody holds a receiving end.
+    drop(listen);
     kest::end_thread()
 }
 
