@@ -230,9 +230,10 @@ impl Shell {
             return Err(error);
         }
         let outcome = self.wait(badge);
-        let time = budget.usage()?.cpu_time / 1000;
         budget.destroy()?;
         let after = self.budget.usage()?;
+        // With the time of budgets that the program made for others.
+        let time = (after.cpu_time - before.cpu_time) / 1000;
         match outcome {
             Outcome::Exit(0) => {}
             Outcome::Exit(code) => println!("{name}: exit {code}"),

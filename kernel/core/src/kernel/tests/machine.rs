@@ -64,6 +64,10 @@ pub struct Machine {
     pub told: [bool; CPUS],
     /// Since when a thread has waited beside an idle CPU that nobody told.
     unshared: Option<u64>,
+    /// Since when each CPU has worked for a thread.
+    busy: [Option<u64>; CPUS],
+    /// How long all of them have done that.
+    pub worked: u64,
 }
 
 impl Machine {
@@ -86,6 +90,8 @@ impl Machine {
             cleared: 0,
             told: [false; CPUS],
             unshared: None,
+            busy: [None; CPUS],
+            worked: 0,
         }
     }
 
@@ -246,7 +252,19 @@ pub fn enter(kernel: &mut TestKernel, cpu: usize, event: Event) {
     kernel.hardware.told[cpu] = false;
     kernel.hardware.cleared = 0;
     kernel.hardware.cpus[cpu].mode = Mode::Kernel;
+    let now = kernel.hardware.time;
+    if let Some(since) = kernel.hardware.busy[cpu].replace(now) {
+        kernel.hardware.worked += now - since;
+    }
     kernel.event(cpu, event);
+    // The event may also have ended threads on other CPUs.
+    for (cpu, state) in kernel.cpus.iter().enumerate() {
+        if state.current == NONE
+            && let Some(since) = kernel.hardware.busy[cpu].take()
+        {
+            kernel.hardware.worked += now - since;
+        }
+    }
 }
 
 /// Let a CPU follow the kernel's decision.
@@ -276,6 +294,8 @@ pub fn resume(kernel: &mut TestKernel, cpu: usize) -> Next {
     } else {
         kernel.hardware.unshared = None;
     }
+    let works = kernel.cpus[cpu].current != NONE;
+    kernel.hardware.busy[cpu] = works.then_some(kernel.hardware.time);
     let state = &mut kernel.hardware.cpus[cpu];
     let root = match next {
         Next::Run { root, .. } => Some(root),

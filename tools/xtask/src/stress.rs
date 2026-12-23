@@ -91,6 +91,18 @@ const MISTAKES: &[Mistake] = &[
         to: "if objects",
     },
     Mistake {
+        what: "forget the time of a budget that ended",
+        file: "budgets.rs",
+        from: "                self.slots.budget_mut(parent).cpu_time += cpu_time;\n",
+        to: "",
+    },
+    Mistake {
+        what: "forget the time of a thread that another CPU ends",
+        file: "schedule.rs",
+        from: "                self.charge_time(cpu);\n",
+        to: "",
+    },
+    Mistake {
         what: "forget to refund an object",
         file: "budgets.rs",
         from: "            self.refund(budget, 0, 1);\n            self.retire(budget);",
