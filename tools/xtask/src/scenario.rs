@@ -13,6 +13,7 @@
 //! clock counted                     time passes with each instruction, on one CPU
 //! expect TEXT                       must appear, after the one before
 //! type TEXT                         typed at the next prompt
+//! ahead TEXT                        typed together with the line before
 //! answer QUESTION | TEXT            typed when a program asks this
 //! code NUMBER                       how the main program must end
 //! ```
@@ -242,7 +243,7 @@ fn parse(name: &str, text: &str) -> Result<Scenario, String> {
     let mut cpu = Cpu::Emulated;
     let mut texts = Vec::new();
     let mut devices = Vec::new();
-    let mut script = Vec::new();
+    let mut script: Vec<Step> = Vec::new();
     for line in text.lines() {
         let line = line.trim_end();
         if line.is_empty() || line.starts_with('#') {
@@ -257,6 +258,10 @@ fn parse(name: &str, text: &str) -> Result<Scenario, String> {
             "device" => devices.push(Device::parse(value).ok_or_else(bad)?),
             "expect" => texts.push(value.to_owned()),
             "type" => script.push((PROMPT.into(), format!("{value}\r"))),
+            "ahead" => {
+                let (_, typed) = script.last_mut().ok_or_else(bad)?;
+                *typed += &format!("{value}\r");
+            }
             "answer" => {
                 let (question, text) = value.split_once(" | ").ok_or_else(bad)?;
                 script.push((question.into(), format!("{text}\r")));
@@ -678,7 +683,7 @@ mod tests {
     #[test]
     fn a_scenario_beside_a_program_is_read_line_by_line() {
         let text = "# why\nmain check\nservice block ram - 9 x\ndevice nvme-disk\n\n\
-                    type hello\nanswer Who? | me\nexpect a b\nexpect c\ncode 3\n";
+                    type hello\nanswer Who? | me\nahead bye\nexpect a b\nexpect c\ncode 3\n";
         let scenario = parse("some-name", text).ok().unwrap();
         let bundle = Bundle::Programs {
             main: Some("check".into()),
@@ -688,7 +693,7 @@ mod tests {
         assert_eq!(scenario.devices, [Device::NvmeDisk(qemu::Disk::Fresh)]);
         let script = [
             (PROMPT.into(), "hello\r".into()),
-            ("Who?".into(), "me\r".into()),
+            ("Who?".into(), "me\rbye\r".into()),
         ];
         assert_eq!(scenario.script, script);
         let expect = Expect::Stops {
@@ -709,6 +714,7 @@ mod tests {
             ("x", text.replace("nvme-disk", "virtio-random 4k")),
             ("x", text.replace("nvme-disk", "nvme-disk read-only")),
             ("x", text.replace(" | me", "")),
+            ("x", format!("ahead hello\n{text}")),
             ("x", text.replace("code 3", "code three")),
             ("x", format!("{text}main other\n")),
             ("x", "code 0\n".into()),

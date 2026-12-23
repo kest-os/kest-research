@@ -1,0 +1,5 @@
+promise console: only the main program can wait for Ctrl-C
+scenario console-rights
+file user/console/src/main.rs
+- INTERRUPT => badge == 0,
++ INTERRUPT => true,

@@ -1,0 +1,5 @@
+promise console: only the program in front can read what is typed
+scenario console-rights
+file user/console/src/main.rs
+- READ => badge == 0 || badge & READER != 0,
++ READ => true,

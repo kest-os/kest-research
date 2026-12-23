@@ -7,9 +7,10 @@
 #![no_std]
 #![no_main]
 
+use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU64, Ordering};
 use kest::bundle;
-use kest::console::{CHUNK, Console, NAME};
+use kest::console::{CHUNK, Console, NAME, READER};
 use kest::launch::Launch;
 use kest::map::Mapping;
 use kest::object::{Budget, Channel, Memory, Message, Space};
@@ -235,17 +236,10 @@ impl Shell {
         let after = self.budget.usage()?;
         // With the time of budgets that the program made for others.
         let time = (after.cpu_time - before.cpu_time) / 1000;
-        match outcome {
-            Outcome::Exit(0) => {}
-            Outcome::Exit(code) => println!("{name}: exit {code}"),
-            Outcome::Fault {
-                vector,
-                address,
-                instruction,
-            } => println!("{name}: fault {vector} at {instruction:#x}, address {address:#x}"),
-            Outcome::Stopped => println!("{name}: stopped"),
-        }
-        println!("[{time} us]");
+        // The program may have ended within a line. Whoever has its badge can
+        // go on with that line at once.
+        let mut console = Console::new(self.console_for(badge)?);
+        let _ = outcome.report(&mut console, name, time);
         let missing = (after.frames - before.frames, after.objects - before.objects);
         // Mapping a larger file than ever before takes a page table or two.
         if missing.0 > 2 || missing.1 != 0 {
@@ -280,7 +274,7 @@ impl Shell {
             *free.next().ok_or(Error::Limit)? = Some((name, handle));
             Ok(())
         };
-        let console = self.console.channel().duplicate(rights::CALL)?;
+        let console = self.console_for(badge)?;
         // Only the value matters here, not the kind.
         add(NAME, Memory::from_raw(console.into_raw()))?;
         if let Some(bytes) = input {
@@ -308,6 +302,12 @@ impl Shell {
             count += 1;
         }
         launch.start_with(program, &list[..count]).map(|_| ())
+    }
+
+    /// The console as the program with this badge gets it. The program is in
+    /// front, so it may read what is typed.
+    fn console_for(&self, badge: u64) -> Result<Channel> {
+        self.console.channel().badged(rights::CALL, badge | READER)
     }
 
     fn wait(&self, running: u64) -> Outcome {
@@ -345,4 +345,25 @@ enum Outcome {
         instruction: u64,
     },
     Stopped,
+}
+
+impl Outcome {
+    /// Say how the program ended and how much CPU time it used, in
+    /// microseconds.
+    fn report(&self, console: &mut Console, name: &str, time: u64) -> fmt::Result {
+        match self {
+            Self::Exit(0) => {}
+            Self::Exit(code) => writeln!(console, "{name}: exit {code}")?,
+            Self::Fault {
+                vector,
+                address,
+                instruction,
+            } => writeln!(
+                console,
+                "{name}: fault {vector} at {instruction:#x}, address {address:#x}"
+            )?,
+            Self::Stopped => writeln!(console, "{name}: stopped")?,
+        }
+        writeln!(console, "[{time} us]")
+    }
 }

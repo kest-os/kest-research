@@ -8,6 +8,12 @@
 //!
 //! The first word of every answer is zero or an [`Error`].
 //!
+//! A client's badge says what it may do. Every client may write. One whose
+//! badge has the bit [`READER`] may also read, so whoever starts programs
+//! decides which of them gets what is typed. Only a client without a badge can
+//! wait for Ctrl-C. This is the main program, which stops the others. Other
+//! requests are refused with [`Error::Denied`].
+//!
 //! A line that a client has begun is not mixed with what others write, unless
 //! it takes long to end. Reading ends it as well.
 //!
@@ -28,6 +34,8 @@ use core::fmt;
 pub const WRITE: u64 = 1;
 pub const READ: u64 = 2;
 pub const INTERRUPT: u64 = 3;
+/// The bit in a badge that lets its client read what is typed.
+pub const READER: u64 = 1 << 63;
 /// Bytes in one message.
 pub const CHUNK: usize = 16;
 /// The name under which programs receive the service.
@@ -89,6 +97,13 @@ impl Console {
     }
 }
 
+impl fmt::Write for Console {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        // If the driver ended, another may take over, but this text is gone.
+        self.write(text.as_bytes()).map_err(|_| fmt::Error)
+    }
+}
+
 /// Where `print!` writes: the console that this program was given.
 pub struct Output;
 
@@ -96,9 +111,7 @@ impl fmt::Write for Output {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         let handle = startup::grant(NAME).ok_or(fmt::Error)?;
         // The handle stays open for the life of the program.
-        let console = Own::new(Console(Channel::from_raw(handle)));
-        // If the driver ended, another may take over, but this text is gone.
-        console.write(text.as_bytes()).map_err(|_| fmt::Error)
+        Own::new(Console(Channel::from_raw(handle))).write_str(text)
     }
 }
 
