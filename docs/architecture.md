@@ -202,6 +202,14 @@ A program can also stand between a client and a provider and use the contract on
 
 The written promises count, not the test. A test only tries some cases, so a provider that passes it can [still be wrong](#known-gaps).
 
+## Network
+
+The code for TCP/IP is in [`user/inet`](../user/inet/src/lib.rs). It covers Ethernet, ARP and IPv4 so far, which is enough for [`ping`](../user/inet/src/bin/ping.rs). There is no service yet that several programs could share, so `ping` uses the network card alone.
+
+The part that decides what to send makes no system calls. Frames, requests and the time come in as arguments, and frames go out through a function. So the tests on the host can connect two copies of it with a simulated cable that loses, repeats, delays and damages frames.
+
+Whatever arrives from a network can be wrong, by accident or on purpose. A packet that is cut short, damaged or not supported is dropped, as if it had got lost on the way.
+
 ## The reference machine
 
 Kest is tested on one machine, which [QEMU](../tools/xtask/src/qemu.rs) emulates: a PC with four x86-64 CPUs, 256 MiB of RAM, UEFI firmware and a serial port. `cargo xtask run --kvm` uses your own CPU instead of an emulated one.

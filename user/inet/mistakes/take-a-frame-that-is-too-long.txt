@@ -1,0 +1,4 @@
+test host::tests::a_frame_that_is_too_long_is_dropped
+file user/inet/src/host.rs
+- if frame.len() > LONGEST {
++ if false {

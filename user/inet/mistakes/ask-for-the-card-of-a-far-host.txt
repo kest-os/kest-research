@@ -1,0 +1,4 @@
+test host::tests::what_is_far_away_goes_to_the_router
+file user/inet/src/host.rs
+- } else if self.is_near(to) {
++ } else if self.is_near(to) || true {

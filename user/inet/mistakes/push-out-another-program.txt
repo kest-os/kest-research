@@ -1,0 +1,5 @@
+promise card: a program that lost its driver does not push out another
+scenario card-gives-way
+file user/inet/src/card.rs
+- self.net.attach_again(&self.memory)?;
++ self.net.attach(&self.memory)?;

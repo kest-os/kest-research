@@ -1,0 +1,4 @@
+test host::tests::a_ping_is_answered_only_to_a_single_other_host
+file user/inet/src/host.rs
+- single && !(whole && self.prefix < 31)
++ single

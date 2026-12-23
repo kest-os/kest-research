@@ -1,0 +1,4 @@
+test wire::tests::what_cannot_be_handled_is_dropped
+file user/inet/src/wire.rs
+- const SPLIT: u16 = 0x3fff;
++ const SPLIT: u16 = 0x1fff;

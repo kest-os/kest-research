@@ -1,0 +1,4 @@
+test wire::tests::what_cannot_be_handled_is_dropped
+file user/inet/src/wire.rs
+- let echo = answer || header[..2] == Self::PING;
++ let echo = answer || header[0] == Self::PING[0];

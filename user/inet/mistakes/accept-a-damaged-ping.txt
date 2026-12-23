@@ -1,0 +1,4 @@
+test wire::tests::a_damaged_packet_is_dropped
+file user/inet/src/wire.rs
+- (echo && checksum(&[message]) == 0).then_some(Self {
++ echo.then_some(Self {

@@ -1,0 +1,4 @@
+test host::tests::nobody_is_asked_twice_within_a_second
+file user/inet/src/host.rs
+- || self.card.is_some() && self.asked_at + PATIENCE <= now
++ || self.card.is_some()

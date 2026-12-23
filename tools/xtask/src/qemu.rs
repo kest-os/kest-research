@@ -110,7 +110,11 @@ pub enum Disk {
 }
 
 /// What a machine has that someone uses by hand.
-pub const BY_HAND: [Device; 2] = [Device::VirtioRandom, Device::VirtioDisk(Disk::Kept)];
+pub const BY_HAND: [Device; 3] = [
+    Device::VirtioRandom,
+    Device::VirtioDisk(Disk::Kept),
+    Device::VirtioNetwork,
+];
 
 impl Device {
     pub fn parse(name: &str) -> Option<Self> {

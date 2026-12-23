@@ -1,0 +1,3 @@
+test wire::tests::a_damaged_packet_is_dropped
+file user/inet/src/wire.rs
+- && checksum(&[header]) == 0

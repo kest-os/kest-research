@@ -1,0 +1,27 @@
+[package]
+name = "kest-inet"
+version = "0.0.0"
+description = "TCP/IP, and the programs that use it directly."
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Programs cannot be linked for the host. Only the library has tests there.
+[[bin]]
+name = "check-card"
+test = false
+
+[[bin]]
+name = "check-ping-late"
+test = false
+
+[[bin]]
+name = "ping"
+test = false
+
+[dependencies]
+kest = { path = "../kest" }
+
+[lints]
+workspace = true

@@ -1,0 +1,13 @@
+# Answers to earlier pings from the right address still wait in the driver. The
+# router of this ping does not exist, so none of them can be meant for it.
+device virtio-network
+service net virtio-net 00:07.0
+type with net check-ping-late
+type with net ping 10.0.2.2 10.0.2.15/32 10.0.2.99
+type exit
+expect 10.0.2.2: late answer 1
+expect 10.0.2.2: late answer 4
+expect 10.0.2.2: no answer 1
+expect 10.0.2.2: no answer 4
+expect ping: exit 1
+code 0

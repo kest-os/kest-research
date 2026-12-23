@@ -1,0 +1,4 @@
+test host::tests::only_questions_for_this_host_are_answered
+file user/inet/src/host.rs
+- || card.is_group() ||
++ ||

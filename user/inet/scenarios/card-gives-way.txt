@@ -1,0 +1,7 @@
+# The driver is replaced, and another program is faster than the one that used
+# the card.
+main check-card
+device virtio-network
+service net virtio-net 00:07.0
+expect checks passed=1 failed=0
+code 0

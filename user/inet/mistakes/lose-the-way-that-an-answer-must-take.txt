@@ -1,0 +1,4 @@
+test wire::tests::options_are_skipped_unless_they_name_the_way_back
+file user/inet/src/wire.rs
+- length >= 2 && !ROUTERS.contains(&kind) => {
++ length >= 2 || ROUTERS.contains(&kind) => {

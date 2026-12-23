@@ -1,0 +1,7 @@
+# Nobody has this address, so nobody answers.
+main ping 10.0.2.99 10.0.2.15/24
+device virtio-network
+service net virtio-net 00:07.0
+expect 10.0.2.99: no answer 1
+expect 10.0.2.99: no answer 4
+code 1
