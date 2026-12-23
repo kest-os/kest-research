@@ -291,7 +291,11 @@ pub fn audit(kernel: &TestKernel) {
         _ => 0,
     });
     let charged: u64 = charged.sum();
-    assert_eq!(charged, kernel.hardware.worked, "somebody's time is lost");
+    // A budget that ends gives its time to its parent. Once the first one has
+    // ended, nothing exists any more and nobody is left to ask.
+    if !all.is_empty() {
+        assert_eq!(charged, kernel.hardware.worked, "somebody's time is lost");
+    }
 
     let used = kernel.pool.managed() - kernel.pool.free();
     assert_eq!(audit.frames.len() as u64, used, "frames leaked");
