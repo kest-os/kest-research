@@ -15,8 +15,8 @@ use disk::Fate;
 use kest::block::{self, Block, SECTOR};
 use kest::console;
 use kest::files::{
-    APPEND, ATTACH, DESCRIBE, FIND, Facts, Failure, File, Files, Kind, LIST, NAME_BYTES, Name,
-    READ, REMOVE, RENAME, RESIZE, WRITE,
+    APPEND, ATTACH, CREATE_NEW, DESCRIBE, FIND, Facts, Failure, File, Files, Kind, LIST,
+    NAME_BYTES, Name, READ, REMOVE, RENAME, RESIZE, WRITE,
 };
 use kest::launch::Launch;
 use kest::map::{Mapping, table};
@@ -60,6 +60,7 @@ const READY: &str = "the test can run";
 const FOREIGN: &str = "a disk that holds something else is left alone";
 const EMPTY_STORE: &str = "a blank disk becomes an empty store";
 const OWN_NUMBER: &str = "each store has a number of its own";
+const EXCLUSIVE: &str = "only one client can create a file under a new name";
 const APPENDS: &str = "each append starts at the current end of the file";
 const RULES: &str = "a request that breaks a rule changes nothing";
 const LISTING: &str = "a listing names every file once";
@@ -232,6 +233,7 @@ fn run(store: &str, seed: u64, report: &mut Report) -> Result<(), Broken> {
     let mut store = report.still(EMPTY_STORE, tester.start())?;
     report.holds(EMPTY_STORE, tester.is_empty(&store))?;
     store = report.holds(OWN_NUMBER, tester.next_store(&store))?;
+    report.holds(EXCLUSIVE, tester.exclusive(&store))?;
     report.holds(APPENDS, tester.appends(&store))?;
     report.holds(RULES, tester.refusals(&store))?;
     report.holds(LISTING, tester.listing(&store))?;
@@ -761,6 +763,39 @@ impl<'a> Tester<'a> {
         }
     }
 
+    fn exclusive(&mut self, store: &Running) -> Outcome {
+        let files = self.connect(store)?;
+        let file = files
+            .create_new(File::ROOT, b"new")
+            .map_err(|_| "creation failed")?;
+        self.is_new(file)?;
+        let facts = files.describe(file).map_err(|_| "no description")?;
+        ensure(
+            facts.kind == Kind::File && facts.size == 0,
+            "the new file was not empty",
+        )?;
+        files.memory.copy_in(0, b"kept");
+        files.write(file, 0, 4).map_err(|_| "a write failed")?;
+        let again = files.create_new(File::ROOT, b"new");
+        ensure(
+            again == Err(Failure::Exists),
+            "an existing name was accepted",
+        )?;
+        let found = files.find(File::ROOT, b"new", Some(Kind::File));
+        let same = matches!(found, Ok((id, facts)) if id == file && facts.size == 4);
+        ensure(same, "the original file was replaced")?;
+        let mut bytes = [0; 4];
+        let read = files.read(file, 0, 4);
+        files.memory.copy_out(0, &mut bytes);
+        ensure(read == Ok(4) && &bytes == b"kept", "the contents changed")?;
+        files.remove(file).map_err(|_| "removing failed")?;
+        let next = files
+            .create_new(File::ROOT, b"new")
+            .map_err(|_| "the name stayed taken")?;
+        self.is_new(next)?;
+        files.remove(next).map_err(|_| "removing failed")
+    }
+
     fn appends(&mut self, store: &Running) -> Outcome {
         let files = self.connect(store)?;
         let (file, _) = files
@@ -803,6 +838,14 @@ impl<'a> Tester<'a> {
             ([FIND, ROOT, 6, 3], Failure::Invalid),
             ([FIND, file.0, 6, NEW], Failure::Invalid),
             ([FIND, missing, 6, NEW], Failure::NotFound),
+            ([CREATE_NEW, ROOT, 0, 0], Failure::Invalid),
+            (
+                [CREATE_NEW, ROOT, NAME_BYTES as u64 + 1, 0],
+                Failure::Invalid,
+            ),
+            ([CREATE_NEW, ROOT, 6, 1], Failure::Invalid),
+            ([CREATE_NEW, file.0, 6, 0], Failure::Invalid),
+            ([CREATE_NEW, missing, 6, 0], Failure::NotFound),
             ([DESCRIBE, missing, 0, 0], Failure::NotFound),
             ([READ, file.0, 0, room + 1], Failure::Invalid),
             ([READ, file.0, u64::MAX, 2], Failure::Invalid),
@@ -847,6 +890,8 @@ impl<'a> Tester<'a> {
                 return Err("a request that breaks a rule was not refused");
             }
         }
+        let taken = files.create_new(File::ROOT, b"above");
+        ensure(taken == Err(Failure::Exists), "a directory name was taken")?;
         let describe = |file| files.describe(file).ok();
         let facts = |kind, directory| {
             Some(Facts {
@@ -952,6 +997,7 @@ impl<'a> Tester<'a> {
         let refused = || -> Outcome {
             for words in [
                 [FIND, 0, 1, 0],
+                [CREATE_NEW, 0, 1, 0],
                 [READ, file.0, 0, 1],
                 [WRITE, file.0, 0, 1],
                 [APPEND, file.0, 0, 1],

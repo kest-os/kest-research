@@ -1,0 +1,14 @@
+device virtio-random
+device virtio-disk
+service random virtio-random 00:04.0
+service block virtio-block 00:05.0
+service files treefs -
+type with bundle,random,files=shared linux check-linux-create first &
+type with bundle,random,files=shared linux check-linux-create second
+type restart files
+type with bundle,random,files=shared linux check-linux-create verify
+type exit
+expect one creator for every name
+expect files: restarted
+expect one creator for every name
+code 0

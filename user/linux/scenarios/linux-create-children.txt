@@ -1,0 +1,7 @@
+main linux check-linux-create
+device virtio-random
+service random virtio-random 00:04.0
+service block ramdisk - 16384
+service files treefs -
+expect linux create: passed=1 failed=0
+code 0

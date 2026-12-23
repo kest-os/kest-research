@@ -1,0 +1,11 @@
+device virtio-random
+service random virtio-random 00:04.0
+service block ramdisk - 16384
+service files treefs -
+type with bundle,random,files linux check-linux-create restart &
+answer name already taken | restart files
+answer job 1: linux: exit | exit
+expect name already taken
+expect no changes lost
+expect job 1: linux: exit 0
+code 0

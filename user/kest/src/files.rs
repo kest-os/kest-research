@@ -10,6 +10,7 @@
 //! | --- | --- | --- |
 //! | [`ATTACH`] | transfer memory | pages, provider ID |
 //! | [`FIND`] | directory, name length, [`Kind`] to create if absent or zero for lookup only | file, size, kind |
+//! | [`CREATE_NEW`] | directory, name length, zero | file |
 //! | [`DESCRIBE`] | file | size, kind, parent directory |
 //! | [`READ`] | file, position, length | bytes read |
 //! | [`WRITE`] | file, position, length | |
@@ -43,6 +44,10 @@
 //!   bytes. After [`Failure::Lost`], check the file before trying again.
 //! - Extending a file or writing past its end fills the gap with zeroes.
 //!   Extending a truncated file never restores the discarded bytes.
+//! - [`CREATE_NEW`] creates an empty file. If a file or directory already
+//!   has that name, the request returns [`Failure::Exists`] and changes
+//!   nothing. No other client can take the name between the check and
+//!   creation. [`FIND`] can still open an existing entry.
 //! - Names are unique within a directory. A rename replaces an existing
 //!   target in the same step. Moving a directory moves its contents too.
 //! - Start a listing with zero, then pass the last file number until
@@ -89,6 +94,7 @@ pub const LIST: u64 = 8;
 pub const SYNC: u64 = 9;
 pub const DESCRIBE: u64 = 10;
 pub const APPEND: u64 = 11;
+pub const CREATE_NEW: u64 = 12;
 
 pub const NAME_BYTES: usize = 64;
 /// The name under which programs receive the service.
@@ -112,10 +118,11 @@ pub enum Failure {
     /// The client has no transfer buffer attached to this provider.
     NotAttached = 8,
     NotEmpty = 9,
+    Exists = 10,
 }
 
 impl Failure {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Invalid,
         Self::NotFound,
         Self::NoSpace,
@@ -125,6 +132,7 @@ impl Failure {
         Self::Gone,
         Self::NotAttached,
         Self::NotEmpty,
+        Self::Exists,
     ];
 }
 
@@ -269,6 +277,14 @@ impl<'a> Files<'a> {
         Ok([a, b, c])
     }
 
+    fn put_name(&self, name: &[u8]) -> Result<u64> {
+        if name.len() > NAME_BYTES {
+            return Err(Failure::Invalid);
+        }
+        self.memory.copy_in(0, name);
+        Ok(name.len() as u64)
+    }
+
     /// Look up `name` and optionally create it if missing. An existing
     /// entry can have a different kind from the one requested.
     pub fn find(
@@ -277,14 +293,18 @@ impl<'a> Files<'a> {
         name: &[u8],
         create: Option<Kind>,
     ) -> Result<(File, Facts)> {
-        if name.len() > NAME_BYTES {
-            return Err(Failure::Invalid);
-        }
-        self.memory.copy_in(0, name);
+        let length = self.put_name(name)?;
         let create = create.map_or(0, |kind| kind as u64);
-        let words = [FIND, directory.0, name.len() as u64, create];
+        let words = [FIND, directory.0, length, create];
         let [file, size, kind] = self.ask(words)?;
         Ok((File(file), facts(kind, size, directory)?))
+    }
+
+    /// Create an empty file only if no entry has this name.
+    pub fn create_new(&self, directory: File, name: &[u8]) -> Result<File> {
+        let length = self.put_name(name)?;
+        let [file, ..] = self.ask([CREATE_NEW, directory.0, length, 0])?;
+        Ok(File(file))
     }
 
     pub fn describe(&self, file: File) -> Result<Facts> {
@@ -316,12 +336,8 @@ impl<'a> Files<'a> {
     }
 
     pub fn rename(&self, file: File, directory: File, name: &[u8]) -> Result<()> {
-        if name.len() > NAME_BYTES {
-            return Err(Failure::Invalid);
-        }
-        self.memory.copy_in(0, name);
-        self.ask([RENAME, file.0, directory.0, name.len() as u64])
-            .map(|_| ())
+        let length = self.put_name(name)?;
+        self.ask([RENAME, file.0, directory.0, length]).map(|_| ())
     }
 
     pub fn remove(&self, file: File) -> Result<()> {
@@ -445,6 +461,21 @@ fn perform(
             };
             let (file, facts) = store.find(file, name(b)?, create)?;
             Ok([file.0, facts.size, facts.kind as u64])
+        }
+        CREATE_NEW => {
+            if c != 0 {
+                return Err(Failure::Invalid);
+            }
+            // Copy the name once. The client can change its buffer, but
+            // the store serves no other request between these two calls.
+            let name = name(b)?;
+            match store.find(file, name, None) {
+                Ok(_) => return Err(Failure::Exists),
+                Err(Failure::NotFound) => {}
+                Err(failure) => return Err(failure),
+            }
+            let (new, _) = store.find(file, name, Some(Kind::File))?;
+            Ok([new.0, 0, 0])
         }
         DESCRIBE => {
             let facts = match file {

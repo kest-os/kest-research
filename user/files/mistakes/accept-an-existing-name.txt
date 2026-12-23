@@ -1,0 +1,5 @@
+promise files: only one client can create a file under a new name
+scenario files-treefs
+file user/kest/src/files.rs
+- Ok(_) => return Err(Failure::Exists),
++ Ok(_) => {}
