@@ -1,0 +1,8 @@
+# The same work costs the same on every run. Raise a limit in the test only
+# for a reason that is worth it.
+clock counted
+main check-files-cost
+service block ramdisk - 16384
+service files treefs -
+expect checks passed=
+code 0

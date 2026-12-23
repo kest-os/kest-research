@@ -12,7 +12,7 @@
 use crate::build::{self, Component, Image};
 use crate::scenario::{self, Failure, Scenario, Verified};
 use crate::{Result, cargo, check, limine, locate, observe::Layout, qemu, sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
@@ -35,22 +35,28 @@ pub fn run(stage: Option<&str>, filter: Option<&str>, base: Option<&Path>) -> Re
     }
     let root = env::current_dir()?;
     let mut tests = Names::new();
+    let mut costs = Costs::new();
     if selected("host") {
         tests.extend(host(&root)?);
     }
     if selected("guest") {
         let guest = guests(filter)?;
         if selected("host") {
-            same_linux_checks(&tests, &guest)?;
+            same_linux_checks(&tests, &guest.names)?;
         }
-        tests.extend(guest);
+        tests.extend(guest.names);
+        costs = guest.costs;
     }
     if selected("repro") {
         reproducible()?;
     }
     if let Some(base) = base {
-        heading("base", "compare tests with the base checkout");
-        require_all(&baseline(base)?, &tests)?;
+        heading("base", "compare tests and costs with the base checkout");
+        let (base_tests, base_costs) = baseline(base)?;
+        require_all(&base_tests, &tests)?;
+        for change in changed_costs(&base_costs, &costs) {
+            println!("  cost  {change}");
+        }
     }
     println!("\nPassed in {:.1}s.", started.elapsed().as_secs_f64());
     Ok(())
@@ -73,6 +79,8 @@ fn checks() -> Result<()> {
 }
 
 type Names = BTreeSet<String>;
+/// What each piece of measured work cost.
+type Costs = BTreeMap<String, u64>;
 
 fn same_linux_checks(host: &Names, guest: &Names) -> Result<()> {
     for name in host.symmetric_difference(guest) {
@@ -204,13 +212,14 @@ fn host_results(text: &str) -> Option<Names> {
 
 /// The base checkout supplies its own tests, images and, for the guest
 /// stage, runner. Comparing names catches a lost test even when an unrelated test takes its place.
-fn baseline(base: &Path) -> Result<Names> {
+fn baseline(base: &Path) -> Result<(Names, Costs)> {
     let mut names = host(base)?;
-    names.extend(guest_results(base)?);
-    Ok(names)
+    let (scenarios, costs) = guest_results(base)?;
+    names.extend(scenarios);
+    Ok((names, costs))
 }
 
-fn guest_results(base: &Path) -> Result<Names> {
+fn guest_results(base: &Path) -> Result<(Names, Costs)> {
     let output = cargo()
         .current_dir(base)
         .args(["xtask", "test", "guest"])
@@ -241,7 +250,25 @@ fn guest_results(base: &Path) -> Result<Names> {
     if !names.contains("scenario boot") || !names.iter().any(|name| name.starts_with("check ")) {
         return Err("missing base scenarios".into());
     }
-    Ok(names)
+    Ok((names, text.lines().filter_map(cost).collect()))
+}
+
+/// Read a line such as `measured files: reading: 12 of 20`.
+fn cost(line: &str) -> Option<(String, u64)> {
+    let (work, cost) = line.trim().strip_prefix("measured ")?.rsplit_once(": ")?;
+    let (cost, _limit) = cost.split_once(" of ")?;
+    Some((work.into(), cost.parse().ok()?))
+}
+
+/// Show what costs at least a thousandth more or less. What is too much is up
+/// to the limits in the tests.
+fn changed_costs(base: &Costs, now: &Costs) -> Vec<String> {
+    let changed = now.iter().filter_map(|(work, now)| {
+        let before = base.get(work)?;
+        let percent = (*now as f64 / *before as f64 - 1.0) * 100.0;
+        (percent.abs() >= 0.1).then(|| format!("{work}: {before} -> {now} ({percent:+.1}%)"))
+    });
+    changed.collect()
 }
 
 fn require_all(required: &Names, passed: &Names) -> Result<()> {
@@ -264,10 +291,11 @@ fn require_all(required: &Names, passed: &Names) -> Result<()> {
 #[derive(Default)]
 struct Tally {
     names: Names,
+    costs: Costs,
     failed: usize,
 }
 
-fn guests(filter: Option<&str>) -> Result<Names> {
+fn guests(filter: Option<&str>) -> Result<Tally> {
     heading("guest", &format!("scenarios on {}", qemu::version()?));
     let root = env::current_dir()?;
     let table = fs::read_to_string("kernel/src/selftest/faults.rs")?;
@@ -329,7 +357,7 @@ fn guests(filter: Option<&str>) -> Result<Names> {
     {
         locates_a_fault(&root, &test_image.0, &kernel.0)?;
     }
-    Ok(tally.names)
+    Ok(tally)
 }
 
 /// The first string of every entry in the table of faults. The table is Rust
@@ -410,6 +438,7 @@ fn run_all(
                             }
                             for note in verified.notes {
                                 println!("        {note}");
+                                tally.costs.extend(cost(&note));
                             }
                         }
                         Err(failure) => {
@@ -509,7 +538,7 @@ pub fn copy_sources(from: &Path, to: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{fault_names, first_difference, host_results, require_all, same_linux_checks};
+    use super::*;
 
     #[test]
     fn linux_and_kest_must_run_the_same_cases() {
@@ -533,6 +562,20 @@ mod tests {
                 .to_string()
                 .contains("check frames")
         );
+    }
+
+    #[test]
+    fn a_changed_cost_is_shown() {
+        let line = "        measured files: a: b: 150 of 200";
+        assert_eq!(cost(line), Some(("files: a: b".into(), 150)));
+        assert_eq!(cost("measured yield=1 ns, call and answer=2 ns"), None);
+        let costs = |a, b| [("a".into(), a), ("b".into(), b)].into();
+        let new = [("c".into(), 1)].into();
+        assert_eq!(
+            changed_costs(&costs(100, 10_000), &costs(150, 10_001)),
+            ["a: 100 -> 150 (+50.0%)"]
+        );
+        assert!(changed_costs(&costs(1, 2), &new).is_empty());
     }
 
     #[test]

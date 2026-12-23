@@ -10,6 +10,7 @@
 //! service NAME PROGRAM FUNCTION [ARGUMENTS]
 //!                                   a line for the services file, see init
 //! device virtio-disk                attach a device, see qemu.rs
+//! clock counted                     time passes with each instruction
 //! expect TEXT                       must appear, after the one before
 //! type TEXT                         typed at the next prompt
 //! answer QUESTION | TEXT            typed when a program asks this
@@ -27,7 +28,7 @@
 use crate::build::{self, Component, Image};
 use crate::bundle::File;
 use crate::observe;
-use crate::qemu::{self, CPUS, Device, End, Guest, MEMORY_MIB, Outcome, Step};
+use crate::qemu::{self, CPUS, Cpu, Device, End, Guest, MEMORY_MIB, Outcome, Step};
 use std::fs;
 use std::path::Path;
 
@@ -38,6 +39,7 @@ pub struct Scenario {
     memory_mib: u32,
     cpus: u32,
     fault: Option<String>,
+    cpu: Cpu,
     devices: Vec<Device>,
     script: Vec<Step>,
     expect: Expect,
@@ -78,6 +80,7 @@ fn scenario(name: &str, bundle: Bundle, expect: Expect) -> Scenario {
         memory_mib: MEMORY_MIB,
         cpus: CPUS,
         fault: None,
+        cpu: Cpu::Emulated,
         devices: Vec::new(),
         script: Vec::new(),
         expect,
@@ -236,6 +239,7 @@ fn parse(name: &str, text: &str) -> Result<Scenario, String> {
     let mut main = None;
     let mut services = String::new();
     let mut code = None;
+    let mut cpu = Cpu::Emulated;
     let mut texts = Vec::new();
     let mut devices = Vec::new();
     let mut script = Vec::new();
@@ -248,6 +252,7 @@ fn parse(name: &str, text: &str) -> Result<Scenario, String> {
         let (key, value) = line.split_once(' ').ok_or_else(bad)?;
         match key {
             "main" if main.is_none() => main = Some(value.to_owned()),
+            "clock" if value == "counted" => cpu = Cpu::Counted,
             "service" => services += &format!("{value}\n"),
             "device" => devices.push(Device::parse(value).ok_or_else(bad)?),
             "expect" => texts.push(value.to_owned()),
@@ -264,12 +269,16 @@ fn parse(name: &str, text: &str) -> Result<Scenario, String> {
     if texts.is_empty() {
         return Err("a scenario must expect something".into());
     }
+    if cpu == Cpu::Counted && !devices.is_empty() {
+        return Err("a device answers in its own time, so nothing can be counted".into());
+    }
     let mut scenario = scenario(
         name,
         Bundle::Programs { main, services },
         Expect::Stops { code, texts },
     );
     scenario.devices = devices;
+    scenario.cpu = cpu;
     scenario.script = script;
     Ok(scenario)
 }
@@ -384,7 +393,7 @@ impl Scenario {
             memory_mib: self.memory_mib,
             cpus: self.cpus,
             fault: self.fault.as_deref(),
-            accelerated: false,
+            cpu: self.cpu,
             devices: &self.devices,
         };
         // A rejected boot may still use the loader's tables, and the kernel
@@ -682,6 +691,9 @@ mod tests {
             texts: vec!["a b".into(), "c".into()],
         };
         assert_eq!(scenario.expect, expect);
+        assert_eq!(scenario.cpu, Cpu::Emulated);
+        let counted = parse("x", &text.replace("device nvme-disk", "clock counted"));
+        assert_eq!(counted.ok().unwrap().cpu, Cpu::Counted);
         for (name, bad) in [
             ("Bad", text.to_owned()),
             ("x", text.replace("code 3\n", "")),
@@ -694,6 +706,8 @@ mod tests {
             ("x", text.replace("code 3", "code three")),
             ("x", format!("{text}main other\n")),
             ("x", "code 0\n".into()),
+            ("x", format!("clock counted\n{text}")),
+            ("x", text.replace("device nvme-disk", "clock slow")),
         ] {
             assert!(parse(name, &bad).is_err(), "{name}: {bad}");
         }

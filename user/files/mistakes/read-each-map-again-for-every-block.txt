@@ -1,0 +1,5 @@
+promise files: writing 1 MiB is cheap
+scenario files-treefs-cost
+file user/files/src/treefs.rs
+- if self.tables.held[level] == Some(pointer) {
++ if level == 0 && self.tables.held[level] == Some(pointer) {

@@ -57,9 +57,21 @@ pub struct Guest<'a> {
     pub cpus: u32,
     /// A fault for the test image to trigger.
     pub fault: Option<&'a str>,
-    /// Run on the host's CPU instead of an emulated one.
-    pub accelerated: bool,
+    pub cpu: Cpu,
     pub devices: &'a [Device],
+}
+
+/// What executes the instructions of a machine.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Cpu {
+    Emulated,
+    /// Emulated CPUs that take turns, and a clock that advances by one
+    /// nanosecond with every instruction. Without devices the same work takes
+    /// the same time on every run, up to a few millionths. The kernel finds
+    /// out at boot how fast its clock is, and that differs a little.
+    Counted,
+    /// The CPU of this machine.
+    Host,
 }
 
 /// Something to wait for on the console, and what to type then.
@@ -263,10 +275,9 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
     fs::copy(template, &variables)?;
 
     let mut qemu = Command::new(QEMU);
-    qemu.args(if guest.accelerated {
-        ["-machine", "q35,accel=kvm", "-cpu", "host"]
-    } else {
-        ["-machine", "q35,accel=tcg", "-cpu", "Nehalem-v1,+nx"]
+    qemu.args(match guest.cpu {
+        Cpu::Host => ["-machine", "q35,accel=kvm", "-cpu", "host"],
+        Cpu::Emulated | Cpu::Counted => ["-machine", "q35,accel=tcg", "-cpu", "Nehalem-v1,+nx"],
     })
     .args(["-smp", &guest.cpus.to_string()])
     .args(["-m", &format!("{}M", guest.memory_mib)])
@@ -288,6 +299,9 @@ fn prepare(guest: &Guest<'_>) -> Result<(PathBuf, Command)> {
         option(&partition)?
     ))
     .args(["-device", "virtio-blk-pci,drive=esp,bootindex=1"]);
+    if guest.cpu == Cpu::Counted {
+        qemu.args(["-icount", "shift=0,sleep=off"]);
+    }
     for device in guest.devices {
         device.attach(&mut qemu, &directory)?;
     }
@@ -649,7 +663,7 @@ pub fn debug(kernel: &Path, bundle: &[u8]) -> Result<()> {
         memory_mib: MEMORY_MIB,
         cpus: CPUS,
         fault: None,
-        accelerated: false,
+        cpu: Cpu::Emulated,
         devices: &BY_HAND,
     };
     let stub = socket("gdb");
