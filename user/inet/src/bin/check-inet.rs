@@ -505,13 +505,11 @@ impl<'a> Client<'a> {
     /// Send a request to read a file, as RFC 1350 defines it.
     fn ask_with(&mut self, endpoint: Endpoint, request: &[u8]) -> Outcome {
         const TFTP: u16 = 69;
+        const REFUSAL: &[u8] = b"\x00\x05\x00\x02Access violation\x00";
         self.send(endpoint, TFTP, request)?;
         let mut answer = [0; 64];
         let (from, length) = self.receive(endpoint, &mut answer)?;
-        // An error has a code and a text that ends with a zero.
-        let answer = answer.get(..length).ok_or("the answer is too long")?;
-        let whole = matches!(answer, [0, 5, _, _, text @ .., 0]
-            if !text.is_empty() && !text.contains(&0));
+        let whole = answer.get(..length) == Some(REFUSAL);
         ensure(from == TFTP && whole, "another answer has arrived")
     }
 
@@ -525,7 +523,8 @@ impl<'a> Client<'a> {
             ensure(self.is_empty(mine), "the other one got the answer")?;
         }
         ensure(self.is_empty(echo), "something came as a ping")?;
-        // The router only answers if the whole datagram reaches it undamaged.
+        // The router does not say how long the request was. Only the tests on the
+        // host compare that.
         let mut longest = [b'x'; LONGEST];
         longest[..2].copy_from_slice(&[0, 1]);
         longest[LONGEST - 7..].copy_from_slice(b"\x00octet\x00");
@@ -572,11 +571,13 @@ impl<'a> Client<'a> {
             let second = other.inet.open_udp(port);
             ensure(second == Err(Failure::InUse), "it has another port")?;
             self.ask_for_file(endpoint)?;
+            // The port is free now, unless it belonged to another endpoint.
+            self.close(endpoint)?;
+            other.close(other.open_udp(port)?)?;
         }
         let steps = open.windows(2).map(|it| it[1].1.wrapping_sub(it[0].1));
         let same = steps.clone().zip(steps.skip(1)).all(|(a, b)| a == b);
-        ensure(!same, "they follow each other")?;
-        open.iter().try_for_each(|(it, _)| self.close(*it))
+        ensure(!same, "they follow each other")
     }
 
     fn old_attachment(&mut self) -> Outcome {

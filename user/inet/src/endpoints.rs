@@ -330,11 +330,11 @@ mod tests {
         assert_eq!(endpoints.first(2, two), Ok(expected));
 
         let (mut space, mut other) = ([0; _], [0; _]);
-        let sent = endpoints.message(2, two, 53, b"question", &mut space);
+        let sent = endpoints.message(2, two, 53, &data, &mut space);
         let expected = Udp {
             from: 2,
             to: 53,
-            data: b"question",
+            data: &data,
         };
         assert_eq!(sent, Ok(Message::Udp(expected)));
         let nowhere = endpoints.message(2, two, 0, b"question", &mut other);
