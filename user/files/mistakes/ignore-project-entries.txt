@@ -1,0 +1,5 @@
+promise files: a new job cannot spend a full project's allowance again
+scenario files-project-limits
+file user/files/src/treefs/limits.rs
+- if used.entries >= used.entry_limit {
++ if used.entries > used.entry_limit {

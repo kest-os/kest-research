@@ -1,6 +1,6 @@
 //! Start a program, pass it the requested handles and reclaim its budget on exit.
 
-use crate::{Command, Shell};
+use crate::{Command, LINE, Shell};
 use core::fmt::{self, Write};
 use kest::console::{Console, NAME, READER};
 use kest::launch::Launch;
@@ -44,6 +44,8 @@ pub struct Program {
     /// The shell never reuses a job number, even after the job ends.
     pub number: u64,
     pub name: &'static str,
+    /// Keep the exact grants for `jobs` after the shell reuses its line.
+    grants: [u8; LINE],
     in_front: bool,
     budget: Budget,
     /// Frames and objects charged to the shell at launch.
@@ -82,10 +84,12 @@ impl Program {
         let mut program = Self {
             number,
             name: file.name,
+            grants: [0; LINE],
             in_front: command.in_front,
             budget,
             given: (0, 0),
         };
+        program.grants[..command.grants.len()].copy_from_slice(command.grants.as_bytes());
         if let Err(error) = program.launch(shell, file.bytes, input.map(|file| file.bytes), command)
         {
             let _ = program.budget.destroy();
@@ -202,7 +206,11 @@ impl Program {
         let usage = self.budget.usage()?;
         let (frames, limit) = (usage.frames, usage.frame_limit);
         let time = usage.cpu_time / 1000;
-        println!("job {number}: {name}, {frames} of {limit} frames, {time} us");
+        let grants = core::str::from_utf8(&self.grants)
+            .unwrap()
+            .trim_end_matches('\0');
+        let separator = if grants.is_empty() { "" } else { ", " };
+        println!("job {number}: {name}{separator}{grants}, {frames} of {limit} frames, {time} us");
         Ok(())
     }
 

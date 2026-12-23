@@ -10,11 +10,13 @@
 
 mod batch;
 mod format;
+mod limits;
 #[cfg(test)]
 mod tests;
 mod usage;
 
 pub use format::{BLOCK, Page};
+pub use limits::Limits;
 
 use batch::Batch;
 use core::ops::Range;
@@ -59,6 +61,8 @@ const _: () = assert!(FILES < REMOVED as usize && CLIENTS <= u32::BITS as usize)
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Unusable {
     TooSmall,
+    /// A configured project name is already a regular file.
+    NotDirectory,
     /// The files could not fill the part of it that the contract promises.
     TooLarge,
     /// It is not blank, and what it holds is not from this store. It is left
@@ -78,6 +82,9 @@ impl core::fmt::Display for Unusable {
                 f,
                 "disk too small (need at least {MIN_BLOCKS} blocks of {BLOCK} bytes)"
             ),
+            Self::NotDirectory => {
+                f.write_str("a project name is already a file, check the configured directories")
+            }
             Self::TooLarge => f.write_str("disk exceeds the supported size"),
             Self::Foreign => f.write_str("unrecognised disk format, left unchanged"),
             Self::Damaged => f.write_str("damaged or unreadable file store, left unchanged"),
@@ -88,6 +95,7 @@ impl core::fmt::Display for Unusable {
 
 #[derive(Clone, Copy)]
 struct Entry {
+    project: Option<u8>,
     number: u64,
     record: Record,
 }
@@ -152,6 +160,7 @@ type Sink<'a> = &'a mut dyn FnMut(usize, &[u8]) -> Result<()>;
 
 /// An open store.
 pub struct Volume<'a, D> {
+    limits: &'a Limits,
     disk: Batch<D>,
     blocks: u32,
     usage: Usage<'a>,
@@ -179,6 +188,7 @@ impl<'a, D: Disk> Volume<'a, D> {
         blocks: u64,
         bitmaps: [&'a mut [u64]; 2],
         tables: &'a mut Tables,
+        limits: &'a Limits,
     ) -> core::result::Result<Self, Unusable> {
         let bits = bitmaps[0].len().min(bitmaps[1].len()) as u64 * 64;
         let used = blocks.min(bits).min(span(MAX_HEIGHT));
@@ -193,6 +203,7 @@ impl<'a, D: Disk> Volume<'a, D> {
         tables.readers.fill(0);
         tables.held.fill(None);
         let mut volume = Self {
+            limits,
             disk: Batch::new(disk, blocks),
             blocks,
             usage: Usage::new(bitmaps, blocks),
@@ -261,6 +272,7 @@ impl<'a, D: Disk> Volume<'a, D> {
                     self.claim(record.contents, record.height)?;
                     let slot = at * RECORDS + index;
                     self.tables.files[slot] = Some(Entry {
+                        project: None,
                         number: self.number(slot),
                         record,
                     });
@@ -270,6 +282,7 @@ impl<'a, D: Disk> Volume<'a, D> {
         if !self.is_tree() {
             return Err(Unusable::Damaged);
         }
+        self.restore_projects()?;
         self.root = root;
         self.usage.commit();
         self.changed = false;
@@ -579,6 +592,7 @@ impl<'a, D: Disk> Volume<'a, D> {
             return Ok((File(entry.number), self.facts(&entry.record)));
         }
         let kind = create.ok_or(Failure::NotFound)?;
+        let project = self.project_for_creation(directory, name, kind)?;
         let slot = self.tables.files.iter().position(Option::is_none);
         let slot = slot.ok_or(Failure::NoSpace)?;
         let number = self.number(slot);
@@ -590,7 +604,11 @@ impl<'a, D: Disk> Volume<'a, D> {
             height: 0,
             contents: Pointer::NULL,
         };
-        self.tables.files[slot] = Some(Entry { number, record });
+        self.tables.files[slot] = Some(Entry {
+            number,
+            record,
+            project,
+        });
         self.touch(slot);
         Ok((File(number), self.facts(&record)))
     }
@@ -713,8 +731,17 @@ impl<'a, D: Disk> Volume<'a, D> {
         if self.is_within(directory, slot as Place + 1) {
             return Err(Failure::Invalid);
         }
+        if directory == record.directory && name == record.name {
+            return Ok(());
+        }
+        // Check both paths before a replacement can remove its target.
+        if self.project(record.directory) != self.project(directory)
+            || record.directory == ROOT && self.limits.index(record.name).is_some()
+            || directory == ROOT && self.limits.index(name).is_some()
+        {
+            return Err(Failure::Invalid);
+        }
         match self.named(directory, name) {
-            Some((other, _)) if other == slot => return Ok(()),
             Some((_, other)) if other.record.kind != record.kind => return Err(Failure::Invalid),
             Some((_, other)) => self.remove(File(other.number))?,
             None => {}
@@ -730,6 +757,9 @@ impl<'a, D: Disk> Volume<'a, D> {
 
     pub fn remove(&mut self, file: File) -> Result<()> {
         let (slot, record) = self.any(file)?;
+        if record.directory == ROOT && self.limits.index(record.name).is_some() {
+            return Err(Failure::Invalid);
+        }
         // Only a directory can hold something. Looking takes a while.
         if record.kind == Kind::Directory && self.members(slot as Place + 1, 0).next().is_some() {
             return Err(Failure::NotEmpty);
@@ -808,7 +838,7 @@ impl<'a, D: Disk> Volume<'a, D> {
         let end = position
             .checked_add(length as u64)
             .ok_or(Failure::Invalid)?;
-        self.fits(&record, position, end)?;
+        self.fits(slot, &record, position, end)?;
         if position > record.size {
             self.extend(slot, position)?;
         }
@@ -829,7 +859,7 @@ impl<'a, D: Disk> Volume<'a, D> {
     pub fn resize(&mut self, file: File, size: u64) -> Result<()> {
         let (slot, record) = self.slot(file)?;
         if size > record.size {
-            self.fits(&record, size, size)?;
+            self.fits(slot, &record, size, size)?;
             self.extend(slot, size)
         } else {
             self.shorten(slot, record, size)
@@ -838,11 +868,12 @@ impl<'a, D: Disk> Volume<'a, D> {
 
     /// Refuse to write `from..to` unless every block that this could take is
     /// there. Afterwards nothing fails for lack of space.
-    fn fits(&self, record: &Record, from: u64, to: u64) -> Result<()> {
+    fn fits(&self, slot: usize, record: &Record, from: u64, to: u64) -> Result<()> {
         let size = to.max(record.size);
         if blocks(size) > u64::from(self.blocks) {
             return Err(Failure::NoSpace);
         }
+        self.check_growth(slot, blocks(size) - blocks(record.size))?;
         let height = height(size).max(record.height);
         // The end of the file as it was, the levels added on top, and two
         // blocks on each level that are copied before the old are released.

@@ -1,4 +1,10 @@
-//! Tests that programs can use the file store at the same time.
+//! Tests that programs can share a file store and keep separate project limits.
+//!
+//! With `full`, `save`, `verify` and `recovered`, the shell gives each job
+//! one directory. BusyBox has filled one. The other can still save a file
+//! under the same name. Check both directories again after a store restart.
+//!
+//! # Concurrent writers
 //!
 //! The shell starts this program three times. The first one keeps writing a
 //! file of its own and reads back what it wrote. The second one does the same
@@ -35,6 +41,10 @@ const VERDICT: &[u8] = b"verdict";
 /// How long the third program waits for the verdict, in nanoseconds.
 const PATIENCE: u64 = 5_000_000_000;
 
+const FULL: &str = "a new job cannot spend a full project's allowance again";
+const DATA: &[u8] = b"data";
+const NATIVE: &[u8] = b"native";
+
 const APART: &str = "programs that use the store together keep their data apart";
 
 struct Worker<'a> {
@@ -49,6 +59,31 @@ fn main() -> u64 {
     let store = Files::new(service, &space, &memory).unwrap();
     let worker = Worker { store, memory };
     match startup::arguments() {
+        b"full" => {
+            let mut report = Report::new("files", 0);
+            if report.holds(FULL, full(&worker.store)).is_err() {
+                return 1;
+            }
+            report.finish();
+        }
+        b"recovered" => {
+            full(&worker.store).unwrap();
+            println!("writer recovered its own data and limits");
+        }
+        b"save" => {
+            let file = worker.store.create_new(File::ROOT, DATA).unwrap();
+            worker.store.memory.copy_in(0, NATIVE);
+            worker.store.write(file, 0, NATIVE.len()).unwrap();
+            worker.store.sync().unwrap();
+            check(&worker.store, NATIVE).unwrap();
+            println!("native job saved its own data");
+            // Stay in the job list until the shell stops us.
+            let _ = startup::budget().channel().unwrap().receive(kest::FOREVER);
+        }
+        b"verify" => {
+            check(&worker.store, NATIVE).unwrap();
+            println!("native job recovered its own data");
+        }
         b"first" => {
             let outcome = worker.first();
             match outcome {
@@ -173,4 +208,44 @@ impl Worker<'_> {
         }
         Ok(Some(word(0)))
     }
+}
+
+fn check(store: &Files<'_>, expected: &[u8]) -> Outcome<File> {
+    let (file, facts) = store
+        .find(File::ROOT, DATA, None)
+        .map_err(|_| "missing data")?;
+    ensure(facts.size == expected.len() as u64, "wrong length")?;
+    let mut bytes = [0; 16];
+    let read = store
+        .read(file, 0, bytes.len())
+        .map_err(|_| "read failed")?;
+    store.memory.copy_out(0, &mut bytes);
+    ensure(bytes.get(..read) == Some(expected), "wrong contents")?;
+    ensure(
+        store.allowance(b"writer") == Err(Failure::Invalid),
+        "a view disclosed project limits",
+    )?;
+    Ok(file)
+}
+
+fn full(store: &Files<'_>) -> Outcome {
+    let file = check(store, b"/\n")?;
+    ensure(
+        store.create_new(File::ROOT, b"more") == Err(Failure::NoSpace),
+        "created an extra file",
+    )?;
+    ensure(
+        store.write(file, PAGE, 1) == Err(Failure::NoSpace),
+        "wrote into a second block",
+    )?;
+    ensure(
+        store.append(file, PAGE as usize) == Err(Failure::NoSpace),
+        "appended into a second block",
+    )?;
+    ensure(
+        store.resize(file, PAGE + 1) == Err(Failure::NoSpace),
+        "grew into a second block",
+    )?;
+    check(store, b"/\n")?;
+    Ok(())
 }

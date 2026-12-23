@@ -6,9 +6,9 @@
 #![no_main]
 
 use kest::files::{
-    self, APPEND, ATTACH, CLOSE, CREATE_NEW, DESCRIBE, FIND, Facts, Failure, File, Files, Kind,
-    LIST, LOCK, Lock, OPEN, OPEN_NEW, OPEN_OR_CREATE, Opening, READ, READ_OPEN, REMOVE, RENAME,
-    RESIZE, Result, WRITE,
+    self, APPEND, ATTACH, CREATE_NEW, DESCRIBE, FIND, Facts, Failure, File, Files, Kind, LIST,
+    LOCK, Lock, OPEN, OPEN_NEW, OPEN_OR_CREATE, Opening, READ, READ_OPEN, REMOVE, RENAME, RESIZE,
+    Result, USAGE, WRITE,
 };
 use kest::object::{Channel, Memory, Space};
 use kest::testing::{Broken, Outcome, Report, ensure};
@@ -19,7 +19,7 @@ kest::main!(main);
 const STORE: &str = "store";
 const TEXT: &[u8] = b"text";
 /// One more than the highest number of a request.
-const LAST_REQUEST: u64 = CLOSE + 1;
+const LAST_REQUEST: u64 = USAGE + 1;
 /// How far from each known number to guess others.
 const GUESSES: u64 = 2048;
 

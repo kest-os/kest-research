@@ -24,6 +24,7 @@
 //! | [`READ_OPEN`] | file, position, length | bytes read, file size |
 //! | [`CLOSE`] | file | |
 //! | [`SYNC`] | | |
+//! | [`USAGE`] | project name length | entries, blocks, entry limit in the upper 32 bits and block limit in the lower 32 |
 //!
 //! # What a provider promises
 //!
@@ -69,6 +70,18 @@
 //!   during a write also gives this error.
 //! - The store holds at least 64 entries. One file can occupy at least a
 //!   quarter of the disk and all files together at least a third.
+//!
+//! ## Project limits
+//!
+//! - A whole-store client can ask TreeFS for the [`Allowance`] of a
+//!   configured top-level directory. An unknown project gives
+//!   [`Failure::NotFound`]. A restricted view rejects [`USAGE`].
+//! - Each descendant costs one entry. Round each file length up to
+//!   4 KiB blocks, including holes. Removal frees both charges when the
+//!   last reader closes. Requests exceeding a ceiling return [`Failure::NoSpace`].
+//! - Project roots stay in place. Moving an entry across a project
+//!   boundary returns [`Failure::Invalid`]. The disk capacity promises
+//!   above apply to the store as a whole.
 //!
 //! ## Open readers
 //!
@@ -133,6 +146,7 @@ pub const OPEN_OR_CREATE: u64 = 15;
 pub const OPEN_NEW: u64 = 16;
 pub const READ_OPEN: u64 = 17;
 pub const CLOSE: u64 = 18;
+pub const USAGE: u64 = 19;
 
 pub const CLIENTS: usize = crate::clients::MOST;
 
@@ -258,6 +272,15 @@ impl Facts {
     };
 }
 
+/// What one top-level project uses and its ceilings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Allowance {
+    pub entries: u32,
+    pub entry_limit: u32,
+    pub blocks: u64,
+    pub block_limit: u32,
+}
+
 /// A valid name.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Name {
@@ -354,6 +377,17 @@ impl<'a> Files<'a> {
         let words = [FIND, directory.0, length, create];
         let [file, size, kind] = self.ask(words)?;
         Ok((File(file), facts(kind, size, directory)?))
+    }
+
+    /// Ask the whole store about one top-level project.
+    pub fn allowance(&self, name: &[u8]) -> Result<Allowance> {
+        let [entries, blocks, limits] = self.ask([USAGE, self.put_name(name)?, 0, 0])?;
+        Ok(Allowance {
+            entries: entries as u32,
+            blocks,
+            entry_limit: (limits >> 32) as u32,
+            block_limit: limits as u32,
+        })
     }
 
     /// Create an empty file only if no entry has this name.
@@ -463,6 +497,7 @@ fn check(status: u64) -> Result<()> {
 /// `directory` can be the root, but a `file` cannot. The store checks
 /// that each entry exists and has the required kind.
 pub trait Store {
+    fn allowance(&self, name: Name) -> Result<Allowance>;
     fn find(&mut self, directory: File, name: Name, create: Option<Kind>) -> Result<(File, Facts)>;
     fn describe(&mut self, file: File) -> Result<Facts>;
 
@@ -532,7 +567,7 @@ pub fn serve(
         // needs it, even if no new client takes its slot.
         if matches!(
             words[0],
-            CREATE_NEW | OPEN_NEW | OPEN_OR_CREATE | WRITE | APPEND | RESIZE | SYNC
+            CREATE_NEW | OPEN_NEW | OPEN_OR_CREATE | WRITE | APPEND | RESIZE | SYNC | USAGE
         ) || words[0] == FIND && words[3] != 0
         {
             store.reap(|slot| clients.live(slot));
@@ -581,6 +616,11 @@ fn perform(
         return Err(Failure::Invalid);
     }
     match request {
+        USAGE => {
+            let used = store.allowance(name(a)?)?;
+            let limits = (u64::from(used.entry_limit) << 32) | u64::from(used.block_limit);
+            Ok([u64::from(used.entries), used.blocks, limits])
+        }
         FIND => {
             let create = match c {
                 0 => None,

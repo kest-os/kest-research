@@ -43,6 +43,7 @@ Use `with` to give a program access to a service or the bundle.
   with inet ping 10.0.2.2
   with bundle,random linux hello-linux
 Use `files=PATH` to limit file access to one directory.
+Use `with files limits PROJECT` to see a project's file and block limits.
 
 Ctrl-\\ restarts the console driver.";
 

@@ -1,9 +1,9 @@
 promise files: a write that does not fit changes nothing
 scenario files-treefs-virtio
 file user/files/src/treefs.rs
-- self.fits(&record, position, end)?;
+- self.fits(slot, &record, position, end)?;
 - if position > record.size {
-+ if let Err(refused) = self.fits(&record, position, end) {
++ if let Err(refused) = self.fits(slot, &record, position, end) {
 +     if length > BLOCK {
 +         self.write(file, position, length / 2, source)?;
 +     }

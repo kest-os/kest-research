@@ -211,6 +211,15 @@ fn try_open(disk: &FakeDisk, blocks: u32) -> core::result::Result<Open, Unusable
 
 /// Open a disk with fewer bits than it has blocks.
 fn open_with_bits(disk: &FakeDisk, blocks: u32, bits: u32) -> core::result::Result<Open, Unusable> {
+    configured(disk, blocks, bits, "")
+}
+
+fn configured(
+    disk: &FakeDisk,
+    blocks: u32,
+    bits: u32,
+    settings: &str,
+) -> core::result::Result<Open, Unusable> {
     disk.0.borrow_mut().end = blocks;
     // The tests are short-lived, and so is what they leak.
     let bitmap = || vec![0; bits.div_ceil(64) as usize].leak();
@@ -222,6 +231,7 @@ fn open_with_bits(disk: &FakeDisk, blocks: u32, bits: u32) -> core::result::Resu
         u64::from(blocks),
         [bitmap(), bitmap()],
         tables,
+        Box::leak(Box::new(Limits::parse(settings.as_bytes()).unwrap())),
     )
 }
 
@@ -1265,4 +1275,181 @@ fn only_live_readers_keep_removed_blocks_in_use() {
         }
         assert_eq!(volume.usage.free(), free);
     }
+}
+
+fn project_store(disk: &FakeDisk, settings: &str) -> Open {
+    configured(disk, MIN_BLOCKS, MIN_BLOCKS, settings).unwrap()
+}
+
+fn child(store: &mut Open, parent: File, text: &str, kind: Kind) -> File {
+    store.find(parent, name(text), Some(kind)).unwrap().0
+}
+
+#[test]
+fn project_settings_reject_ambiguous_or_incomplete_limits() {
+    for bad in [
+        "a",
+        ":1:2",
+        "a:1",
+        "a:1:2:3",
+        "a:1:2 a:3:4",
+        "a/b:1:2",
+        "..:0:0",
+        "a:-1:0",
+        "a:1:4294967296",
+    ] {
+        assert!(Limits::parse(bad.as_bytes()).is_none(), "{bad}");
+    }
+    assert!(Limits::parse(b"a:0:0 b:1:2").is_some());
+}
+
+#[test]
+fn project_growth_counts_each_file_and_its_holes_before_changing_bytes() {
+    let mut store = project_store(&FakeDisk::default(), "one:3:3");
+    let top = child(&mut store, File::ROOT, "one", Kind::Directory);
+    let sub = child(&mut store, top, "sub", Kind::Directory);
+    let a = child(&mut store, sub, "a", Kind::File);
+    let b = child(&mut store, top, "b", Kind::File);
+    write(&mut store, a, 0, b"old").unwrap();
+    store.resize(b, BLOCK as u64 + 1).unwrap();
+    assert_eq!(
+        store.find(sub, name("c"), Some(Kind::Directory)),
+        Err(Failure::NoSpace)
+    );
+    assert_eq!(
+        write(&mut store, a, 0, &[1; BLOCK + 1]),
+        Err(Failure::NoSpace)
+    );
+    assert_eq!(read(&mut store, a, 0, BLOCK).unwrap(), b"old");
+    assert_eq!(store.resize(a, BLOCK as u64 + 1), Err(Failure::NoSpace));
+    write(&mut store, a, 0, b"same block").unwrap();
+    store.resize(b, 1).unwrap();
+    write(&mut store, a, BLOCK as u64, b"x").unwrap();
+    assert_eq!(store.allowance(name("one")).unwrap().blocks, 3);
+    store.remove(b).unwrap();
+    child(&mut store, top, "new", Kind::Directory);
+}
+
+#[test]
+fn project_moves_preserve_both_trees() {
+    let mut store = project_store(&FakeDisk::default(), "one:4:1 two:1:0 empty:0:0");
+    let a = child(&mut store, File::ROOT, "one", Kind::Directory);
+    let b = child(&mut store, File::ROOT, "two", Kind::Directory);
+    let sub = child(&mut store, a, "sub", Kind::Directory);
+    let f = child(&mut store, sub, "file", Kind::File);
+    let target = child(&mut store, b, "file", Kind::File);
+    let free = child(&mut store, File::ROOT, "free", Kind::Directory);
+    for (file, directory, to) in [
+        (f, b, "file"),
+        (sub, free, "sub"),
+        (free, a, "free"),
+        (a, File::ROOT, "other"),
+        (free, File::ROOT, "empty"),
+    ] {
+        assert_eq!(
+            store.rename(file, directory, name(to)),
+            Err(Failure::Invalid)
+        );
+    }
+    assert_eq!(store.find(b, name("file"), None).unwrap().0, target);
+    assert_eq!(
+        store.find(File::ROOT, name("empty"), Some(Kind::File)),
+        Err(Failure::Invalid)
+    );
+    let empty = child(&mut store, File::ROOT, "empty", Kind::Directory);
+    assert_eq!(store.remove(empty), Err(Failure::Invalid));
+    assert_eq!(
+        store.find(empty, name("x"), Some(Kind::File)),
+        Err(Failure::NoSpace)
+    );
+    store.rename(f, a, name("moved")).unwrap();
+    store.rename(free, File::ROOT, name("other")).unwrap();
+    assert_eq!(store.allowance(name("one")).unwrap().entries, 2);
+    assert_eq!(store.allowance(name("other")), Err(Failure::NotFound));
+}
+
+#[test]
+fn project_keeps_a_replaced_file_until_the_last_reader_leaves() {
+    let mut store = project_store(&FakeDisk::default(), "one:3:1");
+    let top = child(&mut store, File::ROOT, "one", Kind::Directory);
+    let sub = child(&mut store, top, "sub", Kind::Directory);
+    let old = child(&mut store, sub, "old", Kind::File);
+    write(&mut store, old, 0, b"kept").unwrap();
+    for client in 0..2 {
+        store
+            .open_file(client, top, sub, name("old"), Opening::Existing)
+            .unwrap();
+    }
+    let new = child(&mut store, top, "new", Kind::File);
+    store.rename(new, sub, name("old")).unwrap();
+    assert_eq!(
+        store.find(top, name("more"), Some(Kind::File)),
+        Err(Failure::NoSpace)
+    );
+    store.rename(new, top, name("new")).unwrap();
+    store.remove(sub).unwrap();
+    store.close(0, old);
+    store.sync().unwrap();
+    assert_eq!(write(&mut store, new, 0, b"x"), Err(Failure::NoSpace));
+    store.reap(|_| false);
+    write(&mut store, new, 0, b"x").unwrap();
+    assert_eq!(store.allowance(name("one")).unwrap().entries, 1);
+}
+
+#[test]
+fn project_reopens_synced_descendants_under_the_current_limits() {
+    let disk = FakeDisk::default();
+    let mut store = open(&disk, MIN_BLOCKS);
+    let top = child(&mut store, File::ROOT, "one", Kind::Directory);
+    let sub = child(&mut store, top, "sub", Kind::Directory);
+    let data = child(&mut store, sub, "data", Kind::File);
+    store.resize(data, 3 * BLOCK as u64).unwrap();
+    store.sync().unwrap();
+    store.remove(data).unwrap();
+    let mut store = project_store(&disk, "one:2:1");
+    let used = store.allowance(name("one")).unwrap();
+    assert_eq!((used.entries, used.blocks), (2, 3));
+    let top = store.find(File::ROOT, name("one"), None).unwrap().0;
+    let sub = store.find(top, name("sub"), None).unwrap().0;
+    let data = store.find(sub, name("data"), None).unwrap().0;
+    assert_eq!(store.resize(data, 4 * BLOCK as u64), Err(Failure::NoSpace));
+    store.resize(data, 0).unwrap();
+    write(&mut store, data, 0, b"ok").unwrap();
+    assert_eq!(store.allowance(name("one")).unwrap().blocks, 1);
+}
+
+#[test]
+fn project_name_conflict_leaves_the_synced_file_intact() {
+    let disk = FakeDisk::default();
+    let mut store = open(&disk, MIN_BLOCKS);
+    let data = child(&mut store, File::ROOT, "one", Kind::File);
+    write(&mut store, data, 0, b"saved").unwrap();
+    store.sync().unwrap();
+    assert_eq!(
+        configured(&disk, MIN_BLOCKS, MIN_BLOCKS, "one:0:0").err(),
+        Some(Unusable::NotDirectory)
+    );
+    let mut store = open(&disk, MIN_BLOCKS);
+    let data = follow(&mut store, b"one");
+    assert_eq!(read(&mut store, data, 0, 5).unwrap(), b"saved");
+}
+
+#[test]
+fn project_charges_only_the_steps_that_finished() {
+    let mut store = project_store(&FakeDisk::default(), "one:2:17");
+    let top = child(&mut store, File::ROOT, "one", Kind::Directory);
+    let data = child(&mut store, top, "data", Kind::File);
+    let step = STEP as usize * BLOCK;
+    let result = store.write(data, 0, step + 1, &mut |at, bytes| {
+        if at == step {
+            return Err(Failure::Device);
+        }
+        bytes.fill(1);
+        Ok(())
+    });
+    assert_eq!(result, Err(Failure::Device));
+    assert_eq!(store.allowance(name("one")).unwrap().blocks, STEP);
+    let more = child(&mut store, top, "more", Kind::File);
+    store.resize(more, BLOCK as u64).unwrap();
+    assert_eq!(store.resize(more, BLOCK as u64 + 1), Err(Failure::NoSpace));
 }
