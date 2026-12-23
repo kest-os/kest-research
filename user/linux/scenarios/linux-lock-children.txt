@@ -1,0 +1,7 @@
+main linux check-linux-lock
+device virtio-random
+service random virtio-random 00:04.0
+service block ramdisk - 16384
+service files treefs -
+expect linux lock: passed=1 failed=0
+code 0

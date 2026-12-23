@@ -1,0 +1,13 @@
+device virtio-random
+service random virtio-random 00:04.0
+service block ramdisk - 16384
+service files treefs -
+type with bundle,random,files linux check-linux-lock stay &
+answer holding the lock | with bundle,random,files linux check-linux-lock wait &
+answer waiting for the lock | stop 1
+answer job 2: linux: exit 0 | exit
+expect holding the lock
+expect waiting for the lock
+expect job 1: linux: stopped
+expect job 2: linux: exit 0
+code 0

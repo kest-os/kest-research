@@ -1,0 +1,5 @@
+promise files: only one owner can hold an exclusive lock
+scenario files-treefs
+file user/kest/src/files/locks.rs
+- if other == slot || clients.live(other) {
++ if other == slot {

@@ -127,9 +127,11 @@ Kest runs some x86-64 Linux executables that need no shared libraries.
 
 When two launches [try to create the same new file](../linux/src/bin/check-linux-create.rs) with `O_CREAT | O_EXCL`, one succeeds and the other gets `EEXIST`. Creating the file leaves it unlocked. Other programs can still open it.
 
+The file store decides who can [lock a file](../linux/src/bin/check-linux-lock.rs). While one launch holds an exclusive `flock`, another gets `EWOULDBLOCK` if it asks without waiting. The lock lasts until the holder unlocks the file, closes the last descriptor for that open file or stops. Locks are advisory. A program can still read and write without taking one.
+
 ### Differences from Linux
 
-Each launch has its own [table of open files and locks](../user/linux/src/files.rs). A launch can refuse to replace an open file with `EBUSY`. A separate launch can replace it anyway, leaving the original reader unable to read. Two launches can also acquire the same exclusive lock.
+Each launch has its own [table of open files](../user/linux/src/files.rs). A launch can refuse to replace an open file with `EBUSY`. A separate launch can replace it anyway, leaving the original reader unable to read.
 
 The file store chooses where each append starts. Two launches can [append to the same file](../linux/src/bin/check-linux-append.rs) without overwriting each other. Each call appends up to 64 KiB, including all buffers in a `writev` call. Check how many bytes were written. Another writer can append before your next call.
 

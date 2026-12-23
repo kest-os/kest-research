@@ -16,7 +16,7 @@
 
 use kest::files::{
     APPEND, ATTACH, Attached, CREATE_NEW, DESCRIBE, FIND, Facts, Failure, File, Files, Kind, LIST,
-    READ, REMOVE, RENAME, RESIZE, Result, SYNC, WRITE,
+    LOCK, READ, REMOVE, RENAME, RESIZE, Result, SYNC, WRITE,
 };
 use kest::object::{Channel, Memory, Message};
 use kest::{Error, FOREVER, startup};
@@ -137,7 +137,10 @@ impl View<'_> {
                 let directory = if at_top { File::ROOT } else { directory };
                 Ok([size, kind as u64, directory.0])
             }
-            READ | WRITE | APPEND | RESIZE | REMOVE => {
+            // A file may have moved outside. Releasing a lock only affects
+            // this client's own locks and reveals nothing about the file.
+            LOCK if c == 0 => self.store.ask(words),
+            READ | WRITE | APPEND | RESIZE | REMOVE | LOCK => {
                 self.check(top, file)?;
                 self.store.ask(words)
             }

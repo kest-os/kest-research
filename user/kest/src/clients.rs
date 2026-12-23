@@ -5,7 +5,7 @@ use crate::map::Lent;
 use crate::object::{Carried, Memory, Token};
 
 /// Reclaim a former client's slot only when a new client needs it.
-const MOST: usize = 32;
+pub(crate) const MOST: usize = 32;
 
 pub struct Clients([Option<(u64, Lent)>; MOST]);
 
@@ -22,7 +22,7 @@ impl Clients {
         Self([const { None }; MOST])
     }
 
-    fn known(&self, badge: u64) -> Option<usize> {
+    pub(crate) fn known(&self, badge: u64) -> Option<usize> {
         let is =
             |client: &Option<(u64, Lent)>| matches!(client, Some((owner, _)) if *owner == badge);
         self.0.iter().position(is)
@@ -33,6 +33,12 @@ impl Clients {
         let ended = |(_, memory): &(u64, Lent)| memory.is_gone();
         let mut places = self.0.iter();
         places.position(|place| place.as_ref().is_none_or(ended))
+    }
+
+    pub(crate) fn live(&self, slot: usize) -> bool {
+        self.0[slot]
+            .as_ref()
+            .is_some_and(|(_, memory)| !memory.is_gone())
     }
 
     pub fn memory(&self, badge: u64) -> Option<&Lent> {
