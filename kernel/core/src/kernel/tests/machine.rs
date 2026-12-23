@@ -62,6 +62,8 @@ pub struct Machine {
     cleared: u64,
     /// CPUs that were woken and have not entered the kernel yet.
     pub told: [bool; CPUS],
+    /// Since when a thread has waited beside an idle CPU that nobody told.
+    unshared: Option<u64>,
 }
 
 impl Machine {
@@ -83,6 +85,7 @@ impl Machine {
             quiesced: 0,
             cleared: 0,
             told: [false; CPUS],
+            unshared: None,
         }
     }
 
@@ -256,14 +259,23 @@ pub fn resume(kernel: &mut TestKernel, cpu: usize) -> Next {
         cleared <= STEP + 3 + 3,
         "others waited for {cleared} frames"
     );
-    // A thread that could run never waits while a CPU has nothing to do,
-    // unless one is on its way or this one looks again very soon.
+    // A thread that could run waits beside a CPU that has nothing to do only
+    // until one is told, and this one looks again before that is late.
     let idle = kernel.cpus.iter().any(|cpu| cpu.idle);
     let coming = kernel.hardware.told.contains(&true);
-    let soon = kernel.hardware.time + PATIENCE;
-    let soon = matches!(next, Next::Run { deadline, .. } if deadline <= soon);
     let waits = kernel.ring.first != NONE;
-    assert!(!waits || !idle || coming || soon, "a CPU sleeps");
+    if let Next::Run { deadline, .. } | Next::Idle { deadline } = next
+        && waits
+        && idle
+        && !coming
+    {
+        let now = kernel.hardware.time;
+        let late = *kernel.hardware.unshared.get_or_insert(now) + PATIENCE;
+        let sleeps = kernel.cpus[cpu].idle;
+        assert!(!sleeps && now < late && deadline <= late, "a CPU sleeps");
+    } else {
+        kernel.hardware.unshared = None;
+    }
     let state = &mut kernel.hardware.cpus[cpu];
     let root = match next {
         Next::Run { root, .. } => Some(root),

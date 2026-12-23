@@ -1380,6 +1380,34 @@ fn a_woken_thread_moves_to_an_idle_cpu_only_if_this_one_stays_busy() {
 }
 
 #[test]
+fn a_woken_thread_moves_to_an_idle_cpu_while_this_one_makes_memory() {
+    let mut rig = Rig::on(2, 1000, 200);
+    let child = rig.child(0);
+    let channel = rig.make(Call::ChannelCreate, &[rig.budget]);
+    let port = rig.give(&child, channel, rights::RECEIVE, 0);
+    rig.start(child.thread, Call::Receive, &[port, FOREVER]);
+    rig.schedule(rig.init);
+    assert!(matches!(resume(&mut rig.kernel, 1), Next::Idle { .. }));
+    rig.call(rig.init, Call::Signal, &[channel, 1]).unwrap();
+    rig.kernel.hardware.told = Default::default();
+
+    let (init, budget) = (rig.init, rig.budget);
+    let look = rig.kernel.hardware.time + PATIENCE;
+    begin_large_memory(&mut rig, init, budget);
+    assert!(!rig.kernel.hardware.told[1]);
+
+    rig.kernel.hardware.time = look;
+    enter(&mut rig.kernel, 0, Event::Tick);
+    resume(&mut rig.kernel, 0);
+    assert!(rig.is_making(rig.init));
+    assert!(rig.kernel.hardware.told[1]);
+    enter(&mut rig.kernel, 1, Event::Tick);
+    resume(&mut rig.kernel, 1);
+    assert_eq!(rig.kernel.cpus[1].current, child.thread);
+    enter(&mut rig.kernel, 1, Event::Tick);
+}
+
+#[test]
 fn ending_a_long_chain_of_objects_needs_no_recursion() {
     // Each space holds the only handle to the next one.
     let mut rig = Rig::with(3000, 5000);
