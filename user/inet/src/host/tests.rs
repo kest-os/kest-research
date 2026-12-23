@@ -1,5 +1,5 @@
 use super::*;
-use crate::wire::{LONGEST, Udp};
+use crate::wire::{LONGEST, Segment, Udp};
 use std::boxed::Box;
 use std::collections::VecDeque;
 use std::vec::Vec;
@@ -251,13 +251,26 @@ const DATAGRAM: Message<'_> = Message::Udp(Udp {
     data: b"data",
 });
 
-fn arriving_udp(card_to: Hardware, from: Ipv4Addr, to: Ipv4Addr) -> Vec<u8> {
+/// Someone wants to connect to this host.
+const SYN: Segment<'_> = Segment {
+    from: 1234,
+    to: 80,
+    sequence: 6,
+    ack: None,
+    syn: true,
+    fin: false,
+    reset: false,
+    window: 1000,
+    data: b"",
+};
+
+fn arriving_message(message: &Message, card_to: Hardware, from: Ipv4Addr, to: Ipv4Addr) -> Vec<u8> {
     let mut frame = Frame::new(&Ethernet {
         to: card_to,
         from: card(THERE),
         kind: Ethernet::IPV4,
     });
-    DATAGRAM.write(from, to, &mut frame);
+    message.write(from, to, &mut frame);
     frame.bytes().to_vec()
 }
 
@@ -286,7 +299,7 @@ fn strange_ways() -> [(Hardware, Ipv4Addr, Ipv4Addr); 12] {
 fn a_datagram_arrives_only_from_a_single_other_host() {
     let mut here = host(HERE);
     let mut arrive = |card_to, from, to| {
-        let frame = arriving_udp(card_to, from, to);
+        let frame = arriving_message(&DATAGRAM, card_to, from, to);
         let arrived = here.receive(&frame, 0, &mut |_| panic!("it was answered"));
         arrived.map(|arrived| (arrived.from, arrived.message == DATAGRAM))
     };
@@ -348,9 +361,48 @@ fn a_ping_is_answered_only_to_a_single_other_host() {
         assert!(receive(&mut here, &frame, 0).is_empty(), "{from} to {to}");
     }
     // The same bytes mean something else in another frame or packet.
-    for (kind, protocol) in [(0x86dd, Ipv4::ICMP), (Ethernet::IPV4, 6)] {
+    for (kind, protocol) in [
+        (0x86dd, Ipv4::ICMP),
+        (Ethernet::IPV4, Ipv4::TCP),
+        (Ethernet::IPV4, Ipv4::UDP),
+        // This one is reserved for experiments.
+        (Ethernet::IPV4, 253),
+    ] {
         let frame = arriving_as(card(HERE), THERE, HERE, kind, protocol);
         assert!(receive(&mut here, &frame, 0).is_empty());
+    }
+}
+
+#[test]
+fn a_connection_is_refused_only_to_a_single_other_host() {
+    let mut here = host(HERE);
+    let mut answers = |segment, card_to, from, to| {
+        let frame = arriving_message(&Message::Tcp(segment), card_to, from, to);
+        receive(&mut here, &frame, 0)
+    };
+    // Someone may also go on with a connection from before a restart. Zero is a
+    // number like any other.
+    let later = Segment {
+        syn: false,
+        ack: Some(0),
+        ..SYN
+    };
+    for segment in [SYN, later] {
+        let refused = answers(segment, card(HERE), THERE, HERE);
+        assert_eq!(refused.len(), 1);
+        let (header, packet) = Ethernet::read(&refused[0]).unwrap();
+        let (packet, message) = Ipv4::read(packet).unwrap();
+        assert_eq!(header.to, card(THERE));
+        assert_eq!((packet.from, packet.to), (HERE, THERE));
+        let answer = Segment::read(&packet, message);
+        assert_eq!(answer, segment.refusal());
+    }
+    let refusal = SYN.refusal().unwrap();
+    // Two hosts that refuse each other's refusals would never stop.
+    assert!(answers(refusal, card(HERE), THERE, HERE).is_empty());
+    for (card_to, from, to) in strange_ways() {
+        let answers = answers(SYN, card_to, from, to);
+        assert!(answers.is_empty(), "{from} to {to}");
     }
 }
 
@@ -827,10 +879,11 @@ fn hostile_frames_do_no_harm() {
         arriving(card(HERE), THERE, HERE),
         answer(THERE),
         arp(false, (card(THERE), THERE), (card(HERE), HERE)),
-        arriving_udp(card(HERE), THERE, HERE),
+        arriving_message(&DATAGRAM, card(HERE), THERE, HERE),
+        arriving_message(&Message::Tcp(SYN), card(HERE), THERE, HERE),
     ];
     for now in 0..200_000 {
-        let mut frame = good[random.below(4) as usize].clone();
+        let mut frame = good[random.below(5) as usize].clone();
         for _ in 0..random.below(4) {
             let at = random.below(frame.len() as u64) as usize;
             frame[at] = random.below(256) as u8;

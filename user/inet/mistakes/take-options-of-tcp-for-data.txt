@@ -1,0 +1,4 @@
+test wire::tests::a_segment_looks_as_the_standard_says
+file user/inet/src/wire.rs
+- let (_, data) = message.split_at_checked(header)?;
++ let (_, data) = message.split_at_checked(Self::HEADER)?;

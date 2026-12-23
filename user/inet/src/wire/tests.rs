@@ -7,7 +7,7 @@ const FROM: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
 const TO: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
 
 /// These frames were not made by this code, but by a few lines of Python
-/// that follow RFC 768, 791, 792 and 826.
+/// that follow RFC 768, 791, 792, 826 and 9293.
 const PING: &str = "020000000002020000000001080045000021000040004001\
     26da0a0000010a000002080005eb123400074b6573742100000000000000000000000000";
 const UDP: &str = "020000000002020000000001080045000021000040004011\
@@ -15,6 +15,16 @@ const UDP: &str = "020000000002020000000001080045000021000040004011\
 /// Its checksum is zero, which is sent as all ones.
 const UDP_ZERO: &str = "02000000000202000000000108004500001e000040004011\
     26cd0a0000010a00000212340007000affffd99c00000000000000000000000000000000";
+/// It carries five bytes and the end of the connection.
+const SEGMENT: &str = "02000000000202000000000108004500002d000040004006\
+    26c90a0000010a00000212340007fffffffe010203045011200085b200004b6573742100";
+const REFUSAL: &str = "020000000001020000000002080045000028000040004006\
+    26ce0a0000020a00000100071234010203040000000050040000859d0000000000000000";
+/// The beginning of a connection, with options.
+const SYN: &str = "020000000002020000000001080045000030000040004006\
+    26c60a0000010a00000212340007ffffffff000000007002faf062f20000020405b404020000";
+const REFUSAL_OF_SYN: &str = "020000000001020000000002080045000028000040004006\
+    26ce0a0000020a0000010007123400000000000000005014000089930000000000000000";
 const QUESTION: &str = "ffffffffffff020000000001080600010800060400010200\
     000000010a0000010000000000000a000002000000000000000000000000000000000000";
 
@@ -54,6 +64,25 @@ fn udp(data: &[u8]) -> Frame {
     };
     Message::Udp(message).write(FROM, TO, &mut frame);
     frame
+}
+
+const SENT: Segment<'_> = Segment {
+    from: 0x1234,
+    to: 7,
+    sequence: 0xffff_fffe,
+    ack: Some(0x0102_0304),
+    syn: false,
+    fin: true,
+    reset: false,
+    window: 0x2000,
+    data: b"Kest!",
+};
+
+fn read_segment(frame: &[u8]) -> Option<Segment<'_>> {
+    match read_message(frame)? {
+        Message::Tcp(segment) => Some(segment),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// Take a frame apart down to its message, as a host does.
@@ -150,6 +179,93 @@ fn a_damaged_datagram_is_dropped() {
         unchecked[5] = length;
         let read = Udp::read(&packet, &unchecked).map(|udp| udp.data);
         assert_eq!(read, data, "{length}");
+    }
+}
+
+#[test]
+fn a_segment_looks_as_the_standard_says() {
+    let mut frame = Frame::new(&ethernet(B, Ethernet::IPV4));
+    Message::Tcp(SENT).write(FROM, TO, &mut frame);
+    assert_eq!(frame.bytes(), bytes(SEGMENT));
+    assert_eq!(read_segment(&bytes(SEGMENT)), Some(SENT));
+    let beginning = Segment {
+        sequence: u32::MAX,
+        ack: None,
+        syn: true,
+        fin: false,
+        window: 64240,
+        // The options are no data.
+        data: b"",
+        ..SENT
+    };
+    assert_eq!(read_segment(&bytes(SYN)), Some(beginning));
+}
+
+#[test]
+fn a_segment_without_a_connection_is_refused() {
+    for (arrived, answer) in [(SEGMENT, REFUSAL), (SYN, REFUSAL_OF_SYN)] {
+        let refusal = read_segment(&bytes(arrived)).unwrap().refusal().unwrap();
+        let mut frame = Frame::new(&Ethernet {
+            to: A,
+            from: B,
+            kind: Ethernet::IPV4,
+        });
+        Message::Tcp(refusal).write(TO, FROM, &mut frame);
+        assert_eq!(frame.bytes(), bytes(answer));
+        assert_eq!(read_segment(&bytes(answer)).unwrap().refusal(), None);
+    }
+    // What it confirms counts the data, the beginning and the end.
+    let whole = Segment {
+        ack: None,
+        syn: true,
+        ..SENT
+    };
+    assert_eq!(whole.refusal().unwrap().ack, Some(5));
+    let zero = Segment {
+        ack: Some(0),
+        ..SENT
+    };
+    let refusal = zero.refusal().unwrap();
+    assert_eq!((refusal.sequence, refusal.ack), (0, None));
+    // A reset can say in its data why it was sent.
+    let reset = Segment {
+        reset: true,
+        ..SENT
+    };
+    assert_eq!(reset.refusal(), None);
+}
+
+#[test]
+fn a_damaged_segment_is_dropped() {
+    let good = bytes(SEGMENT);
+    let end = 14 + 20 + 20 + 5;
+    for bit in 14 * 8..end * 8 {
+        let mut damaged = good.clone();
+        damaged[bit / 8] ^= 1 << (bit % 8);
+        assert_eq!(read_message(&damaged), None, "bit {bit}");
+    }
+    let (packet, message) = Ipv4::read(&good[14..]).unwrap();
+    // Unlike in UDP, no checksum may be missing.
+    let mut unchecked = message.to_vec();
+    unchecked[16..18].fill(0);
+    assert_eq!(Segment::read(&packet, &unchecked), None);
+    for length in 0..message.len() {
+        assert_eq!(Segment::read(&packet, &message[..length]), None, "{length}");
+    }
+    // The checksum is right, but the header is not as long as it says.
+    for (words, data) in [
+        (5, Some(&b"Kest!"[..])),
+        (6, Some(b"!")),
+        (4, None),
+        (7, None),
+    ] {
+        let mut other = message.to_vec();
+        other[12] = words << 4;
+        other[16..18].fill(0);
+        let sum = checksum(&[&packet.cover(other.len()), &other]);
+        other[16..18].copy_from_slice(&sum.to_be_bytes());
+        let read = Segment::read(&packet, &other).map(|segment| segment.data);
+        assert_eq!(read, data, "{words} words");
     }
 }
 
