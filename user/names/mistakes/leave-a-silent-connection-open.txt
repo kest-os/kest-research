@@ -1,0 +1,7 @@
+promise names: a lookup ends at its deadline, and not before
+scenario names
+file user/kest/src/inet.rs
+- let _ = self.inet.close(self.endpoint);
++ if now() < self.deadline {
++ let _ = self.inet.close(self.endpoint);
++ }

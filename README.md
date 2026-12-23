@@ -17,7 +17,7 @@ The kernel only hands out memory, CPU time and access to devices. Drivers, the f
 
 - Kest only runs in QEMU. It has never booted on a physical machine.
 - The only way to use it is a text console. There are no graphics.
-- TCP/IP has only begun. Programs can ping other machines, exchange UDP datagrams with them and open TCP connections to them. But they cannot accept connections or look up names, and `cargo xtask run` simulates a network that does not lead to the internet.
+- TCP/IP has only begun. Programs can ping other machines, exchange UDP datagrams with them and open TCP connections to them. A program can also look up the address of a name. But programs cannot accept connections, and `cargo xtask run` simulates a network that does not lead to the internet.
 - The file store holds at most 1,024 files and directories.
 - You need Linux to build Kest, because the Rust compiler does not run on Kest.
 - A driver can make its device write to any memory, so a faulty driver can still damage everything.

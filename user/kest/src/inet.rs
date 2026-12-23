@@ -390,6 +390,66 @@ impl<'a> Inet<'a> {
     }
 }
 
+/// A connection for a program that does nothing else while it waits. Dropping it
+/// closes the connection.
+pub struct Connection<'i, 'a> {
+    inet: &'i mut Inet<'a>,
+    endpoint: Endpoint,
+    /// When to stop waiting for the other side. After that, a request that would
+    /// have to wait fails with [`Failure::TimedOut`].
+    pub deadline: u64,
+}
+
+impl<'i, 'a> Connection<'i, 'a> {
+    /// Connect, and wait until the connection stands.
+    pub fn new(inet: &'i mut Inet<'a>, to: SocketAddrV4, deadline: u64) -> Result<Self> {
+        let mut connection = Self {
+            endpoint: inet.open_tcp()?,
+            inet,
+            deadline,
+        };
+        connection.inet.connect(connection.endpoint, to)?;
+        connection.repeat(|inet, endpoint| inet.write(endpoint, &[]))?;
+        Ok(connection)
+    }
+
+    /// Write everything. The other side may not have it yet when this returns.
+    pub fn write_all(&mut self, mut data: &[u8]) -> Result<()> {
+        while !data.is_empty() {
+            let taken = self.repeat(|inet, endpoint| inet.write(endpoint, data))?;
+            data = &data[taken..];
+        }
+        Ok(())
+    }
+
+    /// Wait for something to read. Returns how many bytes there were, or zero if
+    /// the other side has finished. `data` must have room for something.
+    pub fn read(&mut self, data: &mut [u8]) -> Result<usize> {
+        self.repeat(|inet, endpoint| inet.read(endpoint, data))
+    }
+
+    /// Repeat a request until it gets another answer than [`Failure::Again`].
+    fn repeat<T>(
+        &mut self,
+        mut request: impl FnMut(&Inet<'a>, Endpoint) -> Result<T>,
+    ) -> Result<T> {
+        loop {
+            match request(self.inet, self.endpoint) {
+                Err(Failure::Again) if self.deadline <= now() => return Err(Failure::TimedOut),
+                Err(Failure::Again) => self.inet.wait(self.deadline)?,
+                answer => return answer,
+            };
+        }
+    }
+}
+
+impl Drop for Connection<'_, '_> {
+    fn drop(&mut self) {
+        // If this fails, the endpoint is gone already.
+        let _ = self.inet.close(self.endpoint);
+    }
+}
+
 fn check(status: u64) -> Result<()> {
     if status == 0 {
         return Ok(());

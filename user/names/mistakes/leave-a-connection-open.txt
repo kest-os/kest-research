@@ -1,0 +1,5 @@
+promise names: a lookup leaves no connection behind
+scenario names
+file user/kest/src/inet.rs
+- let _ = self.inet.close(self.endpoint);
++ 

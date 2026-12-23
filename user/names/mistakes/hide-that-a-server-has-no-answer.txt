@@ -1,0 +1,4 @@
+test message::tests::a_server_can_refuse_without_the_question
+file user/names/src/message.rs
+- if code != 0 && code != NO_SUCH_NAME {
++ if false {

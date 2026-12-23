@@ -1,0 +1,4 @@
+test message::tests::only_a_server_that_can_know_denies_an_address
+file user/names/src/message.rs
+- None if flags & IS_OWNER != 0 && aliases == 0 => return Err(Failure::NoAddress),
++ 

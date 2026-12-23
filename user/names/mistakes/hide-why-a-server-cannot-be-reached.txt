@@ -1,0 +1,7 @@
+promise names: the reason is told if the server cannot be reached
+scenario names
+file user/names/src/lib.rs
+- fn from(failure: inet::Failure) -> Self {
+- Self::Inet(failure)
++ fn from(_: inet::Failure) -> Self {
++ Self::Damaged

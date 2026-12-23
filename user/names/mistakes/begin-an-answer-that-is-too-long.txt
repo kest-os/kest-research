@@ -1,0 +1,5 @@
+promise names: an answer that ends early or is too long is refused
+scenario names
+file user/names/src/lib.rs
+- let answer = answer.get_mut(..length).ok_or(Failure::TooLong)?;
++ let answer = &mut answer[..length.min(LONGEST)];

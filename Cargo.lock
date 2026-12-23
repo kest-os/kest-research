@@ -85,6 +85,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kest-names"
+version = "0.0.0"
+dependencies = [
+ "kest",
+]
+
+[[package]]
 name = "kest-net"
 version = "0.0.0"
 dependencies = [

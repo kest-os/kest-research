@@ -1,0 +1,5 @@
+test message::tests::only_names_that_a_machine_can_have_are_asked_for
+file user/names/src/message.rs
+- if part.is_empty() || !part.bytes().all(fits) {
++ let _ = fits;
++ if part.is_empty() {

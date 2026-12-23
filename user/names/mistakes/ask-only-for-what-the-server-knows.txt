@@ -1,0 +1,4 @@
+test message::tests::a_question_has_the_format_that_servers_know
+file user/names/src/message.rs
+- for word in [length as u16, NUMBER, ASK_OTHERS, 1, 0, 0, 0] {
++ for word in [length as u16, NUMBER, 0, 1, 0, 0, 0] {

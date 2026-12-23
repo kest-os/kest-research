@@ -1,0 +1,5 @@
+# A server that makes trouble, and nothing gets lost or takes for ever.
+main check-names
+service inet check-name-server -
+expect checks passed=5 failed=0
+code 0

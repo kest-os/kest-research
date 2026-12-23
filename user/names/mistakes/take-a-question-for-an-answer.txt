@@ -1,0 +1,4 @@
+test message::tests::an_answer_to_something_else_is_refused
+file user/names/src/message.rs
+- if number != NUMBER || flags & (IS_ANSWER | PURPOSE) != IS_ANSWER {
++ if number != NUMBER {

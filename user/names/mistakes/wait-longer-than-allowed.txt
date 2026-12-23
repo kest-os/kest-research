@@ -1,0 +1,5 @@
+promise names: a lookup ends at its deadline, and not before
+scenario names
+file user/kest/src/inet.rs
+- Err(Failure::Again) => self.inet.wait(self.deadline)?,
++ Err(Failure::Again) => self.inet.wait(self.deadline + 1_000_000_000)?,

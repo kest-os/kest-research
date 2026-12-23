@@ -1,0 +1,6 @@
+test message::tests::a_name_that_leads_nowhere_is_refused
+file user/names/src/message.rs
+- if usize::from(place) >= start {
+- return Err(Failure::Damaged);
++ if usize::from(place) >= start {
++ return Ok(name);

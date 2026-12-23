@@ -1,0 +1,4 @@
+test message::tests::the_answers_of_another_server_are_understood
+file user/names/src/message.rs
+- self.place = end.unwrap_or(reader.place);
++ self.place = reader.place;

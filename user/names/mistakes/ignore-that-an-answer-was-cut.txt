@@ -1,0 +1,4 @@
+test message::tests::an_answer_that_was_cut_is_refused
+file user/names/src/message.rs
+- if flags & CUT != 0 {
++ if false {
