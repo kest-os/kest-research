@@ -2,7 +2,7 @@
 //! change, so a refused call leaves no trace.
 
 use super::*;
-use crate::context::{ARGUMENTS, FS_BASE, R8, R9, R10, RAX, RDI, RDX, RSI};
+use crate::context::{ARGUMENTS, FS_BASE, R8, R9, R10, R12, R13, RAX, RDI, RDX, RSI};
 use crate::inventory::PAGE_SIZE;
 use kest_abi::{Call, Error, MESSAGE, USER_END, rights};
 
@@ -14,6 +14,9 @@ fn user_address(address: u64) -> Result<u64, Error> {
         Err(Error::Invalid)
     }
 }
+
+/// Where [`Call::Inspect`] leaves the numbers of an object.
+const NUMBERS: [usize; 7] = [RSI, RDX, R10, R8, R9, R12, R13];
 
 impl<H: Hardware> Kernel<'_, H> {
     pub(super) fn call(&mut self, index: Index) {
@@ -119,6 +122,15 @@ impl<H: Hardware> Kernel<'_, H> {
             }
             Call::BudgetCreate => {
                 let (parent, _) = self.resolve(space, a, Kind::Budget, rights::USE)?;
+                let Budget {
+                    share,
+                    given,
+                    runs_on,
+                    ..
+                } = *self.slots.budget(parent);
+                if d > 0 && d >= share - given {
+                    return Err(Error::Limit);
+                }
                 self.charge(parent, b, c)?;
                 let budget = Budget {
                     frame_limit: b,
@@ -126,6 +138,9 @@ impl<H: Hardware> Kernel<'_, H> {
                     object_limit: c,
                     objects: 0,
                     cpu_time: 0,
+                    share: d,
+                    given: 0,
+                    runs_on,
                     // Its first turn comes after everyone has had theirs.
                     lap: self.lap,
                     left: 0,
@@ -135,6 +150,10 @@ impl<H: Hardware> Kernel<'_, H> {
                 let object = self
                     .insert(Node::Budget(budget), parent)
                     .inspect_err(|_| self.refund(parent, b, c))?;
+                if d > 0 {
+                    self.slots.budget_mut(parent).given += d;
+                    self.slots.budget_mut(object).runs_on = object;
+                }
                 self.publish(thread, object)?;
             }
             Call::MemoryCreate => {
@@ -345,7 +364,7 @@ impl<H: Hardware> Kernel<'_, H> {
         let space = self.slots.thread(thread).space;
         let handle = *self.slots.handle(self.find_handle(space, value)?);
         let object = self.slots.resolve(handle.object).ok_or(Error::Gone)?;
-        let mut numbers = [0; 5];
+        let mut numbers = [0; 7];
         match &self.slots[object].node {
             Node::Budget(budget) => {
                 numbers = [
@@ -354,6 +373,8 @@ impl<H: Hardware> Kernel<'_, H> {
                     budget.object_limit,
                     budget.objects,
                     budget.cpu_time,
+                    budget.share,
+                    budget.given,
                 ];
             }
             Node::Space(space) => {
@@ -369,7 +390,7 @@ impl<H: Hardware> Kernel<'_, H> {
         }
         let kind = self.kind(object).ok_or(Error::BadHandle)?;
         self.set_register(thread, RDI, kind as u64);
-        for (register, number) in [RSI, RDX, R10, R8, R9].into_iter().zip(numbers) {
+        for (register, number) in NUMBERS.into_iter().zip(numbers) {
             self.set_register(thread, register, number);
         }
         Ok(())

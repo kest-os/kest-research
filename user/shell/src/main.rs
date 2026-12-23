@@ -216,9 +216,11 @@ impl Shell {
         let before = self.budget.usage()?;
         self.launched += 1;
         let badge = self.launched;
-        let budget = self.budget.create(
+        // This program answers Ctrl-C however busy the other one is.
+        let budget = self.budget.create_with_share(
             (before.frame_limit - before.frames) / 2,
             (before.object_limit - before.objects) / 2,
+            (before.share - before.shares_given) / 2,
         )?;
         // A Ctrl-C at the prompt was not meant for this program.
         while self.events.receive(0).is_ok() {}

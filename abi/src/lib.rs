@@ -43,6 +43,9 @@ macro_rules! numbered {
     };
 }
 
+/// What the CPU time of the whole machine is divided into.
+pub const SHARES: u64 = 1000;
+
 numbered! {
     /// What a program can ask of the kernel.
     Call {
@@ -60,12 +63,14 @@ numbered! {
         /// `rights`, `badge`. A badge can be set once and never changed.
         Duplicate = 4,
         /// Describe an object. `handle`. Returns a [`Kind`] in RDI and its
-        /// numbers in RSI, RDX, R10, R8 and R9.
+        /// numbers in RSI, RDX, R10, R8, R9, R12 and R13.
         Inspect = 5,
         /// Stop a budget, space or thread and everything inside it. `handle`.
         Destroy = 6,
         /// Move part of a budget into a new one. `budget`, `frames`,
-        /// `objects`.
+        /// `objects`, `share`. The share is of its CPU time, in parts of
+        /// [`SHARES`], and something must remain. If it is zero, the threads
+        /// run on the turns of the budget that this one is taken from.
         BudgetCreate = 7,
         /// Take zeroed pages. `budget`, `pages`.
         MemoryCreate = 8,

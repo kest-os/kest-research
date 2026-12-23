@@ -6,7 +6,7 @@ use super::audit::audit;
 use super::machine::{self, Mode, TestKernel, enter, resume};
 use crate::context::{ARGUMENTS, R10, R12, R13, RAX, RDI, RDX, RSI, WORDS};
 use crate::kernel::slots::{Index, NONE, Node, Ref};
-use crate::kernel::{Device, Event, LINES, Next, SOURCES, State, TURN};
+use crate::kernel::{Device, Event, LINES, Next, SLICE, SOURCES, State};
 use kest_abi::{Call, Error, FOREVER, MESSAGE, Message, PAGE, rights};
 use std::collections::HashMap;
 use std::vec::Vec;
@@ -115,7 +115,7 @@ impl World {
         let channels = [0; 3].map(|_| make(Call::ChannelCreate, &[budget]));
         let spaces: Vec<u64> = (0..4)
             .map(|child| {
-                let share = make(Call::BudgetCreate, &[budget, 40, 28]);
+                let share = make(Call::BudgetCreate, &[budget, 40, 28, 100]);
                 let supervisor = make(Call::Duplicate, &[channels[0], rights::ALL, 50 + child]);
                 // The last one never reaches the kernel by itself.
                 let foreign = u64::from(child == 3);
@@ -237,7 +237,7 @@ impl World {
                     self.handle(thread, budget, rights::USE),
                     frames,
                     objects,
-                    0,
+                    self.random.below(3) * self.random.below(60),
                     0,
                     0,
                 ]
@@ -335,7 +335,7 @@ impl World {
             Call::Receive => {
                 let deadline = match self.random.below(12) {
                     0 => 0,
-                    1..=10 => self.kernel.hardware.time + self.random.below(4 * TURN),
+                    1..=10 => self.kernel.hardware.time + self.random.below(4 * SLICE),
                     _ => FOREVER,
                 };
                 [
@@ -474,15 +474,16 @@ impl World {
     }
 
     /// Everything that a refused call must leave alone.
-    fn ledger(&self) -> Vec<(Index, [u64; 4])> {
+    fn ledger(&self) -> Vec<(Index, [u64; 5])> {
         let slots = &self.kernel.slots;
         (1..=slots.capacity() as Index)
             .filter_map(|index| match &slots[index].node {
-                Node::Budget(b) => {
-                    Some((index, [b.frame_limit, b.frames, b.object_limit, b.objects]))
-                }
+                Node::Budget(b) => Some((
+                    index,
+                    [b.frame_limit, b.frames, b.object_limit, b.objects, b.given],
+                )),
                 Node::Free => None,
-                _ => Some((index, [slots[index].references.into(), 0, 0, 0])),
+                _ => Some((index, [slots[index].references.into(), 0, 0, 0, 0])),
             })
             .collect()
     }
@@ -710,7 +711,7 @@ impl World {
     fn step(&mut self) {
         let cpus = self.kernel.hardware.cpus.len();
         let cpu = self.random.below(cpus as u64) as usize;
-        self.kernel.hardware.time += self.random.below(TURN / 8);
+        self.kernel.hardware.time += self.random.below(SLICE / 8);
         self.prepare_others(cpu);
         let current = self.kernel.cpus[cpu].current;
         match (

@@ -77,6 +77,9 @@ pub struct Usage {
     pub objects: u64,
     /// Nanoseconds.
     pub cpu_time: u64,
+    /// Shares of the CPU, and how many of them other budgets have now.
+    pub share: u64,
+    pub shares_given: u64,
 }
 
 fn inspect(handle: u64, kind: Kind) -> Result<Results> {
@@ -89,9 +92,16 @@ fn inspect(handle: u64, kind: Kind) -> Result<Results> {
 }
 
 impl Budget {
+    /// Take a part out of this budget. Its threads run on the turns of this
+    /// one.
     pub fn create(&self, frames: u64, objects: u64) -> Result<Budget> {
-        let results = call(Call::BudgetCreate, [self.0, frames, objects, 0, 0, 0])?;
-        Ok(Budget(results.rdi))
+        self.create_with_share(frames, objects, 0)
+    }
+
+    /// Take a part with a share of the CPU, in parts of [`kest_abi::SHARES`].
+    pub fn create_with_share(&self, frames: u64, objects: u64, share: u64) -> Result<Budget> {
+        let arguments = [self.0, frames, objects, share, 0, 0];
+        Ok(Budget(call(Call::BudgetCreate, arguments)?.rdi))
     }
 
     pub fn memory(&self, pages: u64) -> Result<Memory> {
@@ -128,6 +138,8 @@ impl Budget {
             object_limit: results.r10,
             objects: results.r8,
             cpu_time: results.r9,
+            share: results.r12,
+            shares_given: results.r13,
         })
     }
 

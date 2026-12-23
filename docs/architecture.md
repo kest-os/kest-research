@@ -8,7 +8,7 @@ Programs act on kernel objects through handles. A handle belongs to one space, n
 
 | Object | What it is |
 | --- | --- |
-| Budget | A share of frames and objects taken from a parent. |
+| Budget | A part of the frames, objects and CPU time of a parent. |
 | Space | An address space and the handles its threads may use. |
 | Thread | One flow of execution in a space. |
 | Channel | Where calls and signals arrive. |
@@ -19,7 +19,7 @@ Programs act on kernel objects through handles. A handle belongs to one space, n
 
 Every object, page, page table and saved register belongs to exactly one [budget](../kernel/core/src/kernel/budgets.rs). Creating a budget moves its whole limit out of the parent. A charge that fits therefore never fails because another program used the memory, and the kernel never has to choose a victim.
 
-Destroying a budget stops everything in it, including child budgets, and returns all of it. That works without help from the programs inside. Memory that such a program shared with others disappears from their spaces too, because its payer is gone.
+A budget can also have a share of the [CPU](#time), which moves out of the parent in the same way. Destroying a budget stops everything in it, including child budgets, and returns all of it. That works without help from the programs inside. Memory that such a program shared with others disappears from their spaces too, because its payer is gone.
 
 ### Channels
 
@@ -43,7 +43,7 @@ One call copies between two memory objects without mapping either. Services use 
 
 ### Time
 
-Budgets with runnable threads take [turns](../kernel/core/src/kernel/schedule.rs) of 5 ms, however many threads each has. Each has one turn before any has another. It can use the turn in pieces, so an interrupted thread later gets the rest of it. A thread woken by an interrupt or the clock runs at once on the turn of its own budget, or waits for the next one if that is used up. A caller lends its turn to the receiver until the answer comes. There are no priorities, and no budget is [promised a share](#known-gaps) of CPU time.
+The CPU time of the machine is divided into 1000 shares. Budgets that have some take [turns](../kernel/core/src/kernel/schedule.rs) of 20 microseconds for each share, so everyone has had a turn after at most 20 ms on one CPU. A budget without a share runs on the turns of the one that it was taken from. More threads or budgets therefore never add up to more time. A share that nobody uses goes to all others in proportion. Threads of one turn change every 5 ms. A budget can use its turn in pieces, so an interrupted thread later gets the rest of it. A thread woken by an interrupt or the clock runs at once on the turn of its own budget, or waits for the next one if that is used up. A caller lends its turn to the receiver until the answer comes. There are no priorities. Work in the kernel and waiting for it are [not charged](#known-gaps) to whoever causes them.
 
 Any CPU may run any thread. One that leaves threads waiting wakes an idle CPU, which wakes the next while more are left. A thread that was just woken first waits [up to 20 microseconds](../kernel/core/src/kernel.rs) for the CPU that woke it, because a client and its service usually take turns and changing CPUs costs more than a call.
 
@@ -101,7 +101,7 @@ The switch moves execution onto the kernel's own stack and root. [`run`](../kern
 
 The [bundle](../abi/src/bundle.rs) is one file that the loader places in memory next to the kernel. Its first page describes the first program and lists the other files. The kernel maps that program directly from the bundle and copies only its initial data. It understands no other executable format.
 
-[init](../user/init/src/main.rs) receives handles to its space, the root budget, the machine and the bundle. It gives the [console driver](../user/console/src/main.rs) the serial port, its interrupt and the receiving end of the console channel, and no other device or service. If the driver ends, init starts another one on the same channel. What was typed but not read is lost with it. Clients can ask for everything else again. The [shell](../user/shell/src/main.rs) receives a console, the bundle, every [service](#services), a way to have init restart one and most of the memory. When it ends, init stops the machine with its exit code.
+[init](../user/init/src/main.rs) receives handles to its space, the root budget, the machine and the bundle. It gives each driver and service a share of the CPU and the main program most of what is left. It gives the [console driver](../user/console/src/main.rs) the serial port, its interrupt and the receiving end of the console channel, and no other device or service. If the driver ends, init starts another one on the same channel. What was typed but not read is lost with it. Clients can ask for everything else again. The [shell](../user/shell/src/main.rs) receives a console, the bundle, every [service](#services), a way to have init restart one and most of the memory. When it ends, init stops the machine with its exit code.
 
 ### Services
 
@@ -179,7 +179,7 @@ A panic or exception in the kernel ends in [one report](../kernel/src/fatal.rs) 
 
 These parts of the [design](design.md) do not hold yet.
 
-- **CPU time.** No budget has a guaranteed share or a limit. Creating or destroying a large object is one event, and every other CPU that needs the kernel waits until it is done.
+- **CPU time.** Creating or destroying a large object is one event, and every other CPU that needs the kernel waits until it is done. Nobody is charged for the wait. A budget can have less than its share if others use several CPUs at once.
 - **Devices.** Nothing confines what a device writes, so a program that drives one is trusted fully.
 - **Taking back.** A client cannot take back memory that it lent without ending the budget that pays for it.
 - **Waiting.** A call has no deadline. If a service takes a request and never answers, only ending the service or the caller ends the wait.

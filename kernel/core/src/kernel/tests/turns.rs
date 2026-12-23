@@ -1,14 +1,15 @@
 //! Who gets the CPU, and for how long.
 
 use super::audit::audit;
-use super::calls::{Child, Rig};
+use super::calls::{CHILD_SHARE, Child, Rig, TURN};
 use super::machine::{enter, resume};
 use super::random::{Random, variable};
 use crate::context::{R12, R13, RAX, RDI, RDX, RSI};
 use crate::hardware::Hardware;
 use crate::kernel::slots::{Index, unpack};
-use crate::kernel::{Event, Next, TURN};
-use kest_abi::{Call, FOREVER, Message, rights};
+use crate::kernel::{Cpu, Event, Next, SHARE_TIME, SLICE};
+use kest_abi::{Call, Error, FOREVER, Message, rights};
+use std::vec;
 use std::vec::Vec;
 
 /// A thread that computes for `work` each time and then waits for the clock
@@ -36,6 +37,22 @@ impl Rig {
             .iter()
             .map(|budget| slots.budget(index(budget)).cpu_time)
             .collect()
+    }
+
+    /// Who computes next on the first CPU and for how long, `count` times.
+    fn spells(&mut self, count: usize) -> Vec<(Index, u64)> {
+        let spell = |_| {
+            let Next::Run { deadline, .. } = resume(&mut self.kernel, 0) else {
+                panic!("a program always computes");
+            };
+            let time = deadline - self.kernel.hardware.time;
+            let current = self.kernel.cpus[0].current;
+            self.kernel.hardware.time = deadline;
+            enter(&mut self.kernel, 0, Event::Tick);
+            audit(&self.kernel);
+            (current, time)
+        };
+        (0..count).map(spell).collect()
     }
 
     fn ticker(&mut self, child: &Child, thread: Index, work: u64, period: u64) -> Ticker {
@@ -259,7 +276,10 @@ fn a_client_cannot_spend_the_turn_of_its_server() {
     rig.start(server.thread, Call::Reply, &[token, 0]);
     rig.start(server.thread, Call::Receive, &[port, FOREVER]);
     // The client keeps the CPU for as long as it can.
+    let mut steps = 0;
     while current(&mut rig) == client.thread {
+        steps += 1;
+        assert!(steps < 100, "the client keeps its turn");
         rig.kernel.hardware.time = rig.kernel.cpus[0].turn_end;
         enter(&mut rig.kernel, 0, Event::Tick);
     }
@@ -297,7 +317,10 @@ fn a_lent_turn_that_is_used_up_leads_to_no_other() {
         rig.kernel.cpus[0].current
     };
     // Wait for a lap in which the server's budget has had its own turn.
+    let mut steps = 0;
     while next(&mut rig, false) != client.thread {
+        steps += 1;
+        assert!(steps < 100, "the client has no turn");
         next(&mut rig, true);
     }
     // The client lends its turn, which its own driver then uses up.
@@ -309,6 +332,257 @@ fn a_lent_turn_that_is_used_up_leads_to_no_other() {
     // The server waits for its next turn like everyone else.
     assert_eq!(next(&mut rig, false), one.thread);
     enter(&mut rig.kernel, 0, Event::Tick);
+}
+
+/// A client whose turns last three and a half slices and two servers with
+/// short ones, which may be threads `together` in one space. Only the client's
+/// threads do not wait. Returns them, the servers and the client's names for
+/// these.
+fn client_and_servers<const N: usize>(
+    rig: &mut Rig,
+    together: bool,
+) -> ([Index; N], [Index; 2], [u64; 2]) {
+    let client = rig.child_with(0, 7 * SLICE / SHARE_TIME / 2);
+    let first = rig.child_with(0, 10);
+    let other = rig.child_with(0, 10);
+    let second = if together {
+        (&first, rig.another(&first))
+    } else {
+        (&other, other.thread)
+    };
+    let servers = [(&first, first.thread), second].map(|(child, thread)| {
+        let channel = rig.make(Call::ChannelCreate, &[rig.budget]);
+        let port = rig.give(child, channel, rights::RECEIVE, 0);
+        rig.start(thread, Call::Receive, &[port, FOREVER]);
+        (thread, rig.give(&client, channel, rights::CALL, 1))
+    });
+    let threads = std::array::from_fn(|index| match index {
+        0 => client.thread,
+        _ => rig.another(&client),
+    });
+    let quiet = rig.make(Call::ChannelCreate, &[rig.budget]);
+    rig.start(rig.init, Call::Receive, &[quiet, FOREVER]);
+    (threads, servers.map(|s| s.0), servers.map(|s| s.1))
+}
+
+#[test]
+fn a_lent_turn_lasts_as_long_as_one_that_is_kept() {
+    let mut rig = Rig::new();
+    let busy = rig.child_with(0, 10).thread;
+    let ([client], [server, _], [service, _]) = client_and_servers(&mut rig, false);
+    rig.start(client, Call::Call, &[service, 0]);
+    let short = 10 * SHARE_TIME;
+    let lent = [SLICE, SLICE, SLICE, SLICE / 2].map(|time| (server, time));
+    assert_eq!(rig.spells(4), lent);
+    // Then it waits for its own turns like everyone else.
+    let own = [(busy, short), (server, short)];
+    assert_eq!(rig.spells(4), [own, own].concat());
+}
+
+#[test]
+fn servers_take_part_in_the_turn_that_they_were_lent() {
+    for together in [false, true] {
+        let mut rig = Rig::new();
+        let (threads, servers, services) = client_and_servers(&mut rig, together);
+        let [first, second, busy] = threads;
+        rig.start(first, Call::Call, &[services[0], 0]);
+        assert_eq!(rig.spells(1), [(servers[0], SLICE)]);
+        // The next thread of the client also calls a server.
+        rig.start(second, Call::Call, &[services[1], 0]);
+        assert_eq!(rig.spells(1), [(servers[1], SLICE)]);
+        assert_eq!(rig.spells(2), [(busy, SLICE), (servers[0], SLICE / 2)]);
+    }
+}
+
+/// What a server does next.
+#[derive(Clone, Copy)]
+enum Step {
+    Receive,
+    Compute(u64),
+    Reply,
+}
+
+#[test]
+fn lent_time_is_that_of_the_lender_alone() {
+    for servers in 1..4 {
+        // The client's threads do nothing but call. Each finds a server that
+        // waits. The servers' budget also has a thread that computes.
+        let request = TURN / 2;
+        let mut rig = Rig::new();
+        let shares = [50, 50, 3 * SLICE / SHARE_TIME];
+        let children = shares.map(|share| rig.child_with(0, share));
+        let budgets = children.each_ref().map(|child| {
+            let handle = rig.kernel.slots.handle(unpack(child.budget));
+            handle.object.index
+        });
+        let [_, server, client] = children;
+        let channel = rig.make(Call::ChannelCreate, &[rig.budget]);
+        let port = rig.give(&server, channel, rights::RECEIVE, 0);
+        let service = rig.give(&client, channel, rights::CALL, 1);
+        let mut steps = vec![(server.thread, Step::Receive)];
+        let mut callers = vec![client.thread];
+        for _ in 1..servers {
+            steps.push((rig.another(&server), Step::Receive));
+            callers.push(rig.another(&client));
+        }
+        rig.another(&server);
+        let quiet = rig.make(Call::ChannelCreate, &[rig.budget]);
+        rig.start(rig.init, Call::Receive, &[quiet, FOREVER]);
+
+        let mut spent = [0; 3];
+        let laps = 100;
+        let end = rig.kernel.hardware.time + laps * shares.iter().sum::<u64>() * SHARE_TIME;
+        while rig.kernel.hardware.time < end {
+            let Next::Run { deadline, .. } = resume(&mut rig.kernel, 0) else {
+                panic!("a program always computes");
+            };
+            let Cpu { current, turn, .. } = rig.kernel.cpus[0];
+            let mut time = deadline - rig.kernel.hardware.time;
+            let step = steps.iter_mut().find(|step| step.0 == current);
+            let call = match step.map(|step| &mut step.1) {
+                Some(step @ Step::Receive) => {
+                    *step = Step::Compute(request);
+                    Some([Call::Receive as u64, port, FOREVER])
+                }
+                Some(step @ Step::Reply) => {
+                    *step = Step::Receive;
+                    Some([Call::Reply as u64, rig.kernel.register(current, R12), 0])
+                }
+                Some(step @ &mut Step::Compute(work)) => {
+                    time = time.min(work);
+                    *step = match work - time {
+                        0 => Step::Reply,
+                        work => Step::Compute(work),
+                    };
+                    None
+                }
+                None if callers.contains(&current) => Some([Call::Call as u64, service, 0]),
+                None => None,
+            };
+            if let Some(call) = call {
+                for (register, value) in [RAX, RDI, RSI].into_iter().zip(call) {
+                    rig.kernel.set_register(current, register, value);
+                }
+                enter(&mut rig.kernel, 0, Event::Call);
+                continue;
+            }
+            let turn = rig.kernel.slots.resolve(turn);
+            let budget = budgets.iter().position(|&budget| Some(budget) == turn);
+            spent[budget.unwrap()] += time;
+            rig.kernel.hardware.time += time;
+            enter(&mut rig.kernel, 0, Event::Tick);
+        }
+        for (spent, share) in spent.iter().zip(shares) {
+            let turns = spent / (share * SHARE_TIME);
+            assert!(
+                turns.abs_diff(laps) <= 2,
+                "{servers} servers, {share} shares had {turns} turns"
+            );
+        }
+    }
+}
+
+#[test]
+fn time_follows_shares() {
+    let mut rig = Rig::new();
+    let shares = [10, 40, 200, 500];
+    let children = shares.map(|share| rig.child_with(0, share));
+    let budgets = children.map(|child| child.budget);
+    let spent = rig.compete(&[], &budgets, 40 * 750 * SHARE_TIME);
+    for (spent, share) in spent.iter().zip(shares) {
+        assert_eq!(*spent, 40 * share * SHARE_TIME);
+    }
+}
+
+#[test]
+fn threads_of_a_long_turn_change_within_it() {
+    let mut rig = Rig::new();
+    // Its turns last three and a half slices.
+    let share = 7 * SLICE / SHARE_TIME / 2;
+    let (many, one) = (rig.child_with(0, share), rig.child(0));
+    let threads = [many.thread, rig.another(&many), rig.another(&many)];
+    let quiet = rig.make(Call::ChannelCreate, &[rig.budget]);
+    rig.start(rig.init, Call::Receive, &[quiet, FOREVER]);
+    let spells = rig.spells(12);
+    let first = spells.iter().position(|spell| spell.0 == one.thread);
+    let turn = &spells[first.unwrap() + 1..][..5];
+    let times: Vec<u64> = turn.iter().map(|spell| spell.1).collect();
+    assert_eq!(times, [SLICE, SLICE, SLICE, SLICE / 2, TURN]);
+    assert_eq!(turn[4].0, one.thread);
+    for thread in threads {
+        assert!(turn[..3].iter().any(|spell| spell.0 == thread));
+    }
+}
+
+#[test]
+fn a_budget_gains_nothing_from_children() {
+    // Without shares of their own they run on the turns of the one above.
+    for share in [0, 9] {
+        let mut rig = Rig::with(3000, 2000);
+        let one = rig.child(0);
+        let above = rig.make(Call::BudgetCreate, &[rig.budget, 400, 400, CHILD_SHARE]);
+        let mut budgets = vec![one.budget];
+        for _ in 0..10 {
+            let budget = rig.make(Call::BudgetCreate, &[above, 20, 20, share]);
+            let space = rig.make(Call::SpaceCreate, &[budget, 0]);
+            rig.make(Call::ThreadCreate, &[space, 0x1000, 0x2000, 0]);
+            budgets.push(budget);
+        }
+        let spent = rig.compete(&[], &budgets, 400 * TURN);
+        let many: u64 = spent[1..].iter().sum();
+        assert!(many <= spent[0] + TURN, "{many} against {}", spent[0]);
+        // Nor do the children lose anything to each other.
+        for part in &spent[1..] {
+            assert!(part.abs_diff(many / 10) <= TURN, "{spent:?}");
+        }
+    }
+}
+
+#[test]
+fn a_clock_that_ticks_gives_no_thread_of_a_long_turn_more_of_it() {
+    for period in [SLICE / 50, SLICE / 5, SLICE - 1, SLICE + 1] {
+        let mut rig = Rig::with(3000, 2000);
+        let clock = rig.child(0);
+        let ticker = rig.ticker(&clock, clock.thread, 1000, period);
+        // Its turns last three slices.
+        let share = 3 * SLICE / SHARE_TIME;
+        let above = rig.make(Call::BudgetCreate, &[rig.budget, 400, 400, share]);
+        let budgets = [0; 3].map(|_| {
+            let budget = rig.make(Call::BudgetCreate, &[above, 20, 20, 0]);
+            let space = rig.make(Call::SpaceCreate, &[budget, 0]);
+            rig.make(Call::ThreadCreate, &[space, 0x1000, 0x2000, 0]);
+            budget
+        });
+        let spent = rig.compete(&[ticker], &budgets, 60 * SLICE);
+        for part in &spent {
+            let difference = part.abs_diff(spent[0]);
+            assert!(difference <= SLICE, "ticks of {period} ns gave {spent:?}");
+        }
+    }
+}
+
+#[test]
+fn a_share_is_taken_from_the_budget_above_and_returns() {
+    let mut rig = Rig::new();
+    let shares = |rig: &mut Rig, budget| {
+        let result = rig.call(rig.init, Call::Inspect, &[budget]).unwrap();
+        [result[R12], result[R13]]
+    };
+    let above = rig.make(Call::BudgetCreate, &[rig.budget, 100, 100, 10]);
+    assert_eq!(shares(&mut rig, above), [10, 0]);
+    let init = rig.init;
+    // Something must remain, because its own threads need it too.
+    for share in [10, 11, u64::MAX] {
+        let refused = rig.call(init, Call::BudgetCreate, &[above, 1, 1, share]);
+        assert_eq!(refused, Err(Error::Limit));
+    }
+    let part = rig.make(Call::BudgetCreate, &[above, 10, 10, 9]);
+    let none = rig.make(Call::BudgetCreate, &[part, 5, 5, 0]);
+    assert_eq!(shares(&mut rig, above), [10, 9]);
+    let refused = rig.call(init, Call::BudgetCreate, &[none, 1, 1, 1]);
+    assert_eq!(refused, Err(Error::Limit), "it has none to give");
+    rig.call(init, Call::Destroy, &[part]).unwrap();
+    assert_eq!(shares(&mut rig, above), [10, 0]);
 }
 
 /// A thread that does something at random between spells of computing, or
@@ -348,8 +622,8 @@ impl Actor {
     }
 }
 
-/// Whatever the others do, a budget whose threads only compute gets as much
-/// as if all shared the CPU equally.
+/// Whatever the others do, a budget whose threads only compute gets its
+/// share of the CPU.
 #[test]
 fn nothing_takes_time_from_a_budget_that_computes() {
     let first = variable("KEST_SEED", 1);
@@ -358,7 +632,13 @@ fn nothing_takes_time_from_a_budget_that_computes() {
         let mut rig = Rig::with(3000, 2500);
         let count = 2 + random.below(5);
         let computing = 1 + random.below(count) as usize;
-        let children: Vec<Child> = (0..count).map(|_| rig.child(0)).collect();
+        let mut shares: Vec<u64> = (0..count).map(|_| 10 + random.below(90)).collect();
+        if random.chance(50) {
+            // Such a turn lasts longer than a slice.
+            shares[count as usize - 1] += random.below(390);
+        }
+        let children: Vec<Child> = shares.iter().map(|&s| rig.child_with(0, s)).collect();
+        let all: u64 = shares.iter().sum();
         let channels: Vec<u64> = children
             .iter()
             .map(|_| rig.make(Call::ChannelCreate, &[rig.budget]))
@@ -392,7 +672,9 @@ fn nothing_takes_time_from_a_budget_that_computes() {
         rig.start(rig.init, Call::Receive, &[quiet, FOREVER]);
         let handles: Vec<u64> = children[..computing].iter().map(|c| c.budget).collect();
         let before = rig.cpu_time(&handles);
-        let time = 40 * count * TURN;
+        // Everyone has had a turn after this long.
+        let lap = all * SHARE_TIME;
+        let time = 40 * lap;
         let end = rig.kernel.hardware.time + time;
         while rig.kernel.hardware.time < end {
             let Next::Run { deadline, .. } = resume(&mut rig.kernel, 0) else {
@@ -434,11 +716,11 @@ fn nothing_takes_time_from_a_budget_that_computes() {
             }
         }
         let after = rig.cpu_time(&handles);
-        for (after, before) in after.iter().zip(before) {
+        for ((after, before), share) in after.iter().zip(before).zip(&shares) {
             let had = after - before;
             assert!(
-                had + 2 * TURN >= time / count,
-                "KEST_SEED={seed}: one of {count} budgets had {had} of {time} ns"
+                had + 2 * share * SHARE_TIME >= time / all * share,
+                "KEST_SEED={seed}: {share} of {all} shares had {had} of {time} ns"
             );
         }
     }

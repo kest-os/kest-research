@@ -54,9 +54,13 @@ const CONSOLE_FRAMES: u64 = 128;
 const CONSOLE_OBJECTS: u64 = 64;
 const SERVICE_FRAMES: u64 = 4096;
 const SERVICE_OBJECTS: u64 = 512;
+/// The share of the CPU that the console, the PCI service and every other
+/// service has. A quiet one costs the others nothing.
+const SERVICE_SHARE: u64 = 50;
 /// What this program keeps for itself and for restarting services.
 const RESERVED_FRAMES: u64 = 512;
 const RESERVED_OBJECTS: u64 = 512;
+const RESERVED_SHARE: u64 = 50;
 /// A driver that keeps failing will not get better.
 const RESTARTS: u32 = 8;
 
@@ -379,10 +383,15 @@ impl System {
         }
     }
 
+    fn service_budget(&self, frames: u64, objects: u64) -> Result<Budget> {
+        self.budget
+            .create_with_share(frames, objects, SERVICE_SHARE)
+    }
+
     /// Start the one other program that holds the machine.
     fn start_pci(&self) -> Result<Channel> {
         let channel = self.budget.channel()?;
-        let budget = self.budget.create(SERVICE_FRAMES, SERVICE_OBJECTS)?;
+        let budget = self.service_budget(SERVICE_FRAMES, SERVICE_OBJECTS)?;
         let supervisor = self.supervisor.client(PCI)?;
         let listen = channel.duplicate(rights::RECEIVE)?;
         let machine = self.machine.duplicate(rights::USE)?;
@@ -418,7 +427,7 @@ impl System {
         let Some(service) = &services[index] else {
             return Ok(None);
         };
-        let budget = self.budget.create(SERVICE_FRAMES, SERVICE_OBJECTS)?;
+        let budget = self.service_budget(SERVICE_FRAMES, SERVICE_OBJECTS)?;
         let badge = SERVICE + index as u64;
         let supervisor = self.supervisor.client(badge)?;
         let file = self.file(service.program).ok_or(Error::Gone)?;
@@ -451,7 +460,7 @@ impl System {
     /// Start the serial driver with the port, its interrupt and the
     /// receiving end of the console channel.
     fn start_console(&self) -> Result<Budget> {
-        let budget = self.budget.create(CONSOLE_FRAMES, CONSOLE_OBJECTS)?;
+        let budget = self.service_budget(CONSOLE_FRAMES, CONSOLE_OBJECTS)?;
         let file = self.file("console").ok_or(Error::Gone)?;
         let listen = rights::RECEIVE | rights::SIGNAL;
         let ports = self.machine.ports(SERIAL_PORT, SERIAL_PORTS)?;
@@ -487,7 +496,8 @@ impl System {
         let usage = self.budget.usage()?;
         let frames = (usage.frame_limit - usage.frames).saturating_sub(RESERVED_FRAMES);
         let objects = (usage.object_limit - usage.objects).saturating_sub(RESERVED_OBJECTS);
-        let budget = self.budget.create(frames, objects)?;
+        let share = (usage.share - usage.shares_given).saturating_sub(RESERVED_SHARE);
+        let budget = self.budget.create_with_share(frames, objects, share)?;
         let supervisor = self.supervisor.client(MAIN)?;
         let launch = Launch {
             space: &self.space,
