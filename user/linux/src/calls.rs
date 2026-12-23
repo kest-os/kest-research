@@ -17,7 +17,7 @@ use kest_linux::{Errno, Result, number, signal};
 
 /// Paths start in the directory of the process for calls that name no other.
 const CURRENT: u64 = files::CURRENT as u64;
-const VECTORS: u64 = 1024;
+pub const VECTORS: usize = 1024;
 
 // Ways to start a process, as `clone` names them.
 /// Share nothing, and get a signal when it ends.
@@ -41,15 +41,17 @@ impl Server<'_> {
 
     /// Look at all `count` vectors before the first one is used, so that a
     /// call which has to fail does nothing.
-    fn vectors(&mut self, list: u64, count: u64) -> Result<u64> {
-        if count > VECTORS {
+    fn vectors(&mut self, list: u64, count: u64) -> Result<usize> {
+        if count > VECTORS as u64 {
             return Err(Errno::INVAL);
         }
+        let count = count as usize;
         for vector in 0..count {
-            let [_, bytes] = self.load_words(list + vector * 16)?;
+            let [address, bytes] = self.load_words(list + vector as u64 * 16)?;
             if i64::try_from(bytes).is_err() {
                 return Err(Errno::INVAL);
             }
+            self.tables.vectors[vector] = [address, bytes];
         }
         Ok(count)
     }
@@ -62,7 +64,7 @@ impl Server<'_> {
             number::WRITE | number::WRITEV if let Some(pipe) = self.pipe_of(a) => {
                 self.tables.files.writable(a)?;
                 let text = if number == number::WRITEV {
-                    let count = self.vectors(b, c)?;
+                    let count = self.vectors(b, c)? as u64;
                     Text::Many { list: b, count }
                 } else {
                     let bytes = c.min(MOST);
@@ -75,7 +77,7 @@ impl Server<'_> {
             number::READV => {
                 // Reading less than there is room for is allowed.
                 for vector in 0..self.vectors(b, c)? {
-                    let [start, bytes] = self.load_words(b + vector * 16)?;
+                    let [start, bytes] = self.tables.vectors[vector];
                     if bytes != 0 {
                         return self.read(index, a, start, bytes);
                     }
@@ -83,9 +85,15 @@ impl Server<'_> {
                 0
             }
             number::WRITEV => {
+                let count = self.vectors(b, c)?;
+                if count != 0
+                    && let Some(bytes) = self.append_vectors(a, count)?
+                {
+                    return Ok(Some(bytes));
+                }
                 let mut written = 0;
-                for vector in 0..self.vectors(b, c)? {
-                    let [start, bytes] = self.load_words(b + vector * 16)?;
+                for vector in 0..count {
+                    let [start, bytes] = self.tables.vectors[vector];
                     match self.write(a, start, bytes) {
                         Ok(count) => {
                             written += count;
@@ -516,7 +524,7 @@ impl Server<'_> {
     }
 
     fn poll(&mut self, index: usize, list: u64, count: u64, time: u64) -> Result<Option<u64>> {
-        if count > VECTORS {
+        if count > VECTORS as u64 {
             return Err(Errno::INVAL);
         }
         let count = count as usize;

@@ -129,7 +129,7 @@ Kest runs some x86-64 Linux executables that need no shared libraries.
 
 Each launch has its own [table of open files and locks](../user/linux/src/files.rs). A launch can refuse to replace an open file with `EBUSY`. A separate launch can replace it anyway, leaving the original reader unable to read. Two launches can also acquire the same exclusive lock.
 
-An append asks for the current file size and then writes at that offset. Two launches can get the same offset and overwrite each other. Both writes can report success. Avoid concurrent writes to the same file.
+The file store chooses where each append starts. Two launches can [append to the same file](../linux/src/bin/check-linux-append.rs) without overwriting each other. Each call appends up to 64 KiB, including all buffers in a `writev` call. Check how many bytes were written. Another writer can append before your next call.
 
 - There are no hard links, symbolic links, sockets or shared file mappings. A private mapping copies the file.
 - A thread receives a signal on its next system call or fault. A thread that only computes can miss it indefinitely.

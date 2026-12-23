@@ -6,8 +6,8 @@
 #![no_main]
 
 use kest::files::{
-    self, ATTACH, DESCRIBE, FIND, Facts, Failure, File, Files, Kind, LIST, READ, REMOVE, RENAME,
-    RESIZE, Result, WRITE,
+    self, APPEND, ATTACH, DESCRIBE, FIND, Facts, Failure, File, Files, Kind, LIST, READ, REMOVE,
+    RENAME, RESIZE, Result, WRITE,
 };
 use kest::object::{Channel, Memory, Space};
 use kest::testing::{Broken, Outcome, Report, ensure};
@@ -18,7 +18,7 @@ kest::main!(main);
 const STORE: &str = "store";
 const TEXT: &[u8] = b"text";
 /// One more than the highest number of a request.
-const LAST_REQUEST: u64 = DESCRIBE + 1;
+const LAST_REQUEST: u64 = APPEND + 1;
 /// How far from each known number to guess others.
 const GUESSES: u64 = 2048;
 
@@ -169,7 +169,7 @@ impl<'a> Both<'a> {
         let (beside, _) = create(whole, above, b"beside", Kind::File).map_err(failed)?;
         let (inside, _) = view.find(File::ROOT, b"one", None).map_err(failed)?;
         for file in [secret, beside, above, directory] {
-            for request in [DESCRIBE, READ, WRITE, RESIZE, REMOVE, LIST] {
+            for request in [DESCRIBE, READ, WRITE, APPEND, RESIZE, REMOVE, LIST] {
                 let answer = view.ask([request, file.0, 0, 1]);
                 ensure(answer == Err(Failure::NotFound), "it was reached")?;
             }

@@ -15,8 +15,8 @@ use disk::Fate;
 use kest::block::{self, Block, SECTOR};
 use kest::console;
 use kest::files::{
-    ATTACH, DESCRIBE, FIND, Facts, Failure, File, Files, Kind, LIST, NAME_BYTES, Name, READ,
-    REMOVE, RENAME, RESIZE, WRITE,
+    APPEND, ATTACH, DESCRIBE, FIND, Facts, Failure, File, Files, Kind, LIST, NAME_BYTES, Name,
+    READ, REMOVE, RENAME, RESIZE, WRITE,
 };
 use kest::launch::Launch;
 use kest::map::{Mapping, table};
@@ -60,6 +60,7 @@ const READY: &str = "the test can run";
 const FOREIGN: &str = "a disk that holds something else is left alone";
 const EMPTY_STORE: &str = "a blank disk becomes an empty store";
 const OWN_NUMBER: &str = "each store has a number of its own";
+const APPENDS: &str = "each append starts at the current end of the file";
 const RULES: &str = "a request that breaks a rule changes nothing";
 const LISTING: &str = "a listing names every file once";
 const TREE: &str = "a directory keeps its files apart";
@@ -231,6 +232,7 @@ fn run(store: &str, seed: u64, report: &mut Report) -> Result<(), Broken> {
     let mut store = report.still(EMPTY_STORE, tester.start())?;
     report.holds(EMPTY_STORE, tester.is_empty(&store))?;
     store = report.holds(OWN_NUMBER, tester.next_store(&store))?;
+    report.holds(APPENDS, tester.appends(&store))?;
     report.holds(RULES, tester.refusals(&store))?;
     report.holds(LISTING, tester.listing(&store))?;
     report.holds(TREE, tester.tree(&store))?;
@@ -759,6 +761,27 @@ impl<'a> Tester<'a> {
         }
     }
 
+    fn appends(&mut self, store: &Running) -> Outcome {
+        let files = self.connect(store)?;
+        let (file, _) = files
+            .find(File::ROOT, b"log", Some(Kind::File))
+            .map_err(|_| "no file")?;
+        self.is_new(file)?;
+        files.memory.copy_in(0, b"abc");
+        ensure(
+            files.append(file, 3) == Ok(3),
+            "wrong end after the first append",
+        )?;
+        files.resize(file, 2).map_err(|_| "shortening failed")?;
+        files.memory.copy_in(0, b"de");
+        ensure(files.append(file, 2) == Ok(4), "wrong end after shortening")?;
+        let mut bytes = [0; 4];
+        let read = files.read(file, 0, 5);
+        files.memory.copy_out(0, &mut bytes);
+        ensure(read == Ok(4) && &bytes == b"abde", "an append lost bytes")?;
+        files.remove(file).map_err(|_| "removing failed")
+    }
+
     fn refusals(&mut self, store: &Running) -> Outcome {
         const ROOT: u64 = File::ROOT.0;
         const NEW: u64 = Kind::File as u64;
@@ -791,6 +814,12 @@ impl<'a> Tester<'a> {
             ([WRITE, file.0, 1 << 50, 1], Failure::NoSpace),
             ([WRITE, directory.0, 0, 1], Failure::Invalid),
             ([WRITE, ROOT, 0, 1], Failure::Invalid),
+            ([APPEND, file.0, 0, 0], Failure::Invalid),
+            ([APPEND, file.0, 0, room + 1], Failure::Invalid),
+            ([APPEND, file.0, 1, 1], Failure::Invalid),
+            ([APPEND, directory.0, 0, 1], Failure::Invalid),
+            ([APPEND, ROOT, 0, 1], Failure::Invalid),
+            ([APPEND, missing, 0, 1], Failure::NotFound),
             ([RESIZE, file.0, 1 << 50, 0], Failure::NoSpace),
             ([RESIZE, file.0, u64::MAX, 0], Failure::NoSpace),
             ([RESIZE, directory.0, 1, 0], Failure::Invalid),
@@ -925,6 +954,7 @@ impl<'a> Tester<'a> {
                 [FIND, 0, 1, 0],
                 [READ, file.0, 0, 1],
                 [WRITE, file.0, 0, 1],
+                [APPEND, file.0, 0, 1],
                 [WRITE, file.0, 2 * PAGE as u64, 1],
                 [RENAME, file.0, 0, 1],
                 [LIST, 0, 0, 0],

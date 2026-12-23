@@ -133,8 +133,14 @@ fn appending() -> io::Result<()> {
     first.write_all(b"b")?;
     second.write_all(b"c")?;
     first.write_all(b"d")?;
+    assert_eq!(first.stream_position()?, 4);
+    assert_eq!(second.stream_position()?, 3);
+    assert_eq!(second.write_at(b"e", 0)?, 1);
+    assert_eq!(second.stream_position()?, 3);
+    assert_eq!(first.write(b"")?, 0);
+    assert_eq!(first.stream_position()?, 4);
     drop((first, second));
-    assert_eq!(fs::read("log")?, b"abcd");
+    assert_eq!(fs::read("log")?, b"abcde");
     let error = File::open("log")?.write(b"x").unwrap_err();
     assert_eq!(error.raw_os_error(), Some(9), "opened to read");
     fs::remove_file("log")
