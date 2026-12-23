@@ -1,0 +1,5 @@
+promise takeover: the service takes its card back
+scenario inet-keeps-its-card
+file user/inet/src/bin/inet.rs
+- Err(Failure::Replaced) => self.card.take_back().map(|()| None),
++ Err(Failure::Replaced) => Ok(None),

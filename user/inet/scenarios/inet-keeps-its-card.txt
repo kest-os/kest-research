@@ -1,0 +1,8 @@
+# A program that may use the card takes it away from the service, again and
+# again.
+main check-takeover
+device virtio-network
+service net virtio-net 00:07.0
+service inet inet - 10.0.2.15/24 10.0.2.2
+expect checks passed=1 failed=0
+code 0

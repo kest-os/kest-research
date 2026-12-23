@@ -1,0 +1,7 @@
+# Two clients use the service at the same time, and the router in QEMU answers.
+main check-inet
+device virtio-network
+service net virtio-net 00:07.0
+service inet inet - 10.0.2.15/24 10.0.2.2
+expect checks passed=
+code 0

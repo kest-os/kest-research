@@ -1,11 +1,13 @@
-# The driver is replaced between two pings. Only the frames that were on their
-# way may be lost.
+# First the driver is replaced and then the service, each between two pings.
+# Only what was on its way may be lost.
 device virtio-network
 service net virtio-net 00:07.0
-type with net ping 10.0.2.2 10.0.2.15/24 &
+service inet inet - 10.0.2.15/24 10.0.2.2
+type with inet ping 10.0.2.2 &
 answer 10.0.2.2: answer 1 after | restart net
+answer 10.0.2.2: answer 2 after | restart inet
 answer ping: exit 0 | exit
 expect net: restarted
-expect 10.0.2.2: answer 3 after
+expect inet: restarted
 expect 10.0.2.2: answer 4 after
 code 0

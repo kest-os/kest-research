@@ -1,0 +1,5 @@
+promise inet: a request that breaks a rule changes nothing
+scenario inet-virtio
+file user/kest/src/inet.rs
+- let inside = offset + length <= memory.len();
++ let inside = length <= memory.len();

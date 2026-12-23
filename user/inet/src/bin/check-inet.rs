@@ -1,0 +1,532 @@
+//! Tests whichever internet service it was started with.
+//!
+//! The other side is the router that QEMU simulates at 10.0.2.2. It answers
+//! every ping that it gets.
+#![no_std]
+#![no_main]
+
+use core::net::{Ipv4Addr, SocketAddrV4};
+use core::sync::atomic::{AtomicU64, Ordering};
+use kest::inet::{
+    ADDRESS, ATTACH, CLOSE, Endpoint, Failure, Inet, Kind, LONGEST, NAME, OPEN, RECEIVE, SEND, WAIT,
+};
+use kest::object::{Budget, Channel, Memory, Space, sleep};
+use kest::testing::{Broken, Outcome, Report, VISITORS, crowd, ensure, visitors};
+use kest::{Error, FOREVER, now, println, rights, startup, system, thread};
+
+kest::main!(main);
+
+const ROUTER: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
+/// Longer than any answer from the router takes, in nanoseconds.
+const PATIENCE: u64 = 5_000_000_000;
+/// Time for several answers to arrive, in nanoseconds.
+const MOMENT: u64 = 100_000_000;
+
+const READY: &str = "the test can run";
+const EARLY: &str = "a client without memory is refused";
+const WHOLE: &str = "datagrams of every length arrive whole";
+const CUT: &str = "a datagram that does not fit is cut short";
+const KEPT: &str = "4 datagrams are kept in order";
+const RULES: &str = "a request that breaks a rule changes nothing";
+const WAITING: &str = "a wait ends in time and never too late";
+const APART: &str = "clients cannot reach each other's endpoints";
+const OLD: &str = "nothing reaches the endpoints of an old attachment";
+const PLACES: &str = "a client can have 8 endpoints, and gives them back";
+const CROWD: &str = "there is room for 32 clients";
+const TAKEN: &str = "a client that takes its memory away harms only itself";
+const RESTARTED: &str = "the next provider knows nothing of the client";
+
+type Result<T> = core::result::Result<T, &'static str>;
+
+/// A client under test, and what is needed to ask what no library would.
+struct Client<'a> {
+    inet: Inet<'a>,
+    raw: Channel,
+    memory: Memory,
+    budget: &'a Budget,
+}
+
+fn main() -> u64 {
+    let mut report = Report::new("inet", 0);
+    match run(&mut report) {
+        Ok(()) => {
+            report.finish();
+            0
+        }
+        Err(Broken) => 1,
+    }
+}
+
+fn run(report: &mut Report) -> core::result::Result<(), Broken> {
+    let (space, budget) = (startup::space(), startup::budget());
+    let service = startup::channel(NAME);
+    report.holds(EARLY, early(&service))?;
+    report.still(READY, start_watch(&space, &budget))?;
+    let mut one = report.still(READY, Client::new(&service, 1, &space, &budget))?;
+    let mut two = report.still(READY, Client::new(&service, 2, &space, &budget))?;
+    // All other tests rely on this.
+    report.holds(WAITING, one.waiting(&space))?;
+    report.holds(WHOLE, one.lengths())?;
+    report.holds(CUT, one.cut())?;
+    report.holds(KEPT, one.kept())?;
+    report.holds(RULES, one.rules())?;
+    report.holds(OLD, one.old_attachment())?;
+    report.holds(APART, one.apart(&mut two))?;
+    report.holds(PLACES, one.places(&mut two, &service, &space))?;
+    report.holds(TAKEN, taken(&service, &space, &budget, &mut one))?;
+    report.holds(VISITORS, visitors(&service, &budget, ATTACH))?;
+    // Three clients of this test still have their memory.
+    let crowded = crowd(&service, &one.memory, 3, ATTACH, Failure::Busy as u64);
+    report.holds(CROWD, crowded.and_then(|()| one.exchange(1, b"still here")))?;
+    report.holds(RESTARTED, one.restarted())
+}
+
+fn start_watch(space: &Space, budget: &Budget) -> Outcome {
+    let timer = budget.channel().map_err(|_| "no timer")?;
+    let watcher = thread::spawn(space, budget, watch, timer.into_raw());
+    watcher.map(|_| ()).map_err(|_| "no thread")
+}
+
+/// When a wait must have ended at the latest, if there is one.
+static DEADLINE: AtomicU64 = AtomicU64::new(FOREVER);
+
+/// End the program if a wait does not end, because this test would never know.
+extern "C" fn watch(timer: u64) -> ! {
+    let timer = Channel::from_raw(timer);
+    loop {
+        sleep(&timer, MOMENT);
+        if now() > DEADLINE.load(Ordering::Relaxed) {
+            println!("check inet: {WAITING}: it never ended");
+            kest::exit(1);
+        }
+    }
+}
+
+fn early(service: &Channel) -> Outcome {
+    for request in [OPEN, SEND, RECEIVE, WAIT, CLOSE] {
+        for attachment in [0, 1, u64::MAX] {
+            let answer = service.call([request, attachment, 1, ADDRESS as u64]);
+            let refused = answer.map(|[status, ..]| status) == Ok(Failure::NotAttached as u64);
+            ensure(refused, "it was served")?;
+        }
+    }
+    Ok(())
+}
+
+impl<'a> Client<'a> {
+    fn new(service: &Channel, badge: u64, space: &'a Space, budget: &'a Budget) -> Result<Self> {
+        let failed = |_| "attaching memory failed";
+        let handle = || service.badged(rights::CALL | rights::DUPLICATE, badge);
+        let memory = budget.memory(1).map_err(failed)?;
+        let inet = Inet::new(handle().map_err(failed)?, space, &memory);
+        Ok(Self {
+            inet: inet.map_err(|_| "attaching memory failed")?,
+            raw: handle().map_err(failed)?,
+            memory,
+            budget,
+        })
+    }
+
+    /// Send any request, valid or not.
+    fn ask(&self, request: u64, a: u64, b: u64) -> core::result::Result<u64, u64> {
+        let words = [request, self.inet.attachment(), a, b];
+        match self.raw.call(words) {
+            Ok([0, answer, ..]) => Ok(answer),
+            Ok([status, ..]) => Err(status),
+            Err(_) => Err(u64::MAX),
+        }
+    }
+
+    fn open(&self) -> Result<Endpoint> {
+        self.inet.open(Kind::Echo).map_err(|_| "no endpoint")
+    }
+
+    /// Send, however long it takes until there is room.
+    fn send(&mut self, endpoint: Endpoint, number: u16, data: &[u8]) -> Outcome {
+        let end = now() + PATIENCE;
+        loop {
+            match self
+                .inet
+                .send(endpoint, SocketAddrV4::new(ROUTER, number), data)
+            {
+                Ok(()) => return Ok(()),
+                Err(Failure::Again) => self.pause(end)?,
+                Err(_) => return Err("a send failed"),
+            }
+        }
+    }
+
+    fn wait(&mut self, deadline: u64) -> Result<bool> {
+        DEADLINE.store(deadline + PATIENCE, Ordering::Relaxed);
+        let changed = self.inet.wait(deadline).map_err(|_| "a wait failed");
+        DEADLINE.store(FOREVER, Ordering::Relaxed);
+        changed
+    }
+
+    fn pause(&mut self, end: u64) -> Outcome {
+        self.wait(end)?;
+        ensure(now() < end, "it takes too long")
+    }
+
+    /// Wait for the next answer. Returns its number and the length of its data.
+    fn receive(&mut self, endpoint: Endpoint, data: &mut [u8]) -> Result<(u16, usize)> {
+        let end = now() + PATIENCE;
+        loop {
+            match self.inet.receive(endpoint, data) {
+                Ok((from, length)) => {
+                    ensure(*from.ip() == ROUTER, "someone else has answered")?;
+                    return Ok((from.port(), length));
+                }
+                Err(Failure::Again) => self.pause(end)?,
+                Err(_) => return Err("a receive failed"),
+            }
+        }
+    }
+
+    /// Send a ping from an endpoint of its own, and get its answer.
+    fn exchange(&mut self, number: u16, data: &[u8]) -> Outcome {
+        let endpoint = self.open()?;
+        self.send(endpoint, number, data)?;
+        self.answered(endpoint, number, data)?;
+        self.inet.close(endpoint).map_err(|_| "closing failed")
+    }
+
+    fn answered(&mut self, endpoint: Endpoint, number: u16, data: &[u8]) -> Outcome {
+        let mut answer = [0; LONGEST];
+        let (found, length) = self.receive(endpoint, &mut answer)?;
+        ensure(found == number, "another ping was answered")?;
+        ensure(&answer[..length] == data, "the data has changed")
+    }
+
+    fn is_empty(&self, endpoint: Endpoint) -> bool {
+        self.inet.receive(endpoint, &mut []) == Err(Failure::Again)
+    }
+
+    fn sleep(&self) -> Outcome {
+        let timer = self.budget.channel().map_err(|_| "no timer")?;
+        sleep(&timer, MOMENT);
+        Ok(())
+    }
+
+    fn lengths(&mut self) -> Outcome {
+        let mut data = [0; LONGEST];
+        for (at, byte) in data.iter_mut().enumerate() {
+            *byte = (at * 7 + at / 256) as u8;
+        }
+        let endpoint = self.open()?;
+        ensure(self.is_empty(endpoint), "a new endpoint is not empty")?;
+        let lengths = (0..40).chain((40..LONGEST).step_by(97));
+        for (number, length) in lengths.chain([LONGEST - 1, LONGEST]).enumerate() {
+            self.send(endpoint, number as u16, &data[..length])?;
+            // It has been taken, so this must not change it.
+            self.inet.memory.copy_in(ADDRESS, &[0xee; 64]);
+            self.answered(endpoint, number as u16, &data[..length])?;
+        }
+        ensure(self.is_empty(endpoint), "an answer came twice")?;
+        self.inet.close(endpoint).map_err(|_| "closing failed")
+    }
+
+    fn cut(&mut self) -> Outcome {
+        let endpoint = self.open()?;
+        for room in [0, 1, 9] {
+            self.send(endpoint, 1, b"a long answer")?;
+            let mut data = [0; 9];
+            let (_, length) = self.receive(endpoint, &mut data[..room])?;
+            ensure(length == 13, "its whole length is not told")?;
+            ensure(
+                data[..room] == b"a long answer"[..room],
+                "the data is wrong",
+            )?;
+            ensure(self.is_empty(endpoint), "the rest came later")?;
+        }
+        self.inet.close(endpoint).map_err(|_| "closing failed")
+    }
+
+    fn kept(&mut self) -> Outcome {
+        let endpoint = self.open()?;
+        // The first answer shows that the way is known, so that none has to
+        // wait for that.
+        self.send(endpoint, 0, &[])?;
+        self.answered(endpoint, 0, &[])?;
+        for number in 1..=20 {
+            self.send(endpoint, number, &[number as u8])?;
+        }
+        self.sleep()?;
+        for number in 1..=4 {
+            ensure(!self.is_empty_after(endpoint, number)?, "one is missing")?;
+        }
+        while !self.is_empty(endpoint) {}
+        // An endpoint that was full works again.
+        self.send(endpoint, 21, b"again")?;
+        self.answered(endpoint, 21, b"again")?;
+        self.inet.close(endpoint).map_err(|_| "closing failed")
+    }
+
+    /// Take one answer that has arrived, without a wait. Returns whether there
+    /// was none.
+    fn is_empty_after(&self, endpoint: Endpoint, number: u16) -> Result<bool> {
+        let mut data = [0; 1];
+        match self.inet.receive(endpoint, &mut data) {
+            Ok((from, 1)) if from.port() == number && data[0] == number as u8 => Ok(false),
+            Err(Failure::Again) => Ok(true),
+            _ => Err("they are out of order"),
+        }
+    }
+
+    fn rules(&mut self) -> Outcome {
+        let refused = |answer, failure: Failure| {
+            ensure(
+                answer == Err(failure as u64),
+                "a wrong answer to a wrong request",
+            )
+        };
+        let endpoint = self.open()?;
+        let number = endpoint.0;
+        let good = (ADDRESS + 1) as u64;
+        refused(self.ask(0, 0, 0), Failure::Invalid)?;
+        refused(self.ask(CLOSE + 1, 0, 0), Failure::Invalid)?;
+        for kind in [0, 99, u64::MAX] {
+            refused(self.ask(OPEN, kind, 0), Failure::Invalid)?;
+        }
+        for request in [SEND, RECEIVE] {
+            for span in [
+                0,
+                ADDRESS as u64 - 1,
+                kest::PAGE + 1,
+                kest::PAGE << 32 | good,
+                (kest::PAGE - good + 1) << 32 | good,
+                u64::MAX,
+            ] {
+                refused(self.ask(request, number, span), Failure::Invalid)?;
+            }
+            refused(self.ask(request, number + 1, good), Failure::NotFound)?;
+            refused(self.ask(request, 0, good), Failure::NotFound)?;
+        }
+        refused(self.ask(CLOSE, number + 1, 0), Failure::NotFound)?;
+        refused(
+            self.ask(SEND, number, (ADDRESS + LONGEST + 1) as u64),
+            Failure::TooLong,
+        )?;
+        // An address that stands for no IPv4 address.
+        self.inet.memory.copy_in(0, &[0x20; ADDRESS]);
+        refused(self.ask(SEND, number, good), Failure::Unreachable)?;
+        for address in [
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::new(10, 0, 2, 255),
+            Ipv4Addr::new(224, 0, 0, 1),
+        ] {
+            let sent = self
+                .inet
+                .send(endpoint, SocketAddrV4::new(address, 1), b"x");
+            ensure(sent == Err(Failure::Unreachable), "it was sent to nobody")?;
+        }
+        ensure(self.is_empty(endpoint), "something has arrived")?;
+        self.inet.close(endpoint).map_err(|_| "closing failed")?;
+        refused(self.ask(CLOSE, number, 0), Failure::NotFound)?;
+        self.exchange(2, b"it still works")
+    }
+
+    fn waiting(&mut self, space: &Space) -> Outcome {
+        let failed = |_| "a wait failed";
+        let endpoint = self.open()?;
+        // Whatever happened before no longer counts after this.
+        while self.wait(now())? {}
+        let start = now();
+        let changed = self.wait(start + MOMENT)?;
+        ensure(!changed, "a wait ended although nothing happened")?;
+        ensure(now() >= start + MOMENT, "a wait ended too early")?;
+        ensure(now() < start + PATIENCE, "a wait ended much too late")?;
+
+        // An answer that arrives before the wait begins must end it at once.
+        self.send(endpoint, 1, &[])?;
+        self.sleep()?;
+        let start = now();
+        let changed = self.wait(start + PATIENCE)?;
+        let late = now() - start > PATIENCE / 2;
+        ensure(changed && !late, "a wait missed what came before it")?;
+        self.answered(endpoint, 1, &[])?;
+
+        // Another thread waits meanwhile. Neither this one nor another client
+        // has to wait for that, and only one wait is open at a time.
+        static ENDED: AtomicU64 = AtomicU64::new(0);
+        extern "C" fn wait(raw: u64) -> ! {
+            let raw = Channel::from_raw(raw);
+            let [attachment, revision] = WORDS.each_ref().map(|word| word.load(Ordering::Relaxed));
+            let answer = raw.call([WAIT, attachment, revision, FOREVER]);
+            ENDED.store(
+                1 + answer.map_or(u64::MAX - 1, |[status, ..]| status),
+                Ordering::Release,
+            );
+            kest::end_thread()
+        }
+        static WORDS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+        while self.wait(now())? {}
+        let revision = self.ask(WAIT, u64::MAX, 0).map_err(|_| "a wait failed")?;
+        for (word, value) in WORDS.iter().zip([self.inet.attachment(), revision]) {
+            word.store(value, Ordering::Relaxed);
+        }
+        let copy = self.raw.duplicate(rights::CALL).map_err(|_| "no handle")?;
+        let spawned = thread::spawn(space, self.budget, wait, copy.into_raw());
+        spawned.map_err(|_: Error| "no thread")?;
+        self.sleep()?;
+        ensure(
+            ENDED.load(Ordering::Acquire) == 0,
+            "a wait ended for no reason",
+        )?;
+        let second = self.ask(WAIT, revision, now() + MOMENT);
+        ensure(second == Err(Failure::Busy as u64), "two waits are open")?;
+        ensure(self.is_empty(endpoint), "something has arrived")?;
+        // Attaching again ends it.
+        self.inet.attach(&self.memory).map_err(failed)?;
+        self.sleep()?;
+        let ended = ENDED.load(Ordering::Acquire);
+        ensure(ended == 1 + Failure::Replaced as u64, "an old wait goes on")
+    }
+
+    fn apart(&mut self, other: &mut Self) -> Outcome {
+        let [mine, theirs] = [self.open()?, other.open()?];
+        for endpoint in [mine, theirs] {
+            // Each tries that of the other.
+            let me = if endpoint == mine {
+                &mut *other
+            } else {
+                &mut *self
+            };
+            let sent = me.inet.send(endpoint, SocketAddrV4::new(ROUTER, 1), b"x");
+            ensure(sent == Err(Failure::NotFound), "one sent for the other")?;
+            let received = me.inet.receive(endpoint, &mut []);
+            ensure(
+                received == Err(Failure::NotFound),
+                "one received for the other",
+            )?;
+            let closed = me.inet.close(endpoint);
+            ensure(closed == Err(Failure::NotFound), "one closed for the other")?;
+        }
+        // An attachment is no more than a name, and the badge counts.
+        let words = [CLOSE, other.inet.attachment(), theirs.0, 0];
+        let answer = self.raw.call(words).map(|[status, ..]| status);
+        ensure(
+            answer == Ok(Failure::NotAttached as u64),
+            "a name was enough",
+        )?;
+
+        // Both ping with the same number at the same time.
+        for number in 0..50 {
+            self.send(mine, number, b"mine")?;
+            other.send(theirs, number, b"theirs")?;
+            other.answered(theirs, number, b"theirs")?;
+            self.answered(mine, number, b"mine")?;
+        }
+        self.inet.close(mine).map_err(|_| "closing failed")?;
+        other.send(theirs, 60, b"alone")?;
+        other.answered(theirs, 60, b"alone")?;
+        other.inet.close(theirs).map_err(|_| "closing failed")
+    }
+
+    fn old_attachment(&mut self) -> Outcome {
+        let old = self.open()?;
+        let before = self.inet.attachment();
+        self.send(old, 1, b"old")?;
+        self.inet
+            .attach(&self.memory)
+            .map_err(|_| "attaching failed")?;
+        let new = self.open()?;
+        ensure(self.inet.attachment() != before, "two have the same number")?;
+        // A thread may still hold requests that were meant for before.
+        for endpoint in [old, new] {
+            for request in [OPEN, SEND, RECEIVE, WAIT, CLOSE] {
+                let words = [request, before, endpoint.0, ADDRESS as u64];
+                let answer = self.raw.call(words).map(|[status, ..]| status);
+                let refused = answer == Ok(Failure::NotAttached as u64);
+                ensure(refused, "an old request was carried out")?;
+            }
+        }
+        let gone = self.inet.receive(old, &mut []);
+        ensure(gone == Err(Failure::NotFound), "an endpoint is still open")?;
+        self.sleep()?;
+        ensure(self.is_empty(new), "it got the answer of another")?;
+        self.send(new, 1, b"new")?;
+        self.answered(new, 1, b"new")?;
+        self.inet.close(new).map_err(|_| "closing failed")
+    }
+
+    fn places(&mut self, last: &mut Self, service: &Channel, space: &Space) -> Outcome {
+        let mut open = [None; 8];
+        for place in &mut open {
+            *place = Some(self.open()?);
+        }
+        // Others open everything that is left, end without a word, and leave it
+        // to a client that was there before.
+        for round in 0..3 {
+            let budget = self.budget.create(64, 128).map_err(|_| "no budget")?;
+            let mut others = [const { None }; 28];
+            let mut full = false;
+            for (badge, place) in (100..).zip(&mut others) {
+                let other = place.insert(Client::new(service, badge, space, &budget)?);
+                let opened = (0..8).filter(|_| other.inet.open(Kind::Echo).is_ok());
+                full = opened.count() < 8;
+                if full {
+                    break;
+                }
+            }
+            if full {
+                let refused = last.inet.open(Kind::Echo);
+                ensure(
+                    refused == Err(Failure::Busy),
+                    "a full service says something else",
+                )?;
+            } else {
+                ensure(round == 0, "there is more room than before")?;
+            }
+            drop(others);
+            budget.destroy().map_err(|_| "no budget")?;
+            last.exchange(6, b"there is room again")?;
+        }
+        for (number, endpoint) in open.into_iter().flatten().enumerate() {
+            self.send(endpoint, number as u16, b"mine")?;
+            self.answered(endpoint, number as u16, b"mine")?;
+            self.inet.close(endpoint).map_err(|_| "closing failed")?;
+        }
+        Ok(())
+    }
+
+    fn restarted(&mut self) -> Outcome {
+        let endpoint = self.open()?;
+        let before = self.inet.attachment();
+        let system = startup::channel(system::NAME);
+        system::restart(&system, NAME).map_err(|_| "it cannot be restarted")?;
+        let refused = self.inet.receive(endpoint, &mut []);
+        ensure(refused == Err(Failure::NotAttached), "it was served")?;
+        self.inet
+            .attach(&self.memory)
+            .map_err(|_| "attaching failed")?;
+        ensure(self.inet.attachment() > before, "a number came twice")?;
+        let gone = self.inet.receive(endpoint, &mut []);
+        ensure(gone == Err(Failure::NotFound), "an endpoint is still open")?;
+        self.exchange(3, b"after a restart")
+    }
+}
+
+/// Lend memory and take it away, while an answer waits and before a send.
+fn taken(service: &Channel, space: &Space, budget: &Budget, other: &mut Client<'_>) -> Outcome {
+    let failed = |_| "the test cannot run";
+    let mut client = Client::new(service, 3, space, budget)?;
+    let short = budget.create(2, 4).map_err(failed)?;
+    let memory = short.memory(1).map_err(failed)?;
+    let attached = client.inet.attach(&memory);
+    attached.map_err(|_| "attaching failed")?;
+    let endpoint = client.open()?;
+    short.destroy().map_err(failed)?;
+    for request in [SEND, RECEIVE] {
+        let answer = client.ask(request, endpoint.0, ADDRESS as u64);
+        let refused = [Failure::NotAttached, Failure::Again].map(|failure| Err(failure as u64));
+        ensure(refused.contains(&answer), "memory that is gone was used")?;
+    }
+    other.exchange(4, b"unharmed")?;
+    let again = client.inet.attach(&client.memory);
+    again.map_err(|_| "attaching again failed")?;
+    client.exchange(5, b"back again")?;
+    Ok(())
+}

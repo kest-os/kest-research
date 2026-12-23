@@ -88,6 +88,11 @@ impl<'a> Card<'a> {
         }
     }
 
+    /// Take the card back from another program.
+    pub fn take_back(&self) -> Result<()> {
+        self.net.attach(&self.memory)
+    }
+
     /// Send a frame. If the card has no room or no driver, the frame is lost,
     /// which can happen to it anywhere on its way.
     pub fn send(&self, frame: &Frame) {

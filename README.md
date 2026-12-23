@@ -54,10 +54,10 @@ Your terminal is now connected to Kest. Try these at the prompt.
 | `lines < sample` | A program counts the lines, words and bytes of `sample`. It can read no other file. |
 | `with bundle,random linux hello-linux` | A [Linux program](docs/architecture.md#linux-programs) asks for your name. |
 | `with bundle,random,files linux notes-linux buy milk` | A Linux program adds a line to a file. Run it without `buy milk` to see all lines, even after the next boot. |
-| `with net ping 10.0.2.2 10.0.2.15/24` | Kest pings the router of the network that QEMU simulates, and says how long each answer took. |
+| `with inet ping 10.0.2.2` | Kest pings the router of the network that QEMU simulates, and says how long each answer took. |
 | `exit` | Kest stops. The last lines show that all memory was given back: `held frames=0 objects=0`. |
 
-A program can only use the console unless the command line gives it more. `with` does that: `bundle` stands for the files that were loaded with the kernel, `random` for the driver for random numbers, `files` for the file store and `net` for the network card. With `files=home` instead of `files`, the program only gets the directory `home` and takes it for the whole store.
+A program can only use the console unless the command line gives it more. `with` does that: `bundle` stands for the files that were loaded with the kernel, `random` for the driver for random numbers, `files` for the file store and `inet` for the network. With `files=home` instead of `files`, the program only gets the directory `home` and takes it for the whole store.
 
 Type `cargo xtask run --kvm` to run on your own CPU, which is faster than emulating one. The first boot downloads the loader [Limine](tools/xtask/src/limine.rs), and every boot verifies its checksum. If the runner cannot find UEFI firmware, set `KEST_OVMF_CODE` and `KEST_OVMF_VARS` to the firmware image and its variable template.
 

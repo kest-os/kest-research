@@ -1,16 +1,15 @@
-# A command with a mistake must not stop a ping that works.
+# Commands with mistakes say what is wrong, and do not disturb a ping.
 device virtio-network
 service net virtio-net 00:07.0
-type with net ping 10.0.2.2 10.0.2.15/24 &
-answer 10.0.2.2: answer 1 after | with net ping 10.0.2.2 10.0.2.255/24
-type with net ping 1.1.1.1 10.0.2.15/24
-type ping 10.0.2.2 10.0.2.15/24
-type with net ping 10.0.2.2
+service inet inet - 10.0.2.15/24 10.0.2.2
+type with inet ping 10.0.2.2 &
+answer 10.0.2.2: answer 1 after | ping 10.0.2.2
+type with inet ping 10.0.2.255
+type with inet ping router
 answer job 1: ping: exit 0 | exit
-expect ping: no host can have this address or router
-expect ping: no way leads to this address
-expect ping: it needs the network card
-expect ping TARGET ADDRESS/PREFIX [ROUTER]
+expect ping: it needs the network
+expect ping: no way leads to 10.0.2.255
+expect ping ADDRESS
 expect 10.0.2.2: answer 4 after
 expect job 1: ping: exit 0
 code 0

@@ -1,13 +1,13 @@
-# Answers to earlier pings from the right address still wait in the driver. The
-# router of this ping does not exist, so none of them can be meant for it.
+# The first program is stopped while answers may still be on their way. They
+# must not reach the second one.
 device virtio-network
 service net virtio-net 00:07.0
-type with net check-ping-late
-type with net ping 10.0.2.2 10.0.2.15/32 10.0.2.99
+service inet inet - 10.0.2.15/24 10.0.2.2
+type with inet ping 10.0.2.2 &
+answer 10.0.2.2: answer 1 after | stop 1
+type with inet ping 10.0.2.2
 type exit
-expect 10.0.2.2: late answer 1
-expect 10.0.2.2: late answer 4
-expect 10.0.2.2: no answer 1
-expect 10.0.2.2: no answer 4
-expect ping: exit 1
+expect job 1: ping: stopped
+expect 10.0.2.2: answer 1 after
+expect 10.0.2.2: answer 4 after
 code 0

@@ -1,0 +1,5 @@
+promise inet: a wait ends in time and never too late
+scenario inet-virtio
+file user/kest/src/inet.rs
+- if client.waiting.is_some() {
++ if false {

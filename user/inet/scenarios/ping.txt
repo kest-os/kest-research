@@ -1,8 +1,9 @@
 # The router in QEMU answers pings. Its code is not ours, so both must
 # understand the formats in the same way.
-main ping 10.0.2.2 10.0.2.15/24
+main ping 10.0.2.2
 device virtio-network
 service net virtio-net 00:07.0
+service inet inet - 10.0.2.15/24 10.0.2.2
 expect 10.0.2.2: answer 1 after
 expect 10.0.2.2: answer 4 after
 code 0

@@ -13,7 +13,15 @@ name = "check-card"
 test = false
 
 [[bin]]
-name = "check-ping-late"
+name = "check-inet"
+test = false
+
+[[bin]]
+name = "check-takeover"
+test = false
+
+[[bin]]
+name = "inet"
 test = false
 
 [[bin]]

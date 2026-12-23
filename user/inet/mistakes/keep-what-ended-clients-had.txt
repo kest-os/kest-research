@@ -1,0 +1,4 @@
+promise inet: a client can have 8 endpoints, and gives them back
+scenario inet-virtio
+file user/kest/src/inet.rs
+- self.forget_ended(network);

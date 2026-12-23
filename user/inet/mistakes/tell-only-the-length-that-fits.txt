@@ -1,0 +1,5 @@
+promise inet: a datagram that does not fit is cut short
+scenario inet-virtio
+file user/kest/src/inet.rs
+- Ok([whole as u64, 0, 0])
++ Ok([whole.min(length) as u64, 0, 0])

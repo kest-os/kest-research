@@ -1,0 +1,5 @@
+promise inet: clients cannot reach each other's endpoints
+scenario inet-virtio
+file user/inet/src/endpoints.rs
+- places.position(|it| it.owner == owner && it.owner != 0 && it.number == number);
++ places.position(|it| it.owner != 0 && it.number == number);

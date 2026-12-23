@@ -45,10 +45,11 @@ fn sent(run: impl FnOnce(&mut dyn FnMut(&Frame))) -> Frames {
     frames
 }
 
+/// What a ping causes. That is nothing if there is no room for it now.
 fn ping(host: &mut Host, to: Ipv4Addr, number: u16, now: u64) -> Frames {
     sent(|mut send| {
-        host.send_echo(to, &echo(number, b"data"), now, &mut send)
-            .unwrap()
+        let result = host.send_echo(to, &echo(number, b"data"), now, &mut send);
+        assert!([Ok(()), Err(Failure::Again)].contains(&result));
     })
 }
 
@@ -91,12 +92,12 @@ fn a_ping_waits_until_the_card_is_known() {
     let question = read_arp(question);
     assert_eq!((question.answer, question.to.1), (false, THERE));
     assert_eq!(question.from, (card(HERE), HERE));
-    // Of the pings that wait only the last one is kept.
+    // Only one waits.
     assert!(ping(&mut host, THERE, 2, 0).is_empty());
     let [waited] = &receive(&mut host, &answer(THERE), 10)[..] else {
         panic!("one ping")
     };
-    assert_eq!(read_ping(waited), (card(THERE), THERE, 2));
+    assert_eq!(read_ping(waited), (card(THERE), THERE, 1));
     let [next] = &ping(&mut host, THERE, 3, 20)[..] else {
         panic!("one ping")
     };
@@ -113,10 +114,10 @@ fn what_is_far_away_goes_to_the_router() {
 
     host.settings.router = None;
     let refused = host.send_echo(FAR, &echo(2, &[]), 0, &mut |_| panic!("it was sent"));
-    assert_eq!(refused, Err(Refusal::Unreachable));
+    assert_eq!(refused, Err(Failure::Unreachable));
     let long = [0; Echo::LONGEST + 1];
     let refused = host.send_echo(THERE, &echo(2, &long), 0, &mut |_| panic!("it was sent"));
-    assert_eq!(refused, Err(Refusal::TooLong));
+    assert_eq!(refused, Err(Failure::TooLong));
 }
 
 #[test]
@@ -337,7 +338,7 @@ fn no_packet_goes_to_an_address_that_is_no_other_host() {
         Ipv4Addr::new(169, 254, 12, 34),
     ] {
         let refused = here.send_echo(to, &echo(1, &[]), 0, &mut |_| panic!("it was sent"));
-        assert_eq!(refused, Err(Refusal::Unreachable), "{to}");
+        assert_eq!(refused, Err(Failure::Unreachable), "{to}");
     }
 }
 
@@ -432,8 +433,7 @@ fn nobody_is_asked_twice_within_a_second() {
                 count(&frame, now);
             }
         }
-        let asked = last.iter().flatten().count();
-        assert_eq!(asked, NEIGHBOURS + usize::from(answers));
+        assert!(last.iter().all(Option::is_some), "everyone gets a turn");
     }
 }
 
@@ -459,23 +459,51 @@ fn an_arriving_frame_causes_at_most_one_other() {
     assert_eq!(due.len(), NEIGHBOURS - 1);
 }
 
-/// A new packet must not be dropped together with the question that it would
-/// have waited for.
+/// Whoever was refused hears when to try again, whatever makes the room.
 #[test]
-fn a_packet_after_the_last_question_asks_anew() {
+fn a_refused_packet_is_taken_once_there_is_room() {
+    let send = |here: &mut Host, to, now| here.send_echo(to, &echo(1, &[]), now, &mut |_| {});
+    // The card gets known.
     let mut here = host(HERE);
-    for number in 0..10 {
-        // A program looks at its clock again before each step, so what was not
-        // yet due at the first step can be due at the second.
-        let now = u64::from(number) * SECOND;
-        let mut frames = ping(&mut here, THERE, number, now.saturating_sub(100));
-        frames.extend(sent(|mut send| {
-            here.tick(now, &mut send);
-        }));
-        assert_eq!(frames.len(), 1, "one question each second");
+    assert_eq!(send(&mut here, THERE, 0), Ok(()));
+    assert_eq!(send(&mut here, THERE, 0), Err(Failure::Again));
+    assert!(!here.has_room());
+    receive(&mut here, &answer(THERE), 0);
+    assert!(here.has_room() && !here.has_room());
+    assert_eq!(send(&mut here, THERE, 0), Ok(()));
+
+    // The neighbour never answers. The last question gets as long as the
+    // others before the packet that waits is dropped.
+    let mut here = host(HERE);
+    assert_eq!(send(&mut here, THERE, 0), Ok(()));
+    for tenth in 1..30 {
+        here.tick(tenth * SECOND / 10, &mut |_| {});
+        assert!(!here.has_room());
+        assert_eq!(
+            send(&mut here, THERE, tenth * SECOND / 10),
+            Err(Failure::Again)
+        );
     }
-    let waited = receive(&mut here, &answer(THERE), 9 * SECOND);
-    assert_eq!(read_ping(&waited[0]).2, 9);
+    here.tick(3 * SECOND, &mut |_| panic!("asked a fourth time"));
+    assert!(here.has_room());
+    assert_eq!(send(&mut here, THERE, 3 * SECOND), Ok(()));
+
+    // All places are taken by neighbours that have just answered. One of them
+    // can go long before it would be forgotten.
+    let mut here = host(HERE);
+    for number in 0..NEIGHBOURS {
+        assert_eq!(send(&mut here, near(number), number as u64), Ok(()));
+        receive(&mut here, &answer(near(number)), number as u64);
+    }
+    here.has_room();
+    let last = near(NEIGHBOURS);
+    assert_eq!(send(&mut here, last, 100), Err(Failure::Again));
+    let due = here.tick(100, &mut |_| {}).unwrap();
+    assert!(!here.has_room());
+    assert_eq!(due, SECOND, "when the first of them can go");
+    here.tick(due, &mut |_| {});
+    assert!(here.has_room());
+    assert_eq!(send(&mut here, last, due), Ok(()));
 }
 
 /// It must not matter whether the answer or the timer is handled first.
@@ -495,27 +523,6 @@ fn an_answer_after_the_host_has_given_up_does_not_count() {
             assert_eq!(receive(&mut here, &answer(THERE), now).len(), frames);
         }
     }
-}
-
-/// Whoever is silent keeps its place while there are packets for it, and
-/// loses it soon after.
-#[test]
-fn a_silent_neighbour_leaves_when_nobody_wants_it() {
-    let mut here = host(HERE);
-    for step in 0..100 {
-        let now = step * SECOND / 10;
-        for number in 0..NEIGHBOURS {
-            ping(&mut here, near(number), 1, now);
-        }
-        here.tick(now, &mut |_| {});
-        assert!(ping(&mut here, near(NEIGHBOURS), 1, now).is_empty());
-    }
-    let mut quiet = 0;
-    while ping(&mut here, near(NEIGHBOURS), 1, 10 * SECOND + quiet).is_empty() {
-        quiet += SECOND / 10;
-        here.tick(10 * SECOND + quiet, &mut |_| {});
-    }
-    assert!(quiet <= 4 * SECOND, "{quiet} ns");
 }
 
 struct Random(u64);
@@ -546,9 +553,8 @@ fn pings_get_through_a_bad_network() {
             let mut arrive =
                 |to: usize, frame: &Frame| cable.push_back((to, frame.bytes().to_vec()));
             let ping = echo(number, data);
-            hosts[0]
-                .send_echo(THERE, &ping, now, &mut |frame| arrive(1, frame))
-                .unwrap();
+            // Another one may still wait for the card.
+            let _ = hosts[0].send_echo(THERE, &ping, now, &mut |frame| arrive(1, frame));
             while let Some((to, mut frame)) = cable.pop_front() {
                 match random.below(10) {
                     0 | 1 => continue,

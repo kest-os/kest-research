@@ -6,8 +6,8 @@
 //! memory accessible. [`console`] talks to the console service, and `print!`
 //! writes to it.
 //!
-//! [`block`], [`net`], [`files`] and [`random`] are contracts: what clients
-//! of such a service may rely on, a client and a loop that serves one.
+//! [`block`], [`net`], [`inet`], [`files`] and [`random`] are contracts: what
+//! clients of such a service may rely on, a client and a loop that serves one.
 //! [`pci`] and [`virtio`] help with writing a driver, and [`testing`] with
 //! testing a contract.
 #![no_std]
@@ -20,6 +20,7 @@ mod clients;
 pub mod console;
 pub mod elf;
 pub mod files;
+pub mod inet;
 pub mod input;
 pub mod launch;
 pub mod map;
