@@ -406,6 +406,7 @@ fn errno(failure: Failure) -> Errno {
         Failure::NoSpace => Errno::NOSPC,
         Failure::Busy => Errno::AGAIN,
         Failure::NotEmpty => Errno::NOTEMPTY,
+        Failure::Exists => Errno::EXIST,
         _ => Errno::IO,
     }
 }
@@ -513,7 +514,12 @@ impl Server<'_> {
     ) -> Result<T> {
         let files = self.files.as_ref().ok_or(Errno::ROFS)?;
         let result = request(files);
-        if changes && !matches!(result, Err(Failure::Gone | Failure::NotAttached)) {
+        if changes
+            && !matches!(
+                result,
+                Err(Failure::Gone | Failure::NotAttached | Failure::Exists)
+            )
+        {
             self.tables.files.losses.changed();
         }
         if matches!(
@@ -624,10 +630,23 @@ impl Server<'_> {
         self.tables.files.room()?;
         let writes = flags & ACCESS != 0 || flags & (EMPTY | CREATE) != 0;
         let place = self.follow(path)?;
+        let kept = flags & (ACCESS | APPEND | IMPATIENT | LASTING | WHOLLY | CLOSE_LATER);
+        let exclusive = flags & CREATE != 0 && flags & ONLY_NEW != 0;
+        if exclusive
+            && let Place::Entry {
+                directory: Directory::Stored(directory),
+                name,
+                slash: false,
+            } = place
+        {
+            Name::new(name).ok_or(Errno::NAMETOOLONG)?;
+            // A new file is already empty. Truncating it in another
+            // request could discard a write made after creation.
+            let file = self.change(|files| files.create_new(directory, name))?;
+            return self.tables.files.add(Open::File(file), kept);
+        }
         let open = match (self.visit(place), place) {
-            (Ok(_), _) if flags & CREATE != 0 && flags & ONLY_NEW != 0 => {
-                return Err(Errno::EXIST);
-            }
+            (Ok(_), _) if exclusive => return Err(Errno::EXIST),
             (Err(Errno::NOENT), Place::Entry { slash: true, .. }) if flags & CREATE != 0 => {
                 return Err(Errno::ISDIR);
             }
@@ -651,8 +670,7 @@ impl Server<'_> {
             }
             _ => {}
         }
-        let flags = flags & (ACCESS | APPEND | IMPATIENT | LASTING | WHOLLY | CLOSE_LATER);
-        self.tables.files.add(open, flags)
+        self.tables.files.add(open, kept)
     }
 
     pub fn close(&mut self, file: u64) -> Result<u64> {

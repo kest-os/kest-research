@@ -125,6 +125,8 @@ Kest runs some x86-64 Linux executables that need no shared libraries.
 - **Processes.** Programs can use `fork`, `execve`, `posix_spawn`, pipes and signals. After `fork`, parent and child [share memory](../user/linux/src/regions.rs) until one writes. Processes from one launch share a budget and stop when the initial process exits.
 - **Terminal.** Programs can read [lines or single keys](../user/linux/src/terminal.rs). Ctrl-C stops the whole foreground job. Linux job control is unavailable.
 
+When two launches [try to create the same new file](../linux/src/bin/check-linux-create.rs) with `O_CREAT | O_EXCL`, one succeeds and the other gets `EEXIST`. Creating the file leaves it unlocked. Other programs can still open it.
+
 ### Differences from Linux
 
 Each launch has its own [table of open files and locks](../user/linux/src/files.rs). A launch can refuse to replace an open file with `EBUSY`. A separate launch can replace it anyway, leaving the original reader unable to read. Two launches can also acquire the same exclusive lock.

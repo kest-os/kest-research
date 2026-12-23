@@ -6,8 +6,8 @@
 #![no_main]
 
 use kest::files::{
-    self, APPEND, ATTACH, DESCRIBE, FIND, Facts, Failure, File, Files, Kind, LIST, READ, REMOVE,
-    RENAME, RESIZE, Result, WRITE,
+    self, APPEND, ATTACH, CREATE_NEW, DESCRIBE, FIND, Facts, Failure, File, Files, Kind, LIST,
+    READ, REMOVE, RENAME, RESIZE, Result, WRITE,
 };
 use kest::object::{Channel, Memory, Space};
 use kest::testing::{Broken, Outcome, Report, ensure};
@@ -18,7 +18,7 @@ kest::main!(main);
 const STORE: &str = "store";
 const TEXT: &[u8] = b"text";
 /// One more than the highest number of a request.
-const LAST_REQUEST: u64 = APPEND + 1;
+const LAST_REQUEST: u64 = CREATE_NEW + 1;
 /// How far from each known number to guess others.
 const GUESSES: u64 = 2048;
 
@@ -130,6 +130,15 @@ impl<'a> Both<'a> {
         let (one, _) = create(whole, directory, b"one", Kind::File).map_err(failed)?;
         let (two, _) = create(view, File::ROOT, b"two", Kind::Directory).map_err(failed)?;
         let (three, _) = create(view, two, b"three", Kind::File).map_err(failed)?;
+        let taken = view.create_new(File::ROOT, b"one");
+        ensure(
+            taken == Err(Failure::Exists),
+            "an existing name was accepted",
+        )?;
+        let four = view.create_new(two, b"four").map_err(failed)?;
+        let found = whole.find(two, b"four", None).map_err(failed)?;
+        ensure(found.0 == four, "the new file is in the wrong directory")?;
+        view.remove(four).map_err(failed)?;
         let found = view.find(File::ROOT, b"one", None).map_err(failed)?;
         ensure(found.0 == one, "a file has two numbers")?;
         let found = whole.find(directory, b"two", None).map_err(failed)?;
@@ -178,6 +187,7 @@ impl<'a> Both<'a> {
             view.memory.copy_in(0, b"new");
             for words in [
                 [FIND, file.0, 3, Kind::File as u64],
+                [CREATE_NEW, file.0, 3, 0],
                 [RENAME, file.0, 0, 3],
                 [RENAME, inside.0, file.0, 3],
             ] {

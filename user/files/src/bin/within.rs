@@ -15,8 +15,8 @@
 #![no_main]
 
 use kest::files::{
-    APPEND, ATTACH, Attached, DESCRIBE, FIND, Facts, Failure, File, Files, Kind, LIST, READ,
-    REMOVE, RENAME, RESIZE, Result, SYNC, WRITE,
+    APPEND, ATTACH, Attached, CREATE_NEW, DESCRIBE, FIND, Facts, Failure, File, Files, Kind, LIST,
+    READ, REMOVE, RENAME, RESIZE, Result, SYNC, WRITE,
 };
 use kest::object::{Channel, Memory, Message};
 use kest::{Error, FOREVER, startup};
@@ -123,7 +123,7 @@ impl View<'_> {
         let [request, a, b, c] = words;
         let file = File(a);
         match request {
-            FIND | LIST => {
+            FIND | CREATE_NEW | LIST => {
                 let directory = self.directory(top, file)?;
                 self.store.ask([request, directory.0, b, c])
             }
