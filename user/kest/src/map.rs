@@ -153,6 +153,12 @@ impl Lent {
         self.bytes == 0
     }
 
+    /// Whether the memory has been destroyed. This happens at the latest when
+    /// the budget that paid for it ends.
+    pub fn is_gone(&self) -> bool {
+        self.memory.pages().is_err()
+    }
+
     /// Carry out a `request` that changes something and takes the new bytes
     /// from this memory, such as a write to a file.
     ///

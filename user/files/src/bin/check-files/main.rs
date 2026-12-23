@@ -21,7 +21,9 @@ use kest::files::{
 use kest::launch::Launch;
 use kest::map::{Mapping, table};
 use kest::object::{Channel, Memory, Message, Space};
-use kest::testing::{Broken, Outcome, Random, Report, TAKEN, THEFTS, Thief, crowd, ensure};
+use kest::testing::{
+    Broken, Outcome, Random, Report, TAKEN, THEFTS, Thief, VISITORS, crowd, ensure, visitors,
+};
 use kest::{bundle, now, println, rights, startup};
 
 kest::main!(main);
@@ -232,6 +234,7 @@ fn run(store: &str, seed: u64, report: &mut Report) -> Result<(), Broken> {
     report.holds(TREE, tester.tree(&store))?;
     report.holds(STRANGERS, tester.strangers(&store))?;
     report.holds(TAKEN, tester.thefts(&store))?;
+    report.holds(VISITORS, visitors(&store.any, &startup::budget(), ATTACH))?;
     let busy = Failure::Busy as u64;
     let room = crowd(&store.any, &tester.memory, 2, ATTACH, busy);
     report.holds(CROWD, room.and_then(|()| tester.is_empty(&store)))?;

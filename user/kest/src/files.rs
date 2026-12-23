@@ -25,9 +25,11 @@
 //!
 //! - Each client, told apart by its badge, attaches its own memory to one
 //!   provider. Without it a request is refused with
-//!   [`Failure::NotAttached`]. There is room for at least 32 clients, and
-//!   another is refused with [`Failure::Busy`]. Nothing that a client does to
-//!   its memory can harm the provider or another client.
+//!   [`Failure::NotAttached`]. Nothing that a client does to its memory can
+//!   harm the provider or another client.
+//! - There is room for at least 32 clients at a time, and another is refused
+//!   with [`Failure::Busy`]. A client whose memory is gone, for example
+//!   because it has ended, makes room for others.
 //! - A file or directory is named by a number while the provider runs. The
 //!   number stays the same when it is renamed and never names another. After
 //!   it is removed the number is refused with [`Failure::NotFound`]. Except

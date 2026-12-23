@@ -4,7 +4,8 @@ use crate::PAGE;
 use crate::map::Lent;
 use crate::object::{Carried, Memory, Token};
 
-/// Clients that a provider remembers at the same time.
+/// Clients that a provider remembers at the same time. A client that has
+/// ended keeps its place until another one needs it.
 const MOST: usize = 32;
 
 /// The memory that each client lent, by the client's badge.
@@ -29,6 +30,14 @@ impl Clients {
         self.0.iter().position(is)
     }
 
+    /// Find a place for a new client. If the memory in a place is gone, its
+    /// client has ended or can no longer use it, so the place is free too.
+    fn free(&self) -> Option<usize> {
+        let ended = |(_, memory): &(u64, Lent)| memory.is_gone();
+        let mut places = self.0.iter();
+        places.position(|place| place.as_ref().is_none_or(ended))
+    }
+
     pub fn memory(&self, badge: u64) -> Option<&Lent> {
         let (_, memory) = self.0[self.known(badge)?].as_ref()?;
         Some(memory)
@@ -37,14 +46,14 @@ impl Clients {
     /// Use the memory behind `handle` for this client from now on. Returns
     /// its pages.
     pub fn attach(&mut self, badge: u64, handle: Option<Carried>) -> Result<u64, Refusal> {
-        let free = || self.0.iter().position(Option::is_none);
-        let slot = self.known(badge).or_else(free).ok_or(Refusal::Full)?;
+        let place = self.known(badge).or_else(|| self.free());
+        let place = place.ok_or(Refusal::Full)?;
         let memory = handle
             .map(|handle| Memory::from_raw(handle.into_raw()))
             .and_then(|memory| Lent::new(memory).ok())
             .ok_or(Refusal::NoMemory)?;
         let pages = memory.len() as u64 / PAGE;
-        self.0[slot] = Some((badge, memory));
+        self.0[place] = Some((badge, memory));
         Ok(pages)
     }
 }

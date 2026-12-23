@@ -130,6 +130,27 @@ const CROWD: u64 = 256;
 /// No test uses badges this high for anything else.
 const FIRST_BADGE: u64 = 1 << 32;
 
+/// The promise that [`visitors`] checks.
+pub const VISITORS: &str = "clients that have ended make room for others";
+
+/// Let far more clients attach than any provider has room for, but end each
+/// one before the next. `attach` is the request.
+pub fn visitors(service: &Channel, budget: &Budget, attach: u64) -> Outcome {
+    let failed = |_| "no visitor for the test";
+    for visitor in 0..CROWD {
+        let own = budget.create(2, 4).map_err(failed)?;
+        let lent = own.memory(1).map_err(failed)?.into_raw();
+        // No other test uses these badges, so each is new to the provider.
+        let badge = FIRST_BADGE + CROWD + visitor;
+        let client = service.badged(rights::CALL, badge).map_err(failed)?;
+        let answer = client.call_with(lent, [attach, 0, 0, 0]);
+        let ([status, ..], _) = answer.map_err(|_| "a visitor ended the provider")?;
+        ensure(status == 0, "a visitor found no room")?;
+        own.destroy().map_err(failed)?;
+    }
+    Ok(())
+}
+
 /// Attach clients beside the `known` ones until the provider refuses one.
 /// `attach` is the request, and `busy` is how it must be refused.
 pub fn crowd(service: &Channel, memory: &Memory, known: u64, attach: u64, busy: u64) -> Outcome {
