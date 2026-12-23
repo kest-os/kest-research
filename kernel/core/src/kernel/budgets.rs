@@ -169,7 +169,7 @@ impl<H: Hardware> Kernel<'_, H> {
             let share = budget.share;
             if parent != NONE {
                 self.refund(parent, frames, objects);
-                self.slots.budget_mut(parent).given -= share;
+                self.take_back(parent, share);
             }
             self.remove(at);
             if at == top {

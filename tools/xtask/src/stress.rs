@@ -326,8 +326,8 @@ const MISTAKES: &[Mistake] = &[
     },
     Mistake {
         what: "forget to return a share",
-        file: "budgets.rs",
-        from: "                self.slots.budget_mut(parent).given -= share;",
+        file: "schedule.rs",
+        from: "        budget.given -= share;\n",
         to: "",
     },
     Mistake {
@@ -345,8 +345,8 @@ const MISTAKES: &[Mistake] = &[
     Mistake {
         what: "let a thread keep its place without a turn",
         file: "schedule.rs",
-        from: "            if turn == budget || self.time_left(turn) > 0 {",
-        to: "            if true {",
+        from: "                && (turn == budget || self.time_left(turn) > 0)\n",
+        to: "",
     },
     Mistake {
         what: "take a long turn from the server that it was lent to",
@@ -365,6 +365,18 @@ const MISTAKES: &[Mistake] = &[
         file: "schedule.rs",
         from: "            if self.time_left(budget) == 0 {\n                self.go_last(budget);\n            }\n",
         to: "            self.go_last(budget);\n",
+    },
+    Mistake {
+        what: "forget the time that a budget had once it ends",
+        file: "schedule.rs",
+        from: "        (budget.lap, budget.left) = (lap, left);\n    }\n\n    /// Whether a budget has begun",
+        to: "        let _ = (lap, left);\n    }\n\n    /// Whether a budget has begun",
+    },
+    Mistake {
+        what: "go on with a turn after its budget has ended",
+        file: "schedule.rs",
+        from: "                self.slots.resolve(turn)\n            };",
+        to: "                self.slots.resolve(turn).or(Some(budget))\n            };",
     },
     Mistake {
         what: "favour a budget whose threads wake each other",

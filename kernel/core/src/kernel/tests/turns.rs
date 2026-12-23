@@ -55,6 +55,35 @@ impl Rig {
         (0..count).map(spell).collect()
     }
 
+    /// Who has the first CPU next.
+    fn runs(&mut self) -> Index {
+        assert!(matches!(resume(&mut self.kernel, 0), Next::Run { .. }));
+        self.kernel.cpus[0].current
+    }
+
+    /// Let everyone compute until it is the turn of `thread`.
+    fn compute_until(&mut self, thread: Index) {
+        for _ in 0..100 {
+            if self.runs() == thread {
+                return;
+            }
+            self.spells(1);
+        }
+        panic!("thread {thread} has no turn");
+    }
+
+    /// Which of the first program's children gave the first CPU its turn,
+    /// even if that came from a budget inside. None if it has ended.
+    fn payer(&self) -> Option<Index> {
+        let slots = &self.kernel.slots;
+        let above = slots.handle(unpack(self.budget)).object.index;
+        let mut budget = slots.resolve(self.kernel.cpus[0].turn)?;
+        while slots[budget].budget != above {
+            budget = slots[budget].budget;
+        }
+        Some(budget)
+    }
+
     fn ticker(&mut self, child: &Child, thread: Index, work: u64, period: u64) -> Ticker {
         let channel = self.make(Call::ChannelCreate, &[self.budget]);
         let port = self.give(child, channel, rights::RECEIVE, 0);
@@ -306,31 +335,45 @@ fn a_lent_turn_that_is_used_up_leads_to_no_other() {
     rig.schedule(client.thread);
     let quiet = rig.make(Call::ChannelCreate, &[rig.budget]);
     rig.start(rig.init, Call::Receive, &[quiet, FOREVER]);
-    let next = |rig: &mut Rig, wait: bool| {
-        let Next::Run { deadline, .. } = resume(&mut rig.kernel, 0) else {
-            panic!("programs compute");
-        };
-        if wait {
-            rig.kernel.hardware.time = deadline;
-            enter(&mut rig.kernel, 0, Event::Tick);
-        }
-        rig.kernel.cpus[0].current
-    };
-    // Wait for a lap in which the server's budget has had its own turn.
-    let mut steps = 0;
-    while next(&mut rig, false) != client.thread {
-        steps += 1;
-        assert!(steps < 100, "the client has no turn");
-        next(&mut rig, true);
-    }
+    rig.compute_until(client.thread);
     // The client lends its turn, which its own driver then uses up.
     rig.start(client.thread, Call::Call, &[service, 0]);
-    assert_eq!(next(&mut rig, false), server.thread);
+    assert_eq!(rig.runs(), server.thread);
     enter(&mut rig.kernel, 0, Event::Line(4));
-    assert_eq!(next(&mut rig, false), driver);
-    next(&mut rig, true);
+    assert_eq!(rig.runs(), driver);
+    rig.spells(1);
     // The server waits for its next turn like everyone else.
-    assert_eq!(next(&mut rig, false), one.thread);
+    assert_eq!(rig.runs(), one.thread);
+    enter(&mut rig.kernel, 0, Event::Tick);
+}
+
+#[test]
+fn a_lent_turn_ends_with_the_budget_that_lent_it() {
+    let mut rig = Rig::with(1000, 400);
+    let (server, client, one) = (rig.child(0), rig.child(0), rig.child(0));
+    let _busy = rig.another(&server);
+    let driver = rig.child(0);
+    let calls = rig.make(Call::ChannelCreate, &[rig.budget]);
+    let port = rig.give(&server, calls, rights::RECEIVE, 0);
+    let service = rig.give(&client, calls, rights::CALL, 1);
+    let line = rig.make(Call::ChannelCreate, &[rig.budget]);
+    rig.make(Call::InterruptCreate, &[rig.machine, 4, line, 1]);
+    let events = rig.give(&driver, line, rights::RECEIVE, 0);
+    let lender = rig.give(&driver, client.budget, rights::DESTROY, 0);
+    rig.start(server.thread, Call::Receive, &[port, FOREVER]);
+    rig.start(driver.thread, Call::Receive, &[events, FOREVER]);
+    rig.schedule(client.thread);
+    let quiet = rig.make(Call::ChannelCreate, &[rig.budget]);
+    rig.start(rig.init, Call::Receive, &[quiet, FOREVER]);
+    rig.compute_until(client.thread);
+    rig.start(client.thread, Call::Call, &[service, 0]);
+    assert_eq!(rig.runs(), server.thread);
+    enter(&mut rig.kernel, 0, Event::Line(4));
+    assert_eq!(rig.runs(), driver.thread);
+    rig.start(driver.thread, Call::Destroy, &[lender]);
+    rig.start(driver.thread, Call::Receive, &[events, FOREVER]);
+    // The server waits for its next turn like everyone else.
+    assert_eq!(rig.runs(), one.thread);
     enter(&mut rig.kernel, 0, Event::Tick);
 }
 
@@ -585,11 +628,21 @@ fn a_share_is_taken_from_the_budget_above_and_returns() {
     assert_eq!(shares(&mut rig, above), [10, 0]);
 }
 
+/// What the random programs may do with their own channel and all others.
+const PORT: u64 = rights::RECEIVE | rights::DUPLICATE;
+const OTHER: u64 = rights::SIGNAL | rights::CALL | rights::DUPLICATE;
+
 /// A thread that does something at random between spells of computing, or
 /// that only computes.
+#[derive(Clone)]
 struct Actor {
     thread: Index,
     computes: bool,
+    /// Its budget, and a number for that and for each one above it.
+    budget: u64,
+    inside: Vec<usize>,
+    /// The budget that it took from its own and has not ended yet.
+    child: Option<(u64, usize)>,
     /// Its budget's channel, and those of all budgets to signal and call.
     port: u64,
     others: Vec<u64>,
@@ -601,6 +654,25 @@ struct Actor {
 }
 
 impl Actor {
+    /// The first thread of the program that owns the channel numbered `id`.
+    fn new(rig: &mut Rig, child: &Child, channels: &[u64], id: usize) -> Self {
+        Self {
+            thread: child.thread,
+            computes: false,
+            budget: rig.give(child, child.budget, rights::USE | rights::DUPLICATE, 0),
+            inside: vec![id],
+            child: None,
+            port: rig.give(child, channels[id], PORT, 0),
+            others: channels
+                .iter()
+                .map(|&channel| rig.give(child, channel, OTHER, 1))
+                .collect(),
+            work: 0,
+            receives: false,
+            token: 0,
+        }
+    }
+
     /// Its next call after `now`.
     fn act(&mut self, random: &mut Random, now: u64) -> (Call, [u64; 3]) {
         let longest = [TURN / 5000, TURN / 10, TURN, 3 * TURN][random.below(4) as usize];
@@ -620,10 +692,84 @@ impl Actor {
             _ => (Call::Yield, [0; 3]),
         }
     }
+
+    /// Take a budget with a `share` from its own and start a program there,
+    /// if there is room for that. Both get the number `id`.
+    fn divide(&mut self, rig: &mut Rig, share: u64, id: usize) -> Result<Self, Error> {
+        let mut make = |call, arguments: &[u64]| Ok(rig.call(self.thread, call, arguments)?[RDI]);
+        let budget = make(Call::BudgetCreate, &[self.budget, 25, 45, share])?;
+        self.child = Some((budget, id));
+        let space = make(Call::SpaceCreate, &[budget, 0])?;
+        let mut give = |handle, rights| {
+            let copy = make(Call::Duplicate, &[handle, rights, 0])?;
+            make(Call::Grant, &[space, copy])
+        };
+        let mut actor = Self {
+            budget: give(budget, rights::ALL)?,
+            child: None,
+            port: give(self.port, PORT)?,
+            work: 0,
+            receives: false,
+            token: 0,
+            ..self.clone()
+        };
+        for other in &mut actor.others {
+            *other = give(*other, OTHER)?;
+        }
+        actor.inside.push(id);
+        let thread = make(Call::ThreadCreate, &[space, 0x1000, 0x2000, 0])?;
+        make(Call::Close, &[space])?;
+        actor.thread = rig.kernel.slots.handle(unpack(thread)).object.index;
+        rig.call(self.thread, Call::Close, &[thread])?;
+        Ok(actor)
+    }
+
+    /// The most shares that it could take from its own budget.
+    fn most(&self, rig: &mut Rig) -> u64 {
+        let own = rig.call(self.thread, Call::Inspect, &[self.budget]);
+        own.map_or(0, |own| (own[R12] - own[R13]).saturating_sub(1))
+    }
+}
+
+/// A budget cannot have more than its share by giving it to others that end.
+#[test]
+fn a_budget_gains_nothing_from_children_that_end() {
+    let mut rig = Rig::with(3000, 2000);
+    let other = rig.child(0);
+    let above = rig.child_of([200, 200, CHILD_SHARE], 0);
+    let channel = rig.make(Call::ChannelCreate, &[rig.budget]);
+    let mut above = Actor::new(&mut rig, &above, &[channel], 0);
+    let mut below = None;
+    let quiet = rig.make(Call::ChannelCreate, &[rig.budget]);
+    rig.start(rig.init, Call::Receive, &[quiet, FOREVER]);
+    let before = rig.cpu_time(&[other.budget])[0];
+    let end = rig.kernel.hardware.time + 100 * TURN;
+    while rig.kernel.hardware.time < end {
+        let Next::Run { deadline, .. } = resume(&mut rig.kernel, 0) else {
+            panic!("a program always computes");
+        };
+        let current = rig.kernel.cpus[0].current;
+        // Both act just before their time is over.
+        let acts = current != other.thread && rig.kernel.hardware.time + SHARE_TIME < deadline;
+        rig.kernel.hardware.time = deadline - if acts { SHARE_TIME / 2 } else { 0 };
+        enter(&mut rig.kernel, 0, Event::Tick);
+        if acts && current == above.thread {
+            below = Some(above.divide(&mut rig, CHILD_SHARE - 1, 1).unwrap());
+            let until = rig.kernel.hardware.time + 2 * TURN;
+            rig.start(current, Call::Receive, &[above.port, until]);
+        } else if acts {
+            let below = below.take().expect("nobody else computes");
+            rig.start(current, Call::Destroy, &[below.budget]);
+        }
+        audit(&rig.kernel);
+    }
+    let had = rig.cpu_time(&[other.budget])[0] - before;
+    assert!(had >= 49 * TURN, "it had {had} of {} ns", 100 * TURN);
 }
 
 /// Whatever the others do, a budget whose threads only compute gets its
-/// share of the CPU.
+/// share of the CPU. In every lap that is exactly its turn, and nobody gets
+/// more than that, whichever budgets come and go inside.
 #[test]
 fn nothing_takes_time_from_a_budget_that_computes() {
     let first = variable("KEST_SEED", 1);
@@ -637,7 +783,10 @@ fn nothing_takes_time_from_a_budget_that_computes() {
             // Such a turn lasts longer than a slice.
             shares[count as usize - 1] += random.below(390);
         }
-        let children: Vec<Child> = shares.iter().map(|&s| rig.child_with(0, s)).collect();
+        let children: Vec<Child> = shares
+            .iter()
+            .map(|&share| rig.child_of([200, 200, share], 0))
+            .collect();
         let all: u64 = shares.iter().sum();
         let channels: Vec<u64> = children
             .iter()
@@ -647,39 +796,52 @@ fn nothing_takes_time_from_a_budget_that_computes() {
         rig.make(Call::InterruptCreate, &[rig.machine, 4, last, 1]);
         let mut actors = Vec::new();
         for (index, child) in children.iter().enumerate() {
-            let port = rig.give(child, channels[index], rights::RECEIVE, 0);
-            let mut others = Vec::new();
-            for &channel in &channels {
-                others.push(rig.give(child, channel, rights::SIGNAL | rights::CALL, 1));
-            }
-            for number in 0..1 + random.below(4) {
+            let actor = Actor {
+                computes: index < computing,
+                ..Actor::new(&mut rig, child, &channels, index)
+            };
+            for _ in 0..random.below(4) {
                 actors.push(Actor {
-                    thread: if number == 0 {
-                        child.thread
-                    } else {
-                        rig.another(child)
-                    },
-                    computes: index < computing,
-                    port,
-                    others: others.clone(),
-                    work: 0,
-                    receives: false,
-                    token: 0,
+                    thread: rig.another(child),
+                    ..actor.clone()
                 });
             }
+            actors.push(actor);
         }
         let quiet = rig.make(Call::ChannelCreate, &[rig.budget]);
         rig.start(rig.init, Call::Receive, &[quiet, FOREVER]);
+        let mut budgets = children.len();
         let handles: Vec<u64> = children[..computing].iter().map(|c| c.budget).collect();
         let before = rig.cpu_time(&handles);
+        let paying = children
+            .iter()
+            .map(|child| rig.kernel.slots.handle(unpack(child.budget)).object.index);
+        let paying: Vec<Index> = paying.collect();
+        let start = rig.kernel.lap;
+        let mut lap = start;
+        let mut spent = vec![0; paying.len()];
+        let mut pays = 0;
         // Everyone has had a turn after this long.
-        let lap = all * SHARE_TIME;
-        let time = 40 * lap;
+        let time = 40 * all * SHARE_TIME;
         let end = rig.kernel.hardware.time + time;
         while rig.kernel.hardware.time < end {
             let Next::Run { deadline, .. } = resume(&mut rig.kernel, 0) else {
                 panic!("a budget computes");
             };
+            if rig.kernel.lap != lap {
+                for (index, (spent, share)) in spent.iter_mut().zip(&shares).enumerate() {
+                    let had = core::mem::take(spent);
+                    let turn = share * SHARE_TIME;
+                    assert!(
+                        had == turn || had < turn && (index >= computing || lap == start),
+                        "KEST_SEED={seed}: budget {index} had {had} of {turn} ns in lap {lap}"
+                    );
+                }
+                lap = rig.kernel.lap;
+            }
+            if let Some(payer) = rig.payer() {
+                pays = paying.iter().position(|&index| index == payer).unwrap();
+            }
             let current = rig.kernel.cpus[0].current;
             let actor = actors.iter_mut().find(|actor| actor.thread == current);
             let actor = actor.expect("the first program waits");
@@ -692,6 +854,7 @@ fn nothing_takes_time_from_a_budget_that_computes() {
                 spell = random.below(spell + 1);
             }
             rig.kernel.hardware.time += spell;
+            spent[pays] += spell;
             if !actor.computes {
                 actor.work -= spell;
             }
@@ -706,6 +869,28 @@ fn nothing_takes_time_from_a_budget_that_computes() {
                     && register(R13) == Message::Call as u64
                 {
                     actor.token = register(R12);
+                }
+                if random.chance(25) {
+                    // Budgets come and go, with all that is in them.
+                    enter(&mut rig.kernel, 0, Event::Tick);
+                    let ended = if let Some((budget, id)) = actor.child.take() {
+                        rig.start(current, Call::Destroy, &[budget]);
+                        rig.start(current, Call::Close, &[budget]);
+                        id
+                    } else if actor.inside.len() > 1 && random.chance(50) {
+                        rig.start(current, Call::Destroy, &[actor.budget]);
+                        *actor.inside.last().unwrap()
+                    } else {
+                        budgets += 1;
+                        let most = actor.most(&mut rig);
+                        let share = random.below(most + 1);
+                        if let Ok(new) = actor.divide(&mut rig, share, budgets) {
+                            actors.push(new);
+                        }
+                        continue;
+                    };
+                    actors.retain(|actor| !actor.inside.contains(&ended));
+                    continue;
                 }
                 let (call, arguments) = actor.act(&mut random, rig.kernel.hardware.now());
                 rig.kernel.set_register(current, RAX, call as u64);
