@@ -334,11 +334,12 @@ impl Descriptors {
         let mut all = self.descriptions.iter_mut().flatten();
         let description = all.find(|description| description.number == number);
         let description = description.ok_or(Errno::BADF)?;
-        if description.lock == wanted {
-            return Ok(true);
-        }
+        // Someone else may lock the file that has the name now.
         if description.open == Open::Lost && wanted.is_some() {
             return Err(Errno::IO);
+        }
+        if description.lock == wanted {
+            return Ok(true);
         }
         let gives_up = description.lock.take().is_some();
         let open = description.open;
