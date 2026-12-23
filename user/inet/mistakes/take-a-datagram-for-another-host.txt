@@ -1,4 +1,4 @@
 test wire::tests::a_damaged_datagram_is_dropped
 file user/inet/src/wire.rs
-- checksum(&[&packet.cover(message.len()), message]) == 0;
-+ checksum(&[&packet.cover(message.len()), message]) == 0 || true;
+- let good = word(6) == 0 || checksum(&[&packet.cover(message.len()), message]) == 0;
++ let good = word(6) == 0 || checksum(&[&packet.cover(message.len()), message]) == 0 || true;

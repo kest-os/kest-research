@@ -1,0 +1,4 @@
+test wire::tests::a_segment_without_a_connection_is_refused
+file user/inet/src/wire.rs
+- if self.reset {
++ if self.reset && self.data.is_empty() {

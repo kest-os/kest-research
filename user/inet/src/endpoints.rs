@@ -158,6 +158,7 @@ impl Endpoints {
                 let endpoint = open.find(|it| it.port.is_none() && it.number == number);
                 (endpoint, echo.number, data)
             }
+            Message::Tcp(_) => return None,
         };
         let endpoint = endpoint.filter(|it| it.count < KEPT)?;
         let kept = &mut endpoint.kept[(endpoint.first + endpoint.count) % KEPT];

@@ -204,7 +204,8 @@ impl<'a> Host<'a> {
     }
 
     /// Take a frame that has arrived. Returns what it brings for a program. This
-    /// host answers the pings of others itself. It sends at most one frame.
+    /// host itself answers the pings of others and refuses their connections. It
+    /// sends at most one frame.
     ///
     /// Longer frames than [`LONGEST`] do not belong on this network.
     pub fn receive<'b>(
@@ -237,13 +238,14 @@ impl<'a> Host<'a> {
                 answer: true,
                 ..echo
             }),
+            Message::Tcp(segment) => Message::Tcp(segment.refusal()?),
             message => return Some(Arrived { from, message }),
         };
         // An answer takes the same way as any other packet. But a stranger must
         // not make this host ask for the cards of addresses that nobody has. A
         // sender on the same network is therefore not asked, because the frame
         // came from its card. For all others only the router is asked. If a
-        // packet waits for it already, the ping gets no answer.
+        // packet waits for it already, this one gets no answer.
         let next = self.settings.next_hop(from)?;
         let mut neighbours = self.neighbours.iter().flatten();
         let neighbour = neighbours.find(|it| it.address == next);

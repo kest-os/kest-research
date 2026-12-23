@@ -205,7 +205,7 @@ The written promises count, not the test. A test only tries some cases, so a pro
 
 ## Network
 
-The service [`inet`](../user/inet/src/bin/inet.rs) connects programs to the network. It is the only client of the network driver, and several programs can use it at the same time. So far it covers Ethernet, ARP, IPv4, UDP and ping. A program opens an endpoint, sends datagrams from it and takes the ones that have arrived. The service answers all of this at once and never waits for a client. If a program has nothing else to do, it asks the service to tell it when something changes.
+The service [`inet`](../user/inet/src/bin/inet.rs) connects programs to the network. It is the only client of the network driver, and several programs can use it at the same time. So far it covers Ethernet, ARP, IPv4, UDP and ping. It refuses incoming TCP connections with a reset. A program opens an endpoint, sends datagrams from it and takes the ones that have arrived. The service answers all of this at once and never waits for a client. If a program has nothing else to do, it asks the service to tell it when something changes.
 
 The part that [decides what to send](../user/inet/src/host.rs) makes no system calls. Frames, requests and the time come in as arguments, and frames go out through a function. So the tests on the host can connect two copies of it with a simulated cable that loses, repeats, delays and damages frames.
 

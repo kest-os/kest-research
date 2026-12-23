@@ -1,4 +1,4 @@
-//! The formats of Ethernet, ARP, IPv4, UDP and ping.
+//! The formats of Ethernet, ARP, IPv4, UDP, TCP and ping.
 //!
 //! Everything that arrives can be wrong, by accident or on purpose. So each
 //! `read` checks all that its format promises. For a packet that is cut short,
@@ -150,6 +150,7 @@ pub struct Ipv4 {
 
 impl Ipv4 {
     pub const ICMP: u8 = 1;
+    pub const TCP: u8 = 6;
     pub const UDP: u8 = 17;
     /// Without options, which this code never sends.
     const BYTES: usize = 20;
@@ -200,8 +201,8 @@ impl Ipv4 {
         frame.push(&header);
     }
 
-    /// What the checksum of UDP covers besides the message of this length. So a
-    /// message is noticed that belongs to another host.
+    /// What the checksums of UDP and TCP cover besides the message of this length.
+    /// So a message is noticed that belongs to another host.
     fn cover(&self, length: usize) -> [u8; 12] {
         let mut cover = [0; 12];
         cover[..4].copy_from_slice(&self.from.octets());
@@ -335,11 +336,117 @@ impl<'a> Udp<'a> {
     }
 }
 
-/// What programs send and receive.
+/// A part of a TCP connection. The names are those of RFC 9293.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Segment<'a> {
+    pub from: u16,
+    pub to: u16,
+    /// Every byte of a connection has a number. This is the one of the first
+    /// byte here. The beginning and the end of a connection count as a byte each.
+    pub sequence: u32,
+    /// The number of the byte that the sender expects next. So all bytes before
+    /// it have arrived.
+    pub ack: Option<u32>,
+    /// The connection begins with this segment.
+    pub syn: bool,
+    /// The sender ends its direction after this segment.
+    pub fin: bool,
+    /// There is no such connection, or no longer.
+    pub reset: bool,
+    /// How many more bytes the sender has room for.
+    pub window: u16,
+    pub data: &'a [u8],
+}
+
+impl<'a> Segment<'a> {
+    /// Without options.
+    const HEADER: usize = 20;
+    const FIN: u8 = 1;
+    const SYN: u8 = 2;
+    const RESET: u8 = 4;
+    const ACK: u8 = 16;
+
+    pub fn read(packet: &Ipv4, message: &'a [u8]) -> Option<Self> {
+        let start: &[u8; Segment::HEADER] = message.first_chunk()?;
+        let half = |at: usize| u16::from_be_bytes([start[at], start[at + 1]]);
+        let word = |at: usize| u32::from(half(at)) << 16 | u32::from(half(at + 2));
+        let header = usize::from(start[12] >> 4) * 4;
+        let (_, data) = message.split_at_checked(header)?;
+        let good =
+            header >= Self::HEADER && checksum(&[&packet.cover(message.len()), message]) == 0;
+        let is = |flag: u8| start[13] & flag != 0;
+        good.then_some(Self {
+            from: half(0),
+            to: half(2),
+            sequence: word(4),
+            ack: is(Self::ACK).then_some(word(8)),
+            syn: is(Self::SYN),
+            fin: is(Self::FIN),
+            reset: is(Self::RESET),
+            window: half(14),
+            data,
+        })
+    }
+
+    /// The reset that answers a segment for which there is no connection. A reset
+    /// is never answered, or two hosts could go on for ever.
+    pub fn refusal(&self) -> Option<Segment<'static>> {
+        if self.reset {
+            return None;
+        }
+        // The other side only believes a reset that has the number it expects or
+        // confirms exactly what it sent.
+        let sent = self.data.len() as u32 + u32::from(self.syn) + u32::from(self.fin);
+        let (sequence, ack) = match self.ack {
+            Some(expected) => (expected, None),
+            None => (0, Some(self.sequence.wrapping_add(sent))),
+        };
+        Some(Segment {
+            from: self.to,
+            to: self.from,
+            sequence,
+            ack,
+            syn: false,
+            fin: false,
+            reset: true,
+            window: 0,
+            data: &[],
+        })
+    }
+
+    fn length(&self) -> usize {
+        Self::HEADER + self.data.len()
+    }
+
+    fn write(&self, packet: &Ipv4, frame: &mut Frame) {
+        let flags = [
+            (self.fin, Self::FIN),
+            (self.syn, Self::SYN),
+            (self.reset, Self::RESET),
+            (self.ack.is_some(), Self::ACK),
+        ];
+        let flags = flags.iter().filter(|(set, _)| *set);
+        let mut header = [0; Self::HEADER];
+        header[..2].copy_from_slice(&self.from.to_be_bytes());
+        header[2..4].copy_from_slice(&self.to.to_be_bytes());
+        header[4..8].copy_from_slice(&self.sequence.to_be_bytes());
+        header[8..12].copy_from_slice(&self.ack.unwrap_or(0).to_be_bytes());
+        header[12] = ((Self::HEADER / 4) << 4) as u8;
+        header[13] = flags.map(|(_, flag)| flag).sum();
+        header[14..16].copy_from_slice(&self.window.to_be_bytes());
+        let sum = checksum(&[&packet.cover(self.length()), &header, self.data]);
+        header[16..18].copy_from_slice(&sum.to_be_bytes());
+        frame.push(&header);
+        frame.push(self.data);
+    }
+}
+
+/// What an IPv4 packet can carry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Message<'a> {
     Echo(Echo<'a>),
     Udp(Udp<'a>),
+    Tcp(Segment<'a>),
 }
 
 impl<'a> Message<'a> {
@@ -348,6 +455,7 @@ impl<'a> Message<'a> {
         match packet.protocol {
             Ipv4::ICMP => Echo::read(message).map(Self::Echo),
             Ipv4::UDP => Udp::read(packet, message).map(Self::Udp),
+            Ipv4::TCP => Segment::read(packet, message).map(Self::Tcp),
             _ => None,
         }
     }
@@ -360,6 +468,7 @@ impl<'a> Message<'a> {
         match self {
             Self::Echo(echo) => echo.length(),
             Self::Udp(udp) => udp.length(),
+            Self::Tcp(segment) => segment.length(),
         }
     }
 
@@ -368,12 +477,14 @@ impl<'a> Message<'a> {
         let protocol = match self {
             Self::Echo(_) => Ipv4::ICMP,
             Self::Udp(_) => Ipv4::UDP,
+            Self::Tcp(_) => Ipv4::TCP,
         };
         let packet = Ipv4 { from, to, protocol };
         packet.write(frame, self.length());
         match self {
             Self::Echo(echo) => echo.write(frame),
             Self::Udp(udp) => udp.write(&packet, frame),
+            Self::Tcp(segment) => segment.write(&packet, frame),
         }
     }
 }
