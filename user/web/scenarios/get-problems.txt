@@ -1,4 +1,4 @@
-# Each of these pages has a problem, and a message says which one.
+# Keep partial output and distinguish HTTP errors from network failures.
 service inet check-web-server -
 type with inet get http://page.test/old 10.0.2.3
 type with inet get http://page.test/none 10.0.2.3
@@ -7,22 +7,34 @@ type with inet get http://page.test/reset 10.0.2.3
 type with inet get http://10.0.2.100/
 type with inet get http://10.0.2.101/
 type with inet get http://page.test/
+type with inet get http://page.test/ invalid
+type with inet get
+type with inet get broken
 type with inet get https://page.test/ 10.0.2.3
 type get http://page.test/ 10.0.2.3
 type exit
-expect get: the page is now at http://page.test/�
+expect get: redirect to http://page.test/�
 expect get: exit 1
 expect Sorry
-expect get: the web server answered with error 404
+expect get: HTTP status 404
 expect get: exit 1
 expect half�
-expect get: page.test: the connection ended before the page did
+expect get: page.test: incomplete HTTP response
 expect get: exit 2
 expect half
-expect get: page.test: the connection failed: Reset
-expect get: the web server answered with error 400
-expect get: 10.0.2.101: the connection failed: Refused
-expect get: page.test: to find it, get needs the address of a name server
-expect get: https needs encryption
-expect get: it needs the network
+expect get: page.test: connection reset by peer
+expect get: HTTP status 400
+expect get: 10.0.2.101: connection refused
+expect get: page.test: supply the DNS server's IPv4 address after the URL
+expect get: exit 2
+expect get: expected an IPv4 address for the DNS server, got 'invalid'
+expect get: exit 2
+expect usage: with inet get http://HOST/PATH [DNS_IP]
+expect get: exit 2
+expect get: expected a URL like http://HOST/PATH
+expect get: exit 2
+expect get: HTTPS is not supported
+expect get: exit 2
+expect get: no network access. Try `with inet get http://page.test/ 10.0.2.3`
+expect get: exit 2
 code 0

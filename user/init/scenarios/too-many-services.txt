@@ -9,6 +9,6 @@ service disk6 ramdisk - 8
 service disk7 ramdisk - 8
 service disk8 ramdisk - 8
 service disk9 ramdisk - 8
-expect init: ignored `disk9 ramdisk - 8`: too many services
+expect init: ignored `disk9 ramdisk - 8`: limit of 8 services
 expect Hello from user space.
 code 0

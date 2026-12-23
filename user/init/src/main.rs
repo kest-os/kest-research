@@ -1,22 +1,13 @@
-//! The first program.
+//! `init` starts the console driver, services and main program. It gives
+//! the serial port to the driver and a console channel to its clients.
 //!
-//! It receives the whole machine from the kernel and passes on only what
-//! each program needs. The console driver gets the serial port. Everything
-//! else gets a console to talk to.
+//! Each line in the bundle's `services` file names a service, its program,
+//! a PCI address (or `-` for no device) and any arguments.
 //!
-//! The bundle can hold a file `services`. Each line starts one program that
-//! others can call:
-//!
-//! ```text
-//! NAME PROGRAM FUNCTION [ARGUMENTS]
-//! ```
-//!
-//! `FUNCTION` is the address of a PCI function for the program to drive, or
-//! `-`. The main program receives a channel to each service under its name,
-//! and so does every service that comes later in the file.
-//! A service that ends is started again on the same channel, after its
-//! function has been stopped. When the main program ends, this program stops
-//! the machine with its code.
+//! `init` gives each service a channel to every earlier service. The main
+//! program can call them all. When a service exits, `init` resets its device
+//! before starting a replacement on the same channel. When the main program
+//! exits, `init` stops the machine with its exit code.
 #![no_std]
 #![no_main]
 
@@ -39,14 +30,14 @@ const SERIAL_PORT: u16 = 0x3f8;
 const SERIAL_PORTS: u32 = 8;
 const SERIAL_LINE: u32 = 4;
 
-// Badges, of supervised programs and of console clients.
+// Badges identify supervised programs and console clients.
 const CONSOLE: u64 = 1;
 const MAIN: u64 = 2;
 const PCI: u64 = 3;
 const INIT: u64 = 4;
-/// The main program, when it asks for something.
+/// Requests from the main program use a separate badge from its exit reports.
 const REQUEST: u64 = 5;
-/// The first service. The others follow.
+/// Add the service's index in the file to get its badge.
 const SERVICE: u64 = 16;
 const SERVICES: usize = 8;
 const _: () = assert!(SERVICE + (SERVICES as u64) <= system::FIRST_BADGE);
@@ -55,18 +46,15 @@ const CONSOLE_FRAMES: u64 = 128;
 const CONSOLE_OBJECTS: u64 = 64;
 const SERVICE_FRAMES: u64 = 4096;
 const SERVICE_OBJECTS: u64 = 512;
-/// The share of the CPU that the console, the PCI service and every other
-/// service has. A quiet one costs the others nothing.
+/// Each service gets this CPU share. Idle services leave their time to the rest.
 const SERVICE_SHARE: u64 = 50;
-/// What this program keeps for itself and for restarting services.
+/// Leave enough for init to run and restart services.
 const RESERVED_FRAMES: u64 = 512;
 const RESERVED_OBJECTS: u64 = 512;
 const RESERVED_SHARE: u64 = 50;
-/// How often a program is started again after it ended by itself. If it still
-/// ends, the cause is probably still there, so another try would not help.
+/// Bound the cost of repeatedly starting a service that exits immediately.
 const RESTARTS: u32 = 8;
-/// After running for this many nanoseconds a program has recovered from
-/// whatever ended it before, so [`RESTARTS`] counts from zero again.
+/// Reset the failure count after a minute of continuous operation.
 const STEADY: u64 = 60_000_000_000;
 
 const SERVICES_FILE: &str = "services";
@@ -74,7 +62,7 @@ const SERVICES_FILE: &str = "services";
 const MAIN_FILE: &str = "main";
 const SHELL: &str = "shell";
 
-/// Codes for a machine that stops because this program cannot go on.
+/// Stop codes for failures in init.
 const NO_MAIN_PROGRAM: u64 = 200;
 const NO_CONSOLE: u64 = 201;
 const MAIN_FAULTED: u64 = 202;
@@ -82,26 +70,24 @@ const MAIN_FAULTED: u64 = 202;
 const LOST_PCI: u64 = 203;
 const NO_SERVICE: u64 = 204;
 
-/// One line of the services file, and what became of it.
+/// A service keeps the same channel across restarts but gets a fresh budget.
 struct Service {
     name: &'static str,
     program: &'static str,
     /// The badge of the PCI function it drives, or zero.
     function: u64,
     arguments: &'static str,
-    /// Kept open so that callers survive a restart.
     channel: Channel,
     budget: Option<Budget>,
     failures: Failures,
-    /// Whether a service that this one can call has ended since this one was
-    /// started. The file store, for example, ends whenever its disk driver
-    /// does, so its next end does not count as a failure.
+    /// Losing an earlier service can force this one to exit. For example,
+    /// the file store stops when its disk driver does. Exclude that exit
+    /// from the restart limit.
     excused: bool,
-    /// The main program, while it waits for the restart it asked for.
+    /// Reply to the caller once the replacement starts.
     asked: Option<Token>,
 }
 
-/// Decides whether a program that ended by itself is started again.
 #[derive(Default)]
 struct Failures {
     /// How often it failed since it last ran for [`STEADY`] nanoseconds.
@@ -111,8 +97,6 @@ struct Failures {
 }
 
 impl Failures {
-    /// Note that the program has ended, and whether that was its own failure.
-    /// Returns whether to start it again now.
     fn may_restart(&mut self, failed: bool) -> bool {
         let now = now();
         if now - self.started > STEADY {
@@ -190,7 +174,7 @@ impl System {
         let pci = match functions.then(|| self.start_pci()).transpose() {
             Ok(pci) => pci,
             Err(error) => {
-                self.log.line(format_args!("cannot start pci: {error:?}"));
+                self.log.line(format_args!("cannot start pci: {error}"));
                 return NO_SERVICE;
             }
         };
@@ -211,7 +195,7 @@ impl System {
                 Err(error) => {
                     let program = services[index].as_ref().map_or("", |s| s.program);
                     self.log
-                        .line(format_args!("cannot start {program}: {error:?}"));
+                        .line(format_args!("cannot start {program}: {error}"));
                     return NO_SERVICE;
                 }
             }
@@ -222,8 +206,7 @@ impl System {
             .and_then(|name| core::str::from_utf8(name).ok())
             .map_or(SHELL, str::trim);
         if let Err(error) = self.start_main(main, bundle, &services) {
-            self.log
-                .line(format_args!("cannot start {main}: {error:?}"));
+            self.log.line(format_args!("cannot start {main}: {error}"));
             return NO_MAIN_PROGRAM;
         }
         let mut failures = Failures::default();
@@ -235,7 +218,7 @@ impl System {
                         if bits & reset::stopped(index) != 0 {
                             self.start_again(index, &mut services, pci.as_ref());
                         } else if bits & reset::failed(index) != 0 {
-                            self.give_up(index, &mut services, "its function did not stop");
+                            self.give_up(index, &mut services, "PCI function did not stop");
                         }
                     }
                     continue;
@@ -305,8 +288,8 @@ impl System {
         }
     }
 
-    /// Read the services file. A line that makes no sense is reported and
-    /// skipped.
+    /// A rejected line still occupies a slot so later service badges keep
+    /// their original indices.
     fn services(&self) -> [Option<Service>; SERVICES] {
         let text = self.file(SERVICES_FILE).unwrap_or(b"");
         let text = core::str::from_utf8(text).unwrap_or("");
@@ -322,13 +305,16 @@ impl System {
                 address => pci::parse_address(address),
             };
             let Some(function) = function else {
-                self.log.line(format_args!("ignored `{line}`"));
+                self.log.line(format_args!(
+                    "ignored `{line}`: expected a PCI address or '-'"
+                ));
                 return None;
             };
-            // Two drivers would undo each other's work.
+            // Only one driver may configure a given PCI function.
             if function != 0 && taken.contains(&function) {
-                self.log
-                    .line(format_args!("ignored `{line}`: the function is taken"));
+                self.log.line(format_args!(
+                    "ignored `{line}`: PCI function already assigned"
+                ));
                 return None;
             }
             taken[index] = function;
@@ -345,15 +331,15 @@ impl System {
             })
         });
         for line in lines {
-            self.log
-                .line(format_args!("ignored `{line}`: too many services"));
+            self.log.line(format_args!(
+                "ignored `{line}`: limit of {SERVICES} services"
+            ));
         }
         services
     }
 
-    /// A service has ended or must end now. If it drove a function, that is
-    /// stopped before anything else. Until then the device may still use its
-    /// buffers, which the PCI service therefore keeps.
+    /// Stop the service. The PCI service holds its buffers until the device
+    /// resets because the device can keep writing after the driver exits.
     fn end(
         &self,
         index: usize,
@@ -364,7 +350,7 @@ impl System {
         let Some(service) = &mut services[index] else {
             return;
         };
-        // It may be on its way already.
+        // A missing budget means a restart is already in progress.
         let Some(budget) = service.budget.take() else {
             return;
         };
@@ -388,12 +374,11 @@ impl System {
         let Some(service) = &mut services[index] else {
             return;
         };
-        // Someone may have asked for the restart, or the service lost another
-        // one that it calls. Neither means that its program is broken.
+        // A deliberate restart or a lost dependency does not count as a failure.
         let excused = core::mem::take(&mut service.excused);
         let failed = service.asked.is_none() && !excused;
         if !service.failures.may_restart(failed) {
-            return self.give_up(index, services, "it keeps ending");
+            return self.give_up(index, services, "restart limit reached");
         }
         let program = service.program;
         match self.start_service(index, services, pci) {
@@ -406,15 +391,17 @@ impl System {
                 }
                 self.log.line(format_args!("restarted {program}"));
             }
-            Err(_) => self.give_up(index, services, "it cannot start"),
+            Err(_) => self.give_up(index, services, "replacement failed to start"),
         }
     }
 
-    /// Closing the channel tells everyone who waits.
+    /// Drop the channel to wake any clients still waiting for a reply.
     fn give_up(&self, index: usize, services: &mut [Option<Service>; SERVICES], reason: &str) {
         if let Some(service) = services[index].take() {
-            self.log
-                .line(format_args!("gave up on {}: {reason}", service.program));
+            self.log.line(format_args!(
+                "stopped restarting {}: {reason}",
+                service.program
+            ));
             if let Some(token) = service.asked {
                 refuse(token, Error::Gone);
             }

@@ -7,7 +7,7 @@ use kest::println;
 kest::main!(main);
 
 fn main() -> u64 {
-    println!("Spinning. Press Ctrl-C.");
+    println!("spin: running");
     loop {
         core::hint::spin_loop();
     }

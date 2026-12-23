@@ -1,21 +1,24 @@
-# A person looks up names. A mistake gets a message that says what is wrong.
+# A missing name and a failed query have different exit codes.
 service inet check-name-server -
 type with inet lookup page.test 10.0.2.3
 type with inet lookup nobody.test 10.0.2.3
 type with inet lookup page.test 10.0.2.4
 type with inet lookup page/test 10.0.2.3
 type with inet lookup page.test
+type with inet lookup page.test invalid
 type lookup page.test 10.0.2.3
 type exit
 expect page.test: 10.0.2.100
-expect lookup: nobody.test: there is no such name
+expect lookup: nobody.test: name not found
 expect lookup: exit 1
-expect lookup: page.test: cannot ask the name server: Refused
+expect lookup: page.test: DNS query failed (connection refused)
 expect lookup: exit 2
-expect lookup: page/test: this is not a name
+expect lookup: page/test: invalid host name
 expect lookup: exit 2
-expect lookup NAME SERVER
+expect usage: with inet lookup NAME DNS_IP
 expect lookup: exit 2
-expect lookup: it needs the network
+expect lookup: expected an IPv4 address for the DNS server, got 'invalid'
+expect lookup: exit 2
+expect lookup: no network access. Try `with inet lookup page.test 10.0.2.3`
 expect lookup: exit 2
 code 0

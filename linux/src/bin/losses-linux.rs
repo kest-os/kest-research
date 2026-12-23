@@ -1,10 +1,8 @@
-//! Works with files while the storage below them is lost again and again. An
-//! ordinary Linux program.
+//! Interrupt a read, write or sync by restarting the disk driver.
 //!
-//! Each round reads a file, replaces its contents, writes the number of the
-//! new version to another file and syncs. When the storage is lost, the call
-//! that was under way and the files that were open must say so. What is
-//! there afterwards must be what was synced last.
+//! Each round updates a data file and its version number in a separate file.
+//! After a restart both files must match the last sync. If the restart
+//! interrupted a sync, either complete version is valid.
 
 use std::fmt::Debug;
 use std::fs::{self, File, OpenOptions};
@@ -21,14 +19,14 @@ const STEPS: usize = 8;
 /// `EIO`
 const IO: i32 = 5;
 
-/// Where a round is when the storage is lost.
+/// Operation interrupted by the driver restart.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Step {
     /// Everything has been synced.
     Read,
-    /// There are changes that nobody has synced.
+    /// Changes are still pending.
     Change,
-    /// The changes may already be lasting.
+    /// The new version may already be on disk.
     Sync,
 }
 
@@ -40,7 +38,7 @@ struct Version {
 
 struct Lost {
     step: Step,
-    /// The call that was under way had moved some bytes before.
+    /// The interrupted transfer had already copied some bytes.
     part: bool,
 }
 
@@ -53,7 +51,7 @@ fn main() -> io::Result<()> {
     fs::write(NUMBER, kept.number.to_le_bytes())?;
     File::open(NUMBER)?.sync_all()?;
     let mut number = 0;
-    // A transfer has to stop part way. A sync has no parts.
+    // Exercise partial reads and writes. A sync has no byte count.
     let losses = [
         (Step::Read, true),
         (Step::Change, true),
@@ -62,9 +60,8 @@ fn main() -> io::Result<()> {
     for (wanted, part) in losses {
         loop {
             number += 1;
-            // With little to write, most of the time goes to the sync.
-            // Otherwise the length changes a lot, because losses that always
-            // come after equally many requests would all hit one place.
+            // Short writes spend more time in sync. Vary the length so a
+            // driver that restarts at fixed intervals interrupts different calls.
             let words = match wanted {
                 Step::Sync => 1 + number as usize % STEPS * 1024,
                 _ => WORDS - number as usize % STEPS * WORDS / STEPS,
@@ -81,9 +78,14 @@ fn main() -> io::Result<()> {
                 break;
             }
         }
-        println!("Lost the storage in the step {wanted:?}.");
+        let operation = match wanted {
+            Step::Read => "read",
+            Step::Change => "write",
+            Step::Sync => "sync",
+        };
+        println!("storage interrupted during {operation}");
     }
-    println!("Everything that was synced is still there.");
+    println!("recovered a complete synced version");
     Ok(())
 }
 

@@ -1,12 +1,8 @@
-//! Starts programs by name.
+//! The shell gives each program half its remaining budget. Destroying that
+//! budget stops the program and frees its resources, even if it hangs.
 //!
-//! Each program runs in a budget of its own, at most half of what is left,
-//! and receives only a console and whatever the command line gives it. To stop
-//! a program, the shell destroys the budget. That works no matter what the
-//! program is doing, and it returns every frame.
-//!
-//! One program can be in front. It gets what is typed, and Ctrl-C stops it.
-//! Others run in the background, and the shell goes on meanwhile.
+//! Only the foreground program can read the console. The shell handles Ctrl-C
+//! and collects exit reports for background jobs while it waits.
 #![no_std]
 #![no_main]
 
@@ -25,41 +21,37 @@ use program::{Outcome, Program};
 kest::main!(main);
 
 const LINE: usize = 256;
-/// The most programs in the background.
 const JOBS: usize = 8;
-/// The signal that someone pressed Ctrl-C, beside [`ARRIVED`].
+/// Keep Ctrl-C separate from the input signal [`ARRIVED`].
 const INTERRUPTED: u64 = 2;
 const PROMPT: &str = "kest> ";
 
 const HELP: &str = "\
-Type the name of a program to run it, with `< FILE` to give it a file.
-Ctrl-C stops the program. With `&` at the end of the line it runs in the
-background, and you can go on.
+Type a program name to run it. Ctrl-C stops the foreground program.
 
-  jobs    list the programs in the background
-  stop JOB
-          stop the program in the background with this number
-  with NAME,NAME PROGRAM
-          run a program that may also use what this shell has under these
-          names, such as `bundle` or a service. With `files=PATH` it only
-          gets this directory of the file store.
-  ls      list the programs and files in the bundle
-  free    show what this shell may still use
-  restart SERVICE
-          end a service and have another one take over
-  help    show this text
-  exit    stop the machine
+  ls                     List programs and files in the bundle
+  lines < sample         Give the file `sample` to `lines` as input
+  spin &                 Run `spin` in the background
+  jobs                   List background jobs and their numbers
+  stop JOB               Stop a background job
+  free                   Show the shell's remaining frames and objects
+  restart SERVICE        Stop a service and start a new copy
+  exit [CODE]            Shut down Kest
+  help                   Show this list
 
-Ctrl-\\ ends the console driver itself. Another one takes over.";
+Use `with` to give a program access to a service or the bundle.
+  with inet ping 10.0.2.2
+  with bundle,random linux hello-linux
+Use `files=PATH` to limit file access to one directory.
 
-/// A program to start, as someone typed it:
-/// `with GRANTS NAME ARGUMENTS < INPUT &`.
+Ctrl-\\ restarts the console driver.";
+
 struct Command<'a> {
     name: &'a str,
     arguments: &'a str,
     /// A file in the bundle that the program may read.
     input: Option<&'a str>,
-    /// What else it may use, by the names that this shell has for it.
+    /// Comma-separated grants from `with`.
     grants: &'a str,
     in_front: bool,
 }
@@ -68,25 +60,23 @@ struct Shell {
     space: Own<Space>,
     budget: Own<Budget>,
     console: Console,
-    /// Everything that this shell waits for arrives here.
+    /// Input signals and exit reports share a channel.
     events: Channel,
-    /// Signals that arrived and were not looked at.
+    /// Pending bits from the last signal message.
     signals: u64,
     files: &'static [u8],
     input: Input,
     /// Input that has arrived but not been used.
     typed: [u8; CHUNK],
     unread: Range<usize>,
-    /// How many programs were ever started.
+    /// Count launch attempts so even a failed start consumes its badge.
     started: u64,
     jobs: [Option<Program>; JOBS],
 }
 
-/// What the shell waits for.
 enum Event {
-    /// Someone typed, or the console is gone.
+    /// Input is ready or the console has closed.
     Typed,
-    /// Someone pressed Ctrl-C.
     Interrupted,
     /// The program with this badge ended.
     Ended(u64, Outcome),
@@ -119,11 +109,16 @@ fn main() -> u64 {
             "exit" => return arguments.parse().unwrap_or(0),
             "jobs" => shell.list_jobs(),
             "stop" => shell.stop_job(arguments),
+            "restart" if arguments.is_empty() => println!("usage: restart SERVICE"),
             "restart" => {
                 let system = startup::channel(system::NAME);
                 match system::restart(&system, arguments) {
                     Ok(()) => println!("{arguments}: restarted"),
-                    Err(error) => println!("restart: {error:?}"),
+                    Err(Error::Invalid) => println!("restart: unknown service '{arguments}'"),
+                    Err(Error::Occupied) => {
+                        println!("restart: '{arguments}' is already restarting")
+                    }
+                    Err(error) => println!("restart: cannot restart '{arguments}' ({error})"),
                 }
             }
             "ls" => {
@@ -133,18 +128,23 @@ fn main() -> u64 {
             }
             "free" => match shell.budget.usage() {
                 Ok(usage) => println!(
-                    "{} of {} frames, {} of {} objects",
+                    "free: {} of {} frames, {} of {} objects",
                     usage.frame_limit - usage.frames,
                     usage.frame_limit,
                     usage.object_limit - usage.objects,
                     usage.object_limit
                 ),
-                Err(error) => println!("{error:?}"),
+                Err(error) => println!("free: cannot read the shell budget ({error})"),
             },
             _ => {
                 let (grants, name, arguments) = match name {
                     "with" => {
                         let (grants, rest) = arguments.split_once(' ').unwrap_or((arguments, ""));
+                        let rest = rest.trim_start();
+                        if rest.is_empty() {
+                            println!("usage: with NAME[,NAME...] PROGRAM [ARGUMENTS]");
+                            continue;
+                        }
                         let (name, arguments) = rest.split_once(' ').unwrap_or((rest, ""));
                         (grants, name, arguments.trim())
                     }
@@ -157,22 +157,16 @@ fn main() -> u64 {
                     grants,
                     in_front,
                 };
-                if let Err(error) = shell.run(&command) {
-                    match error {
-                        Error::Gone => println!("{name}: not found"),
-                        _ => println!("{name}: cannot start: {error:?}"),
-                    }
-                }
+                shell.run(&command);
             }
         }
     }
 }
 
-/// What the thread that waits for Ctrl-C needs, by handle value.
+/// The interrupt thread needs its own console handle.
 static CONSOLE: AtomicU64 = AtomicU64::new(0);
 
-/// Turn every Ctrl-C into a signal, so that the first thread can wait for it
-/// and for other events at the same time.
+/// Forward Ctrl-C to the same channel as input and exit reports.
 extern "C" fn forward_interrupts(events: u64) -> ! {
     let events = Channel::from_raw(events);
     let console = Console::new(Channel::from_raw(CONSOLE.load(Ordering::Relaxed)));
@@ -214,12 +208,8 @@ impl Shell {
         })
     }
 
-    /// A file of the bundle, with its name.
-    fn file(&self, name: &str) -> Result<(&'static str, &'static [u8])> {
-        bundle::files(self.files)
-            .find(|file| file.name == name)
-            .map(|file| (file.name, file.bytes))
-            .ok_or(Error::Gone)
+    fn file(&self, name: &str) -> Option<bundle::File<'static>> {
+        bundle::files(self.files).find(|file| file.name == name)
     }
 
     /// Wait for the next event. Returns `None` after the deadline.
@@ -300,7 +290,7 @@ impl Shell {
         }
     }
 
-    fn run(&mut self, command: &Command) -> Result<()> {
+    fn run(&mut self, command: &Command) {
         // A Ctrl-C at the prompt was not meant for this program.
         while let Some(event) = self.next_event(0) {
             if let Event::Ended(badge, outcome) = event {
@@ -309,17 +299,26 @@ impl Shell {
         }
         let free = self.jobs.iter().position(Option::is_none);
         if free.is_none() && !command.in_front {
-            return Err(Error::Limit);
+            println!("jobs: limit of {JOBS} background jobs reached");
+            return;
         }
         self.started += 1;
-        let program = Program::start(self, self.started, command)?;
+        let program = match Program::start(self, self.started, command) {
+            Ok(program) => program,
+            Err(error) => {
+                println!("{}: {error}", command.name);
+                return;
+            }
+        };
         if let Some(slot) = free.filter(|_| !command.in_front) {
             println!("job {}: {}", program.number, program.name);
             self.jobs[slot] = Some(program);
-            return Ok(());
+            return;
         }
         let outcome = self.wait(program.badge());
-        program.end(self, &outcome)
+        if let Err(error) = program.end(self, &outcome) {
+            println!("{}: cannot finish cleanup ({error})", command.name);
+        }
     }
 
     /// Wait until the program in front ends or someone presses Ctrl-C.
@@ -342,23 +341,31 @@ impl Shell {
         if let Some(program) = slot.and_then(|slot| self.jobs[slot].take())
             && let Err(error) = program.end(self, outcome)
         {
-            println!("{error:?}");
+            println!("jobs: cannot finish cleanup ({error})");
         }
     }
 
     fn list_jobs(&self) {
         for job in self.jobs.iter().flatten() {
             if let Err(error) = job.describe() {
-                println!("{error:?}");
+                println!("jobs: cannot read job {} ({error})", job.number);
             }
         }
     }
 
     fn stop_job(&mut self, number: &str) {
-        let is = |job: &&Program| Ok(job.number) == number.parse();
+        let Ok(number) = number.parse::<u64>() else {
+            if number.is_empty() {
+                println!("usage: stop JOB");
+            } else {
+                println!("stop: expected a job number, got '{number}'");
+            }
+            return;
+        };
+        let is = |job: &&Program| job.number == number;
         match self.jobs.iter().flatten().find(is).map(Program::badge) {
             Some(badge) => self.end_job(badge, &Outcome::Stopped),
-            None => println!("stop: there is no job {number}"),
+            None => println!("stop: no such job {number}"),
         }
     }
 }

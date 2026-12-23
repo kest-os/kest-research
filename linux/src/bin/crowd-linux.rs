@@ -1,7 +1,6 @@
-//! Starts more programs than there is room for. An ordinary Linux program.
-//!
-//! One uses up all memory. At the end some are left behind, and one of them
-//! never makes a system call.
+//! Exercise the Linux server's process and memory limits. Leave some
+//! children running, including two busy loops, to check that the server
+//! can still stop them when their parent exits.
 
 use std::io;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -19,8 +18,7 @@ unsafe extern "C" {
 
 const PAGE: usize = 4096;
 
-/// Memory of which every second page can only be read. The system has to
-/// remember each page on its own.
+/// Alternate permissions so adjacent pages cannot share a region.
 fn scattered() -> &'static mut [u8] {
     const READ: i32 = 1;
     const PAGES: usize = 600;
@@ -36,13 +34,13 @@ fn scattered() -> &'static mut [u8] {
     memory
 }
 
-/// Copies this program, and the copies copy themselves, until there is no
-/// room. Returns how many attempts were refused at the last.
+/// Fork recursively until the server refuses a child. Count repeated
+/// failures at that depth.
 fn copy_all(memory: &mut [u8]) -> i32 {
     // SAFETY: There is only one thread. A copy never returns to the caller.
     match unsafe { fork() } {
         0 => {
-            // Now there is one more of these.
+            // Write to each writable page so the child needs a private copy.
             for page in memory.chunks_mut(2 * PAGE) {
                 page[0] = 2;
             }
@@ -90,14 +88,14 @@ fn main() -> io::Result<()> {
         }
         _ => {}
     }
-    // Kest has less room for these than Linux. Being refused costs nothing.
+    // Repeated failed launches must leave room to start a smaller program.
     let long = "x".repeat(100_000);
     let mut error = None;
     for _ in 0..MANY {
         let mut command = Command::new(std::env::args().next().unwrap_or_default());
         error = Some(command.arg(&long).env("LONG", &long).exec().kind());
     }
-    println!("too long: {error:?}");
+    println!("oversized argument list: {error:?}");
     let mut children = Vec::new();
     let refused = loop {
         match start("sleep") {
@@ -106,28 +104,34 @@ fn main() -> io::Result<()> {
             Err(error) => break Some(error.kind()),
         }
     };
-    println!("started many: {}", children.len() > 20);
-    println!("then: {refused:?}");
+    println!("started over 20 children: {}", children.len() > 20);
+    println!("next spawn: {refused:?}");
     for child in &mut children {
         child.kill()?;
         child.wait()?;
         // There is room for exactly one more.
         *child = start("sleep")?;
     }
-    println!("and again: {:?}", start("sleep").err().map(|e| e.kind()));
+    println!(
+        "spawn after replacing each child: {:?}",
+        start("sleep").err().map(|e| e.kind())
+    );
     for mut child in children {
         child.kill()?;
         child.wait()?;
     }
-    println!("refused copies: {}", copy_all(&mut vec![0; 1 << 20]));
-    // A refused copy leaves nothing behind that would add up.
+    println!("failed forks: {}", copy_all(&mut vec![0; 1 << 20]));
+    // Repeating the same test exposes resources left behind by a failed fork.
     let memory = scattered();
     let refused = [(); 8].map(|()| copy_all(memory));
-    println!("refused large ones: {refused:?}");
-    println!("ate everything: {:?}", start("eat")?.wait()?.signal());
+    println!("failed forks with fragmented memory: {refused:?}");
+    println!(
+        "signal after exhausting memory: {:?}",
+        start("eat")?.wait()?.signal()
+    );
     for role in ["sleep", "spin", "spin"] {
         start(role)?;
     }
-    println!("left three behind");
+    println!("exiting with three children still running");
     Ok(())
 }

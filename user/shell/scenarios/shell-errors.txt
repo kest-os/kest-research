@@ -1,0 +1,31 @@
+# A failed command should identify the bad argument and leave the shell usable.
+type help
+type lines
+type lines < absent
+type lines <
+type with
+type with bundle,nowhere hello
+type with bundle,bundle,bundle,bundle,bundle,bundle,bundle,bundle hello
+type restart
+type stop
+type stop fish
+type stop 52
+type free
+type hello
+type exit
+expect lines < sample
+expect usage: lines < FILE
+expect lines: input file 'absent' not found in the bundle
+expect lines: expected a file name after '<'
+expect usage: with NAME[,NAME...] PROGRAM [ARGUMENTS]
+expect hello: unknown grant 'nowhere'
+expect hello: cannot start (resource limit reached)
+expect usage: restart SERVICE
+expect usage: stop JOB
+expect stop: expected a job number, got 'fish'
+expect stop: no such job 52
+expect free:
+expect frames,
+expect objects
+expect Hello from user space.
+code 0

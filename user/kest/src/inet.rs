@@ -174,6 +174,27 @@ pub enum Failure {
     TimedOut = 14,
 }
 
+impl core::fmt::Display for Failure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Invalid => "invalid network request",
+            Self::NotFound => "no matching endpoint",
+            Self::Again => "operation would block",
+            Self::Busy => "network service busy",
+            Self::Unreachable => "address unreachable",
+            Self::TooLong => "datagram too long",
+            Self::Replaced => "network attachment replaced",
+            Self::Lost => "no reply from the network service, outcome unknown",
+            Self::Gone => "network service unavailable",
+            Self::NotAttached => "no transfer buffer attached",
+            Self::InUse => "port already in use",
+            Self::Refused => "connection refused",
+            Self::Reset => "connection reset by peer",
+            Self::TimedOut => "network operation timed out",
+        })
+    }
+}
+
 impl Failure {
     const ALL: [Self; 14] = [
         Self::Invalid,

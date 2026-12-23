@@ -29,26 +29,30 @@ use std::process::{Command, ExitCode};
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 const TARGET: &str = "x86_64-unknown-none";
-/// Its programs need no shared libraries, so each is a single file.
+/// Link Linux programs statically so each fits in a single bundle entry.
 const LINUX_TARGET: &str = "x86_64-unknown-linux-musl";
 const HELP: &str = "\
-Usage: cargo xtask <command>
+Usage: cargo xtask COMMAND
 
-  run [PROGRAM] [--kvm]   Boot Kest with this terminal as its console
-                          PROGRAM runs instead of the shell
-                          --kvm uses this machine's CPU instead of emulation
+Build and run
   build                   Build both images and the bundle in target/kest/
-  check                   Check formatting, lints, documentation and repository rules
-  test                    Run the complete suite
-  test --against DIR      Also require all tests from a base checkout
-  test check              ... only the static checks
-  test host               ... only the tests that run on this machine
-  test guest [FILTER]     ... only the QEMU scenarios, optionally filtered by name
-  test repro              ... only the reproducible-build comparison
-  stress                  Simulate for longer and prove that known mistakes are caught
-  stress FILTER           ... only the mistakes whose file or description contains this
-  locate LOG IMAGE        Find the source line for a saved fatal report in its matching image
-  debug                   Boot the kernel paused and wait for GDB";
+  run [PROGRAM] [--kvm]   Boot into the shell or PROGRAM in this terminal
+                          Add --kvm to run on the host CPU
+  debug                   Pause at boot and wait for GDB
+  locate LOG IMAGE        Find the source line for a fatal report
+
+Test
+  test                    Run all four stages below
+  test check              Check formatting, lints, docs and repository rules
+  test host               Run tests on the host
+  test guest [FILTER]     Boot QEMU scenarios whose names contain FILTER
+  test repro              Check that a second build gives identical files
+  test --against DIR      Run all stages and check for tests lost since DIR
+  check                   Run the static checks only
+
+Stress
+  stress                  Check longer runs and test known mistakes
+  stress FILTER           Only try mistakes matching FILTER";
 
 fn main() -> ExitCode {
     match run() {
@@ -85,12 +89,22 @@ fn run() -> Result<()> {
             let (kernel, bundle) = prepare(None)?;
             qemu::debug(&kernel, &bundle)?
         }
-        _ => return Err(format!("unsupported arguments {arguments:?}\n\n{HELP}").into()),
+        ["test", ..] => return Err(format!(
+            "invalid command `{}`. Use `test`, `test --against DIR` or `test` with a stage (check, host, guest or repro)",
+            arguments.join(" ")
+        ).into()),
+        _ => {
+            return Err(format!(
+                "invalid command `{}`. Run `cargo xtask` for help",
+                arguments.join(" ")
+            )
+            .into());
+        }
     }
     Ok(())
 }
 
-/// The services that init starts on the machine of [`qemu::BY_HAND`].
+/// Services for the devices in [`qemu::BY_HAND`].
 const SERVICES: &str = "user/init/services.txt";
 
 fn prepare(program: Option<&str>) -> Result<(std::path::PathBuf, Vec<u8>)> {
@@ -100,9 +114,8 @@ fn prepare(program: Option<&str>) -> Result<(std::path::PathBuf, Vec<u8>)> {
         && !programs.iter().any(|file| file.name == name)
     {
         let names: Vec<&str> = programs.iter().map(|file| &file.name[..]).collect();
-        let tests = "and the tests, whose names start with `check`";
         return Err(format!(
-            "no program `{name}`. There are {}, {tests}",
+            "unknown program `{name}`. Available programs: {}. Tests start with `check`.",
             names.join(", ")
         )
         .into());

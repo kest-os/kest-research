@@ -1,8 +1,12 @@
-# A Linux program started from the shell reads what someone types. Without
-# the random service it is refused, and nothing is missing afterwards.
+# Refuse missing grants before starting Linux. A program with both grants
+# can read the console, including input typed before it starts reading.
 device virtio-random
 service random virtio-random 00:04.0
+type linux
+type linux hello-linux
+type with random linux hello-linux
 type with bundle linux hello-linux
+type with bundle,random linux sample
 type with bundle,random linux hello-linux
 answer Who is there? | Ada
 type with bundle,random linux hello-linux slow
@@ -14,7 +18,16 @@ type with bundle,random linux hello-linux forgetful
 answer Forget this. | three
 type with bundle,random linux nosuch
 type exit
-expect this program needs `random`
+expect usage: with bundle,random linux [-v] PROGRAM [ARGUMENTS]
+expect linux: exit 127
+expect linux: missing `bundle` and `random`. Try `with bundle,random linux hello-linux`
+expect linux: exit 126
+expect linux: missing `bundle`. Try `with bundle,random linux hello-linux`
+expect linux: exit 126
+expect linux: missing `random`. Try `with bundle,random linux hello-linux`
+expect linux: exit 126
+expect linux: cannot run sample. Expected a static x86-64 Linux executable
+expect linux: exit 126
 expect Hello Ada, this is Linux.
 expect terminal: true
 expect ready: 0, waited long enough: true
@@ -22,5 +35,6 @@ expect typed: "now"
 expect read: one\n
 expect found: two\n
 expect left: 0
-expect linux: there is no nosuch
+expect linux: nosuch not found in the bundle
+expect linux: exit 127
 code 0

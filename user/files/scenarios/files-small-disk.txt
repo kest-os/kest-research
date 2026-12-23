@@ -1,0 +1,7 @@
+# A working disk can still be too small for the store.
+main sleep 1
+service block ramdisk - 8
+service files treefs -
+expect treefs: disk too small (need at least 256 blocks of 4096 bytes)
+expect init: treefs ended with 1
+code 0

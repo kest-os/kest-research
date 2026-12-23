@@ -1,29 +1,23 @@
-//! Simulate the kernel for longer than the suite does, and prove that known
-//! mistakes would be caught.
+//! Run longer simulations and check that tests catch known mistakes.
 //!
-//! Each mistake is made in a private copy under `target`, one at a time. The
-//! tests of the copy must then fail for a stated reason. For the kernel those
-//! are its host tests, and for a provider the test of its contract. A test
-//! that passes on something broken says nothing about what works.
+//! Apply each mistake to a private copy under `target`. The expected test
+//! must fail for the specified reason. An unrelated failure proves nothing.
 //!
-//! The mistakes in the kernel are listed here. Those in a provider live beside
-//! it in `user/*/mistakes`, so that adding one never changes the runner. Each
-//! file is one mistake, named after the file:
+//! Kernel mistakes live here. Each file in `user/*/mistakes` describes one
+//! change to a component. The file name identifies the mistake.
 //!
 //! ```text
-//! # Lines that start with a hash are comments.
-//! promise CONTRACT: PROMISE   what must no longer hold, as its test says it
-//! scenario NAME               a part of its name that no other one has
-//! file PATH                   from the root of the repository
-//! - TEXT                      what to replace, which must be there once
-//! + TEXT                      what to put there, or nothing
+//! # Lines beginning with a hash are comments.
+//! promise CONTRACT: PROMISE   Exact promise the change should break
+//! scenario NAME               Unique part of the scenario name
+//! file PATH                   Path from the repository root
+//! - TEXT                      Text to replace, which must occur exactly once
+//! + TEXT                      Replacement (omit this line to delete)
 //! ```
 //!
-//! If a host test of the component must fail instead, `test NAME` with the full
-//! name of the test takes the place of the first two lines.
-//!
-//! Several lines that start alike belong together. Only the first may begin
-//! in the middle of a line, and indentation after it does not matter.
+//! For a host test, replace `promise` and `scenario` with `test NAME` using
+//! the full test name. Consecutive `-` or `+` lines form a block. Only its
+//! first line can start mid-line. Indentation on later lines is ignored.
 
 use crate::{Result, cargo, execute, test};
 use std::env;
@@ -469,9 +463,12 @@ fn parse(name: &str, text: &str) -> std::result::Result<Broken, String> {
         ..Broken::default()
     };
     let mut lines = [Vec::new(), Vec::new()];
-    for line in text.lines().filter(|line| !line.starts_with('#')) {
-        let bad = || format!("cannot understand `{line}`");
-        let (key, value) = line.split_once(' ').ok_or_else(bad)?;
+    for (index, line) in text.lines().enumerate() {
+        if line.starts_with('#') {
+            continue;
+        }
+        let bad = |reason: &str| format!("line {}: {reason} in `{line}`", index + 1);
+        let (key, value) = line.split_once(' ').ok_or_else(|| bad("missing value"))?;
         let once = match key {
             "promise" => &mut broken.promise,
             "scenario" => &mut broken.scenario,
@@ -481,10 +478,10 @@ fn parse(name: &str, text: &str) -> std::result::Result<Broken, String> {
                 lines[usize::from(key == "+")].push(value);
                 continue;
             }
-            _ => return Err(bad()),
+            _ => return Err(bad("unknown directive")),
         };
         if !once.is_empty() {
-            return Err(bad());
+            return Err(bad("duplicate directive"));
         }
         *once = value.into();
     }
@@ -502,8 +499,7 @@ fn parse(name: &str, text: &str) -> std::result::Result<Broken, String> {
         false => scenario.is_empty() && promise.is_empty(),
     };
     if !proof || file.is_empty() || from.is_empty() {
-        let needs = "a promise and a scenario, or a test, and a file and a line to change";
-        return Err(format!("a mistake needs {needs}"));
+        return Err("specify `file` and a line to replace with `-`. Choose either `test` or both `scenario` and `promise`".into());
     }
     Ok(broken)
 }
@@ -532,7 +528,7 @@ fn simulate(directory: &Path) -> Command {
 
 /// Make each mistake whose file or description contains `filter`.
 pub fn mistakes(filter: &str) -> Result<()> {
-    println!("mistakes  the tests must notice each");
+    println!("mistakes  each change must fail its expected test");
     let root = env::current_dir()?;
     let scratch = root
         .join("target/kest")
@@ -585,7 +581,7 @@ pub fn mistakes(filter: &str) -> Result<()> {
             .collect();
         workers
             .into_iter()
-            .try_for_each(|worker| worker.join().expect("a worker does not panic"))
+            .try_for_each(|worker| worker.join().expect("stress test worker panicked"))
     })?;
     fs::remove_dir_all(scratch)?;
     let missed = missed.into_inner().unwrap();
@@ -752,6 +748,21 @@ mod tests {
         assert!(!providers.is_empty());
         let mistakes: Vec<_> = providers.iter().map(Broken::mistake).collect();
         all_have_their_place("", mistakes.iter());
+    }
+
+    #[test]
+    fn a_mistake_error_identifies_the_offending_line() {
+        for (line, reason) in [
+            ("scene s", "unknown directive"),
+            ("file other.rs", "duplicate directive"),
+            ("test", "missing value"),
+        ] {
+            let text = format!("# example\nfile f.rs\n{line}");
+            assert_eq!(
+                parse("example", &text).err().unwrap(),
+                format!("line 3: {reason} in `{line}`")
+            );
+        }
     }
 
     #[test]

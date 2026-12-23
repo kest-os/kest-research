@@ -1,7 +1,7 @@
-# This service ends as soon as it runs. init must stop starting it again.
+# Even a clean exit counts toward the restart limit.
 main sleep 1
 service bad sleep - 0
 expect init: sleep ended with 0
 expect init: restarted sleep
-expect init: gave up on sleep: it keeps ending
+expect init: stopped restarting sleep: restart limit reached
 code 0

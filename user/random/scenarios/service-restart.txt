@@ -4,6 +4,6 @@ service random virtio-random 00:04.0
 type restart nothing
 type restart random
 type exit
-expect restart: Invalid
+expect restart: unknown service 'nothing'
 expect random: restarted
 code 0

@@ -397,7 +397,9 @@ impl Server<'_> {
             }
             _ => {
                 if self.verbose {
-                    println!("linux: no call {number}, arguments {a:#x} {b:#x} {c:#x}");
+                    println!(
+                        "linux: unsupported system call {number}, first arguments {a:#x} {b:#x} {c:#x}"
+                    );
                 }
                 return Err(Errno::NOSYS);
             }
@@ -405,7 +407,7 @@ impl Server<'_> {
         Ok(Some(done))
     }
 
-    /// Bytes that nobody can predict. This program has no others to offer.
+    /// Both the initial stack and getrandom draw from the random service.
     pub fn random(&mut self, bytes: &mut [u8]) -> Result<()> {
         let service = startup::grant(random::NAME).ok_or(Errno::NOSYS)?;
         let service = Own::new(Channel::from_raw(service));

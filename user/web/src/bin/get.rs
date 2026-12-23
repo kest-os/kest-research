@@ -1,6 +1,4 @@
-//! Prints a page of a web server: `get http://NAME/PAGE NAME-SERVER`.
-//!
-//! The name server is only needed if the address begins with a name.
+//! Print the body of an HTTP response. A numeric IPv4 host skips DNS.
 #![no_std]
 #![no_main]
 
@@ -14,17 +12,15 @@ use kest_web::text;
 
 kest::main!(main);
 
-/// How long to wait for the name server, and for each part of a page, in
-/// nanoseconds.
+/// Give DNS and each read a separate ten-second timeout.
 const PATIENCE: u64 = 10_000_000_000;
 
 const NO_PAGE: u64 = 1;
 const CANNOT_RUN: u64 = 2;
 
-/// Whoever sees this has already said what went wrong.
+/// The caller only needs an exit code because `failed!` printed the error.
 struct Failed;
 
-/// Says what went wrong.
 macro_rules! failed {
     ($($reason:tt)*) => {{
         println!("get: {}", format_args!($($reason)*));
@@ -44,28 +40,31 @@ impl Source for Server<'_, '_> {
 
 fn main() -> u64 {
     let arguments = core::str::from_utf8(startup::arguments()).unwrap_or("");
-    let mut words = arguments.split_whitespace();
-    let (Some(address), server, None) = (words.next(), words.next(), words.next()) else {
-        println!("get http://NAME/PAGE NAME-SERVER");
-        return CANNOT_RUN;
-    };
-    match get(address, server) {
+    match get(arguments) {
         Ok(200..=299) => 0,
         Ok(_) => NO_PAGE,
         Err(Failed) => CANNOT_RUN,
     }
 }
 
-/// Print a page. Returns the code of the answer.
-fn get(address: &str, server: Option<&str>) -> Result<u16, Failed> {
-    let address = Address::new(address).map_err(|failure| failed!("{failure}"))?;
+/// Print the body even on error so the user can see the server's explanation.
+fn get(arguments: &str) -> Result<u16, Failed> {
+    let mut words = arguments.split_whitespace();
+    let (Some(url), server, None) = (words.next(), words.next(), words.next()) else {
+        println!("usage: with inet get http://HOST/PATH [DNS_IP]");
+        return Err(Failed);
+    };
+    let address = Address::new(url).map_err(|failure| failed!("{failure}"))?;
     let Some(service) = startup::grant(NAME) else {
-        return Err(failed!("it needs the network, as in `with inet get`"));
+        return Err(failed!(
+            "no network access. Try `with inet get {arguments}`"
+        ));
     };
     let (space, budget) = (startup::space(), startup::budget());
     let inet = budget.memory(1).map_err(Into::into);
     let inet = inet.and_then(|memory| Inet::new(Channel::from_raw(service), &space, memory));
-    let mut inet = inet.map_err(|failure| failed!("the network does not work: {failure:?}"))?;
+    let mut inet =
+        inet.map_err(|failure| failed!("cannot open the network service ({failure})"))?;
     let host = find(&mut inet, address.host, server)?;
     let answer = ask(&mut inet, host, &address).and_then(|mut answer| {
         text::copy(|room| answer.read(room), |text| print!("{text}"))?;
@@ -75,29 +74,30 @@ fn get(address: &str, server: Option<&str>) -> Result<u16, Failed> {
     match (answer.code(), answer.moved_to()) {
         (200..=299, _) => {}
         (_, Some(place)) => {
-            print!("get: the page is now at ");
+            print!("get: redirect to ");
             text::show(place, |text| print!("{text}"));
             println!();
         }
-        (code, None) => println!("get: the web server answered with error {code}"),
+        (code, None) => println!("get: HTTP status {code}"),
     }
     Ok(answer.code())
 }
 
-/// Find the address of the web server.
 fn find(inet: &mut Inet<'_>, host: &str, server: Option<&str>) -> Result<Ipv4Addr, Failed> {
     if let Ok(address) = host.parse() {
         return Ok(address);
     }
-    let server = server.and_then(|server| server.parse().ok());
     let server = server
-        .ok_or_else(|| failed!("{host}: to find it, get needs the address of a name server"))?;
+        .ok_or_else(|| failed!("{host}: supply the DNS server's IPv4 address after the URL"))?;
+    let server = server
+        .parse()
+        .map_err(|_| failed!("expected an IPv4 address for the DNS server, got '{server}'"))?;
     let addresses = lookup(inet, server, host, now() + PATIENCE);
     let addresses = addresses.map_err(|failure| failed!("{host}: {failure}"))?;
     addresses.first().copied().ok_or(Failed)
 }
 
-/// Ask for a page, and read what comes before it.
+/// Send the request and read the headers. The caller streams the body.
 fn ask<'i, 'a>(
     inet: &'i mut Inet<'a>,
     host: Ipv4Addr,

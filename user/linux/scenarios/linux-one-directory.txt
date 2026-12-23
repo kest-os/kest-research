@@ -1,5 +1,5 @@
-# A Linux program that gets only one directory of the file store. It takes it
-# for the root and cannot see the notes that another program wrote elsewhere.
+# With files=home/ada, / refers to that directory. The program cannot
+# read notes saved at the root of the store.
 device virtio-random
 device virtio-disk
 service random virtio-random 00:04.0
@@ -15,5 +15,5 @@ type exit
 expect There are no notes.
 expect 1. call Ada
 expect 1. buy milk
-expect hello: cannot start: Invalid
+expect hello: 'home/../ada' cannot contain '.' or '..'
 code 0

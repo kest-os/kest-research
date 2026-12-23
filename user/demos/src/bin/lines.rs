@@ -10,7 +10,7 @@ kest::main!(main);
 
 fn main() -> u64 {
     let Some(input) = startup::grant("input") else {
-        println!("Usage: lines < FILE");
+        println!("usage: lines < FILE");
         return 2;
     };
     let space = startup::space();

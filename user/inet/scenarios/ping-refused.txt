@@ -1,4 +1,4 @@
-# Commands with mistakes say what is wrong, and do not disturb a ping.
+# An invalid command must leave a background ping running.
 device virtio-random
 device virtio-network
 service random virtio-random 00:04.0
@@ -7,11 +7,17 @@ service inet inet - 10.0.2.15/24 10.0.2.2
 type with inet ping 10.0.2.2 &
 answer 10.0.2.2: answer 1 after | ping 10.0.2.2
 type with inet ping 10.0.2.255
+type with inet ping
 type with inet ping router
 answer job 1: ping: exit 0 | exit
-expect ping: it needs the network
-expect ping: no way leads to 10.0.2.255
-expect ping ADDRESS
+expect ping: no network access. Try `with inet ping 10.0.2.2`
+expect ping: exit 2
+expect ping: cannot reach 10.0.2.255
+expect ping: exit 2
+expect usage: with inet ping IPV4
+expect ping: exit 2
+expect ping: expected an IPv4 address, got 'router'
+expect ping: exit 2
 expect 10.0.2.2: answer 4 after
 expect job 1: ping: exit 0
 code 0

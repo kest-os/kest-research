@@ -68,6 +68,21 @@ pub enum Unusable {
     Device,
 }
 
+impl core::fmt::Display for Unusable {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::TooSmall => write!(
+                f,
+                "disk too small (need at least {MIN_BLOCKS} blocks of {BLOCK} bytes)"
+            ),
+            Self::TooLarge => f.write_str("disk exceeds the supported size"),
+            Self::Foreign => f.write_str("unrecognised disk format, left unchanged"),
+            Self::Damaged => f.write_str("damaged or unreadable file store, left unchanged"),
+            Self::Device => f.write_str("disk request failed while opening the store"),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Entry {
     number: u64,

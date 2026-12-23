@@ -71,6 +71,21 @@ pub enum Failure {
     NotAttached = 8,
 }
 
+impl core::fmt::Display for Failure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Invalid => "invalid disk request",
+            Self::OutOfRange => "transfer past the end of the disk",
+            Self::ReadOnly => "read-only disk",
+            Self::Device => "disk transfer failed, outcome unknown",
+            Self::Busy => "too many disk clients",
+            Self::Lost => "no reply from the disk driver, outcome unknown",
+            Self::Gone => "disk driver unavailable",
+            Self::NotAttached => "no transfer buffer attached",
+        })
+    }
+}
+
 impl Failure {
     const ALL: [Self; 8] = [
         Self::Invalid,

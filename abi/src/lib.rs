@@ -173,6 +173,23 @@ numbered! {
     }
 }
 
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::UnknownCall => "unknown system call",
+            Self::BadHandle => "invalid handle or reply token",
+            Self::WrongKind => "wrong object type",
+            Self::Denied => "access denied",
+            Self::Invalid => "invalid argument",
+            Self::Limit => "resource limit reached",
+            Self::Gone => "object unavailable",
+            Self::Occupied => "resource in use",
+            Self::TimedOut => "operation timed out",
+            Self::Lost => "no reply, outcome unknown",
+        })
+    }
+}
+
 numbered! {
     /// What a handle names.
     Kind {

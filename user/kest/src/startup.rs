@@ -1,4 +1,4 @@
-//! What this program was given.
+//! Read arguments and named handles from the program's startup page.
 
 use crate::object::{Budget, Channel, Space};
 use core::mem::ManuallyDrop;
@@ -44,18 +44,18 @@ pub fn grant(name: &str) -> Option<u64> {
     startup::grant(page()?, name)
 }
 
-/// Like [`grant`] for a handle the program cannot work without.
+/// Panic if the launcher omitted a required handle. Use [`grant`] for
+/// access a user can supply at the prompt.
 pub fn require(name: &str) -> u64 {
-    grant(name).unwrap_or_else(|| panic!("this program needs `{name}`"))
+    grant(name).unwrap_or_else(|| panic!("missing required startup handle `{name}`"))
 }
 
-/// The bytes the launcher passed along.
+/// Arguments as supplied by the launcher.
 pub fn arguments() -> &'static [u8] {
     page().map_or(&[], startup::arguments)
 }
 
-/// An object that this program uses for as long as it runs. Dropping the
-/// wrapper leaves the handle open.
+/// Dropping this wrapper leaves the startup handle open for other callers.
 pub type Own<T> = ManuallyDrop<T>;
 
 /// This program's own address space. The handle stays open when the result
