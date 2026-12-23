@@ -36,7 +36,7 @@ The simulation handles one event after the other, and its clock stands still dur
 
 `cargo xtask stress` checks the tests themselves by breaking Kest on purpose. It makes each of a list of [mistakes](../tools/xtask/src/stress.rs) in a copy of the source, one at a time, and requires that the tests notice it. For example, one mistake makes the file store skip flushing the disk. Then the test of the file store must report that a promise is broken. Before that, `stress` runs the whole suite and a longer simulation, whose seed you can set with `KEST_SEED`.
 
-When you add a rule to the kernel or a promise to a contract, add the mistake that would break it. Mistakes in the kernel are listed in the runner. Mistakes in a service or driver live beside it in `user/*/mistakes`, with [one file for each](../user/files/mistakes/never-flush-the-disk.txt). `cargo xtask stress user/files` makes only the mistakes in files whose path contains `user/files`.
+When you add a rule to the kernel or a promise to a contract, add the mistake that would break it. Mistakes in the kernel are listed in the runner. Mistakes in a service or driver live beside it in `user/*/mistakes`, with [one file for each](../user/files/mistakes/never-flush-the-disk.txt). The file names what must fail: a promise in a boot scenario, or a [test on the host](../user/inet/mistakes/believe-every-answer.txt). `cargo xtask stress user/files` makes only the mistakes in files whose path contains `user/files`.
 
 ## Boot scenarios
 
@@ -116,7 +116,7 @@ Extend [check-linux](../linux/src/bin/check-linux.rs), [check-linux-files](../li
 
 Compare your provider with each promise in the contract as well, because the test [may not catch every broken one](architecture.md#known-gaps).
 
-Outside its own directory the change touches at most `Cargo.lock`. To have `cargo xtask run` start the service too, change [services.txt](../user/init/services.txt). That machine has a VirtIO disk and a device for random numbers. A device that the runner cannot attach yet is a change to the reference machine, so ask first. If anything else seems to be needed, the contract is missing something. Raise that instead of working around it.
+Outside its own directory the change touches at most `Cargo.lock`. To have `cargo xtask run` start the service too, change [services.txt](../user/init/services.txt). That machine has a VirtIO disk, a VirtIO network card and a device for random numbers. A device that the runner cannot attach yet is a change to the reference machine, so ask first. If anything else seems to be needed, the contract is missing something. Raise that instead of working around it.
 
 ## Diagnose a failed boot
 

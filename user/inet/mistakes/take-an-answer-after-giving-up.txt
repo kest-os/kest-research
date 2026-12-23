@@ -1,0 +1,4 @@
+test host::tests::an_answer_after_the_host_has_given_up_does_not_count
+file user/inet/src/host.rs
+- it.card.is_none() && !it.is_over(now))
++ it.card.is_none())

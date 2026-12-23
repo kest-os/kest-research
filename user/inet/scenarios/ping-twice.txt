@@ -1,0 +1,10 @@
+# Only one program can use the card. The second one gets it, and the first one
+# says why it stops.
+device virtio-network
+service net virtio-net 00:07.0
+type with net ping 10.0.2.2 10.0.2.15/24 &
+answer 10.0.2.2: answer 1 after | with net ping 10.0.2.2 10.0.2.15/24
+type exit
+expect ping: another program uses the network card
+expect 10.0.2.2: answer 4 after
+code 0

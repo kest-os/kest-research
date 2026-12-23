@@ -1,0 +1,4 @@
+test net::a_place_must_lie_inside_the_memory
+file user/kest/src/net.rs
+- (end <= memory as u64 && words[2] > 0)
++ (end <= memory as u64 + 1 && words[2] > 0)

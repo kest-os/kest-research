@@ -19,6 +19,9 @@
 //! + TEXT                      what to put there, or nothing
 //! ```
 //!
+//! If a host test of the component must fail instead, `test NAME` with the full
+//! name of the test takes the place of the first two lines.
+//!
 //! Several lines that start alike belong together. Only the first may begin
 //! in the middle of a line, and indentation after it does not matter.
 
@@ -438,6 +441,8 @@ struct Broken {
     to: String,
     scenario: String,
     promise: String,
+    /// The host test that must fail, instead of a promise in a scenario.
+    test: String,
 }
 
 /// The mistakes that components bring along, one in each file.
@@ -470,6 +475,7 @@ fn parse(name: &str, text: &str) -> std::result::Result<Broken, String> {
         let once = match key {
             "promise" => &mut broken.promise,
             "scenario" => &mut broken.scenario,
+            "test" => &mut broken.test,
             "file" => &mut broken.file,
             "-" | "+" => {
                 lines[usize::from(key == "+")].push(value);
@@ -488,13 +494,16 @@ fn parse(name: &str, text: &str) -> std::result::Result<Broken, String> {
         from,
         scenario,
         promise,
+        test,
         ..
     } = &broken;
-    if [file, from, scenario, promise]
-        .iter()
-        .any(|text| text.is_empty())
-    {
-        return Err("a mistake needs a promise, a scenario, a file and a line to change".into());
+    let proof = match test.is_empty() {
+        true => !scenario.is_empty() && !promise.is_empty(),
+        false => scenario.is_empty() && promise.is_empty(),
+    };
+    if !proof || file.is_empty() || from.is_empty() {
+        let needs = "a promise and a scenario, or a test, and a file and a line to change";
+        return Err(format!("a mistake needs {needs}"));
     }
     Ok(broken)
 }
@@ -632,9 +641,17 @@ impl Broken {
         }
     }
 
-    /// The promise that did not hold, or `None` if the provider passed. It
-    /// must be the expected one.
+    /// The promise that did not hold or the test that failed, or `None` if the
+    /// component passed. It must be the expected one.
     fn caught(&self, copy: &Path) -> Result<Option<String>> {
+        if !self.test.is_empty() {
+            let (component, _) = self.file.split_once("/src/").unwrap_or_default();
+            let mut test = cargo();
+            test.current_dir(copy).args(["test", "--quiet", "--lib"]);
+            test.args(["--manifest-path", &format!("{component}/Cargo.toml")]);
+            test.args([&self.test, "--", "--exact"]);
+            return self.mistake().caught(test);
+        }
         let mut test = cargo();
         test.current_dir(copy)
             .args(["xtask", "test", "guest", &self.scenario]);
@@ -752,12 +769,16 @@ mod tests {
         );
         assert_eq!([&broken.from, &broken.to], ["x();\ny();", "z();"]);
         assert_eq!(parse("x", &text.replace("+ z();\n", "")).unwrap().to, "");
+        let tested = text.replace("promise a: b c\nscenario s", "test a::b");
+        assert_eq!(parse("x", &tested).unwrap().test, "a::b");
         for bad in [
             text.replace("promise a: b c\n", ""),
             text.replace("- x();\n- y();\n", ""),
             text.replace("file f.rs", "file f.rs\nfile g.rs"),
             text.replace("scenario", "scene"),
             text.replace("+ z();", "z"),
+            format!("{text}test a::b\n"),
+            text.replace("promise a: b c", "test a::b"),
         ] {
             assert!(parse("x", &bad).is_err(), "{bad}");
         }

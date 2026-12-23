@@ -1,0 +1,11 @@
+# The driver is replaced between two pings. Only the frames that were on their
+# way may be lost.
+device virtio-network
+service net virtio-net 00:07.0
+type with net ping 10.0.2.2 10.0.2.15/24 &
+answer 10.0.2.2: answer 1 after | restart net
+answer ping: exit 0 | exit
+expect net: restarted
+expect 10.0.2.2: answer 3 after
+expect 10.0.2.2: answer 4 after
+code 0

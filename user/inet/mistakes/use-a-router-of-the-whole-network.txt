@@ -1,0 +1,4 @@
+test host::tests::a_host_needs_an_address_of_its_own
+file user/inet/src/host.rs
+- && self.is_host(self.address) && router
++ && self.is_host(self.address) && (router || true)

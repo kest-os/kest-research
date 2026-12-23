@@ -1,0 +1,4 @@
+test wire::tests::frames_look_as_the_standards_say
+file user/inet/src/wire.rs
+- packet.get(..usize::from(word(2)))?;
++ packet;

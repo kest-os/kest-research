@@ -1,0 +1,3 @@
+test host::tests::a_host_needs_an_address_of_its_own
+file user/inet/src/host.rs
+- let single = single && !address.is_link_local();
