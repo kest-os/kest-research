@@ -2,7 +2,7 @@
 //!
 //! The work never changes, so two stores or two versions of one can be
 //! compared. Its scenario uses a counted clock, where the time that passes is
-//! the number of instructions that all CPUs execute. So a cost does not
+//! the number of instructions that the only CPU executes. So a cost does not
 //! depend on the host. It includes the client, the store, the disk and the
 //! kernel.
 #![no_std]
