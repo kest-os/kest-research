@@ -1,8 +1,14 @@
 # The shell starts two programs, one after the other. The service that both
 # call must see two clients.
+#
+# The first program ends in the middle of a line, and the counted clock shows
+# whether the shell waits for the rest. The second command is typed ahead, so
+# that the time until someone types does not count.
+clock counted
 service clients check-clients -
 type with clients check-clients visit
-type with clients check-clients
-type exit
-expect checks passed=2 failed=0
+ahead with clients check-clients
+ahead exit
+expect This line has no end.[
+expect checks passed=3 failed=0
 code 0

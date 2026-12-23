@@ -1,0 +1,8 @@
+# The shell starts a program that reads one letter. A service must not be able
+# to read it, and only the shell may wait for Ctrl-C.
+service rights check-rights -
+type with rights check-rights
+answer Type a letter. | x
+type exit
+expect checks passed=2 failed=0
+code 0

@@ -544,15 +544,15 @@ impl System {
             arguments: arguments.as_bytes(),
         };
         let mut grants = [("", 0); 3 + SERVICES];
-        grants[0] = (NAME, self.console.client(MAIN)?.into_raw());
+        // The handles to the console and to the services carry no badge, so
+        // that the program can choose one for each program that it starts.
+        grants[0] = (NAME, self.console.client(0)?.into_raw());
         let bundle = bundle.duplicate(rights::READ | rights::DUPLICATE)?;
         grants[1] = (startup::BUNDLE, bundle.into_raw());
         let system = self.supervisor.badged(rights::CALL, REQUEST)?;
         grants[2] = (system::NAME, system.into_raw());
         let mut count = 3;
         for service in services.iter().flatten() {
-            // Without a badge, so that the program can tell its own clients
-            // apart.
             let channel = service.channel.client(0)?;
             grants[count] = (service.name, channel.into_raw());
             count += 1;

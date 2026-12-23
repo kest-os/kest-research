@@ -42,7 +42,7 @@ Memory belongs to the budget that paid for it, even if other programs use it too
 
 Programs talk to each other through [channels](../kernel/core/src/kernel/channels.rs). A call sends four numbers and at most one handle, and then waits for the answer. Larger data goes through memory that both sides hold a handle to. To write to a file, for example, a program puts the bytes into such memory and then sends the file store the number of the file, the position and the length.
 
-A service sees with every call which client it comes from, because each client's handle carries a number, its badge. The client cannot change it. init gives a badge to every service that it starts, and the shell gives a new one to every program. So no two clients of a service have the same, [except at the console](#known-gaps).
+A service sees with every call which client it comes from, because each client's handle carries a number, its badge. The client cannot change it. init gives a badge to every service that it starts, and the shell gives a new one to every program. So no two clients of a service have the same. A badge can also say what its client may do. The [console](../user/kest/src/console.rs), for example, only lets the program in front read what you type, and only the shell wait for Ctrl-C.
 
 A message stays with the thread that sends it until someone receives it. So the kernel needs no queue that could fill up.
 
@@ -226,6 +226,6 @@ Kest does not live up to its [design](design.md) in these points.
 - **Fair shares.** A budget can get less than its share if others use several CPUs at once.
 - **Devices.** Nothing limits what a device can write to, so a driver has to be trusted completely.
 - **Waiting.** A call has no deadline. If a service takes a call and never answers, the caller waits until one of the two is ended.
-- **Clients.** The file store shows all clients the same files. The console cannot tell the shell and its programs apart, because they share one badge there.
+- **Clients.** The file store shows all clients the same files.
 - **Single points of failure.** The machine stops if init, the PCI service or the shell ends.
 - **Evidence.** The test of each contract is known to [reject some wrong providers](testing.md#prove-that-the-tests-notice), but others may still pass. No test can show that random bytes are unpredictable, and QEMU never loses a network frame. Only the file store has [limits on its cost](testing.md#compare-costs). Nothing measures the drivers.

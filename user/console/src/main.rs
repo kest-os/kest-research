@@ -8,7 +8,7 @@
 #![no_std]
 #![no_main]
 
-use kest::console::{CHUNK, INTERRUPT, READ, WRITE, pack, unpack};
+use kest::console::{CHUNK, INTERRUPT, READ, READER, WRITE, pack, unpack};
 use kest::object::{Channel, Interrupt, Message, Ports, Token};
 use kest::{Error, FOREVER, Result, now, startup};
 
@@ -95,6 +95,15 @@ fn main() -> u64 {
     }
 }
 
+/// Whether the client with this badge may ask for this.
+fn allowed(badge: u64, request: u64) -> bool {
+    match request {
+        READ => badge == 0 || badge & READER != 0,
+        INTERRUPT => badge == 0,
+        _ => true,
+    }
+}
+
 /// Someone who waits, and since when.
 struct Wait {
     since: u64,
@@ -158,6 +167,9 @@ impl Driver {
                     token,
                     ..
                 } => match words[0] {
+                    request if !allowed(badge, request) => {
+                        let _ = token.reply([Error::Denied as u64, 0, 0, 0]);
+                    }
                     WRITE => {
                         let text = Text {
                             badge,
