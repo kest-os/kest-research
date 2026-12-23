@@ -1,0 +1,28 @@
+# Each of these pages has a problem, and a message says which one.
+service inet check-web-server -
+type with inet get http://page.test/old 10.0.2.3
+type with inet get http://page.test/none 10.0.2.3
+type with inet get http://page.test/short 10.0.2.3
+type with inet get http://page.test/reset 10.0.2.3
+type with inet get http://10.0.2.100/
+type with inet get http://10.0.2.101/
+type with inet get http://page.test/
+type with inet get https://page.test/ 10.0.2.3
+type get http://page.test/ 10.0.2.3
+type exit
+expect get: the page is now at http://page.test/�
+expect get: exit 1
+expect Sorry
+expect get: the web server answered with error 404
+expect get: exit 1
+expect half�
+expect get: page.test: the connection ended before the page did
+expect get: exit 2
+expect half
+expect get: page.test: the connection failed: Reset
+expect get: the web server answered with error 400
+expect get: 10.0.2.101: the connection failed: Refused
+expect get: page.test: to find it, get needs the address of a name server
+expect get: https needs encryption
+expect get: it needs the network
+code 0

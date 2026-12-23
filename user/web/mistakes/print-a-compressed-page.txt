@@ -1,0 +1,4 @@
+test http::tests::a_form_that_nobody_asked_for_is_refused
+file user/web/src/http.rs
+- } else if is("Content-Encoding") && !says("identity") && !says("") {
++ } else if is("Content-Encoding") && says("br") {

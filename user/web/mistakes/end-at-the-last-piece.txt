@@ -1,0 +1,4 @@
+test http::tests::a_page_can_come_in_pieces
+file user/web/src/http.rs
+- while reader.line(&mut left)?.whole() != Some(b"") {}
++ 

@@ -1,0 +1,4 @@
+test http::tests::a_long_line_is_only_a_problem_if_it_matters
+file user/web/src/http.rs
+- let line = line.whole().ok_or(Failure::Damaged)?;
++ let line = line.kept();

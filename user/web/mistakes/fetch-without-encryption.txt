@@ -1,0 +1,6 @@
+test http::tests::an_address_names_a_server_and_a_page
+file user/web/src/http.rs
+- if kind.eq_ignore_ascii_case("https") {
+- return Err(Failure::NeedsEncryption);
++ if kind.eq_ignore_ascii_case("https") {
++ return Self::new(&text[8..]);

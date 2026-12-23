@@ -1,0 +1,24 @@
+[package]
+name = "kest-web"
+version = "0.0.0"
+description = "Fetches pages from web servers."
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Programs cannot be linked for the host. Only the library has tests there.
+[[bin]]
+name = "check-web-server"
+test = false
+
+[[bin]]
+name = "get"
+test = false
+
+[dependencies]
+kest = { path = "../kest" }
+kest-names = { path = "../names" }
+
+[lints]
+workspace = true

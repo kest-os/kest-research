@@ -1,0 +1,4 @@
+test http::tests::a_page_can_come_in_pieces
+file user/web/src/http.rs
+- if self.reader.line(&mut 2)?.whole() != Some(b"") {
++ if self.reader.line(&mut 99)?.length == 0 {

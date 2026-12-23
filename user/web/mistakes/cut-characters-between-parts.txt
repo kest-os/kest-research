@@ -1,0 +1,4 @@
+test text::tests::a_text_arrives_unchanged_in_parts_of_any_length
+file user/web/src/text.rs
+- let can_go_on = used + invalid.len() == part.len();
++ let can_go_on = false;

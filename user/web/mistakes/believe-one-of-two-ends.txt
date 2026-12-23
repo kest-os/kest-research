@@ -1,0 +1,4 @@
+test http::tests::a_page_ends_where_the_answer_says
+file user/web/src/http.rs
+- (_, Some(_), true) => return Err(Failure::Damaged),
++ (_, Some(length), true) => Rest::Bytes(length),

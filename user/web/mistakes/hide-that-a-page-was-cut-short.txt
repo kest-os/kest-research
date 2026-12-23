@@ -1,0 +1,6 @@
+test http::tests::a_page_ends_where_the_answer_says
+file user/web/src/http.rs
+- if count == 0 {
+- return Err(Failure::CutShort);
++ if count == 0 {
++ return Ok(0);

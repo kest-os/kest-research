@@ -127,6 +127,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kest-web"
+version = "0.0.0"
+dependencies = [
+ "kest",
+ "kest-names",
+]
+
+[[package]]
 name = "linux-programs"
 version = "0.0.0"
 
