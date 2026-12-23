@@ -175,6 +175,8 @@ pub struct Server<'a> {
     /// Processes and other threads share their numbers.
     next_number: u64,
     waits: u64,
+    /// No thread's deadline is before this.
+    next_deadline: u64,
     /// The first program's code once it has ended.
     pub ended: Option<u64>,
 }
@@ -209,6 +211,7 @@ impl<'a> Server<'a> {
             verbose,
             next_number: FIRST,
             waits: 0,
+            next_deadline: FOREVER,
             ended: None,
         })
     }
@@ -253,9 +256,7 @@ impl<'a> Server<'a> {
             if let Some(code) = self.ended {
                 return code;
             }
-            let threads = self.tables.threads.iter().flatten();
-            let deadline = threads.map(|thread| thread.deadline).min();
-            match self.events.receive(deadline.unwrap_or(FOREVER)) {
+            match self.events.receive(self.next_deadline) {
                 Ok(Message::Foreign {
                     thread,
                     number,
@@ -319,6 +320,15 @@ impl<'a> Server<'a> {
 
     /// The registers of a stopped thread.
     pub fn registers(&mut self, index: usize) -> Result<Registers> {
+        self.some_registers(index, core::array::from_fn(|register| register))
+    }
+
+    /// Those of its registers that are named.
+    pub fn some_registers<const N: usize>(
+        &mut self,
+        index: usize,
+        names: [usize; N],
+    ) -> Result<[u64; N]> {
         let token = self.tables.threads[index]
             .as_ref()
             .and_then(|thread| thread.token.as_ref())
@@ -326,9 +336,7 @@ impl<'a> Server<'a> {
         token
             .read_registers(&self.saved.memory, SCRATCH as u64)
             .map_err(|_| Errno::SRCH)?;
-        Ok(core::array::from_fn(|i| {
-            self.saved.mapping.read(SCRATCH + i * 8)
-        }))
+        Ok(names.map(|name| self.saved.mapping.read(SCRATCH + name * 8)))
     }
 
     pub fn set_registers(&mut self, index: usize, registers: &Registers) -> Result<()> {
@@ -354,6 +362,7 @@ impl<'a> Server<'a> {
             thread.wait = wait;
             thread.deadline = deadline;
             thread.order = order;
+            self.next_deadline = self.next_deadline.min(deadline);
         }
     }
 
@@ -529,13 +538,23 @@ impl<'a> Server<'a> {
         moved
     }
 
+    /// End the waits whose time is over.
     fn expire(&mut self) {
+        // Asking for the time takes a call.
+        if self.next_deadline == FOREVER {
+            return;
+        }
         let now = now();
+        if now < self.next_deadline {
+            return;
+        }
+        self.next_deadline = FOREVER;
         for index in 0..THREADS {
             let Some(thread) = &self.tables.threads[index] else {
                 continue;
             };
             if thread.deadline > now {
+                self.next_deadline = self.next_deadline.min(thread.deadline);
                 continue;
             }
             match thread.wait {
