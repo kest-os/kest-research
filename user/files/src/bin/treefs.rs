@@ -6,11 +6,13 @@
 use core::cell::UnsafeCell;
 use core::ops::Range;
 use kest::block::{self, Block, SECTOR};
-use kest::files::{Facts, Failure, File, Kind, Locks, Name, Opening, Result, Store, serve};
+use kest::files::{
+    Allowance, Facts, Failure, File, Kind, Locks, Name, Opening, Result, Store, serve,
+};
 use kest::map::{Buffer, Lent};
 use kest::object::Channel;
 use kest::{PAGE, println, startup};
-use kest_files::treefs::{BLOCK, Disk, Page, Tables, Volume};
+use kest_files::treefs::{BLOCK, Disk, Limits, Page, Tables, Volume};
 
 kest::main!(main);
 
@@ -96,6 +98,10 @@ struct Server<'a, D> {
 }
 
 impl<D: Disk> Store for Server<'_, D> {
+    fn allowance(&self, name: Name) -> Result<Allowance> {
+        self.volume.allowance(name)
+    }
+
     fn find(&mut self, directory: File, name: Name, create: Option<Kind>) -> Result<(File, Facts)> {
         self.volume.find(directory, name, create)
     }
@@ -181,6 +187,10 @@ impl<D: Disk> Store for Server<'_, D> {
 }
 
 fn main() -> u64 {
+    let Some(limits) = Limits::parse(startup::arguments()) else {
+        println!("treefs: expected up to 16 distinct projects as NAME:ENTRIES:BLOCKS");
+        return UNUSABLE;
+    };
     // SAFETY: This is the only place that refers to it, and `main` runs once.
     let large = unsafe { &mut *LARGE.0.get() };
     let space = startup::space();
@@ -207,6 +217,7 @@ fn main() -> u64 {
         sectors / SECTORS,
         [current, committed],
         &mut large.tables,
+        &limits,
     );
     match volume {
         Ok(volume) => {

@@ -1,0 +1,37 @@
+# BusyBox fills the writer's allowance. A new job in that directory
+# still has no room, while another project can save under the same name.
+device virtio-random
+service random virtio-random 00:04.0
+service block ramdisk - 16384
+service files:block treefs - writer:1:1 other:2:3
+type with files limits writer
+type with bundle,random,files=writer linux busybox sh -c pwd>data
+type with files limits writer
+type with files=writer check-files-together full
+type with files=other check-files-together save &
+answer native job saved its own data | jobs
+type stop 5
+type with files limits other
+type restart files
+type with files limits writer
+type with files limits other
+type with files=other check-files-together verify
+type with files=writer check-files-together recovered
+type with bundle,random,files=writer linux busybox sh -c pwd>more
+type with files limits free
+type exit
+expect writer: 0 of 1 entries, 0 of 1 blocks
+expect writer: 1 of 1 entries, 1 of 1 blocks
+expect checks passed=1 failed=0
+expect native job saved its own data
+expect job 5: check-files-together, files=other,
+expect job 5: check-files-together: stopped
+expect other: 1 of 2 entries, 1 of 3 blocks
+expect files: restarted
+expect writer: 1 of 1 entries, 1 of 1 blocks
+expect other: 1 of 2 entries, 1 of 3 blocks
+expect native job recovered its own data
+expect writer recovered its own data and limits
+expect No space left on device
+expect free: no project limits configured
+code 0

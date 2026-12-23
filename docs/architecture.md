@@ -117,6 +117,20 @@ The file store keeps the last successful sync on disk. If a sync was in progress
 
 To give a job just one directory, use `files=home` in place of `files` in the [notes example](../README.md#save-a-note). The shell starts [within](../user/files/src/bin/within.rs), which creates the directory if needed and presents it as the root. The client and file store both use the usual files contract.
 
+### How much can a project save?
+
+By default every directory shares the whole store. To limit a project, add its top-level directory name, entry limit and block limit to the TreeFS line in [services.txt](../user/init/services.txt). For example, the [project limits scenario](../user/files/scenarios/files-project-limits.txt) uses these settings.
+
+```text
+files:block treefs - writer:1:1 other:2:3
+```
+
+At the prompt, `with files limits writer` shows how much of each limit is in use. The `jobs` command shows the grants of each background job. A job with `files=writer` sees only that directory. A job with `files` can use the whole store and ask about any project.
+
+Every job writing under `writer` shares one entry and one 4 KiB block. The project directory itself is free. Each file or directory below it costs one entry. Round each file's length up to whole blocks, including gaps. A removed file still counts until its last reader closes it. Relaunching a job leaves its saved files charged. A new store counts the files from the last sync.
+
+TreeFS accepts up to 16 distinct project names. Choose names without spaces, slashes or colons. A regular file with the same name prevents startup. Project directories stay in place, and moves across project boundaries fail. Lowering a limit leaves existing data readable. Delete or shorten files to make room.
+
 ## Linux programs
 
 In the [notes example](../README.md#save-a-note), the shell starts [linux](../user/linux/src/main.rs). It grants access to the bundle, random numbers and the file store. The `linux` program loads `notes-linux` from the bundle into a **foreign space**.
@@ -219,7 +233,7 @@ On a kernel panic or CPU exception, one CPU writes a [fatal report](../kernel/sr
 ## Known gaps
 
 - **Failure recovery.** A caller can wait indefinitely for a service that never replies. Some [service failures](#services) stop the machine.
-- **Storage.** TreeFS has [1,024 slots](../user/files/src/treefs/format.rs) for files and directories. One job can fill the store. [Separate Linux launches](#differences-from-linux) can also lose concurrent writes.
+- **Storage.** TreeFS has [1,024 slots](../user/files/src/treefs/format.rs) for files and directories. The [project limits](#how-much-can-a-project-save) reserve no space. Projects share disk overhead and an unrestricted job can fill the store. [Separate Linux launches](#differences-from-linux) can also lose concurrent writes.
 - **Devices.** Kest can't confine [device writes](#pci) to a driver's buffers.
 - **CPU time.** Concurrent kernel calls contend for one lock. Time spent waiting counts against the waiting program. On several CPUs a busy job can leave another budget with less than its share.
 - **Network access.** A client of `inet` can use any reachable address or free port. Direct access to the network card also lets a program send raw packets and disrupt traffic. DNS answers lack encryption and authentication.

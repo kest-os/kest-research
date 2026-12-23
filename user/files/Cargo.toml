@@ -37,6 +37,10 @@ name = "check-files-within"
 test = false
 
 [[bin]]
+name = "limits"
+test = false
+
+[[bin]]
 name = "treefs"
 test = false
 
