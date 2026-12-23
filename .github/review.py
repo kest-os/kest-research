@@ -50,7 +50,7 @@ def comments(number, head):
     query($owner: String!, $repo: String!, $pr: Int!, $endCursor: String) {
       repository(owner: $owner, name: $repo) {
         pullRequest(number: $pr) {
-          headRefOid
+          headRefOid baseRefName
           comments(first: 100, after: $endCursor) {
             pageInfo { hasNextPage endCursor }
             nodes {
@@ -68,6 +68,11 @@ def comments(number, head):
     pulls = [page["data"]["repository"]["pullRequest"] for page in json.loads(pages)]
     if any(pr["headRefOid"] != head for pr in pulls):
         raise RuntimeError("The head changed while reading comments")
+    # The status stays with the commit, even if another pull request brings it
+    # to main. A review against any other branch may have seen only a part of
+    # what main would receive, so it does not count.
+    if any(pr["baseRefName"] != "main" for pr in pulls):
+        return []
     return [c for pr in pulls for c in pr["comments"]["nodes"]]
 
 
@@ -81,10 +86,6 @@ def publish(head, state):
 
 
 def revision(event):
-    if "pull_request" in event:
-        pr = event["pull_request"]
-        return pr["number"], pr["head"]["sha"]
-
     # Comment events can arrive out of order. Only live evidence can allow a merge.
     number = event["issue"]["number"]
     try:

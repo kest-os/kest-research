@@ -18,6 +18,11 @@ def summary(**changes):
     return dict(author=BOT, editor=BOT, lastEditedAt=True, body=body)
 
 
+def page(sha, nodes, base="main"):
+    pr = {"headRefOid": sha, "baseRefName": base, "comments": {"nodes": nodes}}
+    return {"data": {"repository": {"pullRequest": pr}}}
+
+
 class Verdict(unittest.TestCase):
     def test_only_one_authentic_summary_counts(self):
         good = summary()
@@ -47,11 +52,11 @@ class Verdict(unittest.TestCase):
 
 
 class Refresh(unittest.TestCase):
-    @patch("review.api", side_effect=["", OSError])
+    @patch("review.api", side_effect=[HEAD, "", OSError])
     def test_failed_read_revokes_previous_success(self, api):
         with self.assertRaises(OSError):
-            review.refresh({"pull_request": {"number": 7, "head": {"sha": HEAD}}})
-        write, read = api.call_args_list
+            review.refresh({"issue": {"number": 7}, "comment": summary()})
+        _, write, read = api.call_args_list
         self.assertEqual(write.args, ("repos/{owner}/{repo}/statuses/" + HEAD,))
         self.assertEqual(write.kwargs["context"], "Codex review")
         self.assertEqual(write.kwargs["state"], "pending")
@@ -75,15 +80,16 @@ class Refresh(unittest.TestCase):
 
     @patch("review.api")
     def test_head_must_match_across_all_pages(self, query):
-        def page(sha, nodes):
-            pr = {"headRefOid": sha, "comments": {"nodes": nodes}}
-            return {"data": {"repository": {"pullRequest": pr}}}
-
         query.return_value = json.dumps([page(HEAD, []), page(HEAD, [summary()])])
         self.assertEqual(review.comments(7, HEAD), [summary()])
         query.return_value = json.dumps([page(HEAD, [summary()]), page("changed", [])])
         with self.assertRaises(RuntimeError):
             review.comments(7, HEAD)
+
+    @patch("review.api")
+    def test_a_review_against_another_branch_does_not_count(self, query):
+        query.return_value = json.dumps([page(HEAD, [summary()], base="other")])
+        self.assertEqual(review.verdict(HEAD, review.comments(7, HEAD)), "pending")
 
 
 if __name__ == "__main__":
