@@ -1,0 +1,6 @@
+promise files: a store that stops keeps the last sync
+scenario files-treefs-virtio
+file user/files/src/treefs/batch.rs
+- self.settle()?;
+- self.disk.flush()
++ self.disk.flush()

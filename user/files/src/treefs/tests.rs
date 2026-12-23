@@ -46,7 +46,17 @@ struct State {
     failed: bool,
     /// Blocks that must not be written.
     fixed: BTreeSet<u32>,
+    /// Blocks that cannot be read.
+    unreadable: BTreeSet<u32>,
+    /// Where the disk ends.
+    end: u32,
+    memory: [Vec<u8>; MEMORY],
+    /// How many reads and writes there were.
+    requests: [u32; 2],
 }
+
+/// Blocks that the memory of the disk holds, fewer than some steps write.
+const MEMORY: usize = 5;
 
 #[derive(Clone, Default)]
 struct FakeDisk(Rc<RefCell<State>>);
@@ -102,7 +112,10 @@ impl FakeDisk {
     }
 
     fn page(&self, block: u32) -> Page {
-        let state = self.0.borrow();
+        Self::page_of(&self.0.borrow(), block)
+    }
+
+    fn page_of(state: &State, block: u32) -> Page {
         let mut page = [0; BLOCK];
         for (index, bytes) in page.as_chunks_mut::<SECTOR>().0.iter_mut().enumerate() {
             let sector = u64::from(block) * SECTORS as u64 + index as u64;
@@ -126,21 +139,52 @@ impl FakeDisk {
 }
 
 impl Disk for FakeDisk {
-    fn read(&mut self, block: u32, page: &mut Page) -> Result<()> {
-        Self::step(&mut self.0.borrow_mut())?;
-        *page = self.page(block);
-        Ok(())
+    fn capacity(&self) -> u32 {
+        MEMORY as u32
     }
 
-    fn write(&mut self, block: u32, page: &Page) -> Result<()> {
+    fn copy_out(&self, at: u32, page: &mut Page) {
+        page.copy_from_slice(&self.0.borrow().memory[at as usize]);
+    }
+
+    fn copy_in(&mut self, at: u32, page: &Page) {
+        self.0.borrow_mut().memory[at as usize] = page.to_vec();
+    }
+
+    fn read(&mut self, blocks: Range<u32>) -> Result<()> {
         let state = &mut *self.0.borrow_mut();
-        assert!(!state.fixed.contains(&block), "a block in use was written");
+        state.requests[0] += 1;
+        assert!(blocks.end <= state.end, "a read behind the last block");
+        let mut result = Self::step(state);
+        if blocks
+            .clone()
+            .any(|block| state.unreadable.contains(&block))
+        {
+            result = Err(Failure::Device);
+        }
+        for (at, block) in blocks.enumerate() {
+            // A failed read leaves anything in the memory.
+            state.memory[at] = match result {
+                Ok(()) => Self::page_of(state, block).to_vec(),
+                Err(_) => vec![0xbb; BLOCK],
+            };
+        }
+        result
+    }
+
+    fn write(&mut self, blocks: Range<u32>) -> Result<()> {
+        let state = &mut *self.0.borrow_mut();
+        state.requests[1] += 1;
         let result = Self::step(state);
-        for (index, bytes) in page.as_chunks::<SECTOR>().0.iter().enumerate() {
-            // Part of a failed write arrives.
-            if result.is_ok() || index % 3 == 0 {
-                let sector = u64::from(block) * SECTORS as u64 + index as u64;
-                state.pending.entry(sector).or_default().push(*bytes);
+        for (at, block) in blocks.enumerate() {
+            assert!(!state.fixed.contains(&block), "a block in use was written");
+            let page = state.memory[at].clone();
+            for (index, bytes) in page.as_chunks::<SECTOR>().0.iter().enumerate() {
+                // Part of a failed write arrives.
+                if result.is_ok() || index % 3 == 0 {
+                    let sector = u64::from(block) * SECTORS as u64 + index as u64;
+                    state.pending.entry(sector).or_default().push(*bytes);
+                }
             }
         }
         result
@@ -166,6 +210,7 @@ fn try_open(disk: &FakeDisk, blocks: u32) -> core::result::Result<Open, Unusable
 
 /// Open a disk with fewer bits than it has blocks.
 fn open_with_bits(disk: &FakeDisk, blocks: u32, bits: u32) -> core::result::Result<Open, Unusable> {
+    disk.0.borrow_mut().end = blocks;
     // The tests are short-lived, and so is what they leak.
     let bitmap = || vec![0; bits.div_ceil(64) as usize].leak();
     // Allocated piece by piece, because it is too large for a test's stack.
@@ -225,44 +270,49 @@ fn collect(disk: &FakeDisk, pointer: Pointer, level: usize, blocks: &mut BTreeSe
 fn audit(volume: &Open) {
     let mut current: BTreeSet<u32> = (0..SLOTS).collect();
     for table in volume.root.tables {
-        collect(&volume.disk, table, 0, &mut current);
+        collect(volume.disk.disk(), table, 0, &mut current);
     }
     for entry in volume.tables.files.iter().flatten() {
         let Record {
             contents, height, ..
         } = entry.record;
-        collect(&volume.disk, contents, height, &mut current);
+        collect(volume.disk.disk(), contents, height, &mut current);
     }
     let marked: BTreeSet<u32> = (0..volume.blocks)
         .filter(|&block| volume.usage.is_current(block))
         .collect();
     // A disk that fails makes the store forget blocks.
-    let exact = current == marked || volume.disk.has_failed();
+    let exact = current == marked || volume.disk.disk().has_failed();
     assert!(exact && current.is_subset(&marked), "wrong blocks in use");
 
     let committed = (0..SLOTS).find_map(|slot| {
-        let page = volume.disk.page(slot);
+        let page = volume.disk.disk().page(slot);
         let root = Root::decode(&page, slot, volume.blocks).ok().flatten();
         root.filter(|root| root.generation == volume.root.generation)
     });
     let committed = committed.expect("the last commit is gone");
     let mut fixed = [committed.slot()].into();
     for table in committed.tables {
-        collect(&volume.disk, table, 0, &mut fixed);
-        let page = volume.disk.page(table.block);
+        collect(volume.disk.disk(), table, 0, &mut fixed);
+        let page = volume.disk.disk().page(table.block);
         for index in 0..RECORDS {
             if table.is_null() {
                 break;
             }
             let record = Record::decode(&page, index, volume.blocks).expect("a good record");
             if let Some(record) = record {
-                collect(&volume.disk, record.contents, record.height, &mut fixed);
+                collect(
+                    volume.disk.disk(),
+                    record.contents,
+                    record.height,
+                    &mut fixed,
+                );
             }
         }
     }
     let used = marked.union(&fixed).count() as u32;
     assert_eq!(volume.usage.free(), volume.blocks - used);
-    volume.disk.0.borrow_mut().fixed = fixed;
+    volume.disk.disk().0.borrow_mut().fixed = fixed;
 }
 
 fn sync(volume: &mut Open) -> Result<()> {
@@ -764,6 +814,106 @@ fn damaged_contents_are_never_returned() {
     // Replacing all of it needs nothing from the old block.
     write(&mut volume, file, 0, &[9; BLOCK]).unwrap();
     assert_eq!(read(&mut volume, file, 0, 1).unwrap(), [9]);
+}
+
+/// A block that arrived damaged is not kept.
+#[test]
+fn a_second_attempt_asks_the_disk_again() {
+    let disk = FakeDisk::default();
+    let mut volume = open(&disk, 300);
+    let (file, _) = volume.find(name("a"), true).unwrap();
+    write(&mut volume, file, 0, b"a").unwrap();
+    sync(&mut volume).unwrap();
+    let mut volume = open(&disk, 300);
+    let (file, _) = volume.find(name("a"), false).unwrap();
+    let block = volume.slot(file).unwrap().1.contents.block;
+    let good = disk.page(block);
+    disk.set_page(block, &[1; BLOCK]);
+    assert_eq!(read(&mut volume, file, 0, 1), Err(Failure::Device));
+    disk.set_page(block, &good);
+    assert_eq!(read(&mut volume, file, 0, 1).unwrap(), b"a");
+}
+
+/// Reading ahead makes no file depend on the blocks of another.
+#[test]
+fn a_block_that_cannot_be_read_concerns_only_its_file() {
+    const FILES: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+    let disk = FakeDisk::default();
+    let mut volume = open(&disk, 300);
+    let files = FILES.map(|text| {
+        let (file, _) = volume.find(name(text), true).unwrap();
+        write(&mut volume, file, 0, text.as_bytes()).unwrap();
+        file
+    });
+    let bad = volume.slot(files[4]).unwrap().1.contents.block;
+    disk.0.borrow_mut().unreadable.insert(bad);
+    for (file, text) in files.into_iter().zip(FILES) {
+        let expected = if text == "e" {
+            Err(Failure::Device)
+        } else {
+            Ok(text.as_bytes().to_vec())
+        };
+        assert_eq!(read(&mut volume, file, 0, 1), expected, "{text}");
+    }
+}
+
+/// A request that fails may have changed the memory or the disk.
+#[test]
+fn nothing_is_held_after_a_failure() {
+    let disk = FakeDisk::default();
+    disk.0.borrow_mut().end = 100;
+    for block in 0..10 {
+        disk.set_page(block, &[block as u8; BLOCK]);
+    }
+    let mut batch = Batch::new(disk.clone(), 100);
+    let mut page = [0; BLOCK];
+    batch.read(2, &mut page).unwrap();
+    disk.fails(true, 0);
+    assert_eq!(batch.read(3, &mut page), Err(Failure::Device));
+    disk.go_on();
+    batch.read(2, &mut page).unwrap();
+    assert_eq!(page, [2; BLOCK]);
+
+    batch.write(5, &[50; BLOCK]).unwrap();
+    disk.fails(false, 0);
+    assert_eq!(batch.settle(), Err(Failure::Device));
+    batch.read(5, &mut page).unwrap();
+    assert_eq!(page, disk.page(5));
+    assert_ne!(page, [50; BLOCK]);
+}
+
+#[test]
+fn every_free_block_is_found() {
+    let mut bits = [[0; 2]; 2];
+    let [current, committed] = &mut bits;
+    let mut usage = Usage::new([current, committed], 128);
+    while usage.take().is_some() {}
+    // Some are behind the last one that was found, others before it.
+    for block in [SLOTS, 63, 64, 100, 70, 127, 5] {
+        usage.release(Pointer::new(block, &[0; BLOCK]));
+        assert_eq!(usage.take(), Some(block));
+    }
+}
+
+/// Neighbouring blocks move together, in both directions.
+#[test]
+fn a_large_file_takes_few_requests() {
+    let disk = FakeDisk::default();
+    let mut volume = open(&disk, 1000);
+    let (file, _) = volume.find(name("a"), true).unwrap();
+    // The blocks of each part and the map above them fill the memory once.
+    let part = [7; (MEMORY - 1) * BLOCK];
+    write(&mut volume, file, 0, &part).unwrap();
+    disk.0.borrow_mut().requests = [0; 2];
+    for at in 1..60 {
+        write(&mut volume, file, at * part.len() as u64, &part).unwrap();
+    }
+    assert_eq!(disk.0.borrow().requests, [0, 59]);
+    let all = 60 * part.len();
+    assert_eq!(read(&mut volume, file, 0, all).unwrap(), vec![7; all]);
+    // The first ones fetch only a few blocks.
+    let [reads, _] = disk.0.borrow().requests;
+    assert!(reads < 65, "{reads} requests");
 }
 
 /// Change a random byte or word, preferring places that mean something.

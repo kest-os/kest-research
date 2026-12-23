@@ -11,8 +11,8 @@ pub struct Usage<'a> {
     current: &'a mut [u64],
     committed: &'a mut [u64],
     free: u32,
-    /// The word in which the last block was found.
-    cursor: usize,
+    /// The block behind the last one that was found.
+    cursor: u32,
 }
 
 impl<'a> Usage<'a> {
@@ -39,17 +39,22 @@ impl<'a> Usage<'a> {
         self.free
     }
 
-    /// Find a free block and use it.
+    /// Find a free block and use it. Blocks that are taken one after another
+    /// are neighbours, unless others lie between them.
     pub fn take(&mut self) -> Option<u32> {
         let words = self.current.len();
-        let word = (self.cursor..words)
-            .chain(0..self.cursor)
-            .find(|&word| self.current[word] | self.committed[word] != u64::MAX)?;
-        let bit = (self.current[word] | self.committed[word]).trailing_ones();
+        let first = (self.cursor / BITS) as usize % words;
+        // Those before the cursor in its own word come last.
+        let mut skipped = (1 << (self.cursor % BITS)) - 1;
+        let (word, bit) = (first..words).chain(0..=first).find_map(|word| {
+            let used = self.current[word] | self.committed[word] | core::mem::take(&mut skipped);
+            (used != u64::MAX).then(|| (word, used.trailing_ones()))
+        })?;
         self.current[word] |= 1 << bit;
         self.free -= 1;
-        self.cursor = word;
-        Some(word as u32 * BITS + bit)
+        let block = word as u32 * BITS + bit;
+        self.cursor = block + 1;
+        Some(block)
     }
 
     /// Use a block that a pointer on the disk names. Fails if something else
