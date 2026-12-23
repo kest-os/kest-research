@@ -49,11 +49,11 @@ Disk scenarios can append `4k` or `flush-error` to `device virtio-disk` or `devi
 
 ## Compare costs
 
-Passing the test of a contract says nothing about how much work a component does. A scenario with the line `clock counted` starts emulated CPUs that take turns, and its clock advances by one nanosecond with every instruction that any of them executes. So a duration is an amount of work and does not depend on the host. Two runs differ by a few millionths, because the kernel finds out at boot how fast its clock is.
+Passing the test of a contract says nothing about how much work a component does. A scenario with the line `clock counted` starts a machine with one emulated CPU and a clock that advances by one nanosecond with every instruction. So a duration is an amount of work and does not depend on the host. Two runs differ by a few millionths, because the kernel finds out at boot how fast its clock is.
 
 [check-files-cost](../user/files/src/bin/check-files-cost.rs) does the same work with any file store and limits what each part may cost. A store that needs more fails like one that breaks a promise. If a change is worth a higher cost, raise the limit in the same change and say why. `cargo xtask test --against DIR` also shows every cost that changed by a thousandth or more.
 
-A counted cost is good for comparing two versions of the same work, not for predicting time. A real CPU executes several instructions at once, waits for memory and copies long ranges faster than this count suggests. Work on several CPUs at once counts like work on one. Devices answer in their own time, so such a scenario cannot have any. Measure the time that a change saves with `cargo xtask run --kvm`.
+A counted cost is good for comparing two versions of the same work, not for predicting time. A real CPU executes several instructions at once, waits for memory and copies long ranges faster than this count suggests. Work that several CPUs could share counts in full, because there is only one CPU. Devices answer in their own time, so such a scenario cannot have any. Measure the time that a change saves with `cargo xtask run --kvm`.
 
 ## Write a program
 

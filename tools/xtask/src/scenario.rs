@@ -10,7 +10,7 @@
 //! service NAME PROGRAM FUNCTION [ARGUMENTS]
 //!                                   a line for the services file, see init
 //! device virtio-disk                attach a device, see qemu.rs
-//! clock counted                     time passes with each instruction
+//! clock counted                     time passes with each instruction, on one CPU
 //! expect TEXT                       must appear, after the one before
 //! type TEXT                         typed at the next prompt
 //! answer QUESTION | TEXT            typed when a program asks this
@@ -279,6 +279,11 @@ fn parse(name: &str, text: &str) -> Result<Scenario, String> {
     );
     scenario.devices = devices;
     scenario.cpu = cpu;
+    if cpu == Cpu::Counted {
+        // QEMU runs the CPUs of such a machine one after the other, so more of
+        // them would only make the boot slower.
+        scenario.cpus = 1;
+    }
     scenario.script = script;
     Ok(scenario)
 }
@@ -691,9 +696,10 @@ mod tests {
             texts: vec!["a b".into(), "c".into()],
         };
         assert_eq!(scenario.expect, expect);
-        assert_eq!(scenario.cpu, Cpu::Emulated);
+        assert_eq!((scenario.cpu, scenario.cpus), (Cpu::Emulated, CPUS));
         let counted = parse("x", &text.replace("device nvme-disk", "clock counted"));
-        assert_eq!(counted.ok().unwrap().cpu, Cpu::Counted);
+        let counted = counted.ok().unwrap();
+        assert_eq!((counted.cpu, counted.cpus), (Cpu::Counted, 1));
         for (name, bad) in [
             ("Bad", text.to_owned()),
             ("x", text.replace("code 3\n", "")),

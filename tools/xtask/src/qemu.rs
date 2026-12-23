@@ -26,6 +26,12 @@ const DEADLINE: Duration = Duration::from_secs(40);
 /// How long the CPU has to stop after the final record.
 const HALT_DEADLINE: Duration = Duration::from_secs(2);
 
+/// How long a machine with a counted clock may print nothing before the runner
+/// connects to its monitor. Without that, about one boot in a hundred stops in
+/// the firmware and never goes on: QEMU's main thread sleeps while the emulated
+/// CPU waits for it. A connection to the monitor wakes that thread.
+const SILENCE: Duration = Duration::from_millis(10);
+
 /// Where supported Linux distributions install OVMF (UEFI firmware) and its
 /// variable template.
 const FIRMWARE: [(&str, &str); 3] = [
@@ -65,10 +71,12 @@ pub struct Guest<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Cpu {
     Emulated,
-    /// Emulated CPUs that take turns, and a clock that advances by one
-    /// nanosecond with every instruction. Without devices the same work takes
-    /// the same time on every run, up to a few millionths. The kernel finds
-    /// out at boot how fast its clock is, and that differs a little.
+    /// One emulated CPU and a clock that advances by one nanosecond with every
+    /// instruction, so the same work takes the same time on every run. The
+    /// machine has no devices, because a device answers when the host is ready
+    /// and not after a fixed number of instructions. Runs still differ by a
+    /// few millionths, because the kernel measures at boot how fast its clock
+    /// is.
     Counted,
     /// The CPU of this machine.
     Host,
@@ -423,8 +431,18 @@ pub fn boot(
     let mut seen = 0;
     let end = loop {
         let remaining = DEADLINE.saturating_sub(started.elapsed());
-        match machine.serial.recv_timeout(remaining) {
+        let patience = match guest.cpu {
+            Cpu::Counted => remaining.min(SILENCE),
+            Cpu::Emulated | Cpu::Host => remaining,
+        };
+        match machine.serial.recv_timeout(patience) {
             Ok(chunk) => bytes.extend(chunk),
+            Err(RecvTimeoutError::Timeout) if patience < remaining => {
+                // This may fail, because QEMU is still starting or has
+                // ended. Then there is nothing to wake.
+                let _ = Monitor::connect(&control);
+                continue;
+            }
             Err(RecvTimeoutError::Timeout) => {
                 let cpus = Monitor::connect(&control)
                     .map_err(Into::into)
