@@ -41,7 +41,37 @@ Open a PR against `main` explaining what changed and why. Justify changes to uns
 
 ## Writing
 
-Keep documentation accurate and give each fact one home. Link to it or test that the copies agree. Explain reasons, invariants and setup. Keep comments focused on why. Name meaningful constants and use the [glossary](#glossary). Keep dates, milestones, history and plans out of code and docs.
+Write for a programmer who cloned Kest an hour ago. They know Rust and use Linux, but they do not know Kest's terms or PC hardware. This applies to the README, docs, comments and messages. Use plain technical English, like this:
+
+> Drivers, filesystems, and system services run as isolated user-space processes, and most can be restarted without a reboot.
+
+- Read the code first. Check every claim against it, including the ones already in the text. Run every command you show. If you cannot find the reason for something, ask or leave it out. Never guess.
+- Explain fewer things, but explain them properly. Cut what the reader does not need for using or changing this part of Kest. Do not squeeze the same facts into fewer words. If a rewrite gets longer, look for more to cut.
+- Join a fact to its reason with "because", "so" or "but". A row of short, flat statements makes the reader guess how they connect.
+- Make sure the reader can tell what each "it", "one" or "other" stands for. If not, repeat the noun.
+- State facts. Leave out slogans, sayings, jokes, clever phrasing and praise such as "powerful" or "robust". Write "most" or "some" when "all" is not true.
+- Use the [glossary](#glossary). Explain a term in ordinary words the first time a page uses it.
+- Give each fact one home. Link to it or test that the copies agree. Keep dates, milestones, history and plans out of code and docs.
+
+### Docs
+
+Start with what something is and what it is for. Then explain how it works and why. Give an example where a general statement is hard to picture: a command and its output, a number or a failure the reader could run into. Say plainly what does not work yet.
+
+The README only says what Kest is, what works, what does not and how to run it. Everything else belongs in `docs`.
+
+> **Unclear:** Creating a budget moves its whole limit out of the parent. A charge that fits therefore never fails because another program used the memory.
+>
+> **Clear:** The shell gives each program a budget with half of the memory it has left. That memory is set aside at once, so a program that takes all it can get, like `greedy`, only uses up its own share.
+
+### Comments
+
+Explain what the code cannot show: the reason, or what would go wrong otherwise. If the code already says it, leave the comment out. A comment must make sense to someone who reads only that function. Name meaningful constants.
+
+> **Unclear:** A damaged list must not lead in circles.
+>
+> **Clear:** A faulty device could link its capability list into a loop, so stop after as many entries as fit in its configuration space.
+
+Before you finish, read the text once as that programmer and rewrite every sentence you had to read twice. Fix the text around code you change, but leave unrelated text for its own PR.
 
 ## Testing
 
