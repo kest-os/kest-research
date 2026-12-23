@@ -1,0 +1,5 @@
+main hello
+service a:b,b sleep - 100
+service b sleep - 100
+expect init: a lists `b` twice
+code 204

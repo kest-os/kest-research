@@ -65,7 +65,16 @@ Choose a [contract](architecture.md#contracts) and implement its trait. For exam
 
 Read every promise even if the tests pass. If a promise changes, update its test and [show that the test can fail](#prove-that-the-tests-notice). For a file store, also check [cost](#compare-costs) and read a [saved disk](../user/files/src/treefs/saved-disk.txt) in a host test. Keep old disks when adding a new format.
 
-For interactive boots, [services.txt](../user/init/services.txt) lists one service per line. Use the same fields as in a scenario, omitting the word `service`. [Order affects access](architecture.md#services).
+For interactive boots, [services.txt](../user/init/services.txt) lists one service per line. Use the same fields as in a scenario, omitting the word `service`.
+
+To let a service call another, put the names it needs after its own name, separated by commas. For example, these lines let the file store call the disk driver. The driver gets no other listed service.
+
+```text
+service files:block treefs -
+service block ramdisk - 16384
+```
+
+Use a unique name of one to eight bytes. Avoid whitespace, `:`, `,`, `=` and the reserved names `space`, `budget`, `console`, `listen`, `pci`, `bundle`, `system` and `input`. Init rejects empty, repeated or missing dependencies and cycles. [Access survives reordering and restarts](architecture.md#services).
 
 ## Run a Linux program
 

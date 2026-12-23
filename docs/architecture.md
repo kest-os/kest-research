@@ -85,11 +85,15 @@ The [shell](../user/shell/src/main.rs) runs one foreground job and up to eight b
 
 ### Services
 
-A service is a program that answers requests from other programs. Order matters in [services.txt](../user/init/services.txt). Each service gets a channel to every service listed before it. For example, the file store can call the disk driver because the driver starts first.
+A service is a program that answers requests from other programs. In [services.txt](../user/init/services.txt), `files:block treefs -` gives TreeFS a channel to the disk driver. Moving the line above the driver changes nothing about access. Init creates all the channels before starting the listed services.
+
+A service gets a channel to each [peer it names](testing.md#limits-and-contracts). A client of `files` must name `block` separately to call the driver itself. Each service also gets the console and a channel to receive requests. A driver gets access to its assigned PCI function. The main program, normally the shell, gets all listed services.
 
 If a service exits, init reuses its channel for the replacement. Undelivered calls can reach the replacement. A caller whose request was already delivered gets [`Lost`](#channels).
 
-If a service fails nine times without running for more than a minute between failures, init stops restarting it. Clients then get `Gone`. Replacing a disk driver also stops the file store, but that stop doesn't count as a failure of the store.
+If a service fails nine times without running for more than a minute between failures, init stops restarting it. Clients then get `Gone`. Init cannot restart a client that needs the missing channel.
+
+A deliberate restart doesn't count as a failure. When a service stops, init also excuses the next exit of each service that lists it directly. For example, replacing the disk driver can make the file store exit. That exit doesn't count against the store's restart limit.
 
 The machine stops if init, the shell or the PCI service exits, or if init gives up restarting the console. Init avoids waiting on services, even to print a message. Otherwise it could get stuck waiting for the very service it needs to restart.
 

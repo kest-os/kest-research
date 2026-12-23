@@ -4,7 +4,7 @@ device virtio-random
 device virtio-network
 service random virtio-random 00:04.0
 service net virtio-net 00:07.0
-service inet inet - 10.0.2.15/24 10.0.2.2
+service inet:net,random inet - 10.0.2.15/24 10.0.2.2
 expect 10.0.2.99: no answer 1
 expect 10.0.2.99: no answer 4
 code 1

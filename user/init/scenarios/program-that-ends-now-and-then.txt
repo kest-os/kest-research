@@ -1,13 +1,13 @@
 # check-ends fails eight times within 40 seconds, and init would give up on it
 # after one more. It then runs for more than a minute, so init must count from
 # zero again. It must do so although the end at 110 seconds is no failure:
-# sleep, a service before it, has ended at 100 seconds. The end at 115 seconds
+# sleep, its dependency, has ended at 100 seconds. The end at 115 seconds
 # is the first new failure. With a counted clock the test does not have to
 # wait, because time jumps ahead while every program sleeps.
 clock counted
 main sleep 130
 service first sleep - 100
-service second check-ends - 5 10 15 20 25 30 35 40 110 115
+service second:first check-ends - 5 10 15 20 25 30 35 40 110 115
 expect init: restarted check-ends
 expect init: restarted check-ends
 expect init: restarted check-ends

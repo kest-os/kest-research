@@ -2,7 +2,7 @@
 # store directly, to look at the same files from outside.
 main check-files-within
 service block ramdisk - 16384
-service store treefs -
-service files within - a/b
+service store:block treefs -
+service files:store within - a/b
 expect checks passed=
 code 0

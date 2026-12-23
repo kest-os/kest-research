@@ -1,0 +1,4 @@
+main hello
+service console sleep - 100
+expect init: invalid service name `console`
+code 204

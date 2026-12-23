@@ -1,0 +1,5 @@
+promise init: services can call exactly their declared peers across restarts
+scenario service-access-forward
+file user/init/src/main.rs
+- if service.peers[slot] {
++ if slot < index {

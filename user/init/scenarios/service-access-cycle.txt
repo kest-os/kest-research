@@ -1,0 +1,6 @@
+main hello
+service a:b sleep - 100
+service b:c sleep - 100
+service c:a sleep - 100
+expect init: cycle in service dependencies
+code 204

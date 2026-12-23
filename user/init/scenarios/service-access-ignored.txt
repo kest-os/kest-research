@@ -1,0 +1,10 @@
+# An ignored declaration leaves a gap between the client and its peer.
+main check-services
+service top:middle,side check-services - top
+service invalid sleep
+service middle:base check-services - middle
+service side check-services - side
+service base check-services - base
+expect init: ignored `invalid sleep`: expected a PCI address or '-'
+expect checks passed=1 failed=0
+code 0

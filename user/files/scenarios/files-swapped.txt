@@ -2,6 +2,6 @@
 # plays a store that is replaced each time someone attaches memory.
 main check-files-swapped
 service store check-files-swapped -
-service files within - a/b
+service files:store within - a/b
 expect checks passed=
 code 0

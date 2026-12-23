@@ -1,7 +1,7 @@
 device virtio-random
 service random virtio-random 00:04.0
 service block ramdisk - 16384
-service files treefs -
+service files:block treefs -
 type with bundle,random,files=shared linux check-linux-lock hold &
 type with bundle,random,files=shared linux check-linux-lock try
 type exit

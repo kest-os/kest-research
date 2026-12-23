@@ -1,5 +1,5 @@
 random virtio-random 00:04.0
 block virtio-block 00:05.0
-files treefs -
+files:block treefs -
 net virtio-net 00:07.0
-inet inet - 10.0.2.15/24 10.0.2.2
+inet:net,random inet - 10.0.2.15/24 10.0.2.2
