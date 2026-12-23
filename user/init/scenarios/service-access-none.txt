@@ -1,0 +1,7 @@
+main check-services none
+service base check-services - base
+service side check-services - side
+service middle check-services - middle
+service top check-services - top
+expect checks passed=1 failed=0
+code 0

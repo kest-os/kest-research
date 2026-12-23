@@ -3,6 +3,6 @@
 clock counted
 main check-files-cost
 service block ramdisk - 16384
-service files treefs -
+service files:block treefs -
 expect checks passed=
 code 0

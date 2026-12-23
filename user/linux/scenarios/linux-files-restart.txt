@@ -3,7 +3,7 @@ device virtio-random
 device virtio-disk
 service random virtio-random 00:04.0
 service block virtio-block 00:05.0
-service files treefs -
+service files:block treefs -
 type with bundle,random,files linux notes-linux
 type with bundle,random,files linux notes-linux --sync buy milk
 type restart files

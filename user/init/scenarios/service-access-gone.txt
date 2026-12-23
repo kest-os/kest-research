@@ -1,0 +1,10 @@
+# Once init gives up on a provider it cannot give a replacement client
+# the declared channel. The client ends after the provider has gone.
+clock counted
+main sleep 10
+service a sleep - 0
+service b:a check-ends - 5
+expect init: stopped restarting sleep: restart limit reached
+expect init: check-ends ended with 0
+expect init: stopped restarting check-ends: replacement failed to start
+code 0

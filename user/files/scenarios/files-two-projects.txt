@@ -2,7 +2,7 @@
 # writes, and another takes its place. The store is replaced twice. The first
 # program goes on with each new store and finds what it had synced.
 service block ramdisk - 16384
-service files treefs -
+service files:block treefs -
 type with files=projects/one check-files-together first &
 type with files=projects/two check-files-together second &
 answer The second program is busy. | stop 2

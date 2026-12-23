@@ -1,0 +1,5 @@
+main hello
+service a sleep - 100
+service a sleep - 100
+expect init: duplicate service name `a`
+code 204

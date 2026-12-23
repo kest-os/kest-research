@@ -4,7 +4,7 @@ device virtio-random
 device virtio-disk
 service random virtio-random 00:04.0
 service block virtio-block 00:05.0
-service store treefs -
-service files within - some/where
+service store:block treefs -
+service files:store within - some/where
 expect linux files: passed=34 failed=0
 code 0

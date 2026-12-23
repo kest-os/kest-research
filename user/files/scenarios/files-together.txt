@@ -1,7 +1,7 @@
 # Two programs use the store at the same time. One of them is stopped while it
 # writes. The other goes on, and its file always holds what it wrote.
 service block ramdisk - 16384
-service files treefs -
+service files:block treefs -
 type with files check-files-together first &
 type with files check-files-together second &
 answer The second program is busy. | stop 2

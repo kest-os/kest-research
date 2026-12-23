@@ -1,0 +1,16 @@
+# Only a declared dependency can excuse the ninth exit at 50 seconds.
+clock counted
+main sleep 60
+service second:first check-ends - 5 10 15 20 25 30 35 40 50
+service first sleep - 45
+expect init: restarted check-ends
+expect init: restarted check-ends
+expect init: restarted check-ends
+expect init: restarted check-ends
+expect init: restarted check-ends
+expect init: restarted check-ends
+expect init: restarted check-ends
+expect init: restarted check-ends
+expect init: restarted sleep
+expect init: restarted check-ends
+code 0

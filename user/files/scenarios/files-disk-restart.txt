@@ -1,8 +1,8 @@
 # The client keeps running while the store discovers that its driver is gone.
 main check-files-restart
 device virtio-disk
+service files:block treefs -
 service block virtio-block 00:05.0
-service files treefs -
 expect init: restarted virtio-block
 expect init: treefs ended with 2
 expect init: restarted treefs

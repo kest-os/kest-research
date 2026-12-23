@@ -1,16 +1,18 @@
 //! `init` starts the console driver, services and main program. It gives
 //! the serial port to the driver and a console channel to its clients.
 //!
-//! Each line in the bundle's `services` file names a service, its program,
-//! a PCI address (or `-` for no device) and any arguments.
+//! Each line in the bundle's `services` file names a service and the peers
+//! it can call, its program, a PCI address (or `-`) and any arguments.
+//! For example, `files:block treefs -` lets TreeFS call only `block`
+//! besides the console. The main program can call all services.
 //!
-//! `init` gives each service a channel to every earlier service. The main
-//! program can call them all. When a service exits, `init` resets its device
-//! before starting a replacement on the same channel. When the main program
-//! exits, `init` stops the machine with its exit code.
+//! When a service exits, `init` resets its device before starting a
+//! replacement on the same channel. When the main program exits, `init`
+//! stops the machine with its exit code.
 #![no_std]
 #![no_main]
 
+mod access;
 mod log;
 mod reset;
 
@@ -78,9 +80,11 @@ struct Service {
     function: u64,
     arguments: &'static str,
     channel: Channel,
+    /// Indexed by the same slots as the service badges, even after a restart.
+    peers: [bool; SERVICES],
     budget: Option<Budget>,
     failures: Failures,
-    /// Losing an earlier service can force this one to exit. For example,
+    /// Losing a dependency can force this one to exit. For example,
     /// the file store stops when its disk driver does. Exclude that exit
     /// from the restart limit.
     excused: bool,
@@ -169,7 +173,9 @@ impl System {
         let Ok(mut driver) = self.start_console() else {
             return NO_CONSOLE;
         };
-        let mut services = self.services();
+        let Some(mut services) = self.services() else {
+            return NO_SERVICE;
+        };
         let functions = services.iter().flatten().any(|s| s.function != 0);
         let pci = match functions.then(|| self.start_pci()).transpose() {
             Ok(pci) => pci,
@@ -290,16 +296,22 @@ impl System {
 
     /// A rejected line still occupies a slot so later service badges keep
     /// their original indices.
-    fn services(&self) -> [Option<Service>; SERVICES] {
+    fn services(&self) -> Option<[Option<Service>; SERVICES]> {
         let text = self.file(SERVICES_FILE).unwrap_or(b"");
-        let text = core::str::from_utf8(text).unwrap_or("");
+        let Ok(text) = core::str::from_utf8(text) else {
+            self.log.line(format_args!("services must be UTF-8"));
+            return None;
+        };
         let mut lines = text.lines().filter(|line| !line.trim().is_empty());
         let mut taken = [0; SERVICES];
-        let services = core::array::from_fn(|index| {
-            let line = lines.next()?;
+        let mut services = [const { None }; SERVICES];
+        let mut peers = [None; SERVICES];
+        for (index, line) in lines.by_ref().take(SERVICES).enumerate() {
             let mut words = line.splitn(4, ' ');
             let mut word = || words.next().unwrap_or("");
-            let (name, program, function) = (word(), word(), word());
+            let (declaration, program, function) = (word(), word(), word());
+            let mut names = declaration.splitn(2, ':');
+            let name = names.next().unwrap_or("");
             let function = match function {
                 "-" => Some(0),
                 address => pci::parse_address(address),
@@ -308,34 +320,37 @@ impl System {
                 self.log.line(format_args!(
                     "ignored `{line}`: expected a PCI address or '-'"
                 ));
-                return None;
+                continue;
             };
             // Only one driver may configure a given PCI function.
             if function != 0 && taken.contains(&function) {
                 self.log.line(format_args!(
                     "ignored `{line}`: PCI function already assigned"
                 ));
-                return None;
+                continue;
             }
             taken[index] = function;
-            Some(Service {
+            peers[index] = names.next();
+            services[index] = Some(Service {
                 name,
                 program,
                 function,
                 arguments: words.next().unwrap_or(""),
                 channel: self.budget.channel().ok()?,
+                peers: [false; SERVICES],
                 budget: None,
                 failures: Failures::default(),
                 excused: false,
                 asked: None,
-            })
-        });
+            });
+        }
         for line in lines {
             self.log.line(format_args!(
                 "ignored `{line}`: limit of {SERVICES} services"
             ));
         }
-        services
+        access::resolve(&mut services, peers, &self.log)?;
+        Some(services)
     }
 
     /// Stop the service. The PCI service holds its buffers until the device
@@ -356,8 +371,10 @@ impl System {
         };
         let _ = budget.destroy();
         let function = service.function;
-        for later in services[index + 1..].iter_mut().flatten() {
-            later.excused = true;
+        for client in services.iter_mut().flatten() {
+            if client.peers[index] {
+                client.excused = true;
+            }
         }
         match resets.filter(|_| function != 0) {
             Some(resets) => resets.request(index, function),
@@ -440,9 +457,8 @@ impl System {
         channel.client(0)
     }
 
-    /// Start a service, if there is one at `index`. It receives its end of
-    /// the channel, the services before it and, if it drives a function, a
-    /// channel that reaches only that one.
+    /// Services can call a peer listed after them. Its channel already
+    /// exists, so the call waits until the peer starts.
     fn start_service(
         &self,
         index: usize,
@@ -456,20 +472,25 @@ impl System {
         let badge = SERVICE + index as u64;
         let supervisor = self.supervisor.client(badge)?;
         let file = self.file(service.program).ok_or(Error::Gone)?;
-        let mut grants = [("", 0); 3 + SERVICES];
+        // Keep the handles until every grant is ready. A peer that init
+        // has given up restarting can no longer supply its channel.
+        let mut channels = [const { None }; 3 + SERVICES];
         let listen = rights::RECEIVE | rights::SIGNAL | rights::DUPLICATE;
-        let listen = service.channel.duplicate(listen)?;
-        grants[0] = (NAME, self.console.client(badge)?.into_raw());
-        grants[1] = (startup::LISTEN, listen.into_raw());
-        let mut count = 2;
+        channels[0] = Some((NAME, self.console.client(badge)?));
+        channels[1] = Some((startup::LISTEN, service.channel.duplicate(listen)?));
         if let Some(pci) = pci.filter(|_| service.function != 0) {
-            let function = pci.badged(rights::CALL, service.function)?;
-            grants[count] = (pci::NAME, function.into_raw());
-            count += 1;
+            channels[2] = Some((pci::NAME, pci.badged(rights::CALL, service.function)?));
         }
-        for earlier in services[..index].iter().flatten() {
-            let channel = earlier.channel.client(badge)?;
-            grants[count] = (earlier.name, channel.into_raw());
+        for (slot, peer) in services.iter().enumerate() {
+            if service.peers[slot] {
+                let peer = peer.as_ref().ok_or(Error::Gone)?;
+                channels[3 + slot] = Some((peer.name, peer.channel.client(badge)?));
+            }
+        }
+        let mut grants = [("", 0); 3 + SERVICES];
+        let mut count = 0;
+        for (name, channel) in channels.into_iter().flatten() {
+            grants[count] = (name, channel.into_raw());
             count += 1;
         }
         let launch = Launch {
