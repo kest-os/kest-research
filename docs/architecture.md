@@ -146,7 +146,7 @@ The loader, Limine, reads the kernel and a file with all programs from the boot 
 
 The file with all programs is called the [bundle](../abi/src/bundle.rs). It is loaded together with the kernel, so programs can start before there is a driver for any disk. The kernel starts only one program from it, [init](../user/init/src/main.rs), and gives it handles to the first budget, the machine and the bundle.
 
-init starts the [console driver](../user/console/src/main.rs), then the drivers and services, and then the [shell](../user/shell/src/main.rs). It gives each one only what it needs. The console driver gets the serial port and its interrupt, for example, and no other device. The shell gets most of the memory and may ask init to restart a service. When the shell ends, init stops the machine.
+init starts the [console driver](../user/console/src/main.rs), then the drivers and services, and then the [shell](../user/shell/src/main.rs). It gives each one only what it needs. The console driver gets the serial port and its interrupt, for example, and no other device. The shell gets most of the memory and may ask init to restart a service. It can run one program in front, which gets what you type, and up to eight in the background. When the shell ends, init stops the machine.
 
 A program finds its handles by name in a read-only [startup page](../abi/src/startup.rs). It has no other handles.
 

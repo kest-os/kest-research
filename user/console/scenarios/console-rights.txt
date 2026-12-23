@@ -1,8 +1,11 @@
-# The shell starts a program that reads one letter. A service must not be able
-# to read it, and only the shell may wait for Ctrl-C.
+# The shell starts a program that reads one letter. A program in the background
+# and a service must not be able to read it, and only the shell may wait for
+# Ctrl-C.
 service rights check-rights -
-type with rights check-rights
+type check-rights behind &
+answer job 1: check-rights: exit | with rights check-rights
 answer Type a letter. | x
 type exit
+expect job 1: check-rights: exit 0
 expect checks passed=2 failed=0
 code 0

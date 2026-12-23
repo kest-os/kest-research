@@ -21,6 +21,10 @@ name = "check-files-restart"
 test = false
 
 [[bin]]
+name = "check-files-together"
+test = false
+
+[[bin]]
 name = "treefs"
 test = false
 

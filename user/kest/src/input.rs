@@ -1,13 +1,13 @@
 //! Reading the console without waiting for it.
 //!
-//! A read waits until someone types. So that the other calls go on, a
-//! second thread does it and reports with a signal.
+//! A read waits until someone types. So that the rest of the program goes on,
+//! a second thread does it and reports with a signal.
 
+use crate::console::{CHUNK, Console, NAME, pack, unpack};
+use crate::object::{Budget, Channel, Message, Space};
+use crate::startup::{self, Own};
+use crate::{Error, FOREVER, Result, rights, thread};
 use core::sync::atomic::{AtomicU64, Ordering};
-use kest::console::{CHUNK, Console, NAME, pack, unpack};
-use kest::object::{Budget, Channel, Message, Space};
-use kest::startup::{self, Own};
-use kest::{Error, FOREVER, Result, rights, thread};
 
 /// The signal that something was typed, or that the console is gone.
 pub const ARRIVED: u64 = 1;
@@ -27,6 +27,8 @@ pub struct Input {
 }
 
 impl Input {
+    /// Start the thread. It sends [`ARRIVED`] to `events`. A program can only
+    /// have one such thread.
     pub fn start(space: &Space, budget: &Budget, events: &Channel) -> Result<Self> {
         let wanted = budget.channel()?;
         let hear = wanted.duplicate(rights::RECEIVE)?;
@@ -78,5 +80,5 @@ extern "C" fn read(_: u64) -> ! {
         LENGTH.store(length as u64, Ordering::Release);
         let _ = events.signal(ARRIVED);
     }
-    kest::end_thread()
+    crate::end_thread()
 }

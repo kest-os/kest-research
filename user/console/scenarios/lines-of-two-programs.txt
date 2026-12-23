@@ -1,0 +1,9 @@
+# The shell starts two programs that print at the same time.
+type talk the first &
+ahead talk the second
+ahead exit
+expect the second says line 2 of 30, all in one piece
+expect the second says line 9 of 30, all in one piece
+expect the second says line 16 of 30, all in one piece
+expect the second says line 23 of 30, all in one piece
+code 0

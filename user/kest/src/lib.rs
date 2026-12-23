@@ -20,6 +20,7 @@ mod clients;
 pub mod console;
 pub mod elf;
 pub mod files;
+pub mod input;
 pub mod launch;
 pub mod map;
 pub mod net;

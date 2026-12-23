@@ -1,7 +1,8 @@
 //! Tests who may do what at the console.
 //!
-//! The shell starts one copy of this program, which waits for someone to type.
-//! Another copy is a service, which may do less. It tries when it is called.
+//! The shell starts one copy of this program in front, which waits for someone
+//! to type. Another copy is a service, and with the argument `behind` one runs
+//! in the background. Both of them may do less.
 #![no_std]
 #![no_main]
 
@@ -23,10 +24,13 @@ const READING: &str = "only the program in front can read what is typed";
 const CTRL_C: &str = "only the main program can wait for Ctrl-C";
 
 fn main() -> u64 {
-    match startup::grant(LISTEN) {
-        Some(listen) => serve(&Channel::from_raw(listen)) as u64,
-        None => u64::from(matches!(check(), Err(Broken))),
+    if let Some(listen) = startup::grant(LISTEN) {
+        return serve(&Channel::from_raw(listen)) as u64;
     }
+    if startup::arguments() == b"behind" {
+        return u64::from(matches!(check_behind(), Err(Broken)));
+    }
+    u64::from(matches!(check(), Err(Broken)))
 }
 
 /// Tell the caller whether this service was refused to read and to wait.
@@ -78,6 +82,15 @@ fn refused(ask: extern "C" fn(u64) -> !) -> bool {
     // It has already ended if it was refused.
     let _ = asking.destroy();
     REFUSED.load(Ordering::Relaxed)
+}
+
+/// Say nothing unless a promise is broken, because the copy in front reports.
+fn check_behind() -> core::result::Result<(), Broken> {
+    let report = Report::new("console", 0);
+    let read = ensure(refused(read), "one in the background could read");
+    report.still(READING, read)?;
+    let wait = ensure(refused(wait), "one in the background could wait");
+    report.still(CTRL_C, wait)
 }
 
 fn check() -> core::result::Result<(), Broken> {
