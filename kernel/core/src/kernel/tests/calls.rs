@@ -142,7 +142,12 @@ impl Rig {
     }
 
     pub fn child_with(&mut self, supervisor: u64, share: u64) -> Child {
-        let budget = self.make(Call::BudgetCreate, &[self.budget, 40, 40, share]);
+        self.child_of([40, 40, share], supervisor)
+    }
+
+    /// The same with a budget of so many frames, objects and shares.
+    pub fn child_of(&mut self, [frames, objects, share]: [u64; 3], supervisor: u64) -> Child {
+        let budget = self.make(Call::BudgetCreate, &[self.budget, frames, objects, share]);
         let space = self.make(Call::SpaceCreate, &[budget, supervisor]);
         let thread = self.make(Call::ThreadCreate, &[space, 0x1000, 0x2000, 7]);
         let index = crate::kernel::slots::unpack(thread);

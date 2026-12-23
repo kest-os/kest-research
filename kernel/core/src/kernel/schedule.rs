@@ -280,6 +280,16 @@ impl<H: Hardware> Kernel<'_, H> {
         }
     }
 
+    /// A budget that ends returns its share to the one that it was taken
+    /// from. That counts from the next lap on, because the time of this one
+    /// may be used up.
+    pub(super) fn take_back(&mut self, budget: Index, share: u64) {
+        let (lap, left) = (self.lap, self.time_left(budget));
+        let budget = self.slots.budget_mut(budget);
+        budget.given -= share;
+        (budget.lap, budget.left) = (lap, left);
+    }
+
     /// Whether a budget has begun its turn and not used it up.
     fn is_on_turn(&self, budget: Index) -> bool {
         let &Budget { lap, left, .. } = self.slots.budget(budget);
@@ -497,20 +507,26 @@ impl<H: Hardware> Kernel<'_, H> {
             let budget = self.ring.first;
             let index = self.slots.budget(budget).runnable.first;
             let Thread { turn, slice, .. } = *self.slots.thread(index);
-            let paused = self.slots.resolve(turn);
+            let turn = if turn == Ref::default() {
+                Some(budget)
+            } else {
+                self.slots.resolve(turn)
+            };
             self.dequeue(index);
             // A thread that was lent a turn may have brought its budget to
             // the front. If that has yet to have its own turn, it stays.
             if self.time_left(budget) == 0 {
                 self.go_last(budget);
             }
-            let turn = paused.unwrap_or(budget);
-            if turn == budget || self.time_left(turn) > 0 {
+            if let Some(turn) = turn
+                && (turn == budget || self.time_left(turn) > 0)
+            {
                 self.begin_turn(turn, slice, now);
                 return index;
             }
-            // Others have used up the turn that it was lent. It has lost its
-            // place in front, but not its own turn.
+            // Others have used up the turn that it was lent, or whoever lent
+            // it has ended. It has lost its place in front, but not its own
+            // turn.
             self.enqueue(index, false);
         }
     }
