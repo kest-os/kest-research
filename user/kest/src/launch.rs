@@ -34,7 +34,9 @@ impl Launch<'_> {
         let started = self.build(file, grants);
         if started.is_err() {
             for &(_, handle) in grants {
-                // Those that already moved are no longer valid here.
+                // The new program may already have received some of them. Then
+                // the number is not valid here any more, and closing it does
+                // nothing.
                 drop(Channel::from_raw(handle));
             }
         }

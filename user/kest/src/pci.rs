@@ -1,9 +1,13 @@
-//! The PCI service: how a driver reaches the one function it was given.
+//! The PCI service, through which a driver reaches its device.
 //!
-//! Of all services, only this one holds the machine. It lends a driver the registers and
-//! interrupts of one function, and buffers that the function may write to.
-//! The service keeps those buffers until it has stopped the function, so
-//! nothing is ever written to memory that already belongs to someone else.
+//! PCI connects most devices of a PC. A device has one or more functions, and
+//! each works like a device of its own. A driver gets one function: its
+//! registers, its interrupts and buffers that it can read and write.
+//!
+//! A function goes on writing to its buffers when its driver crashes. So the
+//! buffers belong to this service, which first stops the function and only
+//! then frees them. Otherwise the function could overwrite memory that
+//! another program has got since.
 //!
 //! | Request | Words | Answer |
 //! | --- | --- | --- |
@@ -104,7 +108,8 @@ impl Function {
     /// Every capability with the given identifier.
     pub fn capabilities(&self, wanted: u8) -> impl Iterator<Item = Offset> + '_ {
         let mut next = self.configuration(0x34).unwrap_or(0) as u8 & !3;
-        // A damaged list must not lead in circles. 48 fit in the space.
+        // A faulty device could link its list of capabilities into a loop, so
+        // stop after 48. More do not fit into its configuration space.
         let all = (0..48).map_while(move |_| {
             let at = next;
             if at < 0x40 {
@@ -151,15 +156,16 @@ impl Function {
         })
     }
 
-    /// Where the function finds a byte of a buffer. Only addresses within
-    /// one page are consecutive.
+    /// The address that the function has to use for a byte of a buffer. The
+    /// pages of a buffer can be anywhere in memory, so ask for each page.
     pub fn address(&self, buffer: &Buffer<'_>, offset: usize) -> Result<u64> {
         let (page, rest) = (offset as u64 / PAGE, offset as u64 % PAGE);
         let [address, ..] = self.ask([ADDRESS, buffer.number, page, 0])?;
         Ok(address + rest)
     }
 
-    /// Let the function transfer memory. Set up its registers first.
+    /// Allow the function to read and write its buffers. Set up its registers
+    /// first, because it may begin at once.
     pub fn start(&self) -> Result<()> {
         self.ask([START, 0, 0, 0]).map(|_| ())
     }

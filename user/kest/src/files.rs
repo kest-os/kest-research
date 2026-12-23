@@ -38,10 +38,11 @@
 //!   file. Bytes that were cut off never come back.
 //! - A name is unique in its directory. Renaming to one that exists removes
 //!   the other in the same step. Whatever is in a directory moves with it.
-//! - Listing a directory starts with zero, goes on after the file that was
-//!   named last and ends with [`Failure::NotFound`]. It names everything once
-//!   that is in it all the time, whatever happens to the rest, even to the
-//!   last one.
+//! - To list a directory, a client starts with zero and then passes the file
+//!   that was named last, until the answer is [`Failure::NotFound`]. Files can
+//!   be added or removed meanwhile, even the one that was named last.
+//!   Everything that is in the directory the whole time is still named exactly
+//!   once.
 //! - A directory is only removed, or replaced by another, if it is empty. If
 //!   the request breaks no other rule, that is refused with
 //!   [`Failure::NotEmpty`].
@@ -52,15 +53,14 @@
 //!   anything, and neither does a request without memory. After
 //!   [`Failure::Device`] a part of the request may be done. That is also the
 //!   answer if a client takes its memory away during a write.
-//! - At least 64 files and directories, files of at least a quarter of the
-//!   disk and at least a third of the disk in total are possible.
+//! - There is room for at least 64 files and directories. One file can fill
+//!   at least a quarter of the disk, and all together at least a third.
 //! - **If the provider ends, the next one finds exactly the state of the
 //!   last successful sync.** If it ends during a sync, the next one finds
 //!   either that state or the new one, never a mixture. What it finds
-//!   counts as synced. The same holds if the disk's provider ends or the
-//!   machine loses power, as long as the disk keeps what was flushed. One
-//!   that ends with its provider does not, and says so with
-//!   [`crate::block::Description::volatile`].
+//!   counts as synced. The same holds if the disk driver ends or the machine
+//!   loses power, unless the disk itself forgets everything then. Such a disk
+//!   says so with [`crate::block::Description::volatile`].
 //! - A blank disk, whose first MiB is zero, becomes an empty store. A
 //!   provider recognises its own disks and leaves every other one alone.
 //!
@@ -337,10 +337,11 @@ fn check(status: u64) -> Result<()> {
     Err(known.unwrap_or(Failure::Device))
 }
 
-/// What a provider adds to [`serve`]. Names are valid, lengths fit the
-/// memory and positions plus lengths do not overflow. A `directory` can be the
-/// root, and a `file` never is. Whether they exist and of which kind they are
-/// is for the provider to find out.
+/// What a provider implements. [`serve`] calls it for requests that it has
+/// checked: names are valid, lengths fit the memory, and a position plus a
+/// length does not overflow. A `directory` can be the root, but a `file` is
+/// never the root. The provider itself has to check whether they exist and
+/// whether they are files or directories.
 pub trait Store {
     fn find(&mut self, directory: File, name: Name, create: Option<Kind>) -> Result<(File, Facts)>;
     fn describe(&mut self, file: File) -> Result<Facts>;
@@ -355,7 +356,8 @@ pub trait Store {
     fn resize(&mut self, file: File, size: u64) -> Result<()>;
     fn rename(&mut self, file: File, directory: File, name: Name) -> Result<()>;
     fn remove(&mut self, file: File) -> Result<()>;
-    /// The first in a directory, or the next after one that may be gone.
+    /// The first entry of a directory, or the one that follows `after`. That
+    /// one may have been removed since it was listed.
     fn list(&mut self, directory: File, after: Option<File>) -> Result<(File, Kind, Name)>;
     fn sync(&mut self) -> Result<()>;
 }

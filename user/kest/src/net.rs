@@ -178,13 +178,13 @@ pub trait Card {
     /// `None`. It is gone from the card either way.
     fn take(&mut self, into: Option<(&Lent, usize)>) -> Result<()>;
 
-    /// The device signalled. Do what keeps it going, such as handing back
-    /// buffers. Frames may have arrived.
+    /// An interrupt has arrived. There may be new frames, or the card may need
+    /// something to go on, such as buffers for more frames.
     fn signal(&mut self);
 }
 
-/// Answer the client until the channel is gone. The device's interrupts
-/// must signal `listen`, so that one loop hears both.
+/// Answer the client until the channel is gone. The interrupts of the device
+/// must arrive on `listen` too, because this loop waits only there.
 pub fn serve(listen: &Channel, card: &mut impl Card) -> Error {
     let mut memory: Option<Lent> = None;
     let mut receiver: Option<(Token, usize, usize)> = None;

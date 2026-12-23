@@ -214,13 +214,15 @@ impl Space {
     }
 }
 
-/// A handle in flight, of any kind.
+/// A handle that arrived with a message. It can name any kind of object.
 #[derive(Debug)]
 pub struct Carried(u64);
 
 impl Carried {
     fn from_raw(value: u64) -> Option<Self> {
-        // `then_some` would also make one of zero, and closing that is a call.
+        // `then_some` would create a `Carried` even if the value is zero.
+        // Dropping it would then ask the kernel to close a handle that does
+        // not exist.
         (value != 0).then(|| Self(value))
     }
 
@@ -299,8 +301,8 @@ pub enum Message {
     Signal(u64),
     /// The last thread of a supervised space ended.
     Exit { badge: u64, code: u64 },
-    /// A supervised thread faulted. It waits for an answer. Destroying its
-    /// budget is one.
+    /// A supervised thread faulted. It waits until someone answers or destroys
+    /// its budget.
     Fault {
         badge: u64,
         thread: u64,
@@ -418,8 +420,9 @@ impl Machine {
         Ok((Interrupt(results.rdi), results.rsi, results.rdx as u32))
     }
 
-    /// Where a device finds one page of memory. Whoever tells a device must
-    /// stop it before the memory goes away.
+    /// The address that a device has to use for one page of memory. Stop the
+    /// device before the memory is freed. Otherwise it goes on writing there
+    /// when the page already belongs to another program.
     pub fn address(&self, memory: &Memory, page: u64) -> Result<u64> {
         Ok(call(Call::MemoryAddress, [self.0, memory.0, page, 0, 0, 0])?.rdi)
     }
