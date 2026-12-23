@@ -52,19 +52,25 @@ impl<H: Hardware> Kernel<'_, H> {
     }
 
     /// Wake receivers that wait here as long as there is something for them.
-    /// Signals go first, then callers.
+    ///
+    /// Signals and callers take turns if both wait. Otherwise a program that
+    /// keeps signalling could hold up every caller, or many callers could hold
+    /// up an interrupt.
     fn settle(&mut self, channel: Index) {
         loop {
             let Channel {
                 callers,
                 receivers,
                 signals,
+                signalled,
             } = *self.slots.channel(channel);
             let receiver = receivers.first;
             if receiver == NONE || signals == 0 && callers.first == NONE {
                 return;
             }
-            if signals != 0 {
+            let signal = signals != 0 && !(signalled && callers.first != NONE);
+            self.slots.channel_mut(channel).signalled = signal;
+            if signal {
                 self.slots.channel_mut(channel).signals = 0;
                 on_list!(
                     self.slots,

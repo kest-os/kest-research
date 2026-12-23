@@ -100,7 +100,8 @@ numbered! {
         /// zero, and four words. Returns a handle or zero in RSI and four
         /// words in RDX, R10, R8 and R9.
         Call = 15,
-        /// Wait for a message. `channel`, `deadline`. See [`Message`].
+        /// Wait for a message. `channel`, `deadline`. See [`Message`]. If
+        /// signals and calls both wait, they take turns.
         Receive = 16,
         /// Answer a call. `token`, `handle` or zero, and four words.
         Reply = 17,

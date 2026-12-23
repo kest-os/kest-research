@@ -56,7 +56,7 @@ The caller always learns how its call ended.
 
 The difference matters when a service crashes. A client can safely repeat a call that nobody saw. After `Lost` it has to check first, because a write may or may not have happened.
 
-A channel also has 64 signal bits. Setting a bit never waits, so this is how interrupts reach a driver.
+A channel also has 64 signal bits. Setting a bit never waits, so this is how interrupts reach a driver. If signals and calls both wait, they take turns, so neither can hold up the other.
 
 Whoever starts a program can name a channel that gets a message when the program ends or crashes. The program that receives from this channel is called the supervisor. This is how the shell learns that the program you started has ended. One call is therefore enough to wait for clients, interrupts and the end of other programs. It can also have a deadline.
 

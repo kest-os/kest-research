@@ -351,6 +351,33 @@ fn signals_accumulate_until_someone_receives_them() {
     assert_eq!(empty, Err(Error::TimedOut));
 }
 
+/// The kinds of the next messages when a signal is always there again before
+/// each receive, and `callers` programs wait for an answer.
+fn kinds(callers: usize, receives: usize) -> Vec<u64> {
+    let mut rig = Rig::new();
+    let channel = rig.make(Call::ChannelCreate, &[rig.budget]);
+    for _ in 0..callers {
+        let client = rig.child(0);
+        let port = rig.give(&client, channel, rights::CALL, 1);
+        rig.start(client.thread, Call::Call, &[port]);
+    }
+    let mut next = || {
+        rig.call(rig.init, Call::Signal, &[channel, 1]).unwrap();
+        rig.call(rig.init, Call::Receive, &[channel, 0]).unwrap()[R13]
+    };
+    (0..receives).map(|_| next()).collect()
+}
+
+#[test]
+fn signals_and_calls_take_turns() {
+    const SIGNAL: u64 = Message::Signal as u64;
+    const CALL: u64 = Message::Call as u64;
+    // Whoever keeps signalling cannot hold up a caller, and many callers
+    // cannot hold up an interrupt.
+    assert_eq!(kinds(1, 4), [SIGNAL, CALL, SIGNAL, SIGNAL]);
+    assert_eq!(kinds(3, 6), [SIGNAL, CALL, SIGNAL, CALL, SIGNAL, CALL]);
+}
+
 #[test]
 fn a_receive_gives_up_exactly_at_its_deadline() {
     let mut rig = Rig::new();
