@@ -218,15 +218,20 @@ impl<'a> Slots<'a> {
     }
 }
 
+// Handling one event looks up some thirty objects. As functions of their own,
+// these lookups made up a third of its instructions.
+
 impl core::ops::Index<Index> for Slots<'_> {
     type Output = Slot;
 
+    #[inline(always)]
     fn index(&self, index: Index) -> &Slot {
         &self.slots[index as usize]
     }
 }
 
 impl core::ops::IndexMut<Index> for Slots<'_> {
+    #[inline(always)]
     fn index_mut(&mut self, index: Index) -> &mut Slot {
         &mut self.slots[index as usize]
     }
@@ -236,6 +241,7 @@ macro_rules! accessors {
     ($($get:ident $variant:ident $(mut $get_mut:ident)?,)*) => {
         impl Slots<'_> {
             $(
+                #[inline(always)]
                 pub fn $get(&self, index: Index) -> &$variant {
                     match &self[index].node {
                         Node::$variant(node) => node,
@@ -244,6 +250,7 @@ macro_rules! accessors {
                 }
 
                 $(
+                    #[inline(always)]
                     pub fn $get_mut(&mut self, index: Index) -> &mut $variant {
                         match &mut self[index].node {
                             Node::$variant(node) => node,
