@@ -1,0 +1,13 @@
+device virtio-random
+service random virtio-random 00:04.0
+service block ramdisk - 16384
+service files treefs -
+type with bundle,random,files linux check-linux-append first &
+type with bundle,random,files linux check-linux-append second
+type restart files
+type with bundle,random,files linux check-linux-append verify
+type exit
+expect both writers' 2000 records appear exactly once
+expect files: restarted
+expect both writers' 2000 records appear exactly once
+code 0

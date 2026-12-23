@@ -13,6 +13,7 @@
 //! | [`DESCRIBE`] | file | size, kind, parent directory |
 //! | [`READ`] | file, position, length | bytes read |
 //! | [`WRITE`] | file, position, length | |
+//! | [`APPEND`] | file, zero, length | position just past the appended bytes |
 //! | [`RESIZE`] | file, size | |
 //! | [`RENAME`] | file, new directory, new name length | |
 //! | [`REMOVE`] | file | |
@@ -37,6 +38,9 @@
 //!
 //! - Reads see the last write by any client. Only the end of the file can
 //!   shorten a read. Reading past the end returns zero bytes.
+//! - An append adds one nonempty buffer at the current end of the file.
+//!   No other request can come between finding the end and writing the
+//!   bytes. After [`Failure::Lost`], check the file before trying again.
 //! - Extending a file or writing past its end fills the gap with zeroes.
 //!   Extending a truncated file never restores the discarded bytes.
 //! - Names are unique within a directory. A rename replaces an existing
@@ -84,6 +88,7 @@ pub const REMOVE: u64 = 7;
 pub const LIST: u64 = 8;
 pub const SYNC: u64 = 9;
 pub const DESCRIBE: u64 = 10;
+pub const APPEND: u64 = 11;
 
 pub const NAME_BYTES: usize = 64;
 /// The name under which programs receive the service.
@@ -299,6 +304,13 @@ impl<'a> Files<'a> {
             .map(|_| ())
     }
 
+    /// Append from the start of the transfer buffer. Return the position
+    /// just past these bytes, even if another client has since appended.
+    pub fn append(&self, file: File, length: usize) -> Result<u64> {
+        let [end, ..] = self.ask([APPEND, file.0, 0, length as u64])?;
+        Ok(end)
+    }
+
     pub fn resize(&self, file: File, size: u64) -> Result<()> {
         self.ask([RESIZE, file.0, size, 0]).map(|_| ())
     }
@@ -421,7 +433,7 @@ fn perform(
         Name::new(bytes).ok_or(Failure::Invalid)
     };
     let file = File(a);
-    let on_file = matches!(request, READ | WRITE | RESIZE | RENAME | REMOVE);
+    let on_file = matches!(request, READ | WRITE | APPEND | RESIZE | RENAME | REMOVE);
     if on_file && file == File::ROOT {
         return Err(Failure::Invalid);
     }
@@ -441,19 +453,28 @@ fn perform(
             };
             Ok([facts.size, facts.kind as u64, facts.directory.0])
         }
-        READ | WRITE => {
+        READ => {
             if c > memory.len() as u64 || b.checked_add(c).is_none() {
                 return Err(Failure::Invalid);
             }
-            if request == READ {
-                let bytes = store.read(file, b, c as usize, memory)?;
-                Ok([bytes as u64, 0, 0])
-            } else if c == 0 {
-                Err(Failure::Invalid)
-            } else {
-                let write = |memory: &Lent| store.write(file, b, c as usize, memory);
-                memory.change(Failure::Device, write).map(|()| [0; 3])
+            let bytes = store.read(file, b, c as usize, memory)?;
+            Ok([bytes as u64, 0, 0])
+        }
+        WRITE | APPEND => {
+            if c == 0 || c > memory.len() as u64 {
+                return Err(Failure::Invalid);
             }
+            // The store answers one request at a time. No other writer
+            // can change the size between this lookup and the write.
+            let position = match request {
+                APPEND if b != 0 => return Err(Failure::Invalid),
+                APPEND => store.describe(file)?.size,
+                _ => b,
+            };
+            let end = position.checked_add(c).ok_or(Failure::Invalid)?;
+            let write = |memory: &Lent| store.write(file, position, c as usize, memory);
+            memory.change(Failure::Device, write)?;
+            Ok([if request == APPEND { end } else { 0 }, 0, 0])
         }
         RESIZE => store.resize(file, b).map(|()| [0; 3]),
         RENAME => store.rename(file, File(b), name(c)?).map(|()| [0; 3]),

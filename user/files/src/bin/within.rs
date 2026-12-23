@@ -15,8 +15,8 @@
 #![no_main]
 
 use kest::files::{
-    ATTACH, Attached, DESCRIBE, FIND, Facts, Failure, File, Files, Kind, LIST, READ, REMOVE,
-    RENAME, RESIZE, Result, SYNC, WRITE,
+    APPEND, ATTACH, Attached, DESCRIBE, FIND, Facts, Failure, File, Files, Kind, LIST, READ,
+    REMOVE, RENAME, RESIZE, Result, SYNC, WRITE,
 };
 use kest::object::{Channel, Memory, Message};
 use kest::{Error, FOREVER, startup};
@@ -137,7 +137,7 @@ impl View<'_> {
                 let directory = if at_top { File::ROOT } else { directory };
                 Ok([size, kind as u64, directory.0])
             }
-            READ | WRITE | RESIZE | REMOVE => {
+            READ | WRITE | APPEND | RESIZE | REMOVE => {
                 self.check(top, file)?;
                 self.store.ask(words)
             }

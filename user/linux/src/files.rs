@@ -767,6 +767,36 @@ impl Server<'_> {
         Ok(done)
     }
 
+    /// Only an append needs all the vectors in a single file request.
+    /// Other writes follow the usual path for each vector.
+    pub fn append_vectors(&mut self, file: u64, count: usize) -> Result<Option<u64>> {
+        let Open::File(number) = self.tables.files.writable(file)? else {
+            return Ok(None);
+        };
+        if self.tables.files.get(file)?.flags & APPEND == 0 {
+            return Ok(None);
+        }
+        let bytes = self.stage_vectors(count)?;
+        self.append(file, number, bytes, true).map(Some)
+    }
+
+    /// Send the whole prefix in one request. If the answer is lost, the
+    /// bytes may already be in the file, so we cannot try again.
+    fn append(&mut self, file: u64, number: File, bytes: usize, advance: bool) -> Result<u64> {
+        if bytes == 0 {
+            return Ok(0);
+        }
+        let end = self.change(|files| files.append(number, bytes))?;
+        let description = self.tables.files.get(file)?;
+        if advance {
+            description.position = end;
+        }
+        if description.flags & LASTING != 0 {
+            self.sync(file)?;
+        }
+        Ok(bytes as u64)
+    }
+
     /// Write to something other than the terminal.
     pub fn write_file(
         &mut self,
@@ -785,11 +815,11 @@ impl Server<'_> {
             Open::Lost => return Err(Errno::IO),
             _ => return Err(Errno::INVAL),
         };
-        let start = if description.flags & APPEND != 0 {
-            self.size(description.open)?
-        } else {
-            position.unwrap_or(description.position)
-        };
+        if description.flags & APPEND != 0 {
+            let count = self.stage_some(buffer, bytes.min(STAGING as u64) as usize)?;
+            return self.append(file, file_number, count, position.is_none());
+        }
+        let start = position.unwrap_or(description.position);
         start.checked_add(bytes).ok_or(Errno::INVAL)?;
         let mut done = 0;
         while done < bytes {

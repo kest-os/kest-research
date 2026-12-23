@@ -38,6 +38,8 @@ pub struct Tables {
     pub threads: [Option<Thread>; THREADS],
     pub terminal: Terminal,
     pub files: Descriptors,
+    /// Keep the current call's vectors while their data fills the staging buffer.
+    pub vectors: [[u64; 2]; crate::calls::VECTORS],
 }
 
 impl Tables {
@@ -46,6 +48,7 @@ impl Tables {
         threads: [const { None }; THREADS],
         terminal: Terminal::NEW,
         files: Descriptors::NEW,
+        vectors: [[0; 2]; crate::calls::VECTORS],
     };
 }
 

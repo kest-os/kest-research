@@ -76,18 +76,39 @@ impl Server<'_> {
     /// memory. Returns how many come before the first that cannot be read,
     /// or an error if there are none.
     pub fn stage_some(&mut self, address: u64, bytes: usize) -> Result<usize> {
-        self.transfer(address, bytes, READ)
+        self.transfer(address, bytes, READ, 0)
     }
 
     /// Copy the other way.
     pub fn unstage_some(&mut self, address: u64, bytes: usize) -> Result<usize> {
-        self.transfer(address, bytes, WRITE)
+        self.transfer(address, bytes, WRITE, 0)
     }
 
-    fn transfer(&mut self, address: u64, bytes: usize, access: u8) -> Result<usize> {
+    /// Gather one prefix for a single append. Stop at the first unreadable
+    /// byte or the end of the buffer, even in the middle of a vector.
+    pub fn stage_vectors(&mut self, count: usize) -> Result<usize> {
+        let mut done = 0;
+        for index in 0..count {
+            let [address, bytes] = self.tables.vectors[index];
+            let room = (STAGING - done).min(bytes as usize);
+            match self.transfer(address, room, READ, done) {
+                Ok(copied) => {
+                    done += copied;
+                    if done == STAGING || copied < room {
+                        break;
+                    }
+                }
+                Err(error) if done == 0 => return Err(error),
+                Err(_) => break,
+            }
+        }
+        Ok(done)
+    }
+
+    fn transfer(&mut self, address: u64, bytes: usize, access: u8, offset: usize) -> Result<usize> {
         let mut done = 0;
         while done < bytes {
-            match self.transfer_piece(address, done, bytes - done, access) {
+            match self.transfer_piece(address, done, bytes - done, access, offset + done) {
                 Ok(count) => done += count,
                 Err(error) if done == 0 => return Err(error),
                 Err(_) => break,
@@ -102,6 +123,7 @@ impl Server<'_> {
         done: usize,
         bytes: usize,
         access: u8,
+        offset: usize,
     ) -> Result<usize> {
         let at = address.checked_add(done as u64).ok_or(Errno::FAULT)?;
         let piece = self
@@ -112,10 +134,10 @@ impl Server<'_> {
             .piece(at, bytes, access)?;
         let staging = &self.staging.memory;
         let result = if access == WRITE {
-            let (to, from) = (piece.offset, done);
+            let (to, from) = (piece.offset, offset);
             piece.memory.copy_from(to, staging, from, piece.length)
         } else {
-            staging.copy_from(done, piece.memory, piece.offset, piece.length)
+            staging.copy_from(offset, piece.memory, piece.offset, piece.length)
         };
         result.map_err(|_| Errno::FAULT)?;
         Ok(piece.length)

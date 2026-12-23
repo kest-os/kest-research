@@ -1,0 +1,5 @@
+promise files: each append starts at the current end of the file
+scenario files-treefs
+file user/kest/src/files.rs
+- APPEND => store.describe(file)?.size,
++ APPEND => 0,
