@@ -1,195 +1,103 @@
 # Architecture
 
-Kest has a small kernel that hands out memory, CPU time and access to devices. Everything else runs in user-space processes, which Kest calls programs. This page explains how the parts work together. The [design](design.md) says what they are meant to achieve, and the [known gaps](#known-gaps) at the end say where they fall short.
+When you type `lines < sample` at the Kest prompt, the shell gives [lines](../user/demos/src/bin/lines.rs) a read-only copy of one file. The program prints `4 9 47`, the number of lines, words and bytes. It can read `sample` without access to the disk or the other files loaded at boot.
+
+[Find the code](#where-the-code-is) · [Boot](#boot) · [Services](#contracts) · [Linux programs](#linux-programs) · [Kernel](#inside-the-kernel) · [Known gaps](#known-gaps)
 
 ## Where the code is
 
-| Directory | What it holds |
+| Directory | Purpose |
 | --- | --- |
-| [abi](../abi) | The numbers and layouts that programs and the kernel share, such as the [calls](#objects). |
-| [kernel/core](../kernel/core) | Every [decision of the kernel](#inside-the-kernel), in Rust without `unsafe`. |
-| [kernel](../kernel/src) | The rest of the kernel, which carries out those decisions on the CPU. |
-| [user](../user) | The [library](../user/kest/src/lib.rs) for programs, the [first program](#the-first-program), the shell, the drivers and [services](#contracts), the [server for Linux programs](#linux-programs) and small programs to try. |
-| [linux](../linux) | Programs built for Linux, which Kest runs unchanged. The tests also [download others](../linux/foreign.txt). |
-| [tools/xtask](../tools/xtask) | `cargo xtask`, which builds everything, boots it in QEMU and checks the result. |
+| [abi](../abi/src/lib.rs) | Calls and data layouts shared by the kernel and programs |
+| [kernel/core](../kernel/core/src/kernel.rs) | Kernel decisions in safe Rust |
+| [kernel/src](../kernel/src) | Boot, interrupts and the code that carries out those decisions on x86-64 |
+| [user](../user) | Native programs, including the shell, services and drivers |
+| [user/kest](../user/kest/src/lib.rs) | The library that programs use to call the kernel and each other |
+| [linux](../linux) | Programs built for Linux that also run on Kest |
+| [tools/xtask](../tools/xtask) | The runner that builds Kest, boots QEMU and checks the results |
 
-Kest uses no crates from other people.
+The [workspace](../Cargo.toml) uses no third-party crates.
 
 ## Objects
 
-The kernel provides a few kinds of objects. A program can use an object only if it holds a handle to it. A handle is a number that means something in one program only, like the number that `open` returns on Linux. Each handle carries rights, for example to read, to write or to destroy. A program can give another one a handle with fewer rights than its own, but never with more.
+A program starts with a set of **handles**. A handle is a number that names an object in that program's address space. Its rights say what the program can do with the object. The shell can give a child a handle with fewer rights than the shell has.
 
-| Object | What it is |
+| Object | What it does |
 | --- | --- |
-| Budget | A share of the machine's memory, objects and CPU time. |
-| Space | An address space and the handles that its threads can use. Together with its threads it is what Linux calls a process. |
-| Thread | Runs code in a space. |
-| Channel | Where a service receives calls from its clients. |
-| Memory | Pages that several spaces can map, or the registers of a device. |
-| Device | A range of I/O ports, an interrupt or the whole machine. The handle to the machine creates the others. |
+| Budget | Limits memory, objects and CPU time for a group of programs |
+| Space | Holds an address space and the handles its threads share |
+| Thread | Runs code in a space |
+| Channel | Carries requests, replies and signals |
+| Memory | Lets programs map pages or device registers |
+| Device | Gives access to I/O ports, an interrupt or the machine itself |
 
-Programs call the kernel with the `syscall` instruction, as on Linux. The [list of calls](../abi/src/lib.rs) says what each one takes and returns. A call that the kernel refuses has changed nothing, so the program can go on as if it had never made it.
+Programs invoke [kernel calls](../abi/src/lib.rs) with `syscall`. If the kernel refuses a call, it leaves the objects unchanged.
 
 ### Budgets
 
-A [budget](../kernel/core/src/kernel/budgets.rs) limits what the programs in it can use together. The shell creates one for each program that you start and gives it half of the memory that the shell has left. That memory is set aside at once. So when a program takes all it can get, as `greedy` does, it uses up its own half and gets an error, while the shell still has the other half. The kernel never promises the same memory twice, so it never has to kill a program because memory ran out.
+Start `greedy` at the prompt. It takes all the memory it can get, yet the shell still has room to run. The [shell](../user/shell/src/program.rs) reserves half its remaining memory, objects and CPU shares for each new job. The [kernel](../kernel/core/src/kernel/budgets.rs) sets those resources aside immediately.
 
-A new budget is always taken from an existing one, its parent. If a budget is destroyed, everything in it stops, including the budgets that were taken from it. All of its memory goes back to the parent. This is what the shell does when you press Ctrl-C. The program is not asked, so it does not matter what it is doing.
-
-Memory belongs to the budget that paid for it, even if other programs use it too. When the budget ends, that memory disappears from all of them.
-
-### Channels
-
-Programs talk to each other through [channels](../kernel/core/src/kernel/channels.rs). A call sends four numbers and at most one handle, and then waits for the answer. Larger data goes through memory that both sides hold a handle to. To write to a file, for example, a program puts the bytes into such memory and then sends the file store the number of the file, the position and the length.
-
-A service sees with every call which client it comes from, because each client's handle carries a number, its badge. The client cannot change it. init gives a badge to every service that it starts, and the shell gives a new one to every program. So no two clients of a service have the same. A badge can also say what its client may do. The [console](../user/kest/src/console.rs), for example, only lets the program in front read what you type, and only the shell wait for Ctrl-C.
-
-A message stays with the thread that sends it until someone receives it. So the kernel needs no queue that could fill up.
-
-The caller always learns how its call ended.
-
-| Result | What it means |
-| --- | --- |
-| Success | The receiver answered. |
-| `Lost` | The receiver took the call and ended before it answered. |
-| Any other error | The receiver never saw the call. |
-
-The difference matters when a service crashes. A client can safely repeat a call that nobody saw. After `Lost` it has to check first, because a write may or may not have happened.
-
-A channel also has 64 signal bits. Setting a bit never waits, so this is how interrupts reach a driver. If signals and calls both wait, they take turns, so neither can hold up the other.
-
-Whoever starts a program can name a channel that gets a message when the program ends or crashes. The program that receives from this channel is called the supervisor. This is how the shell learns that the program you started has ended. One call is therefore enough to wait for clients, interrupts and the end of other programs. It can also have a deadline.
-
-### Memory
-
-The kernel allocates and clears [memory](../kernel/core/src/kernel/spaces.rs) when a program asks for it, not when it is first touched. So a program learns from that call that its budget has run out, and it is not stopped by some later access.
-
-Memory can never be writable and executable at the same time, not even through two mappings. A program that loads another one first writes the code, then removes that mapping and maps the memory again to run it.
-
-A service does not map the memory of its clients. A client could destroy that memory at any moment, and the service would crash at its next access. It uses a call instead that copies from one memory object to another. If the memory is gone, only this call fails.
+When you press Ctrl-C, the shell destroys the foreground job's budget. The kernel stops every thread in that budget and its children, even if the program never calls the kernel. It removes their memory from every space that mapped it and returns the resources to the parent budget.
 
 ### Time
 
-CPU time is divided into 1000 shares. Budgets that have shares [take turns](../kernel/core/src/kernel/schedule.rs), and a turn lasts 20 microseconds for each share. With 100 shares, a budget gets 2 ms before the next one has its turn. On one CPU, everyone has had a turn after at most 20 ms. If a budget does not use its time, the others get it.
+The [scheduler](../kernel/core/src/kernel/schedule.rs) divides CPU time into 1,000 shares. Each share lasts 20 microseconds per round, so 100 shares give a budget 2 milliseconds. Idle budgets leave time for others. A budget with no shares runs on its parent's time. Starting more threads doesn't increase a job's share.
 
-A budget without shares runs on the turns of the budget that it was taken from. So a program cannot get more time by starting more threads or creating more budgets.
+If a service is waiting for a request, it can finish the caller's turn. If the request has to wait in the channel, the service handles it on its own time. See [limits on several CPUs](#known-gaps).
 
-A caller lends the rest of its turn to the service that it calls. A short request therefore does not have to wait for the service's own turn. A thread that waits for an interrupt or a deadline runs as soon as that arrives, unless its budget has used up its turn. There are no priorities.
+### Memory
 
-Any CPU can run any thread. If more threads are ready than a CPU can run, it wakes another one that is idle. But if a thread was just woken by another thread, it [first waits](../kernel/core/src/kernel.rs) up to 20 microseconds for the CPU of that thread. That thread usually stops soon to wait for an answer, and moving to another CPU takes longer than a call.
+The kernel allocates and clears [memory](../kernel/core/src/kernel/spaces.rs) when a program requests it. If the request exceeds the budget, the program gets an error immediately.
 
-### Programs for other systems
+To load code, a program writes it, removes the writable mapping and then maps it for execution. The kernel forbids simultaneous write and execute access, even through separate mappings.
 
-A space can be created as foreign. Its threads cannot call the kernel. When one of them executes `syscall`, the kernel stops it and sends the number of the call and its first arguments to the supervisor of the space. The supervisor can read and change the registers of the thread. Then it answers with the result, and the thread goes on.
+### Channels
 
-This is how Kest runs [Linux programs](#linux-programs). The supervisor is an ordinary program without special rights. The kernel knows nothing about Linux, and a mistake in the supervisor harms only the programs that it runs.
+A program calls a service through a [channel](../kernel/core/src/kernel/channels.rs). A request carries four numbers and at most one handle. The sending thread holds the message until delivery, then waits for the reply.
 
-## Linux programs
+For example, a client puts file contents in memory and tells the file store where to write them. The store asks the kernel to copy the bytes. If the client has already reclaimed the memory, the copy fails and the store keeps running.
 
-[`linux`](../user/linux/src/main.rs) runs programs that were built for Linux on x86-64 and need no shared libraries. When you type `with bundle,random,files linux notes-linux buy milk`, the shell starts `linux`, which then loads `notes-linux`. A Linux program cannot call the kernel, so it can only do what `linux` does for it. And `linux` itself can only use the console and what `with` lists: the files that were loaded with the kernel, random numbers and the file store.
+| Result of the kernel call | What the caller knows |
+| --- | --- |
+| Success | The service replied. Check its reply for errors. |
+| `Lost` | The service took the request and stopped before replying. A write may have happened. |
+| Other kernel error | The service never received the request. |
 
-This works today:
+After `Lost`, check the file before retrying an append. Otherwise the same line could appear twice.
 
-- **Files.** `/` shows the files and directories of the file store, or only the [one directory](#contracts) that the shell passed on, `/bin` the files that were loaded with the kernel and `/dev` a few devices such as `null`. If the file store is started again, files that were open fail with an I/O error. If changes were lost, the next `fsync` [says so](../user/linux/src/losses.rs).
-- **Processes and threads.** A program can use `fork`, `execve` and `posix_spawn`, wait for its children, send signals and use pipes. After `fork`, both processes use the [same memory](../user/linux/src/regions.rs) until one of them writes to it. All processes that one `linux` command started share a budget and end together with the first one.
-- **The terminal.** A program can read whole lines or [single keys](../user/linux/src/terminal.rs). Ctrl-C always stops all of its processes. There is no job control.
+A **badge** is a number attached to a handle. The service sees it on each call. The shell gives jobs distinct badges so a service can tell them apart. The [console](../user/kest/src/console.rs) lets only the foreground reader take input.
 
-This does not work or differs from Linux:
-
-- There are no links and no networking.
-- A file cannot be mapped with `MAP_SHARED`. A private mapping is a copy of the file at that moment.
-- Removing or replacing a file fails with `EBUSY` while a program has it open.
-- A signal reaches a thread at its next system call or fault. A thread that only computes does not notice it.
-- Kest does not know the date, so the clock starts in 1970 at every boot.
-- The clock for the CPU time of one process counts all of them.
-- Every program runs as `root`. Changing the permissions of a file succeeds but has no effect.
-- A system call that `linux` does not know fails with `ENOSYS`. It refuses options that it does not know, because ignoring one could lose data. `linux -v` reports the unknown calls.
-
-## Inside the kernel
-
-The kernel has two parts. [Core](../kernel/core/src/kernel.rs) makes every decision, in Rust without `unsafe`. The rest of the kernel tells core what happened on a CPU, asks what to do next and does it:
-
-```text
-Next::Run    -> run a thread until something happens or the deadline passes
-Next::Idle   -> wait for an interrupt or the deadline
-Next::Stop   -> nothing will ever run again
-```
-
-Core uses the machine only through a [small trait](../kernel/core/src/hardware.rs). It reads the clock, reaches memory, uses I/O ports, controls interrupts and wakes other CPUs with it. The kernel implements the trait with the [real machine](../kernel/src/machine.rs). The tests implement it with a [simulated one](../kernel/core/src/kernel/tests/machine.rs) that has several CPUs. So the host tests check the same code that runs on the real CPU.
-
-Only one CPU at a time can be in core, because a [lock](../kernel/src/lock.rs) protects it. The kernel handles one event, such as a call or an interrupt, from start to end without a pause. That makes it much easier to check, but CPUs [wait for each other](#known-gaps) when several need the kernel at once. Programs run in parallel. Kest uses up to 32 CPUs.
-
-Clearing a large piece of memory would block the other CPUs for long. The kernel therefore clears at most 64 pages at a time and lets the others in between.
-
-### Giving memory to someone else
-
-A CPU remembers which address leads to which page. So it can still reach a page after the kernel has removed the mapping. If that page already belonged to another program, one program could read or change the memory of the other.
-
-Before the kernel reuses such a page, it therefore interrupts every CPU that is running a program. Each of them forgets what it remembers and waits until the kernel is done. The simulated machine keeps old mappings for as long as a real CPU might, and a test fails if one is used too late.
-
-### When a program or the kernel crashes
-
-If a program reads an address where it has no memory, the kernel stops the thread and sends a message to the program's supervisor. The supervisor can end the program or let the thread try again. `linux` uses the second answer to give programs memory only when they first touch it. Without a supervisor, the thread ends.
-
-A crash in the kernel itself stops the machine with a [fatal report](#fatal-reports).
+A channel also carries 64 signal bits. A driver can wait for interrupts and calls on the same channel. When both are pending, the kernel alternates between them. The receiver can set a deadline. A caller waiting for a reply can't.
 
 ## Boot
 
-The loader, Limine, reads the kernel and a file with all programs from the boot partition and starts the kernel. The kernel then [prepares](../kernel/src/boot.rs) what it needs.
+Limine loads the kernel and a [bundle](../abi/src/bundle.rs) of programs. This lets the kernel start a program before any disk driver is running.
 
-1. It checks what the loader says about memory and CPUs. If something is wrong or not supported, it [refuses to boot](#rejections).
-2. It sets aside memory for its own page tables and for the table of objects, which has room for one object per 16 KiB of RAM. Kest can use up to 64 GiB of RAM.
-3. It switches to its own page tables and stack. From then on it needs nothing from the loader.
-4. It puts all remaining memory into the first budget, starts the first program and lets the other CPUs in.
+The kernel [checks the loader's memory map and CPU list](../kernel/src/boot.rs). It accepts up to [64 GiB of RAM](../kernel/core/src/inventory.rs). It reserves memory for page tables and objects, switches to its own stack and page tables, then starts the first program and the other CPUs.
 
 ### The first program
 
-The file with all programs is called the [bundle](../abi/src/bundle.rs). It is loaded together with the kernel, so programs can start before there is a driver for any disk. The kernel starts only one program from it, [init](../user/init/src/main.rs), and gives it handles to the first budget, the machine and the bundle.
+The kernel gives [init](../user/init/src/main.rs) handles to the machine, the bundle and a budget with the remaining memory. Programs find their initial handles by name on a read-only [startup page](../abi/src/startup.rs).
 
-init starts the [console driver](../user/console/src/main.rs), then the drivers and services, and then the [shell](../user/shell/src/main.rs). It gives each one only what it needs. The console driver gets the serial port and its interrupt, for example, and no other device. The shell gets most of the memory and may ask init to restart a service. It can run one program in front, which gets what you type, and up to eight in the background. When the shell ends, init stops the machine.
+Init starts the console driver, the PCI service when needed, the listed services and finally the shell.
 
-A program finds its handles by name in a read-only [startup page](../abi/src/startup.rs). It has no other handles.
+The [shell](../user/shell/src/main.rs) runs one foreground job and up to eight background jobs. The `with` command grants access to additional services or the bundle. The shell can ask init to restart a service.
 
 ### Services
 
-A service is a program that answers calls from others, such as a driver or the file store. The bundle [lists the services](../user/init/services.txt) that init starts. Each can call those that were started before it.
+A service is a program that answers requests from other programs. Order matters in [services.txt](../user/init/services.txt). Each service gets a channel to every service listed before it. For example, the file store can call the disk driver because the driver starts first.
 
-If a service ends, init starts it again on the same channel. Clients do not need a new handle. Calls that nobody has received yet reach the new instance, and a call that the old one was working on fails with `Lost`. If a service ends nine times and never runs for a minute in between, init gives up on it, and its clients then get `Gone`. The console driver has the same limit, but init stops the machine when it gives up on the console. It also stops the machine if the [PCI service](#pci) or the shell ends.
+If a service exits, init reuses its channel for the replacement. Undelivered calls can reach the replacement. A caller whose request was already delivered gets [`Lost`](#channels).
 
-Some services end because a service that they call has ended. The file store does so when its disk driver is replaced, because the last writes may be lost. init does not count such an end, so the file store survives any number of driver replacements.
+If a service fails nine times without running for more than a minute between failures, init stops restarting it. Clients then get `Gone`. Replacing a disk driver also stops the file store, but that stop doesn't count as a failure of the store.
 
-init never waits for a service, not even to print something. Otherwise it could not restart the service that it is waiting for.
-
-## Address spaces
-
-The lower half of each address space belongs to the program. The upper half belongs to the kernel, looks the same everywhere and cannot be used by programs.
-
-| Address | Contents |
-| --- | --- |
-| `0xffff800000000000` | The direct map: all memory that the kernel manages, one page after the other. |
-| `0xffffffff00000000` | The registers of the interrupt controllers. |
-| `0xffffffff00200000` | The stacks of every CPU but the first. |
-| `0xffffffff80000000` | The kernel's own code, constants and data. |
-
-The kernel uses the [direct map](../kernel/core/src/layout.rs) to reach any page without mapping it first. The direct map leaves out the kernel itself. Otherwise the kernel's code, which is read-only, could be changed through a second address. There is an unmapped page beside every stack, so a stack that grows too large causes a crash instead of overwriting other data.
-
-## Devices
-
-A program that holds the machine handle can create handles for I/O ports, interrupts and the registers of devices, and pass them to drivers. Each interrupt belongs to one driver. After an interrupt the kernel blocks it until the driver says that it is ready for the next one.
-
-### PCI
-
-Most devices are connected through PCI. The [PCI service](../user/pci/src/main.rs) finds them and gives each driver access to one device. A [driver](../user/kest/src/pci.rs) receives the registers of its device, its interrupts and buffers that the device can write to. It cannot use any other device.
-
-A device can write to memory on its own, even after its driver has crashed, and the kernel cannot stop it. So the buffers belong to the PCI service and not to the driver. When a driver ends, init first asks the PCI service to stop the device. Only then are the buffers used for something else. If the PCI service itself ends, nobody can stop the devices safely, so the machine stops.
-
-A driver tells its device which addresses to use, and nothing checks them. A faulty driver could therefore overwrite any memory. Drivers are [trusted](design.md#what-is-trusted) not to do that.
+The machine stops if init, the shell or the PCI service exits, or if init gives up restarting the console. Init avoids waiting on services, even to print a message. Otherwise it could get stuck waiting for the very service it needs to restart.
 
 ## Contracts
 
-A contract is a list of promises that a kind of service makes to its clients. Every disk driver, for example, promises that reading a sector returns what was last written to it. So a client works with any of them, and a driver can be replaced without changing its clients.
+A contract describes what a client can rely on when it switches providers. Every block driver reads and writes sectors. A client can ask how many sectors a disk holds, whether it accepts writes and whether its contents survive a restart.
 
-A contract consists of the written promises, a client, a server loop that checks every request and a test for any provider.
+Each module below defines the promises, client code and server loop. The same test runs against each provider. A passing test covers only the cases it tries.
 
 | Contract | Test | Providers |
 | --- | --- | --- |
@@ -199,53 +107,111 @@ A contract consists of the written promises, a client, a server loop that checks
 | [files](../user/kest/src/files.rs) | [check-files](../user/files/src/bin/check-files/main.rs) | [treefs](../user/files/src/bin/treefs.rs) |
 | [random](../user/kest/src/random.rs) | [check-random](../user/random/src/bin/check-random.rs) | [virtio-random](../user/random/src/bin/virtio-random.rs) |
 
-A program can also stand between a client and a provider and use the contract on both sides. [`within`](../user/files/src/bin/within.rs) does that for the file store. It shows its client one directory as if it were the whole store and refuses everything else. The shell starts it when you type `files=PATH` after `with`. Neither the program nor the store notices, so both work unchanged.
+### Files
 
-The written promises count, not the test. A test only tries some cases, so a provider that passes it can [still be wrong](#known-gaps).
+The file store keeps the last successful sync on disk. If a sync was in progress when the store stopped, the next store finds either the previous state or the new one. A volatile disk such as `ramdisk` loses its contents when its driver exits.
+
+To give a job just one directory, use `files=home` in place of `files` in the [notes example](../README.md#save-a-note). The shell starts [within](../user/files/src/bin/within.rs), which creates the directory if needed and presents it as the root. The client and file store both use the usual files contract.
+
+## Linux programs
+
+In the [notes example](../README.md#save-a-note), the shell starts [linux](../user/linux/src/main.rs). It grants access to the bundle, random numbers and the file store. The `linux` program loads `notes-linux` from the bundle into a **foreign space**.
+
+When a thread in that space executes `syscall`, the kernel pauses it and forwards the call to `linux`. This program reads the thread's registers, handles the request and sends back the result. Only `linux` needs to understand Linux system calls.
+
+Kest runs some x86-64 Linux executables that need no shared libraries.
+
+- **Files.** The file store appears at `/`, the bundle at `/bin` and devices such as `null` under `/dev`. After a store restart, access through old open files fails with an I/O error. The next `fsync` [reports lost changes](../user/linux/src/losses.rs).
+- **Processes.** Programs can use `fork`, `execve`, `posix_spawn`, pipes and signals. After `fork`, parent and child [share memory](../user/linux/src/regions.rs) until one writes. Processes from one launch share a budget and stop when the initial process exits.
+- **Terminal.** Programs can read [lines or single keys](../user/linux/src/terminal.rs). Ctrl-C stops the whole foreground job. Linux job control is unavailable.
+
+### Differences from Linux
+
+Each launch has its own [table of open files and locks](../user/linux/src/files.rs). A launch can refuse to replace an open file with `EBUSY`. A separate launch can replace it anyway, leaving the original reader unable to read. Two launches can also acquire the same exclusive lock.
+
+An append asks for the current file size and then writes at that offset. Two launches can get the same offset and overwrite each other. Both writes can report success. Avoid concurrent writes to the same file.
+
+- There are no hard links, symbolic links, sockets or shared file mappings. A private mapping copies the file.
+- A thread receives a signal on its next system call or fault. A thread that only computes can miss it indefinitely.
+- The clock starts in 1970. Per-process CPU time includes the other processes in the same launch.
+- Programs run as `root`. Changing file permissions reports success but has no effect.
+- Unknown calls return `ENOSYS`. The server rejects unsupported options. Its `-v` option reports unknown calls.
+
+## Inside the kernel
+
+[Core](../kernel/core/src/kernel.rs) decides which thread to run, when to wait for an interrupt and when to stop. It uses the [hardware interface](../kernel/core/src/hardware.rs) to read the clock, access memory and devices, and wake CPUs. The [image](../kernel/src/machine.rs) implements that interface on a PC. The [simulator](testing.md#simulate-the-kernel) implements it for host tests.
+
+A [lock](../kernel/src/lock.rs) lets only one CPU at a time change kernel state. Programs can run in parallel on up to 32 CPUs. To give other CPUs a turn during a large allocation, the kernel clears at most 64 pages per event.
+
+### When a program or the kernel crashes
+
+When a program starts a child, it can name a channel for exit and fault reports. The program that handles these reports acts as the child's **supervisor**.
+
+If a thread touches unmapped memory, the supervisor can end the program or let the thread retry. The shell ends `crash`. The Linux server can map a missing page and resume the thread. Without a supervisor the fault ends the thread.
+
+A fault in the kernel stops the machine with a [fatal report](#fatal-reports).
+
+## Address spaces
+
+Programs use the lower half of the address space. Only the kernel can use the upper half, whose [layout](../kernel/core/src/layout.rs) is the same in every space.
+
+| Start address | Contents |
+| --- | --- |
+| `0xffff800000000000` | Direct map of the memory the kernel manages |
+| `0xffffffff00000000` | Interrupt controller registers |
+| `0xffffffff00200000` | Stacks for CPUs after the first |
+| `0xffffffff80000000` | Kernel code, constants and data |
+
+The direct map lets the kernel reach physical memory without creating a new mapping each time. It excludes the kernel image so there is no writable path to read-only code. An unmapped page beside each stack catches overflow.
+
+### Giving memory to someone else
+
+CPUs remember which 4 KiB block of physical memory (a **frame**) backs each virtual page. A CPU can keep using that translation after the kernel removes the mapping. If the kernel gave the frame to another program now, the old owner could still read it.
+
+Before reusing a frame, the kernel makes all CPUs leave user page tables and discard cached translations. The simulator deliberately keeps stale translations to catch premature reuse.
+
+## Devices
+
+The machine handle lets a program grant access to I/O ports, interrupts and device registers. Each interrupt has one owner. The kernel masks it until the driver is ready for another.
+
+### PCI
+
+The [PCI service](../user/pci/src/main.rs) finds devices and gives each [driver](../user/kest/src/pci.rs) access to its device's registers, interrupts and buffers.
+
+A device can keep writing after its driver crashes. The PCI service owns the buffers so they remain allocated until the device stops. When the driver exits, init asks the PCI service to stop the device before reusing its memory. If the PCI service dies, Kest shuts down.
+
+The hardware doesn't restrict those writes to the assigned buffers. A driver can program its device to overwrite any memory, so Kest [trusts these drivers](design.md#what-is-trusted).
 
 ## Network
 
-The service [`inet`](../user/inet/src/bin/inet.rs) connects programs to the network. It is the only client of the network driver, and several programs can use it at the same time. So far it covers Ethernet, ARP, IPv4, UDP, TCP and ping. A program opens an endpoint. With one for UDP or ping, it sends datagrams and takes the ones that have arrived. With one for TCP, it connects to another machine, then writes and reads a stream of bytes. Nobody can connect to Kest yet, so whoever tries is refused with a reset. The service answers all requests at once and never waits for a client. If a program has nothing else to do, it asks the service to tell it when something changes.
+Native programs use [inet](../user/inet/src/bin/inet.rs) to ping a machine, exchange UDP datagrams or open an outgoing TCP connection. Several clients share one network driver. A client can ask for notification when data arrives.
 
-The part that [decides what to send](../user/inet/src/host.rs) makes no system calls. Frames, requests and the time come in as arguments, and frames go out through a function. So the tests on the host can connect two copies of it with a simulated cable that loses, repeats, delays and damages frames. Two copies could agree on the same mistake, so other tests use packets that were written by hand, and `check-inet` talks to the TCP of QEMU.
+[lookup](../user/names/src/bin/lookup.rs) uses the [names library](../user/names/src/lib.rs) to ask a DNS server for an IPv4 address over TCP. The caller supplies the server address. [get](../user/web/src/bin/get.rs) fetches pages over plain HTTP and [replaces terminal control characters](../user/web/src/text.rs) before printing them.
 
-A [connection](../user/inet/src/tcp.rs) keeps what it has sent until the other side confirms it, and what has arrived until the program reads it. There is room for two full segments in each direction. This memory belongs to the service and has a fixed size, so no program can use up the share of another.
-
-A UDP datagram does not say which program it is for, only which port. When a program closes a port and another one opens it, an answer to the first can still arrive at the second. Every machine has this problem. It is unlikely for a port that the service picked itself, because it picks one of 16,384 at random. This also makes it harder for others on the network to forge an answer. The random numbers are made from a secret, which the service gets from the random service when it starts.
-
-A program that knows only the name of another machine uses the library [`names`](../user/names/src/lib.rs), as [`lookup`](../user/names/src/bin/lookup.rs) does. It asks a name server for the address, through a connection of the program itself. So the program needs nothing but `inet`, and an answer that makes the library fail harms only this program. Nothing in Kest knows a name server yet. The user has to give its address, as in `with inet lookup NAME SERVER`.
-
-The program [`get`](../user/web/src/bin/get.rs) prints the source of a web page: `with inet get http://NAME/PAGE NAME-SERVER`. It takes every page for UTF-8 and [replaces](../user/web/src/text.rs) the characters that a terminal would obey instead of showing them. Otherwise a page could delete what is on the screen or pretend to be the shell. It only knows HTTP. Most web sites use it only to say that the page is at an address with `https`, which needs encryption.
-
-Whatever arrives from a network can be wrong, by accident or on purpose. A packet that is cut short, damaged or not supported is dropped, as if it had got lost on the way.
+The [protocol code](../user/inet/src/host.rs) takes packets, requests and time as inputs. Host tests connect two copies and simulate loss, duplication, delay and damage. Both copies could share a bug, so other tests use hand-written packets and compare behaviour with QEMU's TCP implementation.
 
 ## The reference machine
 
-Kest is tested on one machine, which [QEMU](../tools/xtask/src/qemu.rs) emulates: a PC with four x86-64 CPUs, 256 MiB of RAM, UEFI firmware and a serial port. `cargo xtask run --kvm` uses your own CPU instead of an emulated one.
+The [runner](../tools/xtask/src/qemu.rs) boots a QEMU PC with four x86-64 CPUs, 256 MiB of RAM, UEFI firmware and a serial console. Its network is local to QEMU. The interactive machine has a VirtIO disk, network card and random number device.
 
 ## Records
 
-Before the first program starts and after the last one has ended, the kernel itself writes to the serial port. Each of its lines starts with `kest: ` and is called a record.
-
-When everything has ended, the `stop` record counts what was not given back. It should always end with `held frames=0 objects=0`. A frame is 4 KiB of physical memory. Any other number means that the kernel has lost track of something.
+The kernel writes lines beginning with `kest: ` to the serial port. Each such line is a record. After a clean shutdown the `stop` record should end with `held frames=0 objects=0`. A nonzero count means resources remain allocated.
 
 ### Rejections
 
-If the machine or the loader does not provide what the kernel needs, the kernel writes a `reject` record with a [named reason](../kernel/core/src/reject.rs) and halts.
+If the machine or loader can't meet a boot requirement, the kernel writes a `reject` record with a [named reason](../kernel/core/src/reject.rs) and halts.
 
 ### Fatal reports
 
-After a panic or a CPU exception in the kernel, one CPU writes a single [report](../kernel/src/fatal.rs) and stops all the others. The report names the build and the address of the instruction, so the runner can [find the line in the source](testing.md#locate-a-fatal-report). For a panic it gives the location but not the message.
+On a kernel panic or CPU exception, one CPU writes a [fatal report](../kernel/src/fatal.rs) and stops the others. Use the build ID to [match it to the image](testing.md#locate-a-fatal-report). A panic includes the source location but omits the message.
 
 ## Known gaps
 
-Kest does not live up to its [design](design.md) in these points.
-
-- **Several CPUs.** Only one CPU at a time can be in the kernel. This hurts programs that call it all the time: on one computer with `--kvm`, a single CPU made 7.1 million of the simplest calls per second, but four CPUs together made only 2.4 million. Copying, mapping or destroying a lot of memory also keeps the others waiting. While one CPU copied 1 MiB again and again, a simple call on another took 28 microseconds instead of 0.14. The wait counts as CPU time of the program that waits, not of the one that causes it.
-- **Fair shares.** A budget can get less than its share if others use several CPUs at once.
-- **Devices.** Nothing limits what a device can write to, so a driver has to be trusted completely.
-- **Waiting.** A call has no deadline. If a service takes a call and never answers, the caller waits until one of the two is ended.
-- **Network.** Every program that may use `inet` can reach every address and take every free port. A connection sends at most 2,920 bytes for each round trip, which is slow if the other machine is far away. If a network on the way only takes shorter packets than Ethernet does, a connection through it can get stuck. `inet` ignores all reports of errors from other machines, so a program only hears that time is up. If nobody has the port that a UDP datagram was sent to, no side is told, although the [standard](https://www.rfc-editor.org/rfc/rfc1122#section-4.1.3) asks for that. The answers of a name server are neither encrypted nor signed, so whoever controls the network on the way can forge them. Only IPv4 addresses are looked up, and no answer is kept for the next time. A program that gets the network card itself, with `with net`, can also send anything. `inet` takes the card back at once, but frames get lost.
-- **Disk space.** Nothing limits how many files a program creates or how large they are, so one program can take all the room.
-- **Single points of failure.** The machine stops if init, the PCI service or the shell ends.
-- **Evidence.** The test of each contract is known to [reject some wrong providers](testing.md#prove-that-the-tests-notice), but others may still pass. No test can show that random bytes are unpredictable, and QEMU never loses a network frame. Only the file store has [limits on its cost](testing.md#compare-costs). Nothing measures the drivers.
+- **Failure recovery.** A caller can wait indefinitely for a service that never replies. Some [service failures](#services) stop the machine.
+- **Storage.** TreeFS has [1,024 slots](../user/files/src/treefs/format.rs) for files and directories. One job can fill the store. [Separate Linux launches](#differences-from-linux) can also lose concurrent writes.
+- **Devices.** Kest can't confine [device writes](#pci) to a driver's buffers.
+- **CPU time.** Concurrent kernel calls contend for one lock. Time spent waiting counts against the waiting program. On several CPUs a busy job can leave another budget with less than its share.
+- **Network access.** A client of `inet` can use any reachable address or free port. Direct access to the network card also lets a program send raw packets and disrupt traffic. DNS answers lack encryption and authentication.
+- **Connections.** There are no incoming TCP connections or TLS. [TCP](../user/inet/src/tcp.rs) allows only two full segments in flight. Connections can stall when the path requires smaller packets. The service ignores network error reports and sends no error for an unused UDP port.
+- **Test coverage.** [Deliberate mistakes](testing.md#prove-that-the-tests-notice) show which defects the tests catch. Passing the random service tests can't establish unpredictability. Only the file store has [cost limits](testing.md#compare-costs).
