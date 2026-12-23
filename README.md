@@ -2,11 +2,28 @@
 
 [![CI](https://github.com/kest-os/kest/actions/workflows/ci.yml/badge.svg)](https://github.com/kest-os/kest/actions/workflows/ci.yml)
 
-Kest is an experimental operating system written from scratch in Rust. It aims to be a [general-purpose alternative to Linux](docs/design.md) that is small enough to understand and built from parts that people and coding agents can replace one at a time.
+Kest is an experimental operating system written from scratch in Rust. It aims to be a [general-purpose alternative to Linux](docs/design.md) that is small enough for one person to read.
 
-The kernel knows six kinds of objects and nothing about any particular program. Drivers, the file store, the shell and the program that starts them are ordinary programs, and each can use only what it was handed. When one crashes or runs away, Kest stops it and takes back everything it held. Most drivers and services then start again while other programs keep running.
+The kernel only hands out memory, CPU time and access to devices. Drivers, the file store and the shell run as isolated user-space processes, like the programs you start. Each can use only what it has been given, so one that crashes does not damage the others. Most drivers and services can be restarted without a reboot, and Kest does so by itself when they crash.
 
-Kest runs in QEMU on x86-64 and has never booted on a physical machine. It is young and has [known gaps](docs/architecture.md#known-gaps), so do not trust it with anything you cannot lose.
+## What works
+
+- A shell in your terminal starts programs. Each gets a limited share of memory and CPU time, and Ctrl-C stops it whatever it is doing.
+- Files and directories are kept on a disk. Whatever was synced before a crash is still there after it.
+- There are drivers for NVMe disks and for the virtual disks, network cards and random number devices of QEMU.
+- Some Linux programs run unmodified, such as the shell of BusyBox. They must be built for x86-64 and need no shared libraries.
+
+## What does not work yet
+
+- Kest only runs in QEMU. It has never booted on a physical machine.
+- The only way to use it is a text console. There are no graphics.
+- There is no TCP/IP. The network driver only sends and receives Ethernet frames.
+- The shell runs one program at a time.
+- The file store holds at most 1,024 files and directories.
+- You need Linux to build Kest, because the Rust compiler does not run on Kest.
+- A driver can make its device write to any memory, so a faulty driver can still damage everything.
+
+The [known gaps](docs/architecture.md#known-gaps) say more. Nobody has reviewed the security of Kest independently, so do not keep anything on it that you cannot lose.
 
 ## Quick start
 
@@ -24,37 +41,26 @@ rustup toolchain install
 cargo xtask run
 ```
 
-Your terminal becomes the console. Try these at the prompt.
+Your terminal is now connected to Kest. Try these at the prompt.
 
 | Type | What happens |
 | --- | --- |
 | `hello` | A program prints a line and ends. |
 | `crash` | A program reads memory it was never given. Only that program ends. |
-| `spin`, then Ctrl-C | A program that never yields is stopped anyway. |
-| `spin`, then Ctrl-\ and Ctrl-C | The console driver itself ends. Another one takes over, and Ctrl-C still works. |
-| `restart random` | The driver for random numbers is replaced while the system runs. |
-| `greedy` | A program takes all the memory it can get. Its budget runs out and nobody else notices. |
-| `lines < sample` | A program counts the lines, words and bytes of the one file it was handed. |
-| `with bundle,random linux hello-linux` | An unmodified [Linux program](docs/architecture.md#linux-programs) asks for your name. |
-| `with bundle,random,files linux notes-linux buy milk` | Another one writes to a file. Leave out the text to read it back, also after the next start. |
-| `exit` | The machine stops and reports that every frame and object was given back. |
+| `spin`, then Ctrl-C | A program runs in an endless loop until you stop it. |
+| `spin`, then Ctrl-\ and Ctrl-C | Ctrl-\ ends the console driver. Kest starts it again, so Ctrl-C still works. |
+| `restart random` | The driver for random numbers is stopped and started again. |
+| `greedy` | A program takes all the memory it can get. That is half of what the shell has left, so the shell and the services keep running. |
+| `lines < sample` | A program counts the lines, words and bytes of `sample`. It can read no other file. |
+| `with bundle,random linux hello-linux` | A [Linux program](docs/architecture.md#linux-programs) asks for your name. |
+| `with bundle,random,files linux notes-linux buy milk` | A Linux program adds a line to a file. Run it without `buy milk` to see all lines, even after the next boot. |
+| `exit` | Kest stops. The last lines show that all memory was given back: `held frames=0 objects=0`. |
 
-Add `--kvm` to run on your own CPU instead of an emulated one. The first boot downloads [Limine](tools/xtask/src/limine.rs) and verifies its checksum on every use. If the runner cannot find UEFI firmware, set `KEST_OVMF_CODE` and `KEST_OVMF_VARS` to the firmware image and its variable template.
+A program can only use the console unless the command line gives it more. `with` does that: `bundle` stands for the files that were loaded with the kernel, `random` for the driver for random numbers and `files` for the file store.
 
-Run `cargo xtask test` for the whole suite and `cargo xtask` for all commands. The [testing guide](docs/testing.md) shows how to [write a program](docs/testing.md#write-a-program).
+Type `cargo xtask run --kvm` to run on your own CPU, which is faster than emulating one. The first boot downloads the loader [Limine](tools/xtask/src/limine.rs), and every boot verifies its checksum. If the runner cannot find UEFI firmware, set `KEST_OVMF_CODE` and `KEST_OVMF_VARS` to the firmware image and its variable template.
 
-## How it fits together
-
-Kest has no third-party dependencies in Cargo.
-
-- [abi](abi) defines the [calls](docs/architecture.md#objects) between programs and the kernel.
-- [kernel/core](kernel/core) makes every kernel decision in safe code. It runs on the host against a [simulated machine](kernel/core/src/kernel/tests/machine.rs) with several CPUs.
-- [kernel](kernel/src) carries those decisions out on the real machine.
-- [user](user) holds the [runtime library](user/kest/src/lib.rs), the [first program](user/init/src/main.rs), the [shell](user/shell/src/main.rs), the drivers and [services](docs/architecture.md#contracts), the [server for Linux programs](docs/architecture.md#linux-programs) and small programs to try.
-- [linux](linux) holds programs for Linux that Kest runs unchanged, and [names others](linux/foreign.txt) that only the tests download.
-- [tools/xtask](tools/xtask) builds everything, boots it in QEMU and checks the result.
-
-Read the [design](docs/design.md) for the principles, the [architecture](docs/architecture.md) for how Kest works today and the [engineering guide](AGENTS.md) to change it.
+`cargo xtask test` runs all tests, and `cargo xtask` lists the other commands. The [testing guide](docs/testing.md) shows how to [write a program](docs/testing.md#write-a-program). The [architecture](docs/architecture.md) explains how Kest works and [where to find what](docs/architecture.md#where-the-code-is).
 
 ## Contributing
 

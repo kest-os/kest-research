@@ -2,6 +2,19 @@
 
 The kernel owns memory, page tables, interrupts and the choice of who runs. Everything else happens in programs. This describes what works today, measured against the [design](design.md). The [known gaps](#known-gaps) are listed at the end.
 
+## Where the code is
+
+| Directory | What it holds |
+| --- | --- |
+| [abi](../abi) | The numbers and layouts that programs and the kernel share, such as the [calls](#objects). |
+| [kernel/core](../kernel/core) | Every decision of the kernel, in Rust without `unsafe`. The tests run it on the host with a [simulated machine](../kernel/core/src/kernel/tests/machine.rs). |
+| [kernel](../kernel/src) | The rest of the kernel, which carries out those decisions on the CPU. |
+| [user](../user) | The [library](../user/kest/src/lib.rs) for programs, the [first program](#the-first-program), the shell, the drivers and [services](#contracts), the [server for Linux programs](#linux-programs) and small programs to try. |
+| [linux](../linux) | Programs built for Linux, which Kest runs unchanged. The tests also [download others](../linux/foreign.txt). |
+| [tools/xtask](../tools/xtask) | `cargo xtask`, which builds everything, boots it in QEMU and checks the result. |
+
+Kest uses no crates from other people.
+
 ## Objects
 
 Programs act on kernel objects through handles. A handle belongs to one space, names one object and carries [rights](../abi/src/lib.rs) that only ever shrink. Its badge tells a receiver which client is calling. [Calls](../abi/src/lib.rs) use the `syscall` instruction. A refused call changes nothing.
