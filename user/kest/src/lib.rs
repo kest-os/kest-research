@@ -1,15 +1,12 @@
-//! What a Kest program uses to talk to the kernel and to services.
+//! Use Kest's kernel objects and services from a program.
 //!
-//! [`object`] wraps each kernel object in a type that closes its handle when
-//! dropped. [`startup`] finds the handles a program was given. [`launch`]
-//! starts another program, [`thread`] another thread, and [`map`] makes
-//! memory accessible. [`console`] talks to the console service, and `print!`
-//! writes to it.
+//! [`startup`] finds the handles the program received. The wrappers in
+//! [`object`] close handles on drop. Use [`map`] to access memory, [`thread`]
+//! to start a thread and [`launch`] to start another program.
 //!
-//! [`block`], [`net`], [`inet`], [`files`] and [`random`] are contracts: what
-//! clients of such a service may rely on, a client and a loop that serves one.
-//! [`pci`] and [`virtio`] help with writing a driver, and [`testing`] with
-//! testing a contract.
+//! The service contracts in [`console`], [`block`], [`net`], [`inet`], [`files`]
+//! and [`random`] describe what a client can rely on. See [`pci`] and [`virtio`]
+//! for driver support and [`testing`] for contract tests.
 #![no_std]
 
 #[cfg(test)]

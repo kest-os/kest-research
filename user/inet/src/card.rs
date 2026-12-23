@@ -1,8 +1,6 @@
-//! The network card, for a program that must never wait for it.
-//!
-//! The driver answers a receive when a frame arrives, which can take for ever.
-//! So a second thread asks, and it reports with a signal. [`kest::input`]
-//! reads the console in the same way.
+//! A receive can block indefinitely. A second thread waits for frames
+//! and signals the main loop so it can keep serving clients. [`kest::input`]
+//! uses the same approach for console input.
 
 use crate::wire::{Frame, LONGEST};
 use core::sync::atomic::{AtomicU64, Ordering};

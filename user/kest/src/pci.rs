@@ -1,28 +1,24 @@
-//! The PCI service, through which a driver reaches its device.
+//! The PCI service gives a driver access to one device function. A device
+//! can expose several functions, each with its own registers and interrupts.
 //!
-//! PCI connects most devices of a PC. A device has one or more functions, and
-//! each works like a device of its own. A driver gets one function: its
-//! registers, its interrupts and buffers that it can read and write.
+//! A device can keep writing to memory after its driver crashes. The PCI
+//! service owns the buffers so it can stop the function before freeing them.
+//! Otherwise the device could overwrite another program's memory.
 //!
-//! A function goes on writing to its buffers when its driver crashes. So the
-//! buffers belong to this service, which first stops the function and only
-//! then frees them. Otherwise the function could overwrite memory that
-//! another program has got since.
-//!
-//! | Request | Words | Answer |
+//! | Request | Arguments | Result |
 //! | --- | --- | --- |
 //! | [`IDENTITY`] | | vendor and device, class, subsystem |
-//! | [`CONFIGURATION`] | offset | the 32-bit word there |
-//! | [`REGISTERS`] | index of the base address | bytes, and the memory |
-//! | [`INTERRUPT`] | vector, bits, and a channel to signal | the interrupt |
-//! | [`BUFFER`] | pages | its number, and the memory |
-//! | [`ADDRESS`] | buffer number, page | where the function finds that page |
-//! | [`START`] | | the function may transfer memory from now on |
-//! | [`RESET`] | badge of a driver that has ended | |
+//! | [`CONFIGURATION`] | offset | 32-bit value at that offset |
+//! | [`REGISTERS`] | base address index | size in bytes, memory |
+//! | [`INTERRUPT`] | vector, bits, channel to signal | interrupt |
+//! | [`BUFFER`] | pages | buffer number, memory |
+//! | [`ADDRESS`] | buffer number, page | device address of that page |
+//! | [`START`] | | function may now transfer data |
+//! | [`RESET`] | badge of the previous driver | |
 //!
-//! The first word of every answer is zero or an [`Error`]. Only a handle
-//! without a badge can ask for [`RESET`], which stops the function, takes
-//! back its buffers and makes it ready for another driver.
+//! The first reply word is zero on success or an [`Error`]. Only a handle
+//! with badge zero can request [`RESET`]. The service stops the function and
+//! reclaims its buffers before another driver can take over.
 
 use crate::map::Mapping;
 use crate::object::{Channel, Interrupt, Memory, Space};

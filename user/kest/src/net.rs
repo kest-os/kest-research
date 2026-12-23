@@ -1,43 +1,38 @@
-//! The network service: Ethernet frames in both directions.
+//! The network service sends and receives Ethernet frames. The first reply
+//! word is zero on success or a [`Failure`]. The table lists the remaining words.
 //!
-//! | Request | Words | Answer |
+//! | Request | Arguments | Result |
 //! | --- | --- | --- |
-//! | [`DESCRIBE`] | | the card's address, and the largest frame |
-//! | [`ATTACH`] | 1 to give way to another client, or 0, and memory for transfers | its pages |
-//! | [`SEND`] | offset in the memory, length | |
-//! | [`RECEIVE`] | offset in the memory, room | length |
-//!
-//! The first word of every answer is zero or a [`Failure`].
+//! | [`DESCRIBE`] | | card address, maximum frame length |
+//! | [`ATTACH`] | yield flag (0 or 1), transfer memory | pages |
+//! | [`SEND`] | byte offset, length | |
+//! | [`RECEIVE`] | byte offset, capacity | frame length |
 //!
 //! # What a provider promises
 //!
-//! - There is one client, the last one that attached memory. Attaching refuses
-//!   a receive that still waits, with [`Failure::Replaced`]. If a client is
-//!   replaced by another, told apart by its badge, its sends and receives are
-//!   refused in the same way. So it never reaches the memory of the other. A
-//!   client that attaches after its provider was replaced should give way. Then
-//!   it is refused with [`Failure::Replaced`] if another client was faster and
-//!   still has its memory.
-//! - A send or receive without memory is refused with
-//!   [`Failure::NotAttached`]. Memory is attached to one provider only.
-//!   Nothing that the client does to it can harm the provider.
-//! - A frame begins with the two addresses and the type, 14 bytes in all,
-//!   and has no checksum. Its length is at least 14 and at most the largest
-//!   frame. A request that breaks a rule or does not fit the memory is
-//!   refused with [`Failure::Invalid`].
-//! - When a send succeeds, the frame's bytes have been taken and the client
-//!   may use the memory again. Like any network, this one may still lose it.
-//!   While the card has no room, a send is refused with [`Failure::Busy`].
-//! - A receive waits until a frame arrives. Meanwhile the service goes on
-//!   serving sends. One receive can wait at a time, and another is refused
-//!   with [`Failure::Busy`].
-//! - Frames arrive whole, in order and at most once. While nobody receives,
-//!   at least 32 frames are kept. After that new ones are dropped.
-//! - A frame longer than the room offered is refused with
-//!   [`Failure::Invalid`] and dropped.
+//! - The last client to attach owns the card. Attaching cancels a pending
+//!   receive with [`Failure::Replaced`]. The previous client, identified by
+//!   its badge, gets the same error on sends and receives. It cannot access
+//!   the new client's memory.
+//! - Attachments end with the provider. To reconnect, set the yield flag
+//!   to 1. If another client already attached and still has its memory, the
+//!   request fails with [`Failure::Replaced`] instead of displacing it.
+//! - Sending or receiving without an attachment gives [`Failure::NotAttached`].
+//!   Changes to the client's memory cannot harm the provider.
+//! - The frame includes the 14-byte header (two addresses and a type) and
+//!   excludes the checksum. Its length must be between 14 and the advertised
+//!   maximum. Invalid requests, including transfers outside the buffer,
+//!   return [`Failure::Invalid`].
+//! - After a successful send the client can reuse the buffer. The network
+//!   can still lose the frame. A full card returns [`Failure::Busy`].
+//! - A receive waits for a frame. Sends can continue, but a second receive
+//!   fails with [`Failure::Busy`].
+//! - The provider delivers whole frames in order, at most once. It queues
+//!   at least 32 frames and drops new arrivals when full. If the offered
+//!   buffer is too small, it drops the frame and returns [`Failure::Invalid`].
 //!
-//! A provider implements [`Card`] and hands it to [`serve`]. The program
-//! `check-net` tests a provider against the router that QEMU simulates.
+//! Implement [`Card`] and pass it to [`serve`]. The `check-net` program tests
+//! the provider against QEMU's simulated router.
 
 use crate::map::{Lent, Mapping, Taken};
 use crate::object::{Channel, Memory, Message, Space, Token};
@@ -55,16 +50,16 @@ pub const NAME: &str = "net";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u64)]
 pub enum Failure {
-    /// The request makes no sense.
     Invalid = 1,
     /// Another receive is waiting, or the card has no room for this frame.
     Busy = 2,
-    /// The memory was attached again, or another client has attached its own.
+    /// A new attachment replaced this one.
     Replaced = 3,
     Device = 4,
-    /// The provider ended after taking the request.
+    /// The provider accepted the request but stopped before replying.
+    /// The operation may already have taken effect.
     Lost = 5,
-    /// The provider is gone, or never saw the request.
+    /// The provider is unavailable or never received the request.
     Gone = 6,
     /// No memory is attached to this provider, or it has been destroyed.
     NotAttached = 7,
@@ -114,14 +109,14 @@ pub struct Description {
     pub largest: usize,
 }
 
-/// The client's end. Two threads may share it, one of them receiving.
+/// One thread can send while another waits for a frame.
 pub struct Net<'a> {
     service: Channel,
     pub memory: Mapping<'a>,
 }
 
 impl<'a> Net<'a> {
-    /// Attach `memory`, which this program keeps paying for.
+    /// Lend a buffer while keeping its cost in the client's budget.
     pub fn new(service: Channel, space: &'a Space, memory: &Memory) -> Result<Self> {
         let net = Self {
             service,
@@ -131,13 +126,12 @@ impl<'a> Net<'a> {
         Ok(net)
     }
 
-    /// Become the client, in place of any other.
+    /// Take over the card, replacing any current client.
     pub fn attach(&self, memory: &Memory) -> Result<()> {
         self.lend(memory, false)
     }
 
-    /// Become the client again after the provider was replaced, unless there is
-    /// another by now.
+    /// Reconnect after a restart without displacing a new client.
     pub fn attach_again(&self, memory: &Memory) -> Result<()> {
         self.lend(memory, true)
     }
@@ -165,7 +159,7 @@ impl<'a> Net<'a> {
         })
     }
 
-    /// Send the frame that lies in the memory.
+    /// Send a frame from the attached buffer.
     pub fn send(&self, offset: usize, length: usize) -> Result<()> {
         self.ask([SEND, offset as u64, length as u64, 0])
             .map(|_| ())

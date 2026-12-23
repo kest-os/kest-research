@@ -1,13 +1,12 @@
-//! A file store that never overwrites what the last commit refers to.
+//! Keep the last synced state intact while writing changes to free blocks.
 //!
-//! Every change goes to free blocks: the data, then the maps that lead to
-//! it. The table of files changes only in memory. A sync writes the table to
-//! free blocks too, flushes, and then replaces the older of two root slots
-//! with a root that leads to the new state. Whenever it is interrupted, the
-//! newest intact root leads to a complete state.
+//! Write data first, then the maps that refer to it. Keep the updated file
+//! table in memory until sync. A sync writes that table to free blocks,
+//! flushes the disk and replaces the older of two roots. After an interrupted
+//! sync the newest intact root still identifies a complete state.
 //!
-//! Nothing on the disk says which blocks are free. [`Volume::open`] finds
-//! out by following every pointer, and checks all of them on the way.
+//! [`Volume::open`] checks each pointer as it walks the tree to discover
+//! which blocks are in use. No separate list of free blocks lives on disk.
 
 mod batch;
 mod format;
@@ -65,7 +64,7 @@ pub enum Unusable {
     /// It belongs to this store, but parts of it are wrong or cannot be
     /// read. It is left as it is.
     Damaged,
-    /// Its root slots could not be read or written.
+    /// A disk request failed during startup.
     Device,
 }
 

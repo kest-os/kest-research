@@ -1,7 +1,5 @@
-//! Reading the console without waiting for it.
-//!
-//! A read waits until someone types. So that the rest of the program goes on,
-//! a second thread does it and reports with a signal.
+//! A separate thread waits for console input so the program can handle other
+//! events. It signals [`ARRIVED`] when a read completes or the console closes.
 
 use crate::console::{CHUNK, Console, NAME, pack, unpack};
 use crate::object::{Budget, Channel, Message, Space};
@@ -15,8 +13,8 @@ pub const ARRIVED: u64 = 1;
 /// The reading thread's two handles.
 static WANTED: AtomicU64 = AtomicU64::new(0);
 static EVENTS: AtomicU64 = AtomicU64::new(0);
-/// What it read. Only one side uses these at a time: the channels hand them
-/// back and forth.
+/// The channels transfer ownership of this buffer. Only the reader writes
+/// it, and only between a request and the corresponding signal.
 static LENGTH: AtomicU64 = AtomicU64::new(0);
 static BYTES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
@@ -42,14 +40,14 @@ impl Input {
         })
     }
 
-    /// Ask for more, unless that has already been done.
+    /// Request a read unless one is already pending.
     pub fn want(&mut self) {
         if !self.busy {
             self.busy = self.wanted.signal(1).is_ok();
         }
     }
 
-    /// What arrived with the signal. Nothing means that no more will.
+    /// Take the result after [`ARRIVED`]. Zero bytes means the console closed.
     pub fn take(&mut self) -> ([u8; CHUNK], usize) {
         self.busy = false;
         let words = BYTES.each_ref().map(|word| word.load(Ordering::Acquire));

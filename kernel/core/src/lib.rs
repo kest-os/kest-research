@@ -1,14 +1,11 @@
-//! Every decision the kernel makes.
+//! Safe kernel code shared by the image and the host simulator.
 //!
-//! This crate decides and the kernel image acts. [`kernel`] is the state
-//! machine that programs drive once the machine runs. The other modules
-//! decide what boot needs first: whether the loader's handoff is
-//! acceptable, which frames may be used and how addresses are laid out.
+//! At boot, core checks the loader's handoff, identifies usable frames and
+//! lays out the address space. Once Kest is running, [`kernel`] handles CPU
+//! events and system calls.
 //!
-//! The machine is only reachable through [`hardware`]. The crate therefore
-//! forbids `unsafe`, and its tests run on the host against a simulated
-//! machine. The image must establish that the memory it touches on core's
-//! behalf exists and is mapped.
+//! Core reaches the machine only through [`hardware`]. The image must ensure
+//! that the memory it accesses for core exists and is mapped.
 #![no_std]
 #![forbid(unsafe_code)]
 

@@ -1,4 +1,5 @@
-//! Charging, references and the end of objects.
+//! Charge objects and frames to budgets and reclaim them when their owners
+//! or references disappear.
 
 use super::*;
 use kest_abi::Error;
@@ -85,9 +86,8 @@ impl<H: Hardware> Kernel<'_, H> {
         }
     }
 
-    /// Drop one reference. Handles refer to objects, mappings to memory and
-    /// threads to their space. For a channel only handles that can receive
-    /// count, because without a receiver nobody will ever answer.
+    /// Handles, mappings and threads hold references. Only receiving
+    /// handles keep channels alive (see `counts`).
     pub(super) fn release(&mut self, index: Index) {
         self.slots[index].references -= 1;
         if self.slots[index].references == 0 {
@@ -125,7 +125,7 @@ impl<H: Hardware> Kernel<'_, H> {
         }
     }
 
-    /// End an object now, whatever still refers to it.
+    /// Destroy the object even if other references remain.
     pub(super) fn destroy(&mut self, index: Index) {
         self.spare(index);
         match &self.slots[index].node {

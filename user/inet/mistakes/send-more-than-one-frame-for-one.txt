@@ -1,4 +1,5 @@
 test host::tests::an_arriving_frame_causes_at_most_one_other
 file user/inet/src/host.rs
-- // Nobody sends a packet for a single host to all cards.
+- if header.kind != Ethernet::IPV4 || !own {
 + self.tick(now, send);
++ if header.kind != Ethernet::IPV4 || !own {

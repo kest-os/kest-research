@@ -1,14 +1,13 @@
-//! Calls, answers and signals.
-//!
-//! A sender keeps its message until a receiver takes it, so the kernel
-//! never stores messages and never runs out of room for them.
+//! A pending message stays in the sending thread until a receiver accepts
+//! it. Channels queue threads, so the kernel needs no separate pool of
+//! message buffers.
 
 use super::*;
 use crate::context::{R12, R13, RAX, RDI, RDX, RIP, RSI, WORDS};
 use kest_abi::Error;
 
 impl<H: Hardware> Kernel<'_, H> {
-    /// Queue the running thread's message and deliver whatever can be.
+    /// Queue the sender, then match waiting senders and receivers.
     pub(super) fn send(&mut self, index: Index, channel: Index, outgoing: Outgoing) {
         self.detach(index);
         let thread = self.slots.thread_mut(index);
@@ -227,8 +226,8 @@ impl<H: Hardware> Kernel<'_, H> {
         self.complete(index, Err(Error::Lost));
     }
 
-    /// Tell the supervisor of the running thread that it ends or faulted.
-    /// Without a supervisor nobody can decide what to do, so it ends.
+    /// Report an exit or fault. Without a supervisor to handle the report,
+    /// the kernel must end the thread itself.
     pub(super) fn report(&mut self, index: Index, kind: Message, words: [u64; 4]) {
         let space = self.slots.space(self.slots.thread(index).space);
         let outgoing = Outgoing {

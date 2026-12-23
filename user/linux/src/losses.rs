@@ -1,9 +1,9 @@
-//! Changes that were lost with the store before anyone synced them.
+//! Report writes lost when the file service restarts before a sync.
 //!
-//! Linux tells everyone who syncs an open file about a write that failed
-//! since they last asked. Someone who opens the file later still hears about
-//! it if nobody else has. This does the same for the whole store, since its
-//! provider takes everything along when it ends.
+//! Each open file tracks the losses reported by its last sync. A newly
+//! opened file also reports the latest loss if no caller has heard about it
+//! yet. Track losses for the whole store because a restart can discard
+//! changes to several files at once.
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Losses {

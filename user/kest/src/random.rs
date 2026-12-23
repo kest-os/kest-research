@@ -1,17 +1,15 @@
-//! The random service: bytes that nobody can predict.
-//!
-//! The only request is [`FILL`]. Its answer is zero or an [`Error`], and
-//! then 24 random bytes in three words.
+//! The random service returns 24 bytes per [`FILL`] request. The first reply
+//! word is zero on success or an [`Error`]. The next three words hold the bytes.
 //!
 //! # What a provider promises
 //!
-//! - Nobody can predict the bytes, not even with all others at hand. They
-//!   come from the device each time and are never handed out twice.
-//! - Any other request is refused with [`Error::UnknownCall`].
-//! - If the provider ends, a client can simply ask the next one.
+//! - Each request gets fresh bytes from the device. The provider never reuses
+//!   a sample. Knowing the other samples must not make one predictable.
+//! - Other requests return [`Error::UnknownCall`].
+//! - If the provider stops, the client can ask its replacement for fresh bytes.
 //!
-//! A provider implements [`Source`] and hands it to [`serve`]. The program
-//! `check-random` tests what can be seen from outside.
+//! Implement [`Source`] and pass it to [`serve`]. The `check-random` program
+//! tests observable behaviour. Passing it cannot prove unpredictability.
 
 use crate::object::{Channel, Message};
 use crate::{Error, Result};
@@ -50,7 +48,7 @@ pub fn serve(listen: &Channel, source: &mut impl Source) -> Error {
         } else {
             [Error::UnknownCall as u64, 0, 0, 0]
         };
-        // A client that has ended no longer cares.
+        // A caller can exit before the device supplies the bytes.
         let _ = token.reply(answer);
     }
 }

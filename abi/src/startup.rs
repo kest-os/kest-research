@@ -1,8 +1,5 @@
-//! What a program is given when it starts.
-//!
-//! The launcher maps one read-only page and passes its address to the first
-//! thread. It names every handle the program holds. Anything not listed
-//! there was not granted.
+//! The launcher passes the address of a read-only page to the first thread.
+//! That page lists every handle granted to the program at startup.
 
 use crate::PAGE;
 

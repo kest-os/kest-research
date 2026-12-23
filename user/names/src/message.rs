@@ -1,8 +1,6 @@
-//! The messages of name servers.
-//!
-//! [RFC 1035](https://www.rfc-editor.org/rfc/rfc1035#section-4) describes them.
-//! An answer can be wrong, by accident or on purpose, so everything in it is
-//! checked before it is used.
+//! Encode DNS queries and validate replies against the original question.
+//! [RFC 1035](https://www.rfc-editor.org/rfc/rfc1035#section-4) defines the
+//! message format.
 
 use crate::{Failure, Result};
 use core::net::Ipv4Addr;

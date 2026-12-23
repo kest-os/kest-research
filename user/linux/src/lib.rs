@@ -1,7 +1,5 @@
-//! What a Linux program sees, apart from the calls themselves.
-//!
-//! Everything here is safe code without system calls, so its tests run on
-//! any machine.
+//! Linux executable formats, process state and system call data types.
+//! This code makes no system calls, so its tests can run on the host.
 #![no_std]
 #![forbid(unsafe_code)]
 

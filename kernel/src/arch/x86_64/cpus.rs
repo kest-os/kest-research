@@ -1,13 +1,13 @@
-//! Starting the other CPUs, and what CPUs tell each other.
+//! Start the other CPUs and coordinate page table changes.
 //!
-//! The loader keeps every CPU but the first waiting. [`start_other`] takes
-//! one over while the loader's tables are still in use, because the kernel's
-//! own do not map the loader's memory. It then waits for the kernel's root.
+//! The loader parks all but the first CPU. [`start_other`] takes control
+//! before the switch because the kernel's tables omit the loader's memory.
+//! Each new CPU then waits for the kernel's root.
 //!
-//! While a CPU runs a program it uses that program's page tables. Another
-//! CPU that changes or frees them first interrupts it and waits until it has
-//! left them. A CPU that enters the kernel while another is inside therefore
-//! leaves them before it waits for its turn.
+//! A CPU changing or freeing user page tables must interrupt CPUs still
+//! using them and wait for those CPUs to switch roots. Each CPU therefore
+//! leaves user page tables before waiting for the kernel lock. Otherwise
+//! the CPU holding the lock could wait forever for a CPU trying to take it.
 
 use super::{apic, halt, image, load_root};
 use crate::fatal;
@@ -23,7 +23,7 @@ use kest_kernel_core::limine::Cpus;
 
 /// The other CPUs wait while [`ROOT`] holds this.
 const WAIT: u64 = 0;
-/// The kernel has stopped, and they must stop as well. No root is here.
+/// The kernel halted before it could publish a root.
 const STOP: u64 = 1;
 /// The kernel's own root, once every CPU may use it.
 static ROOT: AtomicU64 = AtomicU64::new(WAIT);
@@ -32,7 +32,7 @@ static ROOT: AtomicU64 = AtomicU64::new(WAIT);
 static LOADER_ROOT: AtomicU64 = AtomicU64::new(0);
 /// CPUs that run the kernel and accept its interrupts.
 static ONLINE: [AtomicBool; CPUS] = [const { AtomicBool::new(false) }; CPUS];
-/// What the interrupt controllers call each CPU.
+/// Local interrupt controller ID for each CPU.
 static IDS: [AtomicU32; CPUS] = [const { AtomicU32::new(0) }; CPUS];
 /// The root that each CPU uses.
 static ACTIVE: [AtomicU64; CPUS] = [const { AtomicU64::new(0) }; CPUS];
@@ -138,15 +138,15 @@ pub(crate) fn stack(cpu: usize, pages: Range<u64>) -> Range<u64> {
 /// [`quiesce`] has returned on another CPU or this one has left it.
 pub(crate) unsafe fn use_root(cpu: usize, root: u64) {
     if ACTIVE[cpu].load(Ordering::Relaxed) != root {
-        // Whoever holds the kernel's lock next must find this.
+        // Publish the root so the next lock holder knows which CPUs to interrupt.
         ACTIVE[cpu].store(root, Ordering::Release);
         // SAFETY: Guaranteed by the caller.
         unsafe { load_root(root) };
     }
 }
 
-/// Leave the page tables of whatever program this CPU ran, and drop their
-/// translations. Global pages and address-space tags are off.
+/// Switching to the kernel's root flushes the program's translations
+/// because global pages and address-space tags are off.
 pub(crate) fn leave_program(cpu: usize) {
     let root = ROOT.load(Ordering::Relaxed);
     if ACTIVE[cpu].load(Ordering::Relaxed) != root {

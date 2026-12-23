@@ -1,18 +1,16 @@
-//! Threads, deadlines and who runs next.
+//! Schedule CPU time by budget. Creating another thread or budget must
+//! not increase a program's share.
 //!
-//! Budgets that have a share of the CPU stand in a ring. The first one has its
-//! turn, which is as long as its share, and then goes to the end. When all
-//! have had a turn, the next lap begins. A budget without a share uses the
-//! turns of the budget that it was taken from, so nobody gets more time by
-//! creating threads or budgets.
+//! Budgets with CPU shares take turns in a ring. A turn lasts in proportion
+//! to the budget's share. A child without its own share runs on its parent's
+//! turn. One trip around the ring is a lap.
 //!
-//! - The threads of one turn change after a slice of at most [`SLICE`].
-//! - If nobody wants the rest of a turn now, the budget can use it later in
-//!   the same lap.
-//! - A thread that calls another one lends it the turn, because it waits for
-//!   the answer. The other one is called the hint of this CPU until it runs.
-//! - A thread that waited for an interrupt or a deadline goes first when that
-//!   arrives, as long as its budget has some of its turn left.
+//! - Threads rotate within a turn after at most [`SLICE`].
+//! - An idle budget can use the rest of its turn later in the same lap.
+//! - A caller waiting for a reply lends its turn to the receiver. The CPU
+//!   remembers that thread as its hint until the thread runs.
+//! - An interrupt or deadline gives the waiting thread priority if its
+//!   budget still has time left.
 
 use super::*;
 use kest_abi::{Error, FOREVER};
@@ -301,9 +299,8 @@ impl<H: Hardware> Kernel<'_, H> {
         }
     }
 
-    /// A budget that ends returns its share to the one that it was taken
-    /// from. That counts from the next lap on, because the time of this one
-    /// may be used up.
+    /// Restore the parent's share next lap. The child may already have
+    /// spent this lap's time, so crediting it now could count it twice.
     pub(super) fn take_back(&mut self, budget: Index, share: u64) {
         let (lap, left) = (self.lap, self.time_left(budget));
         let budget = self.slots.budget_mut(budget);
@@ -322,8 +319,8 @@ impl<H: Hardware> Kernel<'_, H> {
         self.slots.budget(self.slots[thread].budget).runs_on
     }
 
-    /// Go on with what `budget` has left of its turn, or begin its next one.
-    /// Its other threads go last until the `slice` of this one is over.
+    /// Start or resume a turn. Move the budget's other threads to the back
+    /// of the queue until this thread finishes its slice.
     fn begin_turn(&mut self, budget: Index, slice: u64, now: u64) {
         self.go_last(budget);
         if self.time_left(budget) == 0 {
@@ -547,9 +544,8 @@ impl<H: Hardware> Kernel<'_, H> {
                 self.begin_turn(turn, slice, now);
                 return index;
             }
-            // Others have used up the turn that it was lent, or whoever lent
-            // it has ended. It has lost its place in front, but not its own
-            // turn.
+            // A spent turn or a dead lender costs the thread its priority.
+            // It can still run on its own budget's turn.
             self.enqueue(index, false);
         }
     }

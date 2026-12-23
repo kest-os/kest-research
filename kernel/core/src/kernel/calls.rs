@@ -1,5 +1,5 @@
-//! What a running program can ask for. Every check comes before the first
-//! change, so a refused call leaves no trace.
+//! Validate each system call before its first change so a refused call
+//! leaves no trace.
 
 use super::*;
 use crate::context::{ARGUMENTS, FS_BASE, R8, R9, R10, R12, R13, RAX, RDI, RDX, RSI};
@@ -167,8 +167,7 @@ impl<H: Hardware> Kernel<'_, H> {
                     let (_, handle) = self.resolve(space, b, Kind::Channel, rights::CALL)?;
                     (handle.object, handle.badge)
                 };
-                // A foreign space needs a supervisor. Nobody else answers its
-                // calls.
+                // Only the supervisor can answer a foreign space's system calls.
                 if c != 0 && b == 0 {
                     return Err(Error::Invalid);
                 }

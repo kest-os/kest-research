@@ -1,76 +1,73 @@
-//! The file service: named sequences of bytes that survive a crash.
+//! The file service stores files and directories. [`File::ROOT`] always
+//! exists. Every other entry belongs to one directory. Names contain 1 to
+//! [`NAME_BYTES`] bytes and cannot contain a zero byte or `/`.
 //!
-//! Each file is in a directory, and so is each directory except
-//! [`File::ROOT`], which always exists. A name has 1 to [`NAME_BYTES`] bytes,
-//! none of them zero or a slash. Names and contents travel through the memory
-//! that a client attaches, always from its start.
+//! Names and data start at offset zero in the client's transfer buffer.
+//! The first reply word is zero on success or a [`Failure`]. The table lists
+//! the remaining words. Directories report a size of zero.
 //!
-//! | Request | Words | Answer |
+//! | Request | Arguments | Result |
 //! | --- | --- | --- |
-//! | [`ATTACH`] | and memory for transfers | its pages, and the number of the provider |
-//! | [`FIND`] | directory, length of the name, and the [`Kind`] to create if it is missing, or zero | file, size, kind |
-//! | [`DESCRIBE`] | file | size, kind, its directory |
+//! | [`ATTACH`] | transfer memory | pages, provider ID |
+//! | [`FIND`] | directory, name length, [`Kind`] to create if absent or zero for lookup only | file, size, kind |
+//! | [`DESCRIBE`] | file | size, kind, parent directory |
 //! | [`READ`] | file, position, length | bytes read |
 //! | [`WRITE`] | file, position, length | |
 //! | [`RESIZE`] | file, size | |
-//! | [`RENAME`] | file, its new directory, length of its new name | |
+//! | [`RENAME`] | file, new directory, new name length | |
 //! | [`REMOVE`] | file | |
-//! | [`LIST`] | directory, the file listed before, or zero | file, kind, and length of the name |
+//! | [`LIST`] | directory, previous file or zero | file, kind, name length |
 //! | [`SYNC`] | | |
-//!
-//! The first word of every answer is zero or a [`Failure`]. A directory has the
-//! size zero.
 //!
 //! # What a provider promises
 //!
-//! - Each client, told apart by its badge, attaches its own memory to one
-//!   provider. Without it a request is refused with
-//!   [`Failure::NotAttached`]. Nothing that a client does to its memory can
-//!   harm the provider or another client.
-//! - There is room for at least 32 clients at a time, and another is refused
-//!   with [`Failure::Busy`]. A client whose memory is gone, for example
-//!   because it has ended, makes room for others.
-//! - Each provider has a number, which it gives to everyone who attaches. No
-//!   other provider has had it since the machine was started. So a client that
-//!   attaches again can tell whether another one has taken over.
-//! - A file or directory is named by a number while the provider runs. The
-//!   number stays the same when it is renamed and never names another. After
-//!   it is removed the number is refused with [`Failure::NotFound`]. Except
-//!   for the root, numbers mean nothing to the next provider.
-//! - A read returns what was written last, by any client. It is short only
-//!   at the end of the file, and empty past it.
-//! - A write past the end first fills the gap with zeroes. So does growing a
-//!   file. Bytes that were cut off never come back.
-//! - A name is unique in its directory. Renaming to one that exists removes
-//!   the other in the same step. Whatever is in a directory moves with it.
-//! - To list a directory, a client starts with zero and then passes the file
-//!   that was named last, until the answer is [`Failure::NotFound`]. Files can
-//!   be added or removed meanwhile, even the one that was named last.
-//!   Everything that is in the directory the whole time is still named exactly
-//!   once.
-//! - A directory is only removed, or replaced by another, if it is empty. If
-//!   the request breaks no other rule, that is refused with
-//!   [`Failure::NotEmpty`].
-//! - A request that breaks a rule is refused with [`Failure::Invalid`]. So is
-//!   one that takes a file for a directory or the other way around, puts a
-//!   directory below itself, or renames or removes the root. One that does
-//!   not fit is refused with [`Failure::NoSpace`]. None of them changes
-//!   anything, and neither does a request without memory. After
-//!   [`Failure::Device`] a part of the request may be done. That is also the
-//!   answer if a client takes its memory away during a write.
-//! - There is room for at least 64 files and directories. One file can fill
-//!   at least a quarter of the disk, and all together at least a third.
-//! - **If the provider ends, the next one finds exactly the state of the
-//!   last successful sync.** If it ends during a sync, the next one finds
-//!   either that state or the new one, never a mixture. What it finds
-//!   counts as synced. The same holds if the disk driver ends or the machine
-//!   loses power, unless the disk itself forgets everything then. Such a disk
-//!   says so with [`crate::block::Description::volatile`].
-//! - A blank disk, whose first MiB is zero, becomes an empty store. A
-//!   provider recognises its own disks and leaves every other one alone.
+//! ## Clients and file numbers
 //!
-//! A provider implements [`Store`] and hands it to [`serve`]. The program
-//! `check-files` tests a provider against these promises.
+//! - Each badge identifies a client with its own buffer. Changes to the
+//!   buffer cannot harm the provider or another client. Requests before
+//!   attachment fail with [`Failure::NotAttached`].
+//! - At least 32 clients can attach at once. A full provider returns
+//!   [`Failure::Busy`]. It can reuse a slot once the client's memory is gone.
+//! - The provider ID is unique since boot. Compare it on reattachment to
+//!   detect a restart. Only the root number remains valid across restarts.
+//! - The provider never reuses a file or directory number. Renaming keeps
+//!   the number. Access after removal fails with [`Failure::NotFound`].
+//!
+//! ## Reading and changing files
+//!
+//! - Reads see the last write by any client. Only the end of the file can
+//!   shorten a read. Reading past the end returns zero bytes.
+//! - Extending a file or writing past its end fills the gap with zeroes.
+//!   Extending a truncated file never restores the discarded bytes.
+//! - Names are unique within a directory. A rename replaces an existing
+//!   target in the same step. Moving a directory moves its contents too.
+//! - Start a listing with zero, then pass the last file number until
+//!   [`Failure::NotFound`]. Entries can appear or disappear during the scan,
+//!   including the last entry returned. Each entry present throughout the
+//!   scan appears exactly once.
+//! - Removing or replacing a nonempty directory fails with
+//!   [`Failure::NotEmpty`] if the request is otherwise valid.
+//! - Invalid requests return [`Failure::Invalid`]. Examples include confusing
+//!   files with directories, moving a directory under itself and renaming
+//!   or removing the root. A request that cannot fit returns [`Failure::NoSpace`].
+//!   These refusals and missing attachments leave the store unchanged.
+//! - [`Failure::Device`] can mean a partial change. Revoking the buffer
+//!   during a write also gives this error.
+//! - The store holds at least 64 entries. One file can occupy at least a
+//!   quarter of the disk and all files together at least a third.
+//!
+//! ## Recovery
+//!
+//! - A replacement provider recovers exactly the last successful sync. If
+//!   the provider stops during a sync, recovery yields either the previous
+//!   state or the new one, never a mixture. The recovered state counts as
+//!   synced. This also holds after a disk driver restart or power loss unless
+//!   the disk loses its contents (see [`crate::block::Description::volatile`]).
+//! - A disk whose first MiB is zero becomes an empty store. The provider
+//!   recognises its own format and leaves other nonblank disks untouched.
+//!
+//! Implement [`Store`] and pass it to [`serve`]. Run `check-files` to test the
+//! provider.
 
 use crate::clients::{Clients, Refusal, answer};
 use crate::map::{Buffer, Lent, Mapping, Taken};
@@ -95,7 +92,6 @@ pub const NAME: &str = "files";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u64)]
 pub enum Failure {
-    /// The request makes no sense.
     Invalid = 1,
     NotFound = 2,
     NoSpace = 3,
@@ -103,14 +99,13 @@ pub enum Failure {
     Device = 4,
     /// The provider has no room for another client.
     Busy = 5,
-    /// The provider ended after taking the request.
+    /// The provider accepted the request but stopped before replying.
+    /// The operation may already have taken effect.
     Lost = 6,
-    /// The provider is gone, or never saw the request.
+    /// The provider is unavailable or never received the request.
     Gone = 7,
-    /// This client has not attached memory to this provider, or has since
-    /// destroyed it.
+    /// The client has no transfer buffer attached to this provider.
     NotAttached = 8,
-    /// There is something in the directory.
     NotEmpty = 9,
 }
 
@@ -160,7 +155,6 @@ pub type Result<T> = core::result::Result<T, Failure>;
 pub struct File(pub u64);
 
 impl File {
-    /// The directory that everything else is below.
     pub const ROOT: Self = Self(0);
 }
 
@@ -178,7 +172,7 @@ impl Kind {
     }
 }
 
-/// What a provider knows about a file or directory.
+/// Metadata returned by [`DESCRIBE`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Facts {
     pub kind: Kind,
@@ -224,11 +218,11 @@ impl core::fmt::Debug for Name {
     }
 }
 
-/// What a provider says when it has attached memory.
+/// The result of [`ATTACH`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Attached {
     pub pages: u64,
-    /// The number of the provider.
+    /// A change since the last attachment means the provider restarted.
     pub provider: u64,
 }
 
@@ -249,7 +243,7 @@ impl<'a> Files<'a> {
         Ok(files)
     }
 
-    /// Attach again, for example after another provider took over.
+    /// Attach a buffer to a replacement provider.
     pub fn attach(&self, memory: &Memory) -> Result<Attached> {
         let lent = memory.duplicate(rights::READ | rights::WRITE)?;
         self.attach_for_good(lent)
@@ -270,8 +264,8 @@ impl<'a> Files<'a> {
         Ok([a, b, c])
     }
 
-    /// Find what has this name in a directory, or create it, empty. What
-    /// exists can be of another kind.
+    /// Look up `name` and optionally create it if missing. An existing
+    /// entry can have a different kind from the one requested.
     pub fn find(
         &self,
         directory: File,
@@ -293,13 +287,13 @@ impl<'a> Files<'a> {
         facts(kind, size, File(directory))
     }
 
-    /// Read into the memory. Returns how many bytes there were.
+    /// Return the number of bytes copied to the transfer buffer.
     pub fn read(&self, file: File, position: u64, length: usize) -> Result<usize> {
         let [bytes, ..] = self.ask([READ, file.0, position, length as u64])?;
         Ok(bytes as usize)
     }
 
-    /// Write from the memory.
+    /// Write from the start of the transfer buffer.
     pub fn write(&self, file: File, position: u64, length: usize) -> Result<()> {
         self.ask([WRITE, file.0, position, length as u64])
             .map(|_| ())
@@ -322,7 +316,7 @@ impl<'a> Files<'a> {
         self.ask([REMOVE, file.0, 0, 0]).map(|_| ())
     }
 
-    /// What comes in a directory after the one that was listed before.
+    /// Start with `None`, then pass the file number from the previous reply.
     pub fn list(&self, directory: File, after: Option<File>) -> Result<(File, Kind, Name)> {
         let after = after.map_or(0, |file| file.0);
         let [file, kind, length] = self.ask([LIST, directory.0, after, 0])?;
@@ -356,11 +350,9 @@ fn check(status: u64) -> Result<()> {
     Err(known.unwrap_or(Failure::Device))
 }
 
-/// What a provider implements. [`serve`] calls it for requests that it has
-/// checked: names are valid, lengths fit the memory, and a position plus a
-/// length does not overflow. A `directory` can be the root, but a `file` is
-/// never the root. The provider itself has to check whether they exist and
-/// whether they are files or directories.
+/// [`serve`] checks names, buffer lengths and arithmetic overflow. A
+/// `directory` can be the root, but a `file` cannot. The store checks
+/// that each entry exists and has the required kind.
 pub trait Store {
     fn find(&mut self, directory: File, name: Name, create: Option<Kind>) -> Result<(File, Facts)>;
     fn describe(&mut self, file: File) -> Result<Facts>;

@@ -25,17 +25,17 @@ Ask before adding a dependency, changing a pinned input or the [reference machin
 
 ## Writing
 
-Write for a Rust programmer who uses Linux and just cloned Kest. Start with what they want to do or understand. Keep the README to what Kest does, its limits and how to run it. Put explanations in `docs`.
-
-Read the code and run every command you show. If you can't verify a claim, ask or leave it out. Keep each fact in one place and link to it, or test that the copies agree. Keep dates, history and plans out of the code and docs.
-
-Use ordinary words. Name who does what and keep the verb close to its subject. Use the [glossary](#glossary) and explain unfamiliar terms on first use. Cut details the reader can do without. Give a difficult idea room for an example.
+Start with the reader's question. Can I safely retry a write?
 
 > The file store stopped before it replied. It may already have added your line. Check the file before you try again.
 
-In comments, explain why the code works this way or what could go wrong. Give constants meaningful names. Make each comment understandable from its function alone.
+Follow Paul Graham's [Write Simply](https://paulgraham.com/simply.html) and [Good Writing](https://paulgraham.com/goodwriting.html). Use ordinary words. Cut details the reader can do without, but keep the example that makes a hard idea clear. Read the draft aloud. Where you stumble, check the idea. You may have skipped a step or promised more than the code can do.
 
-Read the passage aloud. If you stumble, check the idea first. Rewrite the part you had to read twice. Fix the text around your change and leave unrelated edits for another PR.
+- Comments explain a choice or what would break without it. A better name may make the comment unnecessary.
+- Errors name what failed and suggest a safe next step when possible. Preserve fields that tools read.
+- The README covers what works, what doesn't and how to run Kest. Keep dates, history and plans out of code and docs.
+
+Check claims against the code. Run the commands you show. Use the [glossary](#glossary). Explain each fact once or test that copies agree.
 
 ## Pull requests
 

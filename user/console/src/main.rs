@@ -1,10 +1,6 @@
-//! The driver for a 16550 serial port and the console service on top.
-//!
-//! One loop serves interrupts and clients, so nothing here needs a lock.
-//!
-//! Text arrives in small pieces from programs that run at the same time. To
-//! keep lines whole, whoever has begun one finishes it before others write,
-//! unless that takes too long.
+//! A single loop handles serial interrupts and console requests, so the
+//! driver needs no lock. A program can write a line in several calls.
+//! Give it time to finish before accepting output from another program.
 #![no_std]
 #![no_main]
 

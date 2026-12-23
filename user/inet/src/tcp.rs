@@ -1,17 +1,13 @@
-//! One connection of TCP, as [RFC 9293] defines it.
+//! One TCP connection, following [RFC 9293].
 //!
-//! A connection carries two streams of bytes, one in each direction. Whoever
-//! sends numbers its bytes. The other side confirms them, and what it does not
-//! confirm in time is sent again. The beginning and the end of a stream have a
-//! number too, so they are confirmed in the same way.
+//! Each direction carries a stream of numbered bytes. The sender retransmits
+//! bytes the peer has yet to acknowledge. Opening and closing a stream each
+//! consume a sequence number, so the same rule applies to them. The receiver
+//! discards out-of-order data and relies on retransmission.
 //!
-//! At most as many bytes as fit in two segments are on their way at any time,
-//! because a connection has room for no more. This also leaves little of
-//! [congestion control]. A connection may begin with two segments, goes back to
-//! one when something was lost, and may send two again once new bytes are
-//! confirmed.
-//!
-//! What arrives out of order is dropped, and the other side sends it again.
+//! The send buffer holds two maximum-size segments. For [congestion control],
+//! allow up to two segments in flight. After a loss, allow just one until
+//! the peer acknowledges new data.
 //!
 //! [RFC 9293]: https://www.rfc-editor.org/rfc/rfc9293
 //! [congestion control]: https://www.rfc-editor.org/rfc/rfc5681
@@ -20,34 +16,31 @@ use crate::wire::Segment;
 use core::net::SocketAddrV4;
 use kest::inet::{Failure, Result};
 
-/// The most data that this host sends in a segment, or takes in one.
+/// Maximum TCP payload per segment.
 const SEGMENT: usize = Segment::LONGEST;
 /// Bytes that can wait in each direction.
 const ROOM: usize = 2 * SEGMENT;
-/// The longest segment for someone who does not tell it. Every host takes that.
+/// Default payload limit when the peer omits its maximum segment size.
 const USUAL: u16 = 536;
-/// Nobody needs shorter ones, because every network takes packets of 68 bytes and
-/// 40 of them are headers. With shorter ones, a hostile host could make this one
-/// send a frame for each byte.
+/// A 68-byte IPv4 packet holds 28 bytes after the IP and TCP headers.
+/// A smaller limit could force us to send a separate frame for every byte.
 const SHORTEST: usize = 28;
 
 const SECOND: u64 = 1_000_000_000;
-/// How long to wait before something is sent again: at first, after the first
-/// segment got lost, and within which limits. RFC 6298 asks for these.
+/// Retransmission timeouts in nanoseconds (RFC 6298).
 const PATIENCE: u64 = SECOND;
 const PATIENCE_AFTER_LOSS: u64 = 3 * SECOND;
 const LONGEST_PATIENCE: u64 = 60 * SECOND;
-/// How long to go on if nothing is confirmed. RFC 9293 asks for 3 minutes.
+/// Fail a connection after three minutes without an acknowledgement.
 const GIVE_UP: u64 = 180 * SECOND;
 /// How long a connection can go on after its client has closed it.
 const REMAINING: u64 = 120 * SECOND;
-/// How long to stay after both sides have finished. If the last confirmation got
-/// lost, the other side asks again, and old segments have to be gone before two
-/// hosts use the same ports again.
+/// Keep the ports reserved so we can repeat a lost final acknowledgement
+/// and late segments cannot reach a new connection.
 const REST: u64 = 60 * SECOND;
 
-/// Whether `a` comes before `b`. Numbers start again after the last one, so the
-/// shorter way counts.
+/// Sequence numbers wrap at 2^32. Within a window smaller than half
+/// that range, the sign of the wrapping difference gives their order.
 fn is_before(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) < 0
 }
@@ -219,8 +212,8 @@ impl Output {
             self.since = Some(now);
         }
         let end = self.sent + count;
-        // A byte that was sent twice tells nothing, because nobody knows which of
-        // the two was confirmed.
+        // An acknowledgement after retransmission could refer to either
+        // copy, so it cannot give a reliable round-trip time.
         if self.sent == self.most && self.timed.is_none() {
             self.timed = Some((self.first.wrapping_add(end), now));
         }
@@ -385,7 +378,7 @@ impl Input {
 /// One end of a connection.
 pub struct Stream {
     port: u16,
-    /// Nobody, until the client has said where to connect to.
+    /// The peer address is unknown until the client calls `connect`.
     there: Option<SocketAddrV4>,
     output: Output,
     input: Input,
@@ -433,8 +426,7 @@ impl Stream {
         self.closed.is_some()
     }
 
-    /// Until when it is better to keep it, although nobody uses it any more.
-    /// `None` if someone does.
+    /// Deadline for releasing a closed connection. `None` while in use.
     pub fn rests_until(&self) -> Option<u64> {
         if !self.is_closed() || self.reset {
             None
@@ -697,12 +689,10 @@ impl Stream {
         self.output.sent(count, now);
     }
 
-    /// The last segment could not be sent. Keep it and all others back until there
-    /// is room.
+    /// The card is full. Hold queued data until it has room, but discard
+    /// a pending reset. A later segment can trigger a fresh reset.
     pub fn hold(&mut self) {
         self.held = true;
-        // Nobody keeps a place only for a reset. Whatever the other side sends next
-        // is answered with another one.
         self.reset = false;
     }
 

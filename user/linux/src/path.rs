@@ -1,8 +1,6 @@
-//! Names of files.
-//!
-//! The root and what is below it are the directories of the file service. The
-//! root also shows two that nobody can change: `/bin` with the files of the
-//! bundle, and `/dev`. They hide what has the same name there.
+//! Resolve Linux paths through the file service. Two read-only entries at
+//! the root hide any stored entries with the same names. `/bin` contains the
+//! bundle files and `/dev` exposes devices.
 
 use crate::{Errno, Result};
 use kest::files::File;

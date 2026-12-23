@@ -49,7 +49,7 @@ impl<'a> Program<'a> {
         })
     }
 
-    /// The loadable segments, or `None` for one that makes no sense.
+    /// Yield `None` for a malformed loadable segment.
     pub fn segments(&self) -> impl Iterator<Item = Option<Segment<'a>>> + '_ {
         (0..self.count)
             .map(|index| self.segment(index))

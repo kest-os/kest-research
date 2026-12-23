@@ -1,18 +1,14 @@
-//! What the first program does for the main one.
-//!
-//! The only request is [`RESTART`]: end the service whose name is packed
-//! into the second word and start it again. The answer is zero or an
-//! [`Error`], and it comes once the new one has been started.
+//! The main program asks `init` to restart a service by sending [`RESTART`]
+//! and the [packed name](pack) in the first two words. A zero reply means
+//! the replacement started. Otherwise the reply gives an [`Error`].
 
 use crate::object::Channel;
 use crate::{Error, Result};
 
 pub const RESTART: u64 = 1;
-/// The first badge that the main program may give to a program of its own.
-///
-/// Services tell their clients apart by badges. init gives lower ones to the
-/// services that call each other. The main program receives its handles to the
-/// services without a badge, so it can choose one for each program it starts.
+/// The main program assigns badges starting here so its children cannot
+/// be mistaken for services. `init` reserves lower numbers for services
+/// and gives the main program unbadged handles.
 pub const FIRST_BADGE: u64 = 1 << 32;
 /// The name under which the main program receives this service.
 pub const NAME: &str = "system";
