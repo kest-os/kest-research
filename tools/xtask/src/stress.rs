@@ -139,6 +139,18 @@ const MISTAKES: &[Mistake] = &[
         to: ".signals = bits;",
     },
     Mistake {
+        what: "let signals hold up a caller",
+        file: "channels.rs",
+        from: "signals != 0 && !(signalled && callers.first != NONE);",
+        to: "signals != 0;",
+    },
+    Mistake {
+        what: "let callers hold up a signal",
+        file: "channels.rs",
+        from: "signals != 0 && !(signalled && callers.first != NONE);",
+        to: "signals != 0 && callers.first == NONE;",
+    },
+    Mistake {
         what: "leave an interrupt line open before its driver is ready",
         file: "channels.rs",
         from: "self.hardware.enable_line(line, false);",

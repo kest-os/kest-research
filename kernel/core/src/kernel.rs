@@ -153,6 +153,8 @@ pub struct Channel {
     callers: List,
     receivers: List,
     signals: u64,
+    /// Whether the last message was a signal. Then a caller goes next.
+    signalled: bool,
 }
 
 #[derive(Clone, Copy)]
