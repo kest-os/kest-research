@@ -6,46 +6,48 @@ Follow the [quick start](../README.md#quick-start) for setup. Run these commands
 
 `cargo xtask test` runs four stages. Name one to run it alone, as in `cargo xtask test host`.
 
-| Stage | What it establishes |
+| Stage | What it checks |
 | --- | --- |
-| `check` | Formatting, lints, documentation and [repository rules](../tools/xtask/src/rules.rs) hold. |
-| `host` | The simulated kernel, the calls, the libraries of user programs and the runner pass their tests. Checks for Linux programs hold on this machine. |
-| `guest` | The images behave on the [reference machine](architecture.md#the-reference-machine). |
-| `repro` | A second checkout builds identical files. |
+| `check` | Formatting, lints, documentation and [repository rules](../tools/xtask/src/rules.rs), such as the terms of the glossary. |
+| `host` | The tests that run on your computer: of the kernel on a simulated machine, of the libraries for programs and of the runner. The checks for Linux programs run here too, to show that Linux itself passes them. |
+| `guest` | Boots Kest in QEMU many times and checks what it does on the [reference machine](architecture.md#the-reference-machine). |
+| `repro` | Builds everything again in another directory and compares the files, which must be identical. |
 
-Most changes to the kernel only need `cargo xtask test host` while you work. It takes seconds and covers every decision.
+While you work on the kernel, `cargo xtask test host` is usually enough. It covers every decision that the kernel makes.
 
 ## Simulate the kernel
 
-The [simulated machine](../kernel/core/src/kernel/tests/machine.rs) runs the kernel's real logic on the host. It has several CPUs, and each keeps stale translations for as long as real hardware may.
+The [simulated machine](../kernel/core/src/kernel/tests/machine.rs) runs the [decisions of the kernel](architecture.md#inside-the-kernel) on your computer, with several CPUs. These tests are fast, so they can try many more situations than a real boot.
 
 - [calls.rs](../kernel/core/src/kernel/tests/calls.rs) checks one behaviour at a time. Start here when you add a call.
 - [random.rs](../kernel/core/src/kernel/tests/random.rs) lets programs on up to five CPUs make any call with likely and unlikely arguments. It follows every message from its sender to its outcome and checks that a refused call changed nothing.
-- [audit.rs](../kernel/core/src/kernel/tests/audit.rs) runs after every event. It recomputes each count, list, charge and page-table entry from the objects themselves and compares.
+- [audit.rs](../kernel/core/src/kernel/tests/audit.rs) runs after every event. It works out from the objects what every count, list and page table should contain, and compares.
 
-A failure prints the seed of its world. Set `KEST_SEED` to start with that world, and `KEST_EVENTS` to explore further.
+If a random test fails, it prints a seed. Set `KEST_SEED` to this seed to repeat the failure. Set `KEST_EVENTS` to run for longer.
 
 ```sh
 KEST_SEED=1234 cargo test -p kest-kernel-core random
 KEST_SEED=5000 KEST_EVENTS=1000000 cargo test -p kest-kernel-core random
 ```
 
-The simulator cannot show what only a CPU does. It handles whole events and its clock stands still during each, so it does not model the kernel's lock, how long an event takes, weakly ordered memory, the entry code or real devices.
+The simulation handles one event after the other, and its clock stands still during each of them. So it cannot find mistakes in the kernel's lock, in the assembly code that enters the kernel, in how CPUs order their memory accesses or in the use of real devices, and it cannot show how long something takes.
 
 ## Prove that the tests notice
 
-`cargo xtask stress` runs the suite, simulates 250,000 events per number of CPUs and then makes each of a list of [deliberate mistakes](../tools/xtask/src/stress.rs) in a private copy. A mistake in the kernel must fail the host tests. One in a provider must fail the test of its contract for the promise that it breaks. Set `KEST_SEED` to replay a run. When you add a rule to the kernel or a promise to a contract, add the mistake that would break it. Those in a provider live beside it in `user/*/mistakes`, one in [each file](../user/files/mistakes/never-flush-the-disk.txt). `cargo xtask stress user/files` makes only those in matching files.
+`cargo xtask stress` checks the tests themselves by breaking Kest on purpose. It makes each of a list of [mistakes](../tools/xtask/src/stress.rs) in a copy of the source, one at a time, and requires that the tests notice it. For example, one mistake makes the file store skip flushing the disk. Then the test of the file store must report that a promise is broken. Before that, `stress` runs the whole suite and a longer simulation, whose seed you can set with `KEST_SEED`.
+
+When you add a rule to the kernel or a promise to a contract, add the mistake that would break it. Mistakes in the kernel are listed in the runner. Mistakes in a service or driver live beside it in `user/*/mistakes`, with [one file for each](../user/files/mistakes/never-flush-the-disk.txt). `cargo xtask stress user/files` makes only the mistakes in files whose path contains `user/files`.
 
 ## Boot scenarios
 
-[Scenarios](../tools/xtask/src/scenario.rs) boot an image, type at its console and check what appears. After each orderly end the runner requires that no frame or object is still held. It then [walks the page tables](../tools/xtask/src/observe.rs) of the halted machine and compares every mapping with the ELF file, independently of core.
+A [scenario](../tools/xtask/src/scenario.rs) boots Kest, types commands at its console and checks the output. If Kest stops in an orderly way, the runner also requires that all memory was given back. Then it reads the [page tables](../tools/xtask/src/observe.rs) of the halted machine and compares them with the ELF file of the kernel.
 
-Filter by name with `cargo xtask test guest recovery`. That builds only the components which these scenarios name, so it works while others are broken. The logs of the last run are in `target/kest/guests/NAME`.
+`cargo xtask test guest files` runs only the scenarios whose name contains `files`. It builds only the programs that these scenarios need, so it works while others do not compile. The logs of the last run are in `target/kest/guests/NAME`.
 
-- `checks` runs [a program](../user/check/src/bin/check.rs) that tests what only a real CPU can show: that forbidden actions fault, that memory taken away is gone on every CPU, that registers survive interruption and that time passes. It also prints how long common operations take. `one-cpu` runs the same checks on a machine with a single CPU.
-- `fault-*` scenarios boot the test image. It announces one [fatal report](architecture.md#fatal-reports) and then [causes it](../kernel/src/selftest/faults.rs) in the kernel.
+- `checks` runs [a program](../user/check/src/bin/check.rs) that tests what the simulation cannot show, for example that a program crashes if it reads memory of the kernel, and that an interrupt does not change its registers. It also prints how long common operations take. `one-cpu` runs the same checks with a single CPU.
+- The `fault-*` scenarios [crash the kernel](../kernel/src/selftest/faults.rs) on purpose and check its [fatal report](architecture.md#fatal-reports). They use the test image, a kernel that is built with extra code for this.
 
-Disk scenarios can append `4k` or `flush-error` to `device virtio-disk` or `device nvme-disk`. The first requires 4 KiB transfers. The second lets writes succeed but fails flushes, so a driver that skips them cannot pass just because cached data is still readable. VirtIO also supports `read-only`.
+A scenario can add a disk with `device virtio-disk` or `device nvme-disk`. With `4k` after it, the disk only accepts transfers of 4 KiB. With `flush-error`, writes succeed but flushes fail. This finds drivers that report success without flushing. A VirtIO disk can also be `read-only`.
 
 ## Compare costs
 
