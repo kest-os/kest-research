@@ -108,7 +108,7 @@ Extend [check-linux](../linux/src/bin/check-linux.rs), [check-linux-files](../li
    code 0
    ```
 
-   A file store also gets a scenario that [limits its cost](../user/files/scenarios/files-treefs-cost.txt).
+   A file store also gets a scenario that [limits its cost](../user/files/scenarios/files-treefs-cost.txt), and a host test that opens a [saved disk](../user/files/src/treefs/saved-disk.txt). People keep their disks when the store changes, so each version has to read what the ones before it wrote. When you introduce a new format, save a disk of it and keep the old one.
 
 4. Run it with `cargo xtask test guest NAME`. If the crate has a library, `cargo xtask test host` also runs its tests on the host. A test that uses random requests prints a seed when it fails. Add the seed to the arguments of `check-files` or `check-block` to repeat them.
 

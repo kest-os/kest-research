@@ -932,6 +932,60 @@ fn only_a_blank_disk_is_taken() {
     }
 }
 
+/// Read a disk from a text. Each line is a block, a position in it and the 32
+/// bytes there. Everything else on the disk is zero.
+fn saved_disk(text: &str) -> FakeDisk {
+    let disk = FakeDisk::default();
+    for line in text.lines() {
+        let mut parts = line.split(' ');
+        let mut number = || parts.next().and_then(|part| part.parse().ok());
+        let (block, at) = (number().unwrap(), number().unwrap() as usize);
+        let bytes = parts.next().unwrap().as_bytes().as_chunks::<2>().0;
+        let mut page = disk.page(block);
+        for (byte, digits) in page[at..at + 32].iter_mut().zip(bytes) {
+            let digits = core::str::from_utf8(digits).unwrap();
+            *byte = u8::from_str_radix(digits, 16).unwrap();
+        }
+        disk.set_page(block, &page);
+    }
+    disk
+}
+
+/// If this fails, the store can no longer read the disks that it wrote before
+/// the change. So never replace the saved disk to make this pass. A store with
+/// a new format has to read the old one too.
+#[test]
+fn files_of_an_earlier_version_stay_readable() {
+    // Large enough for a file whose contents are three levels of maps away.
+    const BLOCKS: u32 = 300_000;
+    let long = "n".repeat(NAME_BYTES);
+    // The path, the size and the last bytes.
+    let files: [(&str, u64, &[u8]); 6] = [
+        ("empty", 0, b""),
+        ("short", 11, b"Some text.\n"),
+        ("outer/inner/one level", 4098, b"\0far"),
+        ("outer/inner/two levels", 2_101_250, b"\0far"),
+        ("outer/inner/three levels", 1_073_745_922, b"\0far"),
+        (&format!("outer/{long}"), 0, b""),
+    ];
+    let disk = saved_disk(include_str!("saved-disk.txt"));
+    // The second time, the store itself has changed the disk.
+    for _ in 0..2 {
+        let mut volume = open(&disk, BLOCKS);
+        for (path, size, end) in files {
+            let file = follow(&mut volume, path.as_bytes());
+            assert_eq!(volume.describe(file).unwrap().size, size, "{path}");
+            let start = size - end.len() as u64;
+            assert_eq!(read(&mut volume, file, start, 99).unwrap(), end, "{path}");
+        }
+        let removed = find(&mut volume, name("gone"));
+        assert_eq!(removed, Err(Failure::NotFound));
+        let (new, _) = create(&mut volume, name("new")).unwrap();
+        write(&mut volume, new, 0, &[1; 9000]).unwrap();
+        sync(&mut volume).unwrap();
+    }
+}
+
 /// The client can take its memory away in the middle of a write.
 #[test]
 fn a_write_without_its_bytes_wastes_nothing() {
