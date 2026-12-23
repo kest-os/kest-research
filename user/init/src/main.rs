@@ -28,7 +28,7 @@ use kest::bundle::{self, INIT_BUNDLE};
 use kest::console::NAME;
 use kest::launch::Launch;
 use kest::object::{Budget, Channel, Machine, Memory, Message, Space, Token};
-use kest::{Error, FOREVER, PAGE, Result, pci, rights, startup, system};
+use kest::{Error, FOREVER, PAGE, Result, now, pci, rights, startup, system};
 use log::Log;
 use reset::Resets;
 
@@ -61,8 +61,12 @@ const SERVICE_SHARE: u64 = 50;
 const RESERVED_FRAMES: u64 = 512;
 const RESERVED_OBJECTS: u64 = 512;
 const RESERVED_SHARE: u64 = 50;
-/// A driver that keeps failing will not get better.
+/// How often a program is started again after it ended by itself. If it still
+/// ends, the cause is probably still there, so another try would not help.
 const RESTARTS: u32 = 8;
+/// After running for this many nanoseconds a program has recovered from
+/// whatever ended it before, so [`RESTARTS`] counts from zero again.
+const STEADY: u64 = 60_000_000_000;
 
 const SERVICES_FILE: &str = "services";
 /// Names the program to run instead of the shell.
@@ -87,9 +91,36 @@ struct Service {
     /// Kept open so that callers survive a restart.
     channel: Channel,
     budget: Option<Budget>,
-    restarts: u32,
+    failures: Failures,
+    /// Whether a service that this one can call has ended since this one was
+    /// started. The file store, for example, ends whenever its disk driver
+    /// does, so its next end does not count as a failure.
+    excused: bool,
     /// The main program, while it waits for the restart it asked for.
     asked: Option<Token>,
+}
+
+/// Decides whether a program that ended by itself is started again.
+#[derive(Default)]
+struct Failures {
+    /// How often it failed since it last ran for [`STEADY`] nanoseconds.
+    count: u32,
+    /// When it was last started again, in nanoseconds since boot.
+    started: u64,
+}
+
+impl Failures {
+    /// Note that the program has ended, and whether that was its own failure.
+    /// Returns whether to start it again now.
+    fn may_restart(&mut self, failed: bool) -> bool {
+        let now = now();
+        if now - self.started > STEADY {
+            self.count = 0;
+        }
+        self.count += u32::from(failed);
+        self.started = now;
+        self.count <= RESTARTS
+    }
 }
 
 struct System {
@@ -194,7 +225,7 @@ impl System {
                 .line(format_args!("cannot start {main}: {error:?}"));
             return NO_MAIN_PROGRAM;
         }
-        let mut restarts = 0;
+        let mut failures = Failures::default();
         loop {
             let (badge, end) = match self.supervisor.receive(FOREVER) {
                 Ok(Message::Signal(bits)) => {
@@ -258,10 +289,9 @@ impl System {
                 MAIN => return MAIN_FAULTED,
                 PCI => return LOST_PCI,
                 CONSOLE => {
-                    restarts += 1;
                     let _ = driver.destroy();
                     match self.start_console() {
-                        Ok(next) if restarts <= RESTARTS => driver = next,
+                        Ok(next) if failures.may_restart(true) => driver = next,
                         _ => return NO_CONSOLE,
                     }
                     self.log.line(format_args!("restarted the console"));
@@ -308,7 +338,8 @@ impl System {
                 arguments: words.next().unwrap_or(""),
                 channel: self.budget.channel().ok()?,
                 budget: None,
-                restarts: 0,
+                failures: Failures::default(),
+                excused: false,
                 asked: None,
             })
         });
@@ -337,8 +368,12 @@ impl System {
             return;
         };
         let _ = budget.destroy();
-        match resets.filter(|_| service.function != 0) {
-            Some(resets) => resets.request(index, service.function),
+        let function = service.function;
+        for later in services[index + 1..].iter_mut().flatten() {
+            later.excused = true;
+        }
+        match resets.filter(|_| function != 0) {
+            Some(resets) => resets.request(index, function),
             None => self.start_again(index, services, pci),
         }
     }
@@ -352,9 +387,11 @@ impl System {
         let Some(service) = &mut services[index] else {
             return;
         };
-        // Only a service that ends by itself is failing.
-        service.restarts += u32::from(service.asked.is_none());
-        if service.restarts > RESTARTS {
+        // Someone may have asked for the restart, or the service lost another
+        // one that it calls. Neither means that its program is broken.
+        let excused = core::mem::take(&mut service.excused);
+        let failed = service.asked.is_none() && !excused;
+        if !service.failures.may_restart(failed) {
             return self.give_up(index, services, "it keeps ending");
         }
         let program = service.program;

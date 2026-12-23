@@ -105,7 +105,9 @@ The [bundle](../abi/src/bundle.rs) is one file that the loader places in memory 
 
 ### Services
 
-The bundle can name [services](../user/init/src/main.rs) for init to start before the main program. Each gets the receiving end of a channel and a client's end of every service before it. If a service ends, init starts another one on the same channel. Calls that wait in the channel reach the new one. A call that the old one had taken fails with `Lost`, so a client knows that its effect is uncertain. init gives up on a service that ends by itself nine times, and its clients then get `Gone`. The console driver has the same limit, and init stops the machine once it is reached. It does the same if the [PCI service](#pci) or the main program ends.
+The bundle can name [services](../user/init/src/main.rs) for init to start before the main program. Each gets the receiving end of a channel and a client's end of every service before it. If a service ends, init starts another one on the same channel. Calls that wait in the channel reach the new one. A call that the old one had taken fails with `Lost`, so a client knows that its effect is uncertain. If a service ends nine times and never runs for a minute in between, init gives up on it, and its clients then get `Gone`. The console driver has the same limit, but init stops the machine when it gives up on the console. It also stops the machine if the [PCI service](#pci) or the main program ends.
+
+Some services end because a service that they call has ended. The file store does so when its disk driver is replaced, because the last writes may be lost. init does not count such an end, so the file store survives any number of driver replacements.
 
 init never waits for a service, not even to print. Otherwise it could not restart the one it waits for.
 

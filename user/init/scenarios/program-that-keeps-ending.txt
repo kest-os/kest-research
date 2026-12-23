@@ -1,0 +1,7 @@
+# This service ends as soon as it runs. init must stop starting it again.
+main sleep 1
+service bad sleep - 0
+expect init: sleep ended with 0
+expect init: restarted sleep
+expect init: gave up on sleep: it keeps ending
+code 0
