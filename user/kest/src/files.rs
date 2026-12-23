@@ -20,6 +20,9 @@
 //! | [`REMOVE`] | file | |
 //! | [`LIST`] | directory, previous file or zero | file, kind, name length |
 //! | [`LOCK`] | file, owner, [`Lock`] or zero to release | one on success, zero on conflict |
+//! | [`OPEN`], [`OPEN_OR_CREATE`], [`OPEN_NEW`] | directory, name length, root | file, kind |
+//! | [`READ_OPEN`] | file, position, length | bytes read, file size |
+//! | [`CLOSE`] | file | |
 //! | [`SYNC`] | | |
 //!
 //! # What a provider promises
@@ -34,7 +37,8 @@
 //! - The provider ID is unique since boot. Compare it on reattachment to
 //!   detect a restart. Only the root number remains valid across restarts.
 //! - The provider never reuses a file or directory number. Renaming keeps
-//!   the number. Access after removal fails with [`Failure::NotFound`].
+//!   the number. After removal the number no longer names an entry.
+//!   Only an existing reader can still read the contents with [`READ_OPEN`].
 //!
 //! ## Reading and changing files
 //!
@@ -65,6 +69,20 @@
 //!   during a write also gives this error.
 //! - The store holds at least 64 entries. One file can occupy at least a
 //!   quarter of the disk and all files together at least a third.
+//!
+//! ## Open readers
+//!
+//! - [`OPEN`] looks up a name and keeps a regular file readable for this
+//!   client in the same step. [`OPEN_OR_CREATE`] creates a missing file.
+//!   [`OPEN_NEW`] requires a fresh name, like [`CREATE_NEW`]. Directories
+//!   need no close. Each client uses one root for all its open files.
+//! - Opening the same file again shares the existing reader. Send [`CLOSE`]
+//!   once after the last use. Reattaching or losing the buffer ends all
+//!   readers. A store restart recovers only named files.
+//! - [`READ_OPEN`] sees writes up to removal or replacement. A file must
+//!   be under the client's root when opened and read. For a removed file
+//!   the store checks its location at removal. Closing an absent reader
+//!   succeeds and reveals nothing about the file.
 //!
 //! ## Advisory locks
 //!
@@ -110,6 +128,22 @@ pub const DESCRIBE: u64 = 10;
 pub const APPEND: u64 = 11;
 pub const CREATE_NEW: u64 = 12;
 pub const LOCK: u64 = 13;
+pub const OPEN: u64 = 14;
+pub const OPEN_OR_CREATE: u64 = 15;
+pub const OPEN_NEW: u64 = 16;
+pub const READ_OPEN: u64 = 17;
+pub const CLOSE: u64 = 18;
+
+pub const CLIENTS: usize = crate::clients::MOST;
+
+/// Which names an open request accepts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u64)]
+pub enum Opening {
+    Existing = OPEN,
+    OrCreate = OPEN_OR_CREATE,
+    New = OPEN_NEW,
+}
 
 pub const NAME_BYTES: usize = 64;
 /// The name under which programs receive the service.
@@ -329,6 +363,23 @@ impl<'a> Files<'a> {
         Ok(File(file))
     }
 
+    /// Keep a regular file readable until this client closes it.
+    pub fn open(&self, directory: File, name: &[u8], how: Opening) -> Result<(File, Kind)> {
+        let length = self.put_name(name)?;
+        let [file, kind, _] = self.ask([how as u64, directory.0, length, File::ROOT.0])?;
+        Ok((File(file), Kind::from_word(kind).ok_or(Failure::Device)?))
+    }
+
+    /// Return the bytes copied and the size at the time of the read.
+    pub fn read_open(&self, file: File, position: u64, length: usize) -> Result<(usize, u64)> {
+        let [bytes, size, _] = self.ask([READ_OPEN, file.0, position, length as u64])?;
+        Ok((bytes as usize, size))
+    }
+
+    pub fn close(&self, file: File) -> Result<()> {
+        self.ask([CLOSE, file.0, 0, 0]).map(|_| ())
+    }
+
     /// Try to change this owner's lock, or release it with `None`.
     /// A conflict returns false and leaves the owner without a lock.
     pub fn try_lock(&self, file: File, owner: u64, wanted: Option<Lock>) -> Result<bool> {
@@ -415,6 +466,29 @@ pub trait Store {
     fn find(&mut self, directory: File, name: Name, create: Option<Kind>) -> Result<(File, Facts)>;
     fn describe(&mut self, file: File) -> Result<Facts>;
 
+    /// Each attachment owns one slot below [`CLIENTS`]. A slot is cleared
+    /// before another attachment can use it.
+    fn open_file(
+        &mut self,
+        client: usize,
+        root: File,
+        directory: File,
+        name: Name,
+        how: Opening,
+    ) -> Result<(File, Kind)>;
+    fn read_open(
+        &mut self,
+        client: usize,
+        file: File,
+        position: u64,
+        length: usize,
+        memory: &Lent,
+    ) -> Result<(usize, u64)>;
+    fn close(&mut self, client: usize, file: File);
+    fn forget(&mut self, client: usize);
+    /// Reclaim files kept only by clients that have stopped.
+    fn reap(&mut self, live: impl Fn(usize) -> bool);
+
     /// Copy up to `length` bytes to the start of `memory`. Returns how many.
     fn read(&mut self, file: File, position: u64, length: usize, memory: &Lent) -> Result<usize>;
 
@@ -454,19 +528,31 @@ pub fn serve(
             Ok(_) => continue,
             Err(error) => return error,
         };
+        // A stopped job should give back its space before another
+        // needs it, even if no new client takes its slot.
+        if matches!(
+            words[0],
+            CREATE_NEW | OPEN_NEW | OPEN_OR_CREATE | WRITE | APPEND | RESIZE | SYNC
+        ) || words[0] == FIND && words[3] != 0
+        {
+            store.reap(|slot| clients.live(slot));
+        }
         let result = if words[0] == ATTACH {
             clients
                 .attach(badge, handle)
                 .map(|pages| {
                     locks.clear(&clients, badge);
+                    if let Some(slot) = clients.known(badge) {
+                        store.forget(slot);
+                    }
                     [pages, provider, 0]
                 })
                 .map_err(Failure::from)
         } else if words[0] == LOCK {
             locks.change(&clients, badge, words, store)
         } else {
-            let memory = clients.memory(badge).ok_or(Failure::NotAttached);
-            memory.and_then(|memory| perform(words, memory, scratch, store))
+            let attached = clients.attached(badge).ok_or(Failure::NotAttached);
+            attached.and_then(|(slot, memory)| perform(words, slot, memory, scratch, store))
         };
         answer(token, result.map_err(|failure| failure as u64));
     }
@@ -474,6 +560,7 @@ pub fn serve(
 
 fn perform(
     words: [u64; 4],
+    client: usize,
     memory: &Lent,
     scratch: &Buffer<'_>,
     store: &mut impl Store,
@@ -502,6 +589,22 @@ fn perform(
             let (file, facts) = store.find(file, name(b)?, create)?;
             Ok([file.0, facts.size, facts.kind as u64])
         }
+        OPEN | OPEN_OR_CREATE | OPEN_NEW => {
+            let how = match request {
+                OPEN_NEW => Opening::New,
+                OPEN_OR_CREATE => Opening::OrCreate,
+                _ => Opening::Existing,
+            };
+            let (opened, kind) = store.open_file(client, File(c), file, name(b)?, how)?;
+            Ok([opened.0, kind as u64, 0])
+        }
+        CLOSE => {
+            if memory.is_gone() {
+                return Err(Failure::NotAttached);
+            }
+            store.close(client, file);
+            Ok([0; 3])
+        }
         CREATE_NEW => {
             if c != 0 {
                 return Err(Failure::Invalid);
@@ -524,9 +627,16 @@ fn perform(
             };
             Ok([facts.size, facts.kind as u64, facts.directory.0])
         }
-        READ => {
+        READ | READ_OPEN => {
             if c > memory.len() as u64 || b.checked_add(c).is_none() {
                 return Err(Failure::Invalid);
+            }
+            if request == READ_OPEN {
+                if memory.is_gone() {
+                    return Err(Failure::NotAttached);
+                }
+                let (bytes, size) = store.read_open(client, file, b, c as usize, memory)?;
+                return Ok([bytes as u64, size, 0]);
             }
             let bytes = store.read(file, b, c as usize, memory)?;
             Ok([bytes as u64, 0, 0])

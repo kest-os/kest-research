@@ -129,9 +129,11 @@ When two launches [try to create the same new file](../linux/src/bin/check-linux
 
 The file store decides who can [lock a file](../linux/src/bin/check-linux-lock.rs). While one launch holds an exclusive `flock`, another gets `EWOULDBLOCK` if it asks without waiting. The lock lasts until the holder unlocks the file, closes the last descriptor for that open file or stops. Locks are advisory. A program can still read and write without taking one.
 
+If another launch [replaces a document](../linux/src/bin/check-linux-replace.rs), an open reader can still read the old version. Opening the same name gives you the replacement. Removing the name also leaves existing readers working until the last close. A job limited to one directory loses access if the file moves outside it.
+
 ### Differences from Linux
 
-Each launch has its own [table of open files](../user/linux/src/files.rs). A launch can refuse to replace an open file with `EBUSY`. A separate launch can replace it anyway, leaving the original reader unable to read.
+After removal or replacement, an open file still supports reads, seeks and size queries. Writes to the old file fail with `ENOENT`.
 
 The file store chooses where each append starts. Two launches can [append to the same file](../linux/src/bin/check-linux-append.rs) without overwriting each other. Each call appends up to 64 KiB, including all buffers in a `writev` call. Check how many bytes were written. Another writer can append before your next call.
 

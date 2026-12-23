@@ -16,7 +16,7 @@ use kest::block::{self, Block, SECTOR};
 use kest::console;
 use kest::files::{
     APPEND, ATTACH, CREATE_NEW, DESCRIBE, FIND, Facts, Failure, File, Files, Kind, LIST, LOCK,
-    Lock, NAME_BYTES, Name, READ, REMOVE, RENAME, RESIZE, WRITE,
+    Lock, NAME_BYTES, Name, Opening, READ, REMOVE, RENAME, RESIZE, WRITE,
 };
 use kest::launch::Launch;
 use kest::map::{Mapping, table};
@@ -61,6 +61,7 @@ const FOREIGN: &str = "a disk that holds something else is left alone";
 const EMPTY_STORE: &str = "a blank disk becomes an empty store";
 const OWN_NUMBER: &str = "each store has a number of its own";
 const EXCLUSIVE: &str = "only one client can create a file under a new name";
+const READERS: &str = "only open readers keep a removed file";
 const LOCKS: &str = "only one owner can hold an exclusive lock";
 const APPENDS: &str = "each append starts at the current end of the file";
 const RULES: &str = "a request that breaks a rule changes nothing";
@@ -241,6 +242,7 @@ fn run(store: &str, seed: u64, report: &mut Report) -> Result<(), Broken> {
     report.holds(TREE, tester.tree(&store))?;
     report.holds(STRANGERS, tester.strangers(&store))?;
     report.holds(LOCKS, tester.locks(&store))?;
+    report.holds(READERS, tester.readers(&store))?;
     report.holds(TAKEN, tester.thefts(&store))?;
     report.holds(VISITORS, visitors(&store.any, &startup::budget(), ATTACH))?;
     let busy = Failure::Busy as u64;
@@ -1047,6 +1049,74 @@ impl<'a> Tester<'a> {
             "a refused request changed something",
         )?;
         files.remove(file).map_err(|_| "removing failed")
+    }
+
+    fn readers(&mut self, store: &Running) -> Outcome {
+        let files = self.connect(store)?;
+        let failed = |_| "a file request failed";
+        let service = store
+            .other
+            .duplicate(rights::CALL)
+            .map_err(|_| "no client")?;
+        let other = Files::new(service, self.space, &self.memory).map_err(failed)?;
+        let (old, _) = files
+            .open(File::ROOT, b"note", Opening::New)
+            .map_err(failed)?;
+        self.is_new(old)?;
+        let taken = other.open(File::ROOT, b"note", Opening::New);
+        ensure(taken == Err(Failure::Exists), "a second creator succeeded")?;
+        files.memory.copy_in(0, b"old");
+        files.write(old, 0, 3).map_err(failed)?;
+        let (new, _) = other
+            .open(File::ROOT, b"new", Opening::OrCreate)
+            .map_err(failed)?;
+        self.is_new(new)?;
+        let same = files.open(File::ROOT, b"new", Opening::Existing);
+        ensure(
+            same == Ok((new, Kind::File)),
+            "two readers saw different files",
+        )?;
+        other.rename(new, File::ROOT, b"note").map_err(failed)?;
+        other.remove(new).map_err(failed)?;
+        other.sync().map_err(failed)?;
+        ensure(
+            files.list(File::ROOT, None) == Err(Failure::NotFound),
+            "a removed name remained",
+        )?;
+        ensure(
+            other.read_open(old, 0, 1) == Err(Failure::NotFound),
+            "a stranger read the old file",
+        )?;
+        ensure(
+            files.read(old, 0, 1) == Err(Failure::NotFound),
+            "a stale number worked",
+        )?;
+        ensure(
+            files.write(old, 0, 1) == Err(Failure::NotFound),
+            "a removed file changed",
+        )?;
+        let read = files.read_open(old, 1, 8);
+        let mut bytes = [0; 2];
+        files.memory.copy_out(0, &mut bytes);
+        ensure(
+            read == Ok((2, 3)) && &bytes == b"ld",
+            "the old contents changed",
+        )?;
+        files.close(old).map_err(failed)?;
+        ensure(
+            files.read_open(old, 0, 1) == Err(Failure::NotFound),
+            "a closed reader worked",
+        )?;
+        other.close(new).map_err(failed)?;
+        ensure(
+            files.read_open(new, 0, 1) == Ok((0, 0)),
+            "another client closed our file",
+        )?;
+        files.attach(&self.memory).map_err(failed)?;
+        ensure(
+            files.read_open(new, 0, 1) == Err(Failure::NotFound),
+            "a reader survived reattachment",
+        )
     }
 
     fn locks(&mut self, store: &Running) -> Outcome {

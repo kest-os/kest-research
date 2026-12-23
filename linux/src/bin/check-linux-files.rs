@@ -274,21 +274,12 @@ fn too_many_open() -> io::Result<()> {
     fs::remove_file("keep")
 }
 
-/// Linux keeps a file for those who have it open. A system that cannot do
-/// that must refuse to take it away.
 fn readers_keep_files() -> io::Result<()> {
     fs::write("keep", "old")?;
     fs::write("new", "new")?;
     let mut reader = File::open("keep")?;
-    let expected = match fs::rename("new", "keep") {
-        Ok(()) => "new",
-        Err(error) => {
-            assert_eq!(error.kind(), ErrorKind::ResourceBusy);
-            fs::remove_file("new")?;
-            "old"
-        }
-    };
-    assert_eq!(fs::read_to_string("keep")?, expected);
+    fs::rename("new", "keep")?;
+    assert_eq!(fs::read_to_string("keep")?, "new");
     let mut found = String::new();
     reader.read_to_string(&mut found)?;
     assert_eq!(found, "old");

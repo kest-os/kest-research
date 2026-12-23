@@ -1227,3 +1227,42 @@ fn no_disk_makes_the_store_panic() {
         assert!((300..2700).contains(&opened), "{opened} were accepted");
     }
 }
+
+#[test]
+fn only_live_readers_keep_removed_blocks_in_use() {
+    let disk = FakeDisk::default();
+    let mut volume = open(&disk, 512);
+    let free = volume.usage.free();
+    for commit_removal in [true, false] {
+        let root = File::ROOT;
+        let (file, _) = volume
+            .open_file(0, root, root, name("doc"), Opening::New)
+            .unwrap();
+        volume
+            .open_file(1, root, root, name("doc"), Opening::Existing)
+            .unwrap();
+        write(&mut volume, file, 0, &[7; BLOCK * 3]).unwrap();
+        sync(&mut volume).unwrap();
+        volume.remove(file).unwrap();
+        if commit_removal {
+            sync(&mut volume).unwrap();
+        }
+        let mut recovered = open(&disk, 512);
+        assert_eq!(find(&mut recovered, name("doc")).is_err(), commit_removal);
+        volume.close(0, file);
+        let mut bytes = [0; 8];
+        let read = volume.read_open(1, file, BLOCK as u64 - 4, bytes.len(), &mut |at, part| {
+            bytes[at..at + part.len()].copy_from_slice(part);
+            Ok(())
+        });
+        assert_eq!(read, Ok((8, 3 * BLOCK as u64)));
+        assert_eq!(bytes, [7; 8]);
+        volume.reap(|client| client != 1);
+        audit(&volume);
+        if !commit_removal {
+            assert!(volume.usage.free() < free);
+            sync(&mut volume).unwrap();
+        }
+        assert_eq!(volume.usage.free(), free);
+    }
+}

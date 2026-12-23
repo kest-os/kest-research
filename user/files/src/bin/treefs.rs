@@ -6,7 +6,7 @@
 use core::cell::UnsafeCell;
 use core::ops::Range;
 use kest::block::{self, Block, SECTOR};
-use kest::files::{Facts, Failure, File, Kind, Locks, Name, Result, Store, serve};
+use kest::files::{Facts, Failure, File, Kind, Locks, Name, Opening, Result, Store, serve};
 use kest::map::{Buffer, Lent};
 use kest::object::Channel;
 use kest::{PAGE, println, startup};
@@ -98,6 +98,44 @@ struct Server<'a, D> {
 impl<D: Disk> Store for Server<'_, D> {
     fn find(&mut self, directory: File, name: Name, create: Option<Kind>) -> Result<(File, Facts)> {
         self.volume.find(directory, name, create)
+    }
+
+    fn open_file(
+        &mut self,
+        client: usize,
+        root: File,
+        directory: File,
+        name: Name,
+        how: Opening,
+    ) -> Result<(File, Kind)> {
+        self.volume.open_file(client, root, directory, name, how)
+    }
+
+    fn close(&mut self, client: usize, file: File) {
+        self.volume.close(client, file);
+    }
+
+    fn reap(&mut self, live: impl Fn(usize) -> bool) {
+        self.volume.reap(live);
+    }
+
+    fn forget(&mut self, client: usize) {
+        self.volume.forget(client);
+    }
+
+    fn read_open(
+        &mut self,
+        client: usize,
+        file: File,
+        position: u64,
+        length: usize,
+        memory: &Lent,
+    ) -> Result<(usize, u64)> {
+        self.volume
+            .read_open(client, file, position, length, &mut |offset, bytes| {
+                self.buffer.mapping.copy_in(0, bytes);
+                Ok(memory.put(offset, &self.buffer.memory, 0, bytes.len())?)
+            })
     }
 
     fn describe(&mut self, file: File) -> Result<Facts> {

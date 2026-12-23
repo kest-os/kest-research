@@ -15,8 +15,9 @@
 #![no_main]
 
 use kest::files::{
-    APPEND, ATTACH, Attached, CREATE_NEW, DESCRIBE, FIND, Facts, Failure, File, Files, Kind, LIST,
-    LOCK, READ, REMOVE, RENAME, RESIZE, Result, SYNC, WRITE,
+    APPEND, ATTACH, Attached, CLOSE, CREATE_NEW, DESCRIBE, FIND, Facts, Failure, File, Files, Kind,
+    LIST, LOCK, OPEN, OPEN_NEW, OPEN_OR_CREATE, READ, READ_OPEN, REMOVE, RENAME, RESIZE, Result,
+    SYNC, WRITE,
 };
 use kest::object::{Channel, Memory, Message};
 use kest::{Error, FOREVER, startup};
@@ -127,6 +128,13 @@ impl View<'_> {
                 let directory = self.directory(top, file)?;
                 self.store.ask([request, directory.0, b, c])
             }
+            OPEN | OPEN_NEW | OPEN_OR_CREATE => {
+                let directory = self.directory(top, file)?;
+                // The store checks this root at each read and at removal,
+                // even if someone moves a parent between requests.
+                self.store.ask([request, directory.0, b, top.0])
+            }
+            READ_OPEN | CLOSE => self.store.ask(words),
             DESCRIBE => {
                 let Facts {
                     kind,

@@ -1,0 +1,5 @@
+promise files within: a file can be reached while it is in the directory
+scenario files-within
+file user/files/src/treefs.rs
+- if !self.roots[client].is_some_and(|root| self.inside(record.directory, root)) {
++ if false {
