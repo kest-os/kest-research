@@ -3,6 +3,7 @@
 use super::format::SLOTS;
 use super::*;
 use kest::block::SECTOR;
+use kest::files::NAME_BYTES;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::iter::successors;
@@ -321,27 +322,96 @@ fn sync(volume: &mut Open) -> Result<()> {
     Ok(())
 }
 
+/// Every path with its contents. Those of directories end with a slash.
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
 fn contents(volume: &mut Open) -> Model {
     let mut found = Model::new();
-    let mut last = None;
-    loop {
-        let (file, size, name) = match volume.list(last) {
-            Ok(listed) => listed,
-            Err(failure) => {
-                assert_eq!(failure, Failure::NotFound);
-                break;
-            }
-        };
-        let bytes = read(volume, file, 0, size as usize + 9).expect("a readable file");
-        assert_eq!(bytes.len() as u64, size);
-        assert_eq!(volume.find(name, false), Ok((file, size)));
-        let twice = found.insert(name.as_bytes().to_vec(), bytes);
-        assert!(twice.is_none(), "a name was listed twice");
-        last = Some(file);
+    let mut directories = vec![(File::ROOT, Vec::new())];
+    while let Some((directory, above)) = directories.pop() {
+        let mut last = None;
+        loop {
+            let (file, kind, name) = match volume.list(directory, last) {
+                Ok(listed) => listed,
+                Err(failure) => {
+                    assert_eq!(failure, Failure::NotFound);
+                    break;
+                }
+            };
+            let facts = volume.describe(file).expect("a listed file");
+            assert_eq!((facts.kind, facts.directory), (kind, directory));
+            assert_eq!(volume.find(directory, name, None), Ok((file, facts)));
+            let mut path = [&above, name.as_bytes()].concat();
+            let bytes = if kind == Kind::Directory {
+                path.push(b'/');
+                assert_eq!(facts.size, 0);
+                assert_eq!(read(volume, file, 0, 1), Err(Failure::Invalid));
+                directories.push((file, path.clone()));
+                Vec::new()
+            } else {
+                read(volume, file, 0, facts.size as usize + 9).expect("a readable file")
+            };
+            assert_eq!(bytes.len() as u64, facts.size);
+            let twice = found.insert(path, bytes);
+            assert!(twice.is_none(), "a name was listed twice");
+            last = Some(file);
+        }
     }
     found
+}
+
+/// Find a file in the root, with its size.
+fn find(volume: &mut Open, name: Name) -> Result<(File, u64)> {
+    let found = volume.find(File::ROOT, name, None);
+    found.map(|(file, facts)| (file, facts.size))
+}
+
+/// The same, but create it if it is missing.
+fn create(volume: &mut Open, name: Name) -> Result<(File, u64)> {
+    let found = volume.find(File::ROOT, name, Some(Kind::File));
+    found.map(|(file, facts)| (file, facts.size))
+}
+
+/// Follow a path of the model.
+fn follow(volume: &mut Open, path: &[u8]) -> File {
+    let names = path.split(|&byte| byte == b'/').filter_map(Name::new);
+    names.fold(File::ROOT, |directory, name| {
+        volume.find(directory, name, None).expect("a file").0
+    })
+}
+
+/// Everything below a path, which ends with a slash.
+fn below(model: &Model, path: &[u8]) -> Vec<Vec<u8>> {
+    let paths = model.keys().filter(|other| other.starts_with(path));
+    paths.filter(|other| *other != path).cloned().collect()
+}
+
+/// Move a path of the model as [`Volume::rename`] should. Paths of
+/// directories end with a slash, and so do both or neither of these.
+fn rename(model: &mut Model, from: &[u8], to: &[u8]) -> Result<()> {
+    if from == to {
+        return Ok(());
+    }
+    let is_directory = from.ends_with(b"/");
+    let other_kind = match to.strip_suffix(b"/") {
+        Some(file) => file.to_vec(),
+        None => [to, b"/"].concat(),
+    };
+    if is_directory && to.starts_with(from) || model.contains_key(&other_kind) {
+        return Err(Failure::Invalid);
+    }
+    if is_directory && !below(model, to).is_empty() {
+        return Err(Failure::NotEmpty);
+    }
+    let mut paths = vec![from.to_vec()];
+    if is_directory {
+        paths.extend(below(model, from));
+    }
+    for path in paths {
+        let contents = model.remove(&path).unwrap();
+        model.insert([to, &path[from.len()..]].concat(), contents);
+    }
+    Ok(())
 }
 
 /// A size or position that is often close to an interesting one.
@@ -359,21 +429,54 @@ fn place(random: &mut Random, limit: u64) -> u64 {
 /// One random request on the store and the model. Returns whether it failed
 /// because of the disk, which leaves the outcome open.
 fn step(volume: &mut Open, model: &mut Model, random: &mut Random, limit: u64) -> bool {
-    let text = format!("file {}", random.below(6));
-    let key = text.clone().into_bytes();
-    let known = model.get(&key).map(Vec::len);
-    let found = volume.find(name(&text), false);
-    let Some(size) = known else {
+    let mut directories = vec![Vec::new()];
+    directories.extend(model.keys().filter(|path| path.ends_with(b"/")).cloned());
+    let somewhere = |random: &mut Random| {
+        let above = &directories[random.below(directories.len() as u64) as usize];
+        let text = format!("file {}", random.below(6));
+        (
+            above.clone(),
+            name(&text),
+            [above, text.as_bytes()].concat(),
+        )
+    };
+    let (above, text, mut key) = somewhere(random);
+    let directory = follow(volume, &above);
+    let found = volume.find(directory, text, None);
+    let is_directory = model.contains_key(&[&key[..], b"/"].concat());
+    if is_directory {
+        key.push(b'/');
+    }
+    let Some(size) = model.get(&key).map(Vec::len) else {
         assert_eq!(found, Err(Failure::NotFound));
-        let (_, size) = volume.find(name(&text), true).expect("room for a file");
-        assert_eq!(size, 0);
+        let kind = if directories.len() < 5 && random.below(4) == 0 {
+            key.push(b'/');
+            Kind::Directory
+        } else {
+            Kind::File
+        };
+        let found = volume.find(directory, text, Some(kind));
+        let (_, facts) = found.expect("room for a file");
+        let new = Facts {
+            kind,
+            size: 0,
+            directory,
+        };
+        assert_eq!(facts, new);
         model.insert(key, Vec::new());
         return false;
     };
-    let (file, found) = found.expect("a file is missing");
-    assert_eq!(found, size as u64);
+    let (file, facts) = found.expect("a file is missing");
+    assert_eq!(facts.size, size as u64);
+    let request = if is_directory {
+        assert_eq!(facts.kind, Kind::Directory);
+        // Only what files and directories have in common.
+        13 + random.below(2)
+    } else {
+        random.below(20)
+    };
     let free = volume.usage.free();
-    let failure = match random.below(20) {
+    let failure = match request {
         0..9 => {
             let position = place(random, limit) as usize;
             let position = if random.below(2) == 0 {
@@ -401,16 +504,23 @@ fn step(volume: &mut Open, model: &mut Model, random: &mut Random, limit: u64) -
             result.err()
         }
         13 => {
-            volume.remove(file).expect("a removal");
-            assert_eq!(volume.remove(file), Err(Failure::NotFound));
-            model.remove(&key);
+            if is_directory && !below(model, &key).is_empty() {
+                assert_eq!(volume.remove(file), Err(Failure::NotEmpty));
+            } else {
+                volume.remove(file).expect("a removal");
+                assert_eq!(volume.remove(file), Err(Failure::NotFound));
+                model.remove(&key);
+            }
             None
         }
         14 => {
-            let new = format!("file {}", random.below(6));
-            volume.rename(file, name(&new)).expect("a new name");
-            let contents = model.remove(&key).unwrap();
-            model.insert(new.into_bytes(), contents);
+            let (above, text, mut to) = somewhere(random);
+            if is_directory {
+                to.push(b'/');
+            }
+            let directory = follow(volume, &above);
+            let expected = rename(model, &key, &to);
+            assert_eq!(volume.rename(file, directory, text), expected);
             None
         }
         _ => {
@@ -432,8 +542,8 @@ fn step(volume: &mut Open, model: &mut Model, random: &mut Random, limit: u64) -
         None => false,
         Some(Failure::NoSpace) => {
             let size = model.get(&key).map(|bytes| bytes.len() as u64);
-            let now = volume.find(name(&text), false).ok();
-            assert_eq!(now.map(|(_, size)| size), size);
+            let now = volume.find(directory, text, None).ok();
+            assert_eq!(now.map(|(_, facts)| facts.size), size);
             assert_eq!(volume.usage.free(), free, "a refusal changed something");
             false
         }
@@ -604,11 +714,11 @@ fn holds_what_the_contract_asks_for(disk: &FakeDisk, blocks: u32, bits: u32) {
     let mut volume = open_with_bits(disk, blocks, bits).expect("a store");
     let bytes = u64::from(blocks) * BLOCK as u64;
     for index in 0..62 {
-        let (file, _) = volume.find(name(&format!("{index}")), true).unwrap();
+        let (file, _) = create(&mut volume, name(&format!("{index}"))).unwrap();
         write(&mut volume, file, 0, &[index]).unwrap();
     }
     for (text, size) in [("large", bytes / 4), ("rest", bytes / 3 - bytes / 4)] {
-        let (file, _) = volume.find(name(text), true).unwrap();
+        let (file, _) = create(&mut volume, name(text)).unwrap();
         for at in (0..size).step_by(1000) {
             write(&mut volume, file, at, &[7; 1000]).unwrap();
         }
@@ -628,7 +738,7 @@ fn a_full_store_can_be_emptied() {
     let mut volume = open(&disk, 700);
     let mut files = Vec::new();
     for index in 0..8 {
-        let (file, _) = volume.find(name(&format!("{index}")), true).unwrap();
+        let (file, _) = create(&mut volume, name(&format!("{index}"))).unwrap();
         files.push(file);
     }
     let mut written = 0;
@@ -656,7 +766,7 @@ fn a_full_store_can_be_emptied() {
     let mut volume = open(&disk, 700);
     assert!(volume.usage.free() > 600);
     for index in 0..8 {
-        let (file, size) = volume.find(name(&format!("{index}")), false).unwrap();
+        let (file, size) = find(&mut volume, name(&format!("{index}"))).unwrap();
         assert_eq!(size, 5000);
         volume.remove(file).unwrap();
     }
@@ -671,7 +781,7 @@ fn a_file_can_grow_to_the_size_of_a_large_disk() {
     let disk = FakeDisk::default();
     let mut volume = open(&disk, blocks);
     let capacity = u64::from(blocks) * BLOCK as u64;
-    let (file, _) = volume.find(name("large"), true).unwrap();
+    let (file, _) = create(&mut volume, name("large")).unwrap();
     let mut places = vec![0, 4095, 4096, 2 << 20, (2 << 20) - 3, 1 << 30];
     places.extend([(1 << 30) - 3, capacity - 6]);
     places.sort_unstable();
@@ -690,7 +800,7 @@ fn a_file_can_grow_to_the_size_of_a_large_disk() {
     );
     sync(&mut volume).unwrap();
     let mut volume = open(&disk, blocks);
-    let (file, size) = volume.find(name("large"), false).unwrap();
+    let (file, size) = find(&mut volume, name("large")).unwrap();
     assert_eq!(size, capacity);
     for (index, &at) in places.iter().enumerate().rev() {
         let end = places.get(index + 1).map_or(6, |next| (next - at).min(6));
@@ -716,21 +826,75 @@ fn there_is_room_for_many_files_and_no_number_is_used_twice() {
     let mut volume = open(&disk, 300);
     let mut numbers = BTreeSet::new();
     for index in 0..FILES {
-        let (file, _) = volume.find(name(&format!("{index}")), true).unwrap();
+        let (file, _) = create(&mut volume, name(&format!("{index}"))).unwrap();
         assert!(numbers.insert(file.0));
     }
     let another = name("another");
-    assert_eq!(volume.find(another, true), Err(Failure::NoSpace));
+    assert_eq!(create(&mut volume, another), Err(Failure::NoSpace));
     sync(&mut volume).unwrap();
-    let (first, ..) = volume.list(None).unwrap();
+    let (first, ..) = volume.list(File::ROOT, None).unwrap();
     volume.remove(first).unwrap();
-    let (file, _) = volume.find(another, true).unwrap();
+    let (file, _) = create(&mut volume, another).unwrap();
     assert!(numbers.insert(file.0));
     assert_eq!(read(&mut volume, first, 0, 1), Err(Failure::NotFound));
-    volume.rename(file, name("1")).unwrap();
-    assert_eq!(volume.find(name("1"), false), Ok((file, 0)));
+    volume.rename(file, File::ROOT, name("1")).unwrap();
+    assert_eq!(find(&mut volume, name("1")), Ok((file, 0)));
     sync(&mut volume).unwrap();
     assert_eq!(contents(&mut open(&disk, 300)).len(), FILES - 1);
+}
+
+/// Give a store with two directories another table, and open it.
+fn open_with(change: impl FnOnce(&mut [Record; 3])) -> Option<Unusable> {
+    let disk = FakeDisk::default();
+    let mut volume = open(&disk, 300);
+    let kinds = [Kind::Directory, Kind::Directory, Kind::File];
+    for (text, kind) in ["a", "b", "c"].into_iter().zip(kinds) {
+        volume.find(File::ROOT, name(text), Some(kind)).unwrap();
+    }
+    sync(&mut volume).unwrap();
+    let mut root = volume.root;
+    let mut table = disk.page(root.tables[0].block);
+    let read = |index| Record::decode(&table, index, 300).unwrap().unwrap();
+    let mut records = core::array::from_fn(read);
+    change(&mut records);
+    for (index, record) in records.iter().enumerate() {
+        record.encode(&mut table, index);
+    }
+    disk.set_page(root.tables[0].block, &table);
+    root.tables[0] = Pointer::new(root.tables[0].block, &table);
+    let mut page = [0; BLOCK];
+    root.encode(&mut page);
+    disk.set_page(root.slot(), &page);
+    try_open(&disk, 300).err()
+}
+
+#[test]
+fn every_directory_must_lead_to_the_root() {
+    assert_eq!(open_with(|_| {}), None);
+    // One below the other, and a file in the lower one.
+    let nested = open_with(|[a, b, c]| (a.directory, b.directory, c.directory) = (0, 1, 2));
+    assert_eq!(nested, None);
+    let damaged = Some(Unusable::Damaged);
+    assert_eq!(open_with(|[a, ..]| a.directory = 1), damaged, "in itself");
+    let circle = open_with(|[a, b, _]| (a.directory, b.directory) = (2, 1));
+    assert_eq!(circle, damaged);
+    assert_eq!(open_with(|[a, ..]| a.directory = 3), damaged, "in a file");
+    for nowhere in [4, FILES as Place, FILES as Place + 1, Place::MAX] {
+        assert_eq!(open_with(|[.., c]| c.directory = nowhere), damaged);
+    }
+    assert_eq!(open_with(|[a, ..]| a.size = 1), damaged, "with contents");
+}
+
+/// Stores wrote zeroes there before there were directories.
+#[test]
+fn a_record_that_names_no_directory_is_a_file_in_the_root() {
+    let mut table = [0; BLOCK];
+    table[..3].copy_from_slice(b"old");
+    table[NAME_BYTES] = 7;
+    table[NAME_BYTES + 16] = 3;
+    let record = Record::decode(&table, 0, 300).unwrap().unwrap();
+    assert_eq!((record.kind, record.directory), (Kind::File, ROOT));
+    assert_eq!((record.name, record.size), (name("old"), 7));
 }
 
 #[test]
@@ -751,8 +915,8 @@ fn only_a_blank_disk_is_taken() {
     }
     let disk = FakeDisk::default();
     let mut volume = open(&disk, 300);
-    assert_eq!(volume.list(None), Err(Failure::NotFound));
-    let (file, _) = volume.find(name("a"), true).unwrap();
+    assert_eq!(volume.list(File::ROOT, None), Err(Failure::NotFound));
+    let (file, _) = create(&mut volume, name("a")).unwrap();
     write(&mut volume, file, 0, b"kept").unwrap();
     sync(&mut volume).unwrap();
     // The older root takes over if the newer one is damaged, but a store
@@ -773,7 +937,7 @@ fn only_a_blank_disk_is_taken() {
 fn a_write_without_its_bytes_wastes_nothing() {
     let disk = FakeDisk::default();
     let mut volume = open(&disk, 300);
-    let (file, _) = volume.find(name("a"), true).unwrap();
+    let (file, _) = create(&mut volume, name("a")).unwrap();
     write(&mut volume, file, 0, &[1; 9000]).unwrap();
     let result = volume.write(file, 5000, 100_000, &mut |offset, bytes| {
         bytes.fill(2);
@@ -797,19 +961,19 @@ fn damaged_contents_are_never_returned() {
     let disk = FakeDisk::default();
     let mut volume = open(&disk, 300);
     for text in ["a", "b"] {
-        let (file, _) = volume.find(name(text), true).unwrap();
+        let (file, _) = create(&mut volume, name(text)).unwrap();
         write(&mut volume, file, 0, text.as_bytes()).unwrap();
     }
     sync(&mut volume).unwrap();
     let mut volume = open(&disk, 300);
-    let (file, _) = volume.find(name("a"), false).unwrap();
+    let (file, _) = find(&mut volume, name("a")).unwrap();
     let (_, record) = volume.slot(file).unwrap();
     let mut page = disk.page(record.contents.block);
     page[4000] ^= 0x10;
     disk.set_page(record.contents.block, &page);
     assert_eq!(read(&mut volume, file, 0, 1), Err(Failure::Device));
     assert_eq!(write(&mut volume, file, 1, b"x"), Err(Failure::Device));
-    let (other, _) = volume.find(name("b"), false).unwrap();
+    let (other, _) = find(&mut volume, name("b")).unwrap();
     assert_eq!(read(&mut volume, other, 0, 9).unwrap(), b"b");
     // Replacing all of it needs nothing from the old block.
     write(&mut volume, file, 0, &[9; BLOCK]).unwrap();
@@ -821,11 +985,13 @@ fn damaged_contents_are_never_returned() {
 fn a_second_attempt_asks_the_disk_again() {
     let disk = FakeDisk::default();
     let mut volume = open(&disk, 300);
-    let (file, _) = volume.find(name("a"), true).unwrap();
+    let (file, _) = volume
+        .find(File::ROOT, name("a"), Some(Kind::File))
+        .unwrap();
     write(&mut volume, file, 0, b"a").unwrap();
     sync(&mut volume).unwrap();
     let mut volume = open(&disk, 300);
-    let (file, _) = volume.find(name("a"), false).unwrap();
+    let (file, _) = volume.find(File::ROOT, name("a"), None).unwrap();
     let block = volume.slot(file).unwrap().1.contents.block;
     let good = disk.page(block);
     disk.set_page(block, &[1; BLOCK]);
@@ -841,7 +1007,9 @@ fn a_block_that_cannot_be_read_concerns_only_its_file() {
     let disk = FakeDisk::default();
     let mut volume = open(&disk, 300);
     let files = FILES.map(|text| {
-        let (file, _) = volume.find(name(text), true).unwrap();
+        let (file, _) = volume
+            .find(File::ROOT, name(text), Some(Kind::File))
+            .unwrap();
         write(&mut volume, file, 0, text.as_bytes()).unwrap();
         file
     });
@@ -900,7 +1068,9 @@ fn every_free_block_is_found() {
 fn a_large_file_takes_few_requests() {
     let disk = FakeDisk::default();
     let mut volume = open(&disk, 1000);
-    let (file, _) = volume.find(name("a"), true).unwrap();
+    let (file, _) = volume
+        .find(File::ROOT, name("a"), Some(Kind::File))
+        .unwrap();
     // The blocks of each part and the map above them fill the memory once.
     let part = [7; (MEMORY - 1) * BLOCK];
     write(&mut volume, file, 0, &part).unwrap();
@@ -941,7 +1111,7 @@ fn no_disk_makes_the_store_panic() {
         ("b", vec![9000, 90_000]),
         ("c", vec![1, 3 << 20]),
     ] {
-        let (file, _) = volume.find(name(text), true).unwrap();
+        let (file, _) = create(&mut volume, name(text)).unwrap();
         for at in places {
             write(&mut volume, file, at, &[5; 5000]).unwrap();
         }
@@ -984,9 +1154,11 @@ fn no_disk_makes_the_store_panic() {
             continue;
         };
         opened += 1;
-        let next = |last: &(File, u64, Name)| volume.list(Some(last.0)).ok();
-        let files: Vec<_> = successors(volume.list(None).ok(), next).collect();
-        for (file, size, _) in files {
+        let next = |last: &(File, Kind, Name)| volume.list(File::ROOT, Some(last.0)).ok();
+        let first = volume.list(File::ROOT, None).ok();
+        let files: Vec<_> = successors(first, next).collect();
+        for (file, ..) in files {
+            let size = volume.describe(file).expect("a listed file").size;
             for at in [0, size / 2, size.saturating_sub(1)] {
                 let _ = read(&mut volume, file, at, 5000);
                 let _ = write(&mut volume, file, at, b"new");

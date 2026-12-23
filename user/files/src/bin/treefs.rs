@@ -6,7 +6,7 @@
 use core::cell::UnsafeCell;
 use core::ops::Range;
 use kest::block::{self, Block, SECTOR};
-use kest::files::{Failure, File, Name, Result, Store, serve};
+use kest::files::{Facts, Failure, File, Kind, Name, Result, Store, serve};
 use kest::map::{Buffer, Lent};
 use kest::object::Channel;
 use kest::{PAGE, println, startup};
@@ -96,8 +96,12 @@ struct Server<'a, D> {
 }
 
 impl<D: Disk> Store for Server<'_, D> {
-    fn find(&mut self, name: Name, create: bool) -> Result<(File, u64)> {
-        self.volume.find(name, create)
+    fn find(&mut self, directory: File, name: Name, create: Option<Kind>) -> Result<(File, Facts)> {
+        self.volume.find(directory, name, create)
+    }
+
+    fn describe(&mut self, file: File) -> Result<Facts> {
+        self.volume.describe(file)
     }
 
     fn read(&mut self, file: File, position: u64, length: usize, memory: &Lent) -> Result<usize> {
@@ -121,16 +125,16 @@ impl<D: Disk> Store for Server<'_, D> {
         self.volume.resize(file, size)
     }
 
-    fn rename(&mut self, file: File, name: Name) -> Result<()> {
-        self.volume.rename(file, name)
+    fn rename(&mut self, file: File, directory: File, name: Name) -> Result<()> {
+        self.volume.rename(file, directory, name)
     }
 
     fn remove(&mut self, file: File) -> Result<()> {
         self.volume.remove(file)
     }
 
-    fn list(&mut self, after: Option<File>) -> Result<(File, u64, Name)> {
-        self.volume.list(after)
+    fn list(&mut self, directory: File, after: Option<File>) -> Result<(File, Kind, Name)> {
+        self.volume.list(directory, after)
     }
 
     fn sync(&mut self) -> Result<()> {
