@@ -26,6 +26,7 @@ const CHECKS: &[(&str, Check)] = &[
     ("many-threads-come-and-go", many_threads_come_and_go),
     ("a-thread-starts-without-telling-its-number", untold_number),
     ("sleep-lasts-as-long-as-asked", sleep_lasts),
+    ("every-sleeper-wakes-in-its-turn", sleepers_wake),
     ("any-thread-can-take-a-signal", any_thread_can_take),
     ("a-signal-ends-a-sleep-early", interrupted_sleep),
     ("a-signal-is-not-slept-through", signal_before_sleep),
@@ -242,6 +243,24 @@ fn sleep_lasts() {
         let start = Instant::now();
         thread::sleep(wait);
         assert!(start.elapsed() >= wait, "{wait:?}");
+    }
+}
+
+fn sleepers_wake() {
+    let sleepers: Vec<_> = [90, 10, 50, 30, 70]
+        .map(|wait| {
+            thread::spawn(move || {
+                let wait = Duration::from_millis(wait);
+                let start = Instant::now();
+                thread::sleep(wait);
+                (wait, start.elapsed())
+            })
+        })
+        .into();
+    // Nothing else happens meanwhile that could wake them.
+    for sleeper in sleepers {
+        let (wait, slept) = sleeper.join().unwrap();
+        assert!(slept >= wait, "{wait:?} took {slept:?}");
     }
 }
 

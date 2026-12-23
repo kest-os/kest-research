@@ -36,8 +36,7 @@ impl Server<'_> {
 
     /// The fourth to the sixth argument.
     pub fn more(&mut self, index: usize) -> Result<[u64; 3]> {
-        let registers = self.registers(index)?;
-        Ok([registers[at::R10], registers[at::R8], registers[at::R9]])
+        self.some_registers(index, [at::R10, at::R8, at::R9])
     }
 
     /// Look at all `count` vectors before the first one is used, so that a
@@ -770,9 +769,12 @@ impl Server<'_> {
         };
         match operation {
             WAIT | WAIT_BITS => {
-                let registers = self.registers(index)?;
-                let (time, bits) = (registers[at::R10], registers[at::R9] as u32);
-                let bits = if operation == WAIT { u32::MAX } else { bits };
+                let [time, _, bits] = self.more(index)?;
+                let bits = if operation == WAIT {
+                    u32::MAX
+                } else {
+                    bits as u32
+                };
                 if bits == 0 {
                     return Err(Errno::INVAL);
                 }
