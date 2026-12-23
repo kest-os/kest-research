@@ -1,0 +1,5 @@
+promise inet: the next provider knows nothing of the client
+scenario inet-virtio
+file user/kest/src/inet.rs
+- self.last = now().max(self.last + 1);
++ self.last += 1;

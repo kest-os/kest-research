@@ -6,6 +6,7 @@
 #![no_main]
 
 use core::net::{Ipv4Addr, SocketAddrV4};
+use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering};
 use kest::inet::{
     ADDRESS, ATTACH, CLOSE, Endpoint, Failure, Inet, Kind, LONGEST_ECHO, NAME, OPEN, RECEIVE, SEND,
@@ -65,7 +66,7 @@ fn run(report: &mut Report) -> core::result::Result<(), Broken> {
     report.still(READY, start_watch(&space, &budget))?;
     let mut one = report.still(READY, Client::new(&service, 1, &space, &budget))?;
     let mut two = report.still(READY, Client::new(&service, 2, &space, &budget))?;
-    let first = report.still(READY, one.open())?;
+    let first = (one.inet.attachment(), report.still(READY, one.open())?);
     // All other tests rely on this.
     report.holds(WAITING, one.waiting(&space))?;
     report.holds(WHOLE, one.lengths())?;
@@ -432,8 +433,8 @@ impl<'a> Client<'a> {
     /// Send to addresses that nobody has, until there is no more room. A
     /// provider may keep what is sent there until it gives up. Returns where the
     /// refused datagram should have gone, if one was.
-    fn fill(&mut self, endpoint: Endpoint) -> Result<Option<SocketAddrV4>> {
-        for host in 100..200 {
+    fn fill(&mut self, endpoint: Endpoint, hosts: Range<u8>) -> Result<Option<SocketAddrV4>> {
+        for host in hosts {
             let to = SocketAddrV4::new(Ipv4Addr::new(10, 0, 2, host), 1);
             match self.inet.send(endpoint, to, b"to nobody") {
                 Ok(()) => {}
@@ -448,7 +449,7 @@ impl<'a> Client<'a> {
         let budget = self.budget.create(4, 8).map_err(|_| "no budget")?;
         let mut short = Client::new(service, 4, space, &budget)?;
         let endpoint = short.open()?;
-        short.fill(endpoint)?;
+        short.fill(endpoint, 50..100)?;
         drop(short);
         budget.destroy().map_err(|_| "no budget")?;
         // The next client may be kept in the same place as that one.
@@ -461,7 +462,7 @@ impl<'a> Client<'a> {
         budget.destroy().map_err(|_| "no budget")?;
 
         let endpoint = self.open()?;
-        if let Some(to) = self.fill(endpoint)? {
+        if let Some(to) = self.fill(endpoint, 100..200)? {
             other.exchange(7, b"not in the way")?;
             // Nothing arrives here that could end the wait.
             self.send_to(endpoint, to, b"to nobody")?;
@@ -536,8 +537,8 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
-    /// `first` was the first endpoint of this test.
-    fn restarted(&mut self, first: Endpoint) -> Outcome {
+    /// `first` is the first attachment of this client and its first endpoint.
+    fn restarted(&mut self, first: (u64, Endpoint)) -> Outcome {
         let endpoint = self.open()?;
         let before = self.inet.attachment();
         let system = startup::channel(system::NAME);
@@ -548,11 +549,13 @@ impl<'a> Client<'a> {
         ensure(self.inet.attachment() != before, "a number came twice")?;
         let gone = self.inet.receive(endpoint, &mut []);
         ensure(gone == Err(Failure::NotFound), "an endpoint is still open")?;
-        // Providers that count in the same way must not begin at the same number.
-        ensure(
-            self.open()? != first,
-            "an endpoint has the name of an old one",
-        )?;
+        // A provider that only counts would give the same numbers again.
+        let (attachment, endpoint) = first;
+        ensure(self.open()? != endpoint, "an endpoint has an old number")?;
+        let words = [OPEN, attachment, Kind::Echo as u64, 0];
+        let answer = self.raw.call(words).map(|[status, ..]| status);
+        let refused = answer == Ok(Failure::NotAttached as u64);
+        ensure(refused, "an attachment has an old number")?;
         self.exchange(3, b"after a restart")
     }
 }

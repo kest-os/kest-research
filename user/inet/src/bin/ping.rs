@@ -51,8 +51,6 @@ struct Ping<'a> {
     number: u16,
     start: u64,
     is_sent: bool,
-    /// How many were sent.
-    sent: u32,
 }
 
 /// Returns how many pings were answered.
@@ -66,7 +64,6 @@ fn run(service: Channel, target: Ipv4Addr) -> Result<u32> {
         number: 0,
         start: 0,
         is_sent: false,
-        sent: 0,
     };
     let mut answered = 0;
     while ping.number < PINGS {
@@ -97,7 +94,6 @@ fn run(service: Channel, target: Ipv4Addr) -> Result<u32> {
             println!("{target}: no answer {number}");
         }
     }
-    println!("{target}: {} sent, {answered} answered", ping.sent);
     Ok(answered)
 }
 
@@ -118,7 +114,6 @@ impl Ping<'_> {
                 // this one. Another try could send it twice.
                 result => {
                     self.is_sent = matches!(result, Ok(()) | Err(Failure::Lost));
-                    self.sent += u32::from(self.is_sent);
                     result?;
                 }
             }

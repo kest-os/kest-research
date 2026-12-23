@@ -6,5 +6,4 @@ service net virtio-net 00:07.0
 service inet inet - 10.0.2.15/24 10.0.2.2
 expect 10.0.2.2: answer 1 after
 expect 10.0.2.2: answer 4 after
-expect 10.0.2.2: 4 sent, 4 answered
 code 0

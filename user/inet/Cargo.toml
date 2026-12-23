@@ -17,6 +17,10 @@ name = "check-inet"
 test = false
 
 [[bin]]
+name = "check-ping"
+test = false
+
+[[bin]]
 name = "check-takeover"
 test = false
 

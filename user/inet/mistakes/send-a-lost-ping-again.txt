@@ -1,0 +1,5 @@
+promise ping: no ping is sent twice
+scenario ping-wrong-answers
+file user/inet/src/bin/ping.rs
+- self.is_sent = matches!(result, Ok(()) | Err(Failure::Lost));
++ self.is_sent = result.is_ok();
