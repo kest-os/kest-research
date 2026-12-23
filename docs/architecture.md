@@ -224,6 +224,6 @@ Kest does not live up to its [design](design.md) in these points.
 - **Fair shares.** A budget can get less than its share if others use several CPUs at once.
 - **Devices.** Nothing limits what a device can write to, so a driver has to be trusted completely.
 - **Waiting.** A call has no deadline. If a service takes a call and never answers, the caller waits until one of the two is ended.
-- **Clients.** A service does not learn that a client has ended, so it cannot free what it kept for that client. The file store shows all clients the same files.
+- **Clients.** The shell starts every program with the same handles to the services, so a service cannot tell these programs apart. That works only because the shell runs one program at a time. The file store shows all clients the same files.
 - **Single points of failure.** The machine stops if init, the PCI service or the shell ends.
 - **Evidence.** The test of each contract is known to [reject some wrong providers](testing.md#prove-that-the-tests-notice), but others may still pass. No test can show that random bytes are unpredictable, and QEMU never loses a network frame. Only the file store has [limits on its cost](testing.md#compare-costs). Nothing measures the drivers.

@@ -1,0 +1,5 @@
+promise block: clients that have ended make room for others
+scenario block-ramdisk
+file user/kest/src/clients.rs
+- memory.is_gone();
++ memory.is_gone() && false;

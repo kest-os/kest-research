@@ -17,8 +17,10 @@
 //!   [`Failure::NotAttached`]. Memory is attached to one provider only, so a
 //!   client whose provider was replaced attaches again. A flush is refused
 //!   as well, so nobody is told that writes are safe which another provider
-//!   may have lost. There is room for at least 32 clients, and another is
-//!   refused with [`Failure::Busy`].
+//!   may have lost.
+//! - There is room for at least 32 clients at a time, and another is refused
+//!   with [`Failure::Busy`]. A client whose memory is gone, for example
+//!   because it has ended, makes room for others.
 //! - Nothing that a client does to its memory can harm the provider or
 //!   another client.
 //! - A read or write covers whole sectors, at least one and at most what the

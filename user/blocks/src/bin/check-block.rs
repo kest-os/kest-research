@@ -9,7 +9,9 @@ use kest::block::{
 };
 use kest::map::table;
 use kest::object::{Budget, Channel, Memory, Space};
-use kest::testing::{Broken, Outcome, Random, Report, TAKEN, THEFTS, Thief, crowd, ensure};
+use kest::testing::{
+    Broken, Outcome, Random, Report, TAKEN, THEFTS, Thief, VISITORS, crowd, ensure, visitors,
+};
 use kest::{PAGE, now, println, rights, startup, system};
 
 kest::main!(main);
@@ -185,6 +187,7 @@ fn run(
     report.holds(TAKEN, model.thefts(&clients, &space, &budget))?;
     report.holds(RULES, refusals(&clients[0], &model))?;
     report.holds(REPLACED, attach_again(&clients, &model, &budget))?;
+    report.holds(VISITORS, visitors(service, &budget, ATTACH))?;
     report.holds(CROWD, full(service, &clients, &model))?;
     if !disk.volatile {
         report.holds(FLUSHED, model.restarts(&clients))?;
