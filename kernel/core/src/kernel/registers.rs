@@ -14,7 +14,8 @@ use kest_abi::{Error, USER_END};
 /// The arithmetic flags, single steps, the direction and the two flags that
 /// any program can change.
 const FREE_FLAGS: u64 = 0x24_0dd5;
-/// The valid bits if the CPU names none.
+/// The bits of MXCSR that a program may set, if the CPU does not say so
+/// itself.
 const VECTOR_CONTROL_BITS: u64 = 0xffbf;
 
 /// Where word `index` of the published layout lies in the context frame.
@@ -78,7 +79,9 @@ impl<H: Hardware> Kernel<'_, H> {
         let context = self.slots.thread(thread).context;
         for (index, value) in values.into_iter().enumerate() {
             let place = place(index);
-            // What the CPU refuses to load would fault in the kernel.
+            // The kernel loads these values into the CPU before the thread goes
+            // on. If the CPU refused one, the kernel itself would crash, so
+            // clear the bits that it could refuse.
             let value = match place {
                 FLAGS => value & FREE_FLAGS | INITIAL_FLAGS,
                 VECTOR_CONTROL => {

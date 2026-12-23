@@ -248,8 +248,9 @@ pub fn transfer(words: [u64; 4], disk: Description, memory: usize) -> Result<Tra
     })
 }
 
-/// What a provider adds to [`serve`]: moving sectors that are known to be
-/// valid between the disk and a client's memory.
+/// What a provider implements: moving sectors between the disk and a client's
+/// memory. [`serve`] has already checked that the sectors exist and that they
+/// fit into the memory.
 pub trait Disk {
     fn describe(&self) -> Description;
 
@@ -302,8 +303,8 @@ pub fn serve(listen: &Channel, disk: &mut impl Disk) -> Error {
                 }
                 Ok([0; 3])
             }),
-            // Without memory the client's writes went to another provider,
-            // which may have lost them.
+            // The client attached no memory here, so it may have written to the
+            // provider before this one, which may have lost the writes.
             FLUSH if memory.is_none() => Err(Failure::NotAttached),
             FLUSH => disk.flush().map(|()| [0; 3]),
             _ => Err(Failure::Invalid),

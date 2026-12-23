@@ -12,11 +12,13 @@
 //! it takes long to end. Reading ends it as well.
 //!
 //! Ctrl-C does not appear as input. The service remembers nothing about its
-//! clients between calls. If its driver is replaced, those who wait learn
-//! that their call was lost and simply ask again. The driver also answers
-//! the longest wait with [`Error::Lost`] when it needs the room, because
-//! whoever waits may have ended. If every wait is recent, a new one is
-//! refused with [`Error::Limit`].
+//! clients between calls. If the driver is replaced, calls that wait fail with
+//! [`Error::Lost`], and the clients ask again.
+//!
+//! A driver has room for a limited number of clients that wait. It cannot
+//! tell whether one of them has ended meanwhile. So if the room is used up, it
+//! answers the one that has waited longest with [`Error::Lost`] to make room.
+//! If none has waited for long, it refuses the new one with [`Error::Limit`].
 
 use crate::object::Channel;
 use crate::startup::{self, Own};

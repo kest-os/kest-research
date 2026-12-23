@@ -167,7 +167,8 @@ impl<H: Hardware> Kernel<'_, H> {
                     let (_, handle) = self.resolve(space, b, Kind::Channel, rights::CALL)?;
                     (handle.object, handle.badge)
                 };
-                // Without a supervisor its first call would end it.
+                // A foreign space needs a supervisor. Nobody else answers its
+                // calls.
                 if c != 0 && b == 0 {
                     return Err(Error::Invalid);
                 }

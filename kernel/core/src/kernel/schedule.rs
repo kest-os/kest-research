@@ -1,11 +1,18 @@
 //! Threads, deadlines and who runs next.
 //!
-//! Budgets with a share of the CPU take turns of that length. Threads of the
-//! others run on the turns of the budget that theirs was taken from, so nobody
-//! gains time by making more threads or budgets. Each has one turn before any
-//! has another, and what is left of a turn is not lost. A thread that hands work
-//! to another through a channel also hands over the rest of the turn. One
-//! that an interrupt wakes runs at once, but on the turn of its own budget.
+//! Budgets that have a share of the CPU stand in a ring. The first one has its
+//! turn, which is as long as its share, and then goes to the end. When all
+//! have had a turn, the next lap begins. A budget without a share uses the
+//! turns of the budget that it was taken from, so nobody gets more time by
+//! creating threads or budgets.
+//!
+//! - The threads of one turn change after a slice of at most [`SLICE`].
+//! - If nobody wants the rest of a turn now, the budget can use it later in
+//!   the same lap.
+//! - A thread that calls another one lends it the turn, because it waits for
+//!   the answer. The other one is called the hint of this CPU until it runs.
+//! - A thread that waited for an interrupt or a deadline goes first when that
+//!   arrives, as long as its budget has some of its turn left.
 
 use super::*;
 use kest_abi::{Error, FOREVER};
@@ -231,8 +238,9 @@ impl<H: Hardware> Kernel<'_, H> {
         cpu.patience = self.hardware.now() + PATIENCE;
     }
 
-    /// Take a thread off this CPU although it could go on. If something is
-    /// left of the turn, only threads that an interrupt wakes go first.
+    /// Take a thread off this CPU although it could go on, because its slice is
+    /// over or an interrupt arrived. After an interrupt, only the threads that
+    /// the interrupt wakes go before it.
     pub(super) fn pause(&mut self, index: Index, now: u64) {
         let Cpu {
             turn, slice_end, ..
@@ -250,7 +258,8 @@ impl<H: Hardware> Kernel<'_, H> {
         let (lent, on_turn) = (lender != budget, self.is_on_turn(lender));
         self.enqueue(index, lent && on_turn);
         if on_turn {
-            // Only its slice is over. The others go on with the turn first.
+            // The slice of this thread is over, but not the turn. The other
+            // threads that use this turn go first.
             if lent {
                 self.slots.thread_mut(index).turn = turn;
                 let mut threads = self.slots.budget(budget).runnable;
@@ -346,14 +355,15 @@ impl<H: Hardware> Kernel<'_, H> {
         }
     }
 
-    /// The thread that was woken last works on a call. It goes on with this
-    /// turn, because the caller waits.
+    /// The running thread has called the thread that was woken last. Let that
+    /// one use the rest of this turn, because the caller waits for it.
     pub(super) fn lend(&mut self) {
         self.cpus[self.cpu].lent = true;
     }
 
-    /// The thread that was woken last has its answer. It goes on with this
-    /// turn if that was lent. A server keeps its own for other clients.
+    /// The running thread has answered the thread that was woken last. If the
+    /// turn was lent, that thread gets it back. If a server used its own turn,
+    /// it keeps the rest for its other clients.
     pub(super) fn return_turn(&mut self) {
         let Cpu { turn, current, .. } = self.cpus[self.cpu];
         let own = self.runs_on(current);
@@ -500,8 +510,9 @@ impl<H: Hardware> Kernel<'_, H> {
         self.cpus[cpu].since = now;
         self.slots.thread_mut(chosen).state = State::Running(cpu);
         if self.is_making(chosen) {
-            // Let others into the kernel and interrupts through, and come
-            // back at once.
+            // Its memory is not finished. Leave the kernel for a moment, so
+            // that other CPUs can enter it and interrupts arrive, and then go
+            // on.
             return Next::Idle { deadline: now };
         }
         let thread = self.slots.thread(chosen);

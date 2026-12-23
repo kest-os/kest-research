@@ -129,10 +129,11 @@ pub struct Taken;
 
 pub type Copied = core::result::Result<(), Taken>;
 
-/// Memory that a client lent.
+/// Memory that a client lent to this program.
 ///
-/// It disappears when the budget that pays for it ends. A server that mapped it would then
-/// fault, so it only ever copies.
+/// It can disappear at any moment, for example because the client is stopped.
+/// A program that had mapped it would crash at its next access. So this type
+/// only copies, and a copy just fails if the memory is gone.
 pub struct Lent {
     memory: Memory,
     bytes: usize,
@@ -152,9 +153,12 @@ impl Lent {
         self.bytes == 0
     }
 
-    /// Carry out a request that changes something with what is in this memory.
-    /// [`Taken`] tells the client that nothing has changed. If the memory
-    /// disappears during `request`, a part may have, and that is `unknown`.
+    /// Carry out a `request` that changes something and takes the new bytes
+    /// from this memory, such as a write to a file.
+    ///
+    /// If the memory is already gone, this returns [`Taken`], which tells the
+    /// client that nothing has changed. If it disappears during `request`,
+    /// some bytes may have been written, so this returns `unknown` instead.
     pub fn change<F: From<Taken> + PartialEq>(
         &self,
         unknown: F,
@@ -189,9 +193,10 @@ impl Drop for Mapping<'_> {
         // SAFETY: No pointer into the mapping leaves this type.
         let unmapped = unsafe { self.space.unmap(address) };
         if unmapped.is_ok() {
-            // Use the addresses again if they were the last ones. Page tables
-            // stay, so a program that maps and unmaps all the time would
-            // otherwise need more and more of them.
+            // The kernel keeps the page tables of old mappings. If every
+            // mapping got new addresses, a program that maps and unmaps all
+            // the time would need more and more of them. So use these
+            // addresses again if nothing was mapped behind them.
             let end = address + self.bytes as u64 + PAGE;
             let _ = NEXT.compare_exchange(end, address, Ordering::Relaxed, Ordering::Relaxed);
         }

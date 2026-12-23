@@ -30,8 +30,10 @@ impl<H: Hardware> Kernel<'_, H> {
         Ok(self.handle_value(index))
     }
 
-    /// Whether a handle keeps its object alive. A space's handle to itself
-    /// does not, or no program that knows itself would ever go away.
+    /// Whether a handle keeps its object alive. A handle to a channel does so
+    /// only if it can receive, because callers must not wait for an answer
+    /// that nobody can give. A space's handle to itself does not. Otherwise a
+    /// space would keep itself alive after its last thread has ended.
     fn counts(&self, holder: Index, object: Index, rights: u64) -> bool {
         match self.slots[object].node {
             Node::Channel(_) => rights & kest_abi::rights::RECEIVE != 0,

@@ -51,7 +51,8 @@ impl<H: Hardware> Kernel<'_, H> {
         self.settle(channel);
     }
 
-    /// Pair waiting receivers with signals first and callers after that.
+    /// Wake receivers that wait here as long as there is something for them.
+    /// Signals go first, then callers.
     fn settle(&mut self, channel: Index) {
         loop {
             let Channel {
@@ -149,7 +150,8 @@ impl<H: Hardware> Kernel<'_, H> {
         }
     }
 
-    /// The same, if it stopped where it was.
+    /// Like [`Self::owed`], but only for a thread that stopped because of a
+    /// fault or a foreign call.
     pub(super) fn stopped(&self, space: Index, token: u64) -> Result<Index, Error> {
         let thread = self.owed(space, token)?;
         if self.slots.thread(thread).outgoing.stopped() {

@@ -13,7 +13,8 @@ pub fn ensure(condition: bool, promise: &'static str) -> Outcome {
 /// Tells the runner which promises of a contract hold, each by its name.
 pub struct Report {
     contract: &'static str,
-    /// Repeats the test, unless it is zero because nothing is left to chance.
+    /// Printed when a promise is broken, so that the same random requests can
+    /// be made again. Zero if the test makes no random requests.
     seed: u64,
     held: u64,
 }
@@ -119,7 +120,7 @@ extern "C" fn steal(listen: u64) -> ! {
 
 /// The promise that [`Thief`] is for.
 pub const TAKEN: &str = "a write that loses its memory says whether it changed anything";
-/// How often to take memory away, each time after another part of a write.
+/// How often to take memory away from a write, each time a bit later.
 pub const THEFTS: usize = 40;
 
 /// Clients that every provider must have room for.
