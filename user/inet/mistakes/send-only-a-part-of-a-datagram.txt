@@ -1,0 +1,4 @@
+test endpoints::tests::a_datagram_goes_to_the_endpoint_with_its_port
+file user/inet/src/endpoints.rs
+- return Ok(Message::Udp(Udp { from, to, data }));
++ return Ok(Message::Udp(Udp { from, to, data: &data[..data.len().min(LONGEST_ECHO)] }));

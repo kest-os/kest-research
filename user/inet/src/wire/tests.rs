@@ -6,10 +6,15 @@ const B: Hardware = Hardware([2, 0, 0, 0, 0, 2]);
 const FROM: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
 const TO: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
 
-/// These two frames were not made by this code, but by a few lines of Python
-/// that follow RFC 826, 791 and 792.
+/// These frames were not made by this code, but by a few lines of Python
+/// that follow RFC 768, 791, 792 and 826.
 const PING: &str = "020000000002020000000001080045000021000040004001\
     26da0a0000010a000002080005eb123400074b6573742100000000000000000000000000";
+const UDP: &str = "020000000002020000000001080045000021000040004011\
+    26ca0a0000010a00000212340007000df9bc4b6573742100000000000000000000000000";
+/// Its checksum is zero, which is sent as all ones.
+const UDP_ZERO: &str = "02000000000202000000000108004500001e000040004011\
+    26cd0a0000010a00000212340007000affffd99c00000000000000000000000000000000";
 const QUESTION: &str = "ffffffffffff020000000001080600010800060400010200\
     000000010a0000010000000000000a000002000000000000000000000000000000000000";
 
@@ -36,14 +41,25 @@ fn ping(data: &[u8]) -> Frame {
         data,
     };
     let mut frame = Frame::new(&ethernet(B, Ethernet::IPV4));
-    let header = Ipv4 {
-        from: FROM,
-        to: TO,
-        protocol: Ipv4::ICMP,
-    };
-    header.write(&mut frame, echo.length());
-    echo.write(&mut frame);
+    Message::Echo(echo).write(FROM, TO, &mut frame);
     frame
+}
+
+fn udp(data: &[u8]) -> Frame {
+    let mut frame = Frame::new(&ethernet(B, Ethernet::IPV4));
+    let message = Udp {
+        from: 0x1234,
+        to: 7,
+        data,
+    };
+    Message::Udp(message).write(FROM, TO, &mut frame);
+    frame
+}
+
+/// Take a frame apart down to its message, as a host does.
+fn read_message(frame: &[u8]) -> Option<Message<'_>> {
+    let (packet, message) = Ipv4::read(Ethernet::read(frame)?.1)?;
+    Message::read(&packet, message)
 }
 
 /// Take a frame apart down to the ping in it.
@@ -74,6 +90,67 @@ fn frames_look_as_the_standards_say() {
     let frame = bytes(QUESTION);
     let (_, packet) = Ethernet::read(&frame).unwrap();
     assert_eq!(Arp::read(packet), Some(question));
+}
+
+#[test]
+fn a_datagram_looks_as_the_standard_says() {
+    for (frame, data) in [(UDP, &b"Kest!"[..]), (UDP_ZERO, &[0xd9, 0x9c])] {
+        let expected = Udp {
+            from: 0x1234,
+            to: 7,
+            data,
+        };
+        assert_eq!(udp(data).bytes(), bytes(frame));
+        assert_eq!(read_message(&bytes(frame)), Some(Message::Udp(expected)));
+    }
+}
+
+#[test]
+fn a_datagram_of_any_length_arrives_as_it_was_sent() {
+    let data: Vec<u8> = (0..Udp::LONGEST).map(|at| (at * 7) as u8).collect();
+    for length in 0..=Udp::LONGEST {
+        let frame = udp(&data[..length]);
+        let Some(Message::Udp(udp)) = read_message(frame.bytes()) else {
+            panic!("{length} bytes")
+        };
+        assert_eq!(udp.data, &data[..length]);
+    }
+    assert_eq!(udp(&data).bytes().len(), LONGEST);
+}
+
+#[test]
+fn a_damaged_datagram_is_dropped() {
+    let good = bytes(UDP);
+    let end = 14 + 20 + 8 + 5;
+    for bit in 14 * 8..end * 8 {
+        let mut damaged = good.clone();
+        damaged[bit / 8] ^= 1 << (bit % 8);
+        assert_eq!(read_message(&damaged), None, "bit {bit}");
+    }
+
+    let (packet, message) = Ipv4::read(&good[14..]).unwrap();
+    for length in 0..message.len() {
+        assert_eq!(Udp::read(&packet, &message[..length]), None, "{length}");
+    }
+    // It has arrived at another host than the one that it was sent to.
+    let other = Ipv4 { to: FROM, ..packet };
+    assert_eq!(Udp::read(&other, message), None);
+
+    // Without a checksum, only its own length can be checked.
+    let mut unchecked = message.to_vec();
+    unchecked[6..8].fill(0);
+    let read = Udp::read(&other, &unchecked).unwrap();
+    assert_eq!(read.data, b"Kest!");
+    for (length, data) in [
+        (8, Some(&b""[..])),
+        (12, Some(b"Kest")),
+        (7, None),
+        (14, None),
+    ] {
+        unchecked[5] = length;
+        let read = Udp::read(&packet, &unchecked).map(|udp| udp.data);
+        assert_eq!(read, data, "{length}");
+    }
 }
 
 #[test]

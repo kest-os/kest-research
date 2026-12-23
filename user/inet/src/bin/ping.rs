@@ -4,7 +4,7 @@
 #![no_main]
 
 use core::net::{Ipv4Addr, SocketAddrV4};
-use kest::inet::{Endpoint, Failure, Inet, Kind, NAME, Result};
+use kest::inet::{Endpoint, Failure, Inet, NAME, Result};
 use kest::object::Channel;
 use kest::{now, println, startup};
 
@@ -58,7 +58,7 @@ fn run(service: Channel, target: Ipv4Addr) -> Result<u32> {
     let (space, budget) = (startup::space(), startup::budget());
     let inet = Inet::new(service, &space, budget.memory(1)?)?;
     let mut ping = Ping {
-        endpoint: inet.open(Kind::Echo)?,
+        endpoint: inet.open_echo()?,
         inet,
         target,
         number: 0,
@@ -85,7 +85,7 @@ fn run(service: Channel, target: Ipv4Addr) -> Result<u32> {
                 // Another service has taken over.
                 Err(Failure::Lost | Failure::NotAttached) => {
                     ping.inet.attach_again()?;
-                    ping.endpoint = ping.inet.open(Kind::Echo)?;
+                    ping.endpoint = ping.inet.open_echo()?;
                 }
                 Err(failure) => return Err(failure),
             }

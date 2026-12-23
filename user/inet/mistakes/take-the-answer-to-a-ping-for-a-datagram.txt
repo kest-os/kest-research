@@ -1,0 +1,4 @@
+test endpoints::tests::a_datagram_goes_to_the_endpoint_with_its_port
+file user/inet/src/endpoints.rs
+- it.port.is_none() && it.number == number
++ it.number == number

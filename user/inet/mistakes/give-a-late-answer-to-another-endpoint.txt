@@ -1,4 +1,4 @@
 test endpoints::tests::a_late_answer_reaches_nobody_else
 file user/inet/src/endpoints.rs
-- open.find(|it| it.number == number)?;
-+ open.find(|it| it.number as u16 == number as u16)?;
+- it.port.is_none() && it.number == number
++ it.port.is_none() && it.number as u16 == number as u16

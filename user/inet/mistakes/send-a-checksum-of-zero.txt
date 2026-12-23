@@ -1,0 +1,4 @@
+test wire::tests::a_datagram_looks_as_the_standard_says
+file user/inet/src/wire.rs
+- 0 => 0xffff,
++ 0 => 0,

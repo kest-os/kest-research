@@ -3,7 +3,7 @@
 //! | Request | Words | Answer |
 //! | --- | --- | --- |
 //! | [`ATTACH`] | and memory for transfers | its pages, the number of the attachment, the revision |
-//! | [`OPEN`] | attachment, [`Kind`] | endpoint |
+//! | [`OPEN`] | attachment, [`Kind`], port | endpoint, its port |
 //! | [`SEND`] | attachment, endpoint, span | |
 //! | [`RECEIVE`] | attachment, endpoint, span | length |
 //! | [`WAIT`] | attachment, revision, deadline | revision |
@@ -17,8 +17,13 @@
 //! byte first. An IPv4 address is written as an IPv6 address that stands for it,
 //! such as `::ffff:10.0.2.2`. The data follows. Lengths count both.
 //!
+//! An endpoint of [`Kind::Udp`] has a port of this machine. It sends UDP
+//! datagrams from there, and receives those that anyone sends there. Zero stands
+//! for any port that is free.
+//!
 //! An endpoint of [`Kind::Echo`] sends pings and receives the answers to them.
-//! What takes the place of the port is the number of the ping. An answer has the
+//! It has no port, so that word is zero in both directions. In an address,
+//! the number of the ping takes the place of the port. An answer has the
 //! same number and the same data. A provider adds the number of the endpoint to
 //! each ping, because an answer to an old one can arrive much later. So the data
 //! of a ping has room for only [`LONGEST_ECHO`] bytes.
@@ -34,12 +39,18 @@
 //!   was started. Attaching again ends the old attachment, closes what it had
 //!   opened and answers a wait with [`Failure::Replaced`]. A request that names
 //!   another attachment than that of its client is refused with
-//!   [`Failure::NotAttached`]. So nothing that was meant for an old endpoint
-//!   reaches a new one, not even after another provider has taken over.
+//!   [`Failure::NotAttached`]. So no request that was meant for an old endpoint
+//!   reaches a new one, not even after another provider has taken over. The same
+//!   is true of answers to pings. But a UDP datagram that was sent to an old
+//!   endpoint can reach the next one with the same port.
 //! - A client can have at least 8 endpoints, and all together at least 64. One
 //!   more is refused with [`Failure::Busy`]. The number of an endpoint never
 //!   names another one. That of a closed one, or of another client, is refused
 //!   with [`Failure::NotFound`].
+//! - A port of UDP belongs to one endpoint at a time, on all addresses of this
+//!   machine. Until it is closed, another client that asks for the port is
+//!   refused with [`Failure::InUse`]. A port that the provider picked is
+//!   [`FIRST_PICKED`] or a later one, and nobody can predict it.
 //! - Only a wait keeps its client waiting. All other requests are answered at
 //!   once, and a request that is refused has changed nothing.
 //! - When a send succeeds, the whole datagram has been taken from the memory. It
@@ -83,11 +94,16 @@ pub const ADDRESS: usize = 18;
 pub const LONGEST: usize = 1472;
 pub const LONGEST_ECHO: usize = LONGEST - 8;
 
+/// The first port that a provider may pick. Smaller ones have a meaning that
+/// everyone knows, or are for programs that ask for them.
+pub const FIRST_PICKED: u16 = 49152;
+
 /// What an endpoint sends and receives.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u64)]
 pub enum Kind {
     Echo = 1,
+    Udp = 2,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -112,10 +128,12 @@ pub enum Failure {
     Gone = 9,
     /// This is not the attachment of this client, or its memory is gone.
     NotAttached = 10,
+    /// Another endpoint has this port.
+    InUse = 11,
 }
 
 impl Failure {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Invalid,
         Self::NotFound,
         Self::Again,
@@ -126,6 +144,7 @@ impl Failure {
         Self::Lost,
         Self::Gone,
         Self::NotAttached,
+        Self::InUse,
     ];
 }
 
@@ -222,14 +241,23 @@ impl<'a> Inet<'a> {
         self.attachment
     }
 
-    fn ask(&self, request: u64, a: u64, b: u64) -> Result<u64> {
+    fn ask(&self, request: u64, a: u64, b: u64) -> Result<[u64; 2]> {
         let words = [request, self.attachment, a, b];
-        let [status, answer, ..] = self.service.call(words)?;
-        check(status).map(|()| answer)
+        let [status, first, second, _] = self.service.call(words)?;
+        check(status).map(|()| [first, second])
     }
 
-    pub fn open(&self, kind: Kind) -> Result<Endpoint> {
-        self.ask(OPEN, kind as u64, 0).map(Endpoint)
+    /// Open an endpoint for pings.
+    pub fn open_echo(&self) -> Result<Endpoint> {
+        let [endpoint, _] = self.ask(OPEN, Kind::Echo as u64, 0)?;
+        Ok(Endpoint(endpoint))
+    }
+
+    /// Open an endpoint for UDP at this port, or at any free one if it is zero.
+    /// Returns its port too.
+    pub fn open_udp(&self, port: u16) -> Result<(Endpoint, u16)> {
+        let [endpoint, port] = self.ask(OPEN, Kind::Udp as u64, port.into())?;
+        Ok((Endpoint(endpoint), port as u16))
     }
 
     pub fn close(&self, endpoint: Endpoint) -> Result<()> {
@@ -250,7 +278,8 @@ impl<'a> Inet<'a> {
     /// data. If that is more than `data` has room for, the rest is lost.
     pub fn receive(&self, endpoint: Endpoint, data: &mut [u8]) -> Result<(SocketAddrV4, usize)> {
         let room = data.len().min(self.memory.len() - ADDRESS);
-        let length = self.ask(RECEIVE, endpoint.0, span(0, ADDRESS + room))? as usize;
+        let [length, _] = self.ask(RECEIVE, endpoint.0, span(0, ADDRESS + room))?;
+        let length = length as usize;
         let mut from = [0; ADDRESS];
         self.memory.copy_out(0, &mut from);
         let length = length.checked_sub(ADDRESS).ok_or(Failure::Invalid)?;
@@ -261,7 +290,7 @@ impl<'a> Inet<'a> {
     /// Wait until something has changed since the last wait began, or until the
     /// deadline. Returns whether something has.
     pub fn wait(&mut self, deadline: u64) -> Result<bool> {
-        let revision = self.ask(WAIT, self.revision, deadline)?;
+        let [revision, _] = self.ask(WAIT, self.revision, deadline)?;
         let before = core::mem::replace(&mut self.revision, revision);
         Ok(revision != before)
     }
@@ -288,7 +317,9 @@ pub enum Change {
 /// An `owner` is the badge of a client. If an endpoint does not belong to the
 /// owner, it is [`Failure::NotFound`].
 pub trait Network {
-    fn open(&mut self, owner: u64, kind: Kind) -> Result<u64>;
+    /// Returns the number of the endpoint and its port. For pings, the port is
+    /// zero.
+    fn open(&mut self, owner: u64, kind: Kind, port: u16) -> Result<(u64, u16)>;
     fn close(&mut self, owner: u64, endpoint: u64) -> Result<()>;
     /// Close whatever this owner has.
     fn close_all(&mut self, owner: u64);
@@ -476,15 +507,21 @@ impl Clients {
         let memory = &self.client(badge, attachment)?.memory;
         let owner = badge;
         match request {
-            OPEN if a == Kind::Echo as u64 => {
-                let mut endpoint = network.open(owner, Kind::Echo);
-                if endpoint == Err(Failure::Busy) {
+            OPEN => {
+                let kind = [Kind::Echo, Kind::Udp].into_iter();
+                let kind = kind.into_iter().find(|kind| *kind as u64 == a);
+                let port = u16::try_from(b).ok();
+                let port = port.filter(|port| *port == 0 || kind == Some(Kind::Udp));
+                let (kind, port) = kind.zip(port).ok_or(Failure::Invalid)?;
+                let mut opened = network.open(owner, kind, port);
+                if let Err(Failure::Busy | Failure::InUse) = opened {
                     self.forget_ended(network);
                     // This client may be one of those that have ended.
                     self.client(badge, attachment)?;
-                    endpoint = network.open(owner, Kind::Echo);
+                    opened = network.open(owner, kind, port);
                 }
-                Ok([endpoint?, 0, 0])
+                let (endpoint, port) = opened?;
+                Ok([endpoint, port.into(), 0])
             }
             CLOSE => network.close(owner, a).map(|()| [0; 3]),
             SEND | RECEIVE => {

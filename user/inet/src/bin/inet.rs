@@ -2,7 +2,7 @@
 //! `inet ADDRESS/PREFIX [ROUTER]`.
 //!
 //! One loop serves the clients, the frames that arrive and what is due, so
-//! nothing here needs a lock.
+//! nothing here needs a lock. It begins once the random service has answered.
 #![no_std]
 #![no_main]
 
@@ -12,11 +12,12 @@ use kest::inet::{Change, Kind, Network, Result, serve};
 use kest::map::Buffer;
 use kest::net::Failure;
 use kest::object::Channel;
-use kest::{Error, FOREVER, now, println, startup};
+use kest::{Error, FOREVER, now, println, random, startup};
 use kest_inet::card::{ARRIVED, Card};
 use kest_inet::endpoints::Endpoints;
 use kest_inet::host::{Host, Neighbours, Settings};
-use kest_inet::wire::{Echo, Frame, Hardware, LONGEST};
+use kest_inet::secret::Secret;
+use kest_inet::wire::{Frame, Hardware, LONGEST};
 
 kest::main!(main);
 
@@ -24,6 +25,7 @@ kest::main!(main);
 const WRONG_ARGUMENTS: u64 = 1;
 const NO_CARD: u64 = 2;
 const NO_MEMORY: u64 = 3;
+const NO_RANDOM_NUMBERS: u64 = 4;
 
 /// Too large for the stack.
 struct Large {
@@ -44,6 +46,9 @@ struct Internet<'a> {
     card: Card<'a>,
     host: Host<'a>,
     endpoints: &'a mut Endpoints,
+    secret: Secret,
+    /// How many ports this service has picked.
+    picked: u64,
 }
 
 fn main() -> u64 {
@@ -63,6 +68,11 @@ fn main() -> u64 {
     let Ok(description) = card.describe() else {
         return NO_CARD;
     };
+    // A port that others can predict makes it easy to forge an answer.
+    let random = startup::grant(random::NAME).map(Channel::from_raw);
+    let Some(Ok([a, b, _])) = random.map(|random| random::fill(&random)) else {
+        return NO_RANDOM_NUMBERS;
+    };
     // SAFETY: This is the only reference, because `main` runs once.
     let Large {
         endpoints,
@@ -78,6 +88,8 @@ fn main() -> u64 {
         card,
         host,
         endpoints,
+        secret: Secret::new([a, b]),
+        picked: 0,
     };
     serve(&listen, &scratch, &mut internet) as u64
 }
@@ -97,10 +109,16 @@ fn settings(arguments: &[u8]) -> Option<Settings> {
 }
 
 impl Network for Internet<'_> {
-    fn open(&mut self, owner: u64, kind: Kind) -> Result<u64> {
-        match kind {
-            Kind::Echo => self.endpoints.open(owner),
-        }
+    fn open(&mut self, owner: u64, kind: Kind, port: u16) -> Result<(u64, u16)> {
+        let pick = (kind, port) == (Kind::Udp, 0);
+        let port = match kind {
+            Kind::Echo => None,
+            Kind::Udp if pick => Some(self.endpoints.pick(self.secret.number(self.picked))?),
+            Kind::Udp => Some(port),
+        };
+        let endpoint = self.endpoints.open(owner, port)?;
+        self.picked += u64::from(pick);
+        Ok((endpoint, port.unwrap_or(0)))
     }
 
     fn close(&mut self, owner: u64, endpoint: u64) -> Result<()> {
@@ -112,17 +130,12 @@ impl Network for Internet<'_> {
     }
 
     fn send(&mut self, owner: u64, endpoint: u64, to: SocketAddrV4, data: &[u8]) -> Result<()> {
-        let mut carried = [0; _];
-        let echo = Echo {
-            answer: false,
-            // Only the number of the endpoint in the data counts.
-            sender: endpoint as u16,
-            number: to.port(),
-            data: self.endpoints.carry(owner, endpoint, data, &mut carried)?,
-        };
+        let mut space = [0; _];
+        let endpoints = &self.endpoints;
+        let message = endpoints.message(owner, endpoint, to.port(), data, &mut space)?;
         let card = &self.card;
         let send = &mut |frame: &Frame| card.send(frame);
-        self.host.send_echo(owner, *to.ip(), &echo, now(), send)
+        self.host.send(owner, *to.ip(), &message, now(), send)
     }
 
     fn first(&self, owner: u64, endpoint: u64) -> Result<(SocketAddrV4, &[u8])> {
@@ -148,11 +161,11 @@ impl Network for Internet<'_> {
             };
             let frame = frame.map_err(|_| Error::Gone)?;
             let card = &self.card;
-            let answer = frame.and_then(|frame| {
+            let arrived = frame.and_then(|frame| {
                 self.host
                     .receive(frame, now(), &mut |frame| card.send(frame))
             });
-            if let Some(owner) = answer.and_then(|answer| self.endpoints.arrive(&answer)) {
+            if let Some(owner) = arrived.and_then(|arrived| self.endpoints.arrive(&arrived)) {
                 changed(Change::One(owner));
             }
         }

@@ -1,9 +1,9 @@
 promise inet: 4 datagrams are kept in order
 scenario inet-virtio
 file user/inet/src/endpoints.rs
-- if endpoint.count == KEPT || data.len() > LONGEST_ECHO {
+- let endpoint = endpoint.filter(|it| it.count < KEPT)?;
++ let endpoint = endpoint?;
 + if endpoint.count == KEPT {
 +     endpoint.first = (endpoint.first + 1) % KEPT;
 +     endpoint.count -= 1;
 + }
-+ if data.len() > LONGEST_ECHO {

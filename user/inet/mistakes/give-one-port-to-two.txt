@@ -1,0 +1,5 @@
+promise inet: a port of UDP belongs to one endpoint until that is closed
+scenario inet-virtio
+file user/inet/src/endpoints.rs
+- if port.is_some_and(|port| self.is_in_use(port)) {
++ if false {

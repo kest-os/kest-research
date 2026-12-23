@@ -1,0 +1,4 @@
+test wire::tests::a_damaged_datagram_is_dropped
+file user/inet/src/wire.rs
+- let good = word(6) == 0 || checksum
++ let good = checksum

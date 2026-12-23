@@ -1,7 +1,9 @@
 # A program that may use the card takes it away from the service, again and
 # again.
 main check-takeover
+device virtio-random
 device virtio-network
+service random virtio-random 00:04.0
 service net virtio-net 00:07.0
 service inet inet - 10.0.2.15/24 10.0.2.2
 expect checks passed=1 failed=0

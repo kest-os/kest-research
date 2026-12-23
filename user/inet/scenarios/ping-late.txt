@@ -1,6 +1,8 @@
 # The first program is stopped while answers may still be on their way. They
 # must not reach the second one.
+device virtio-random
 device virtio-network
+service random virtio-random 00:04.0
 service net virtio-net 00:07.0
 service inet inet - 10.0.2.15/24 10.0.2.2
 type with inet ping 10.0.2.2 &

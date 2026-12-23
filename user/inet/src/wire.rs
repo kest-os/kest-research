@@ -1,4 +1,4 @@
-//! The formats of Ethernet, ARP, IPv4 and ping.
+//! The formats of Ethernet, ARP, IPv4, UDP and ping.
 //!
 //! Everything that arrives can be wrong, by accident or on purpose. So each
 //! `read` checks all that its format promises. For a packet that is cut short,
@@ -150,6 +150,7 @@ pub struct Ipv4 {
 
 impl Ipv4 {
     pub const ICMP: u8 = 1;
+    pub const UDP: u8 = 17;
     /// Without options, which this code never sends.
     const BYTES: usize = 20;
     /// The most that a packet can carry in one frame.
@@ -197,6 +198,17 @@ impl Ipv4 {
         let sum = checksum(&[&header]);
         header[10..12].copy_from_slice(&sum.to_be_bytes());
         frame.push(&header);
+    }
+
+    /// What the checksum of UDP covers besides the message of this length. So a
+    /// message is noticed that belongs to another host.
+    fn cover(&self, length: usize) -> [u8; 12] {
+        let mut cover = [0; 12];
+        cover[..4].copy_from_slice(&self.from.octets());
+        cover[4..8].copy_from_slice(&self.to.octets());
+        cover[9] = self.protocol;
+        cover[10..].copy_from_slice(&(length as u16).to_be_bytes());
+        cover
     }
 }
 
@@ -270,6 +282,99 @@ impl<'a> Echo<'a> {
         header[2..4].copy_from_slice(&sum.to_be_bytes());
         frame.push(&header);
         frame.push(self.data);
+    }
+}
+
+/// A message from a port of one host to a port of another.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Udp<'a> {
+    /// Zero if the sender expects no answer.
+    pub from: u16,
+    pub to: u16,
+    pub data: &'a [u8],
+}
+
+impl<'a> Udp<'a> {
+    const HEADER: usize = 8;
+    /// The most data that fits.
+    pub const LONGEST: usize = Ipv4::PAYLOAD - Self::HEADER;
+
+    pub fn read(packet: &Ipv4, message: &'a [u8]) -> Option<Self> {
+        let header: &[u8; Udp::HEADER] = message.first_chunk()?;
+        let word = |at: usize| u16::from_be_bytes([header[at], header[at + 1]]);
+        // The message can be shorter than what the packet carries.
+        let message = message.get(..usize::from(word(4)))?;
+        let (_, data) = message.split_at_checked(Self::HEADER)?;
+        // Zero means that the sender has not computed the checksum.
+        let good = word(6) == 0 || checksum(&[&packet.cover(message.len()), message]) == 0;
+        good.then_some(Self {
+            from: word(0),
+            to: word(2),
+            data,
+        })
+    }
+
+    fn length(&self) -> usize {
+        Self::HEADER + self.data.len()
+    }
+
+    fn write(&self, packet: &Ipv4, frame: &mut Frame) {
+        let mut header = [0; Self::HEADER];
+        header[..2].copy_from_slice(&self.from.to_be_bytes());
+        header[2..4].copy_from_slice(&self.to.to_be_bytes());
+        header[4..6].copy_from_slice(&(self.length() as u16).to_be_bytes());
+        // Zero would mean that there is no checksum. In this kind of sum, all
+        // ones have the same value.
+        let sum = match checksum(&[&packet.cover(self.length()), &header, self.data]) {
+            0 => 0xffff,
+            sum => sum,
+        };
+        header[6..].copy_from_slice(&sum.to_be_bytes());
+        frame.push(&header);
+        frame.push(self.data);
+    }
+}
+
+/// What programs send and receive.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Message<'a> {
+    Echo(Echo<'a>),
+    Udp(Udp<'a>),
+}
+
+impl<'a> Message<'a> {
+    /// Read what a packet carries.
+    pub fn read(packet: &Ipv4, message: &'a [u8]) -> Option<Self> {
+        match packet.protocol {
+            Ipv4::ICMP => Echo::read(message).map(Self::Echo),
+            Ipv4::UDP => Udp::read(packet, message).map(Self::Udp),
+            _ => None,
+        }
+    }
+
+    pub fn fits(&self) -> bool {
+        self.length() <= Ipv4::PAYLOAD
+    }
+
+    fn length(&self) -> usize {
+        match self {
+            Self::Echo(echo) => echo.length(),
+            Self::Udp(udp) => udp.length(),
+        }
+    }
+
+    /// Write the whole packet. Whoever calls this has checked that it fits.
+    pub(crate) fn write(&self, from: Ipv4Addr, to: Ipv4Addr, frame: &mut Frame) {
+        let protocol = match self {
+            Self::Echo(_) => Ipv4::ICMP,
+            Self::Udp(_) => Ipv4::UDP,
+        };
+        let packet = Ipv4 { from, to, protocol };
+        packet.write(frame, self.length());
+        match self {
+            Self::Echo(echo) => echo.write(frame),
+            Self::Udp(udp) => udp.write(&packet, frame),
+        }
     }
 }
 

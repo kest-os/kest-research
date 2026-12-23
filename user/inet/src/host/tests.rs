@@ -1,5 +1,5 @@
 use super::*;
-use crate::wire::LONGEST;
+use crate::wire::{LONGEST, Udp};
 use std::boxed::Box;
 use std::collections::VecDeque;
 use std::vec::Vec;
@@ -38,6 +38,10 @@ fn echo(number: u16, data: &[u8]) -> Echo<'_> {
     }
 }
 
+fn echo_message(number: u16, data: &[u8]) -> Message<'_> {
+    Message::Echo(echo(number, data))
+}
+
 type Frames = Vec<Vec<u8>>;
 
 /// Collect what a host sends.
@@ -63,7 +67,7 @@ fn ping(host: &mut Host, to: Ipv4Addr, number: u16, now: u64) -> Frames {
 
 fn ping_as(owner: u64, host: &mut Host, to: Ipv4Addr, number: u16, now: u64) -> Frames {
     sent(|mut send| {
-        let result = host.send_echo(owner, to, &echo(number, b"data"), now, &mut send);
+        let result = host.send(owner, to, &echo_message(number, b"data"), now, &mut send);
         assert!([Ok(()), Err(Failure::Again)].contains(&result));
     })
 }
@@ -128,10 +132,14 @@ fn what_is_far_away_goes_to_the_router() {
     assert_eq!(read_ping(waited), (card(ROUTER), FAR, 1));
 
     host.settings.router = None;
-    let refused = host.send_echo(0, FAR, &echo(2, &[]), 0, &mut |_| panic!("it was sent"));
+    let refused = host.send(0, FAR, &echo_message(2, &[]), 0, &mut |_| {
+        panic!("it was sent")
+    });
     assert_eq!(refused, Err(Failure::Unreachable));
     let long = [0; Echo::LONGEST + 1];
-    let refused = host.send_echo(0, THERE, &echo(2, &long), 0, &mut |_| panic!("it was sent"));
+    let refused = host.send(0, THERE, &echo_message(2, &long), 0, &mut |_| {
+        panic!("it was sent")
+    });
     assert_eq!(refused, Err(Failure::TooLong));
 }
 
@@ -237,6 +245,59 @@ fn arriving_as(
     frame.bytes().to_vec()
 }
 
+const DATAGRAM: Message<'_> = Message::Udp(Udp {
+    from: 53,
+    to: 1234,
+    data: b"data",
+});
+
+fn arriving_udp(card_to: Hardware, from: Ipv4Addr, to: Ipv4Addr) -> Vec<u8> {
+    let mut frame = Frame::new(&Ethernet {
+        to: card_to,
+        from: card(THERE),
+        kind: Ethernet::IPV4,
+    });
+    DATAGRAM.write(from, to, &mut frame);
+    frame.bytes().to_vec()
+}
+
+/// Ways to `HERE` that no packet between two hosts takes: the card that a frame
+/// goes to, and the addresses that the packet comes from and goes to.
+fn strange_ways() -> [(Hardware, Ipv4Addr, Ipv4Addr); 12] {
+    let everyone = Ipv4Addr::new(10, 0, 0, 255);
+    [
+        (card(FAR), THERE, HERE),
+        (Hardware::EVERYONE, THERE, HERE),
+        (card(HERE), THERE, FAR),
+        (Hardware::EVERYONE, THERE, everyone),
+        (Hardware::EVERYONE, THERE, Ipv4Addr::BROADCAST),
+        (card(HERE), HERE, HERE),
+        (card(HERE), everyone, HERE),
+        (card(HERE), Ipv4Addr::new(10, 0, 0, 0), HERE),
+        (card(HERE), Ipv4Addr::BROADCAST, HERE),
+        (card(HERE), Ipv4Addr::UNSPECIFIED, HERE),
+        (card(HERE), Ipv4Addr::LOCALHOST, HERE),
+        (card(HERE), Ipv4Addr::new(224, 0, 0, 1), HERE),
+    ]
+}
+
+/// Datagrams are taken in the same way as pings, but cause no answer.
+#[test]
+fn a_datagram_arrives_only_from_a_single_other_host() {
+    let mut here = host(HERE);
+    let mut arrive = |card_to, from, to| {
+        let frame = arriving_udp(card_to, from, to);
+        let arrived = here.receive(&frame, 0, &mut |_| panic!("it was answered"));
+        arrived.map(|arrived| (arrived.from, arrived.message == DATAGRAM))
+    };
+    for from in [THERE, FAR] {
+        assert_eq!(arrive(card(HERE), from, HERE), Some((from, true)));
+    }
+    for (card_to, from, to) in strange_ways() {
+        assert_eq!(arrive(card_to, from, to), None, "{from} to {to}");
+    }
+}
+
 #[test]
 fn a_ping_is_answered_only_to_a_single_other_host() {
     let mut here = host(HERE);
@@ -282,26 +343,12 @@ fn a_ping_is_answered_only_to_a_single_other_host() {
 
     // Otherwise one packet could make many hosts send, or this one send to
     // itself or to a whole network.
-    let everyone = Ipv4Addr::new(10, 0, 0, 255);
-    for (card_to, from, to) in [
-        (card(FAR), THERE, HERE),
-        (Hardware::EVERYONE, THERE, HERE),
-        (card(HERE), THERE, FAR),
-        (Hardware::EVERYONE, THERE, everyone),
-        (Hardware::EVERYONE, THERE, Ipv4Addr::BROADCAST),
-        (card(HERE), HERE, HERE),
-        (card(HERE), everyone, HERE),
-        (card(HERE), Ipv4Addr::new(10, 0, 0, 0), HERE),
-        (card(HERE), Ipv4Addr::BROADCAST, HERE),
-        (card(HERE), Ipv4Addr::UNSPECIFIED, HERE),
-        (card(HERE), Ipv4Addr::LOCALHOST, HERE),
-        (card(HERE), Ipv4Addr::new(224, 0, 0, 1), HERE),
-    ] {
+    for (card_to, from, to) in strange_ways() {
         let frame = arriving(card_to, from, to);
         assert!(receive(&mut here, &frame, 0).is_empty(), "{from} to {to}");
     }
     // The same bytes mean something else in another frame or packet.
-    for (kind, protocol) in [(0x86dd, Ipv4::ICMP), (Ethernet::IPV4, 17)] {
+    for (kind, protocol) in [(0x86dd, Ipv4::ICMP), (Ethernet::IPV4, 6)] {
         let frame = arriving_as(card(HERE), THERE, HERE, kind, protocol);
         assert!(receive(&mut here, &frame, 0).is_empty());
     }
@@ -350,7 +397,9 @@ fn no_packet_goes_to_an_address_that_is_no_other_host() {
         // This is an address on the same network, but not for this code.
         Ipv4Addr::new(169, 254, 12, 34),
     ] {
-        let refused = here.send_echo(0, to, &echo(1, &[]), 0, &mut |_| panic!("it was sent"));
+        let refused = here.send(0, to, &echo_message(1, &[]), 0, &mut |_| {
+            panic!("it was sent")
+        });
         assert_eq!(refused, Err(Failure::Unreachable), "{to}");
     }
 }
@@ -592,7 +641,7 @@ fn a_silent_neighbour_leaves_when_nobody_wants_it() {
 #[test]
 fn a_refused_packet_is_taken_once_there_is_room() {
     let send_as = |owner, here: &mut Host, to, now| {
-        here.send_echo(owner, to, &echo(1, &[]), now, &mut |_| {})
+        here.send(owner, to, &echo_message(1, &[]), now, &mut |_| {})
     };
     let send = |here: &mut Host, to, now| send_as(0, here, to, now);
     // The card gets known.
@@ -702,9 +751,9 @@ fn pings_get_through_a_bad_network() {
             assert!(tries < 100, "ping {number} never got through");
             let mut arrive =
                 |to: usize, frame: &Frame| cable.push_back((to, frame.bytes().to_vec()));
-            let ping = echo(number, data);
+            let ping = echo_message(number, data);
             // Another one may still wait for the card.
-            let _ = hosts[0].send_echo(0, THERE, &ping, now, &mut |frame| arrive(1, frame));
+            let _ = hosts[0].send(0, THERE, &ping, now, &mut |frame| arrive(1, frame));
             while let Some((to, mut frame)) = cable.pop_front() {
                 match random.below(10) {
                     0 | 1 => continue,
@@ -730,11 +779,14 @@ fn pings_get_through_a_bad_network() {
                 });
                 assert!(replies.len() <= 1, "one frame causes at most one");
                 cable.extend(replies.into_iter().map(|frame| (1 - to, frame)));
-                if let Some(answer) = answer {
-                    assert_eq!((to, answer.from), (0, THERE));
+                if let Some(Arrived { from, message }) = answer {
+                    assert_eq!((to, from), (0, THERE));
+                    let Message::Echo(echo) = message else {
+                        panic!("only pings were sent")
+                    };
                     // An older answer can still arrive.
-                    if answer.echo.number == number {
-                        assert_eq!(answer.echo.data, data);
+                    if echo.number == number {
+                        assert_eq!(echo.data, data);
                         answered += 1;
                         break 'answered;
                     }
@@ -775,9 +827,10 @@ fn hostile_frames_do_no_harm() {
         arriving(card(HERE), THERE, HERE),
         answer(THERE),
         arp(false, (card(THERE), THERE), (card(HERE), HERE)),
+        arriving_udp(card(HERE), THERE, HERE),
     ];
     for now in 0..200_000 {
-        let mut frame = good[random.below(3) as usize].clone();
+        let mut frame = good[random.below(4) as usize].clone();
         for _ in 0..random.below(4) {
             let at = random.below(frame.len() as u64) as usize;
             frame[at] = random.below(256) as u8;
