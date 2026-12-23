@@ -59,6 +59,7 @@ const NUMBERS: usize = 4096;
 const READY: &str = "the test can run";
 const FOREIGN: &str = "a disk that holds something else is left alone";
 const EMPTY_STORE: &str = "a blank disk becomes an empty store";
+const OWN_NUMBER: &str = "each store has a number of its own";
 const RULES: &str = "a request that breaks a rule changes nothing";
 const LISTING: &str = "a listing names every file once";
 const TREE: &str = "a directory keeps its files apart";
@@ -229,6 +230,7 @@ fn run(store: &str, seed: u64, report: &mut Report) -> Result<(), Broken> {
     report.holds(FOREIGN, tester.foreign())?;
     let mut store = report.still(EMPTY_STORE, tester.start())?;
     report.holds(EMPTY_STORE, tester.is_empty(&store))?;
+    store = report.holds(OWN_NUMBER, tester.next_store(&store))?;
     report.holds(RULES, tester.refusals(&store))?;
     report.holds(LISTING, tester.listing(&store))?;
     report.holds(TREE, tester.tree(&store))?;
@@ -665,6 +667,22 @@ impl<'a> Tester<'a> {
                 Ok(())
             }
         }
+    }
+
+    /// Replace the store. Whoever attaches must be able to tell.
+    fn next_store(&mut self, store: &Running) -> Outcome<Running> {
+        let first = self.number(store)?;
+        ensure(self.number(store)? == first, "it changed its number")?;
+        let next = self.cut(Fate::Lost)?;
+        let same = self.number(&next)? == first;
+        ensure(!same, "the next store has the same number")?;
+        Ok(next)
+    }
+
+    fn number(&self, store: &Running) -> Outcome<u64> {
+        let attached = self.connect(store)?.attach(&self.memory);
+        let attached = attached.map_err(|_| "attaching again failed")?;
+        Ok(attached.provider)
     }
 
     /// Cut the power while the store waits, and start the next one.

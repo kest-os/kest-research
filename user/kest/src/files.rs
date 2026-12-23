@@ -7,7 +7,7 @@
 //!
 //! | Request | Words | Answer |
 //! | --- | --- | --- |
-//! | [`ATTACH`] | and memory for transfers | its pages |
+//! | [`ATTACH`] | and memory for transfers | its pages, and the number of the provider |
 //! | [`FIND`] | directory, length of the name, and the [`Kind`] to create if it is missing, or zero | file, size, kind |
 //! | [`DESCRIBE`] | file | size, kind, its directory |
 //! | [`READ`] | file, position, length | bytes read |
@@ -30,6 +30,9 @@
 //! - There is room for at least 32 clients at a time, and another is refused
 //!   with [`Failure::Busy`]. A client whose memory is gone, for example
 //!   because it has ended, makes room for others.
+//! - Each provider has a number, which it gives to everyone who attaches. No
+//!   other provider has had it since the machine was started. So a client that
+//!   attaches again can tell whether another one has taken over.
 //! - A file or directory is named by a number while the provider runs. The
 //!   number stays the same when it is renamed and never names another. After
 //!   it is removed the number is refused with [`Failure::NotFound`]. Except
@@ -221,6 +224,14 @@ impl core::fmt::Debug for Name {
     }
 }
 
+/// What a provider says when it has attached memory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Attached {
+    pub pages: u64,
+    /// The number of the provider.
+    pub provider: u64,
+}
+
 /// A client with its transfer memory.
 pub struct Files<'a> {
     service: Channel,
@@ -239,11 +250,17 @@ impl<'a> Files<'a> {
     }
 
     /// Attach again, for example after another provider took over.
-    pub fn attach(&self, memory: &Memory) -> Result<()> {
+    pub fn attach(&self, memory: &Memory) -> Result<Attached> {
         let lent = memory.duplicate(rights::READ | rights::WRITE)?;
+        self.attach_for_good(lent)
+    }
+
+    /// Attach memory and give the handle away.
+    pub fn attach_for_good(&self, memory: Memory) -> Result<Attached> {
         let words = [ATTACH, 0, 0, 0];
-        let ([status, ..], _) = self.service.call_with(lent.into_raw(), words)?;
-        check(status)
+        let ([status, pages, provider, _], _) = self.service.call_with(memory.into_raw(), words)?;
+        check(status)?;
+        Ok(Attached { pages, provider })
     }
 
     /// Send any request, valid or not.
@@ -369,6 +386,8 @@ pub trait Store {
 /// `scratch` is a buffer of at least one page that names pass through.
 pub fn serve(listen: &Channel, scratch: &Buffer<'_>, store: &mut impl Store) -> Error {
     let mut clients = Clients::new();
+    // The next provider starts later, so it cannot have the same number.
+    let provider = crate::now();
     loop {
         let (badge, words, handle, token) = match listen.receive(crate::FOREVER) {
             Ok(Message::Call {
@@ -382,7 +401,9 @@ pub fn serve(listen: &Channel, scratch: &Buffer<'_>, store: &mut impl Store) -> 
         };
         let result = if words[0] == ATTACH {
             let attached = clients.attach(badge, handle);
-            attached.map(|pages| [pages, 0, 0]).map_err(Failure::from)
+            attached
+                .map(|pages| [pages, provider, 0])
+                .map_err(Failure::from)
         } else {
             let memory = clients.memory(badge).ok_or(Failure::NotAttached);
             memory.and_then(|memory| perform(words, memory, scratch, store))
