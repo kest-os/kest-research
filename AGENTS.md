@@ -1,12 +1,14 @@
 # Engineering guide
 
+These instructions describe the Rust research system. See [kest-os/kest](https://github.com/kest-os/kest) for active development.
+
 These rules apply to people and coding agents. See the [quick start](README.md#quick-start) for setup. Read the [design](docs/design.md) for Kest's principles and the [architecture](docs/architecture.md) for what works today.
 
 ## Before you start
 
 For anything larger than a fix, find or open an issue. Read its comments and linked decisions. Stay within the approved scope and keep the issue up to date with progress and blockers. Report [security issues](SECURITY.md) privately.
 
-Public contributors use [GitHub Issues](https://github.com/kest-os/kest/issues). Maintainers and their agents use [Linear](https://linear.app/kest-os/initiative/make-kest-a-general-purpose-alternative-to-linux-6b2856fb367a). Keep each issue in its original tracker.
+Public contributors use [GitHub Issues](https://github.com/kest-os/kest-research/issues). Maintainers and their agents use [Linear](https://linear.app/kest-os/initiative/make-kest-a-general-purpose-alternative-to-linux-6b2856fb367a). Keep each issue in its original tracker.
 
 In Linear, group work by outcome in Kest OS (`KES`) projects. Describe later work in the project. Open an issue when work can start soon. Give it one outcome, one area and one type. Start the title with a verb, add at most one sentence of context and leave implementation details for the PR.
 
